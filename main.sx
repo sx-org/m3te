@@ -1,0 +1,749 @@
+#import "modules/std.sx";
+#import "build.sx";
+#import "modules/build.sx";
+#import "modules/ffi/opengl.sx";
+#import "modules/ffi/sdl3.sx";
+#import "modules/math";
+#import "vendors/stb_image/stb_image.sx";
+#import "vendors/stb_truetype/stb_truetype.sx";
+#import "vendors/kb_text_shape/kb_text_shape.sx";
+#import "vendors/file_utils/file_utils.sx";
+#import "modules/gpu/api.sx";
+#import "modules/gpu/types.sx";
+#import "modules/ui";
+#import "modules/platform/api.sx";
+inline if OS == .ios {
+    #import "modules/gpu/metal.sx";
+    #import "modules/platform/uikit.sx";
+    // The app shell: SxAppDelegate/SxSceneDelegate/Sx*View + the
+    // objc-callback bridge global `g_uikit_plat` live here.
+    #import "modules/platform/uikit_app.sx";
+}
+inline if OS == .android {
+    #import "modules/gpu/gles3.sx";
+    #import "modules/platform/android.sx";
+    #import "src/audio/audio_android.sx";
+    // Typed handle to the Android backend instance. The SxApp #jni_main
+    // JNI callbacks reach the platform through this pointer; main() sets
+    // it right after AndroidPlatform.init.
+    g_android_plat : *AndroidPlatform = null;
+}
+inline if OS != .ios and OS != .android {
+    #import "modules/platform/sdl3.sx";
+}
+#import "src/game/board.sx";
+#import "src/views/board_view.sx";
+#import "src/game/board_anim.sx";
+#import "src/game/board_fx.sx";
+#import "src/game/gem_anim.sx";
+#import "src/audio/audio.sx";
+#import "src/game/levels.sx";
+#import "src/save/save.sx";
+#import "src/game/session.sx";
+#import "src/views/menu.sx";
+#import "src/views/app_view.sx";
+
+#run configure_build();
+
+// libc is the implicit foreign-library handle the std allocators bind against;
+// reused here to read the deterministic-capture environment variables at startup.
+
+// Fixed seed for the rendered board — the same seed tests/board_init.sx locks
+// as a snapshot, so the on-screen layout matches that golden gem-for-gem.
+BOARD_SEED :: 1337;
+
+// Cleared-surface tone for both GPU paths (Metal on iOS, GL on desktop). Tuned to
+// the candy background's mid-gradient lavender so the clear never reads as a dark
+// seam past the background art; one source keeps the two paths from diverging.
+CLEAR_R :f32: 0.765;
+CLEAR_G :f32: 0.733;
+CLEAR_B :f32: 0.933;
+
+g_plat : Platform = ---;
+g_pipeline : *UIPipeline = ---;
+g_delta_time : f32 = 0.016;
+g_viewport_w : f32 = 800.0;
+g_viewport_h : f32 = 600.0;
+g_safe_insets : EdgeInsets = .{};
+
+// FPS dev overlay (P20.1). OFF unless the M3TE_FPS env pin is set, so default
+// play and every committed golden stay byte-identical. `g_fps_avg_dt` is an
+// exponential moving average of the per-frame delta, smoothed so the readout
+// doesn't jitter wildly; the displayed FPS is its reciprocal. Both are only
+// touched on the gated path, so the unset path is unchanged.
+FPS_DT_SMOOTH :f32: 0.9;     // weight on the running average vs. this frame's delta
+g_fps_on : bool = false;
+g_fps_avg_dt : f32 = 0.016;
+
+// iOS-only concrete handle kept alongside the boxed `g_plat` so the frame loop
+// can reach the CAMetalLayer pointer / pixel dims without going through the
+// protocol box. The platform handle itself is the shell's bridge global
+// `g_uikit_plat` (platform/uikit_app.sx) — main() assigns it.
+inline if OS == .ios {
+    g_metal_gpu : *MetalGPU = null;
+}
+
+inline if OS == .android {
+    // Concrete handle to the GLES3 backend so frame() can call begin_frame()
+    // and resize() without protocol dispatch.
+    g_gles3_gpu : *Gles3Gpu = null;
+}
+
+// The pure-sx model (board.sx) and its sprites, seeded once in main() and
+// rendered every frame. Heap-allocated so the view holds stable pointers to
+// the mutable state across frames.
+g_board  : *Board       = null;
+g_assets : *BoardAssets = null;
+
+// Current cell selection (P4.4). Heap-allocated so it survives BoardView's
+// per-frame rebuild; a tap hit-tests a cell and toggles this.
+g_sel : *BoardSelection = null;
+
+// In-progress touch drag (P5.2). Heap-allocated for the same reason: the press
+// and release that bracket a swipe land on different per-frame BoardView values,
+// so the drag start must persist between them.
+g_drag : *DragInput = null;
+
+// In-flight move animation (P6.1). Heap-allocated for the same reason: a swipe
+// begins the swap/clear/fall timeline, which then plays out over many subsequent
+// frames, so the timeline state must persist across BoardView's per-frame rebuild.
+g_anim : *BoardAnim = null;
+
+// Transient match FX + score popups (P6.2). Heap-allocated like the animation:
+// a committed move spawns short-lived bursts/popups that play out (and prune
+// themselves) over many later frames. `g_fxassets` holds the per-colour tinted
+// particle textures, loaded once. Purely visual; neither gates input.
+g_fx : *BoardFx = null;
+g_fxassets : *BoardFxAssets = null;
+
+// Per-gem idle/select/land animation state (P6.3). Heap-allocated like the rest:
+// `clock` advances by delta_time each frame (or is pinned by capture mode) and
+// drives every per-gem pose. Purely visual; does not gate input.
+g_motion : *GemMotion = null;
+// Portrait↔landscape layout morph for the board / HUD / MENU chip.
+g_orient : *OrientAnim = null;
+
+// Tracks whether the move timeline was active last frame, so the frame loop can
+// fire the landing squash-bounce on the exact frame a move settles.
+g_anim_prev_active : bool = false;
+
+// Tracks whether the win/lose banner was up last frame, so the frame loop fires
+// the win/lose stinger (P10.3) EXACTLY ONCE — on the frame the level settles
+// terminal and any final cascade has played out — instead of replaying it every
+// frame the banner is up. Re-armed when a restart reopens the level.
+g_banner_prev_up : bool = false;
+
+// App session (menu / level progression / best score) and the level watcher:
+// `g_applied_seq` is the session.level_seq the board was last (re)built for.
+g_session : *Session = null;
+g_applied_seq : i64 = -1;
+
+// Capture mode: any M3TE_* env pin means a deterministic golden run — the menu
+// is skipped (straight into level 1) and the session never persists.
+g_capture : bool = false;
+
+// Menu↔game slide transition (app_view.sx): direction + start clock, plus the
+// in_menu value from last frame so a flip starts the slide exactly once.
+// Smooth ease_in_out_cubic slide — long enough to read, short enough not to
+// drag. No spring/overshoot (that was the jumpy handoff).
+TRANS_DUR :f32: 0.40;
+g_trans_dir : i64 = TRANS_IDLE;
+g_trans_t0 : f32 = 0.0;
+g_prev_in_menu : bool = true;
+
+// (Re)build the board + every transient view layer for the session's current
+// level. The win/lose edge trackers reset too, so a fresh level re-arms the
+// stinger exactly once.
+start_level :: (i: i64) {
+    lv := level(i);
+    g_board.init(lv.seed);
+    g_board.target_score = lv.target;
+    g_board.move_limit = lv.moves;
+    g_sel.init();
+    g_drag.init();
+    g_anim.init();
+    g_fx.clear();
+    g_motion.reset_landings();
+    g_anim_prev_active = false;
+    g_banner_prev_up = false;
+}
+
+// Rebuilt each frame inside the pipeline's arena; carries the current safe-area
+// insets so the grid stays inside the notch / home-indicator region. Both views
+// are always built (they are thin value-views over the globals) — AppView picks
+// the active one, or slides between them mid-transition.
+// Concrete AppView so the frame loop can call handle_event (events leave View).
+build_app :: () -> AppView {
+    fps : f32 = if g_fps_avg_dt > 0.0 then 1.0 / g_fps_avg_dt else 0.0;
+    clock : f32 = if g_motion != null then g_motion.clock else 0.0;
+    menu := MenuView.{ session = g_session, assets = g_assets, safe = g_safe_insets, draw_bg = false, clock = clock };
+    boardv := BoardView.{ board = g_board, assets = g_assets, sel = g_sel, drag = g_drag, anim = g_anim, fx = g_fx, fxassets = g_fxassets, motion = g_motion, orient = g_orient, safe = g_safe_insets, session = g_session, draw_bg = false, fps_on = g_fps_on, fps = fps };
+    t : f32 = 1.0;
+    if g_trans_dir != TRANS_IDLE {
+        t = (g_motion.clock - g_trans_t0) / TRANS_DUR;
+        if t >= 1.0 { g_trans_dir = TRANS_IDLE; t = 1.0; }
+    }
+    AppView.{ menu = menu, boardv = boardv, t = t, dir = g_trans_dir }
+}
+
+build_ui :: () -> View {
+    build_app()
+}
+
+// Deterministic capture (P6.3). The idle loop is always-on, so a live screenshot
+// would be time-dependent; these env hooks pin the visual state so goldens are
+// reproducible. M3TE_ANIM_TIME=<seconds> freezes the animation clock at a chosen
+// phase (t==0 is the resting board, identical to the pre-P6.3 goldens). Optional
+// M3TE_SELECT=<cellIndex 0..63> forces a selection so the select-pop reaction can
+// be captured without injecting a tap. Absent → normal live behaviour.
+read_env :: (name: [:0]u8) -> ?string {
+    process.env(name)
+}
+
+// Digit arithmetic runs entirely in i64; the result converts to f32 only once at
+// the end. Doing the digit math in f32 would unify the ASCII literals (45/46/48/
+// 57) to f32 across the comparisons, which mis-types the byte compares.
+parse_f32 :: (s: string) -> f32 {
+    i : i64 = 0;
+    neg : bool = false;
+    if s.len > 0 {
+        c0 : i64 = xx s[0];
+        if c0 == 45 { neg = true; i = 1; }     // '-'
+    }
+    intval : i64 = 0;
+    while i < s.len {
+        c : i64 = xx s[i];
+        if c < 48 or c > 57 { break; }
+        intval = intval * 10 + (c - 48);
+        i += 1;
+    }
+    fracval : i64 = 0;
+    fracdiv : i64 = 1;
+    if i < s.len {
+        d : i64 = xx s[i];
+        if d == 46 {                           // '.'
+            i += 1;
+            while i < s.len {
+                c : i64 = xx s[i];
+                if c < 48 or c > 57 { break; }
+                fracval = fracval * 10 + (c - 48);
+                fracdiv = fracdiv * 10;
+                i += 1;
+            }
+        }
+    }
+    v : f32 = intval.(f32) + fracval.(f32) / fracdiv.(f32);
+    if neg { v = 0.0 - v; }
+    v
+}
+
+parse_i64 :: (s: string) -> i64 {
+    i : i64 = 0;
+    v : i64 = 0;
+    while i < s.len {
+        c : i64 = xx s[i];
+        if c < 48 or c > 57 { break; }
+        v = v * 10 + (c - 48);
+        i += 1;
+    }
+    v
+}
+
+// The orthogonally-adjacent pairs that are currently ILLEGAL — the exact
+// COMPLEMENT of `legal_swaps`, enumerated in the SAME stable row-major order (each
+// cell's right neighbour before its down neighbour, each adjacency visited once).
+// Drives the M3TE_BADSWAP capture hook, which needs a KNOWN rejected pair on the
+// fixed seed to screenshot the springy bounce-back. Headless and read-only — the
+// trial swaps inside `swap_legal` are reverted, so the board is left unchanged.
+illegal_swaps :: (board: *Board) -> List(Swap) {
+    result := List(Swap).{};
+    for 0..BOARD_ROWS (row) {
+        for 0..BOARD_COLS (col) {
+            here := Cell.{ col = col, row = row };
+            if col + 1 < BOARD_COLS {
+                right := Cell.{ col = col + 1, row = row };
+                if !swap_legal(board, here, right) {
+                    result.append(Swap.{ a = here, b = right });
+                }
+            }
+            if row + 1 < BOARD_ROWS {
+                down := Cell.{ col = col, row = row + 1 };
+                if !swap_legal(board, here, down) {
+                    result.append(Swap.{ a = here, b = down });
+                }
+            }
+        }
+    }
+    result
+}
+
+frame :: () {
+    inline if OS == .android {
+        // Keep the design canvas sane in BOTH orientations: map the SHORT
+        // physical side to 414 logical points — portrait 414×~924, landscape
+        // ~924×414 — and recompute the scale on change. (Mapping the long
+        // side instead breaks dpi_scale AND the scissor math below.)
+        pw := g_android_plat.pixel_w;
+        ph := g_android_plat.pixel_h;
+        if pw > 0 and ph > 0 {
+            mn : f32 = xx (if pw < ph then pw else ph);
+            wf : f32 = xx pw;
+            want := wf * 414.0 / mn;
+            if g_android_plat.logical_w != want {
+                g_android_plat.logical_w = want;
+                sx_android_recompute_scale(g_android_plat);
+            }
+        }
+    }
+
+    fc := g_plat.begin_frame();
+    g_delta_time = fc.delta_time;
+    g_viewport_w = fc.viewport_w;
+    g_viewport_h = fc.viewport_h;
+    g_safe_insets = g_plat.safe_insets();
+
+    // FPS dev overlay (P20.1): advance the smoothed frame-time average ONLY when
+    // the env pin enabled it, so an unset run never touches this and renders
+    // byte-identically. delta_time is real wall-clock even when M3TE_ANIM_TIME
+    // pins the animation clock, so the readout is live while the scene is frozen.
+    if g_fps_on and g_delta_time > 0.0 {
+        g_fps_avg_dt = g_fps_avg_dt * FPS_DT_SMOOTH + g_delta_time * (1.0 - FPS_DT_SMOOTH);
+    }
+
+    if fc.viewport_w != g_pipeline.screen_width or fc.viewport_h != g_pipeline.screen_height {
+        g_pipeline.resize(fc.viewport_w, fc.viewport_h);
+    }
+    // The grid clip's scissor scales by renderer.dpi_scale, which init_font
+    // sets once at startup — resync whenever the platform scale changes
+    // (Android rotation), or the scissor band lands in the wrong place.
+    if g_pipeline.renderer.dpi_scale != fc.dpi_scale {
+        g_pipeline.renderer.dpi_scale = fc.dpi_scale;
+    }
+
+    // PlatformEvent stream: lifecycle arms here, INPUT through AppView.handle_event
+    // (events no longer dispatch through View / UIPipeline). play_level /
+    // to_menu flip session.in_menu here — the slide + level watcher must run
+    // AFTER this poll, not before, or one frame paints the destination page
+    // at rest (board flash when picking a level).
+    root_frame := Frame.{
+        origin = Point.zero(),
+        size = Size.{ width = g_viewport_w, height = g_viewport_h },
+    };
+    for g_plat.poll_events() (*ev) {
+        if ev == {
+            case .quit: {
+                g_plat.stop();
+            }
+            case .input: (ie) {
+                input_ev := ie;
+                inline if OS != .ios {
+                    if input_ev == {
+                        case .key_up: (e) {
+                            if e.logical == .escape { g_plat.stop(); }
+                        }
+                    }
+                }
+                app := build_app();
+                app.handle_event(*input_ev, root_frame);
+            }
+            case .window_resize: { }
+        }
+    }
+
+    // Level watcher: the menu / banner buttons only bump the session's
+    // level_seq; the board is (re)built here, once per entry — same frame as
+    // the tap so the incoming board page is already correct when the slide
+    // starts (not a leftover / uninitialised board peeking in).
+    if !g_session.in_menu and g_session.level_seq != g_applied_seq {
+        g_applied_seq = g_session.level_seq;
+        start_level(g_session.level);
+    }
+
+    // Advance the in-flight move animation + its match FX by this frame's delta
+    // before rendering, so the board view draws the timeline slice for the current
+    // wall-clock time. Capture mode pins the animation clock (M3TE_ANIM_TIME);
+    // while pinned the move/FX timelines stay frozen at the phase the startup
+    // hooks set, so the FX-match scene (M3TE_FX) screenshots identically each run.
+    if g_motion == null or !g_motion.pinned {
+        if g_anim != null { g_anim.tick(g_delta_time); }
+        if g_fx != null { g_fx.tick(g_delta_time); }
+    }
+
+    // Per-round cascade SFX (P10.10): as each cascade round's clear begins on the
+    // move timeline, play the NEXT ascending combo cue (round 1 → combo1, round 2
+    // → combo2, … clamped at combo5). Edge-triggered off `cascade_fired` so each
+    // round's cue fires exactly once; only a real multi-round chain (rounds >= 2)
+    // gets the run, so a single match stays the lone match pop. Additive — reads
+    // only the recorded timeline, never board/score/move state.
+    if g_anim != null and g_anim.move.rounds.len >= 2 {
+        started := cascade_rounds_started(g_anim.elapsed, g_anim.move.rounds.len);
+        while g_anim.cascade_fired < started {
+            g_anim.cascade_fired += 1;
+            sfx_cascade(g_anim.cascade_fired);
+        }
+    }
+
+    inline if OS == .android {
+        // Keep the AAudio stream alive across rotation / HAL reconfiguration.
+        android_audio_watchdog(g_delta_time);
+    }
+
+    // Advance the always-on per-gem animation clock (idle/select/land). Capture
+    // mode pins the clock, so it only moves when not pinned. On the exact frame a
+    // move timeline settles, stamp the landing bounce on every cell the move
+    // changed, so the gems that actually moved squash-bounce on settle.
+    if g_motion != null {
+        if !g_motion.pinned { g_motion.clock += g_delta_time; }
+        if g_anim != null {
+            if g_anim_prev_active and !g_anim.active {
+                // On the frame the timeline settles, hand the final round's
+                // per-column landing bounce to land_squash so render_gems resumes it
+                // seamlessly. Each gem the LAST round delivered to cell i is
+                // back-dated to when its column actually touched down — (1 -
+                // fall_landing_frac)·FALL_ANIM_DUR ago — so the bounce picks up
+                // exactly where render_fall left it: one bounce, no double-pop at the
+                // render_anim → render_gems seam. A gem that settled in an earlier
+                // round already bounced then (its back-dated age exceeds LAND_DUR, so
+                // land_squash reads rest); a gem that never moved is skipped.
+                mv := *g_anim.move;
+                total := g_anim.total();
+                last := mv.rounds.len - 1;
+                for 0..BOARD_CELLS (i) {
+                    m := delivering_round(mv, i, last);
+                    if m >= 0 {
+                        col := i % BOARD_COLS;
+                        g_motion.stamp_land_at(i, g_motion.clock - (total - round_land_time(m, col)));
+                    }
+                }
+            }
+            g_anim_prev_active = g_anim.active;
+        }
+    }
+
+    // Menu flip → start the slide (locked + eased in AppView). Runs after the
+    // event poll (where play_level / to_menu flip in_menu) and after the clock
+    // step so t0 == current clock and the first paint of the slide is progress
+    // 0: menu fully on-screen, board still off the right edge. Starting this
+    // check BEFORE poll left one idle frame that painted the board at rest.
+    if g_session.in_menu != g_prev_in_menu {
+        g_trans_dir = if g_session.in_menu then TRANS_TO_MENU else TRANS_TO_GAME;
+        g_trans_t0 = if g_motion != null then g_motion.clock else 0.0;
+        g_prev_in_menu = g_session.in_menu;
+    }
+
+    // Win/lose stinger (P10.3): edge-trigger on the banner coming up — the level
+    // has settled won/lost AND any in-flight cascade has finished animating — so
+    // the stinger plays once as the banner appears, never every frame it is up.
+    // Status is read-only from the model (mirrors BoardView.banner_up); a restart
+    // reopens the level, dropping the edge so a fresh win/lose re-fires.
+    banner_now := level_status(g_board) != .in_progress and (g_anim == null or !g_anim.active);
+    if banner_now and !g_banner_prev_up {
+        if level_status(g_board) == .won { sfx_win(); } else { sfx_lose(); }
+        // Bank the level into the session (score, best, unlock) and persist —
+        // except in capture runs, which must stay side-effect free.
+        if !g_capture and !g_session.in_menu {
+            if level_status(g_board) == .won { g_session.on_win(g_board.score); }
+            else { g_session.on_lose(g_board.score); }
+        }
+    }
+    g_banner_prev_up = banner_now;
+
+    inline if OS == .ios {
+        // Lazy-attach Metal once -[SxAppDelegate didFinishLaunching:] has
+        // installed the SxMetalView and its bounds have been measured; both can
+        // lag the first CADisplayLink tick, and a zero-sized drawable aborts
+        // via XPC.
+        if g_uikit_plat.gl_layer == null { return; }
+        if g_uikit_plat.pixel_w <= 0 or g_uikit_plat.pixel_h <= 0 { return; }
+        if g_metal_gpu.layer == null {
+            g_metal_gpu.init(g_uikit_plat.gl_layer, g_uikit_plat.pixel_w, g_uikit_plat.pixel_h);
+        } else if g_metal_gpu.pixel_w != g_uikit_plat.pixel_w or g_metal_gpu.pixel_h != g_uikit_plat.pixel_h {
+            g_metal_gpu.resize(g_uikit_plat.pixel_w, g_uikit_plat.pixel_h);
+        }
+        clear : ClearColor = .{ r = CLEAR_R, g = CLEAR_G, b = CLEAR_B, a = 1.0 };
+        if !g_metal_gpu.begin_frame(clear) { return; }
+        g_pipeline.tick();
+        g_metal_gpu.end_frame(fc.target_present_time);
+    } else {
+        inline if OS == .android {
+            // GLES3 via the GPU protocol — AndroidPlatform.end_frame does
+            // the eglSwapBuffers, so the back buffer is presented once.
+            clear : ClearColor = .{ r = CLEAR_R, g = CLEAR_G, b = CLEAR_B, a = 1.0 };
+            if g_gles3_gpu.pixel_w != fc.pixel_w or g_gles3_gpu.pixel_h != fc.pixel_h {
+                g_gles3_gpu.resize(fc.pixel_w, fc.pixel_h);
+            }
+            if g_gles3_gpu.begin_frame(clear) {
+                g_pipeline.tick();
+                g_gles3_gpu.end_frame(0.0);
+            }
+        } else {
+            glViewport(0, 0, fc.pixel_w, fc.pixel_h);
+            glClearColor(CLEAR_R, CLEAR_G, CLEAR_B, 1.0);
+            glClear(GL_COLOR_BUFFER_BIT);
+            g_pipeline.tick();
+        }
+    }
+    g_plat.end_frame();
+}
+
+// Android Activity. Created on the Java UI thread; lifecycle and
+// SurfaceHolder callbacks drive the platform-module helpers from
+// `modules/platform/android.sx`. The actual render loop runs on a
+// pthread spawned in `surfaceCreated` once we have the ANativeWindow;
+// that thread brings up EGL and calls `main()` (defined below).
+inline if OS == .android {
+    SxApp :: #jni_main #jni_class("co/swipelab/m3te/SxApp") {
+        #implements SurfaceHolderCallback;
+
+        onCreate :: (self: *Self, b: *Bundle) {
+            super.onCreate(b);
+            ctx : *JContext = xx self; // Activity IS a Context.
+            sx_android_forward_assets(env, ctx);
+
+            // Allocate AndroidPlatform here so the surfaceCreated callback
+            // (which fires before main() can run on the render thread) has
+            // a valid pointer to pass into the sx_android_* helpers.
+            plat : *AndroidPlatform = xx context.allocator.alloc_bytes(size_of(AndroidPlatform));
+            c.memset(xx plat, 0, size_of(AndroidPlatform));
+            plat.init("m3te", 800, 600);
+            // m3te's UI is laid out for an iPhone-class logical width
+            // (414 pt). AndroidPlatform scales physical pixels into
+            // this design space.
+            plat.logical_w = 414.0;
+            // Pace the frame loop to the panel's real refresh rate
+            // (60/90/120) instead of assuming 60.
+            plat.frame_hz = sx_android_refresh_rate(env, ctx);
+            g_android_plat = plat;
+
+            view := SurfaceView.new(ctx);
+            holder := view.getHolder();
+            holder.addCallback(xx self);
+            a : *ActivityClass = xx self;
+            a.setContentView(xx view);
+        }
+
+        onResume  :: (self: *Self) { super.onResume(); }
+        onPause   :: (self: *Self) { super.onPause(); }
+        onDestroy :: (self: *Self) { super.onDestroy(); }
+
+        surfaceCreated :: (self: *Self, holder: *SurfaceHolder) {
+            sx_android_attach_window(g_android_plat, env, holder);
+            sx_android_start_render_thread(g_android_plat, main);
+        }
+        surfaceChanged :: (self: *Self, holder: *SurfaceHolder, fmt: i32, w: i32, h: i32) {
+            sx_android_set_viewport(g_android_plat, w, h);
+        }
+        surfaceDestroyed :: (self: *Self, holder: *SurfaceHolder) {
+            sx_android_detach_window(g_android_plat);
+        }
+
+        onTouchEvent :: (self: *Self, ev: *MotionEvent) -> bool {
+            sx_android_push_touch(g_android_plat, ev.getAction(), ev.getX(), ev.getY());
+            true;
+        }
+    }
+}
+
+main :: () -> void {
+    inline if OS == .ios {
+        u : *UIKitPlatform = xx context.allocator.alloc_bytes(size_of(UIKitPlatform));
+        u.gpu_mode = .metal;
+        if !u.init("m3te", 800, 600) { return; }
+        g_plat = u;
+        g_uikit_plat = u;
+        u.delegate_class_name = "SxAppDelegate";
+
+        // The CAMetalLayer doesn't exist until didFinishLaunching: runs after we
+        // return into UIApplicationMain, so attach lazily on the first frame.
+        // init(null, 0, 0) only needs the MTLDevice, which is enough for the
+        // texture uploads below.
+        g_metal_gpu = xx context.allocator.alloc_bytes(size_of(MetalGPU));
+        // alloc returns uninitialized memory; struct field defaults are NOT
+        // applied, so List caps/lens would be garbage without this memset.
+        c.memset(xx g_metal_gpu, 0, size_of(MetalGPU));
+        if !g_metal_gpu.init(null, 0, 0) { return; }
+    } else {
+        inline if OS == .android {
+            // AndroidPlatform was allocated and initialised in SxApp.onCreate
+            // so the JNI lifecycle callbacks have something to write into;
+            // by the time main() runs on the render thread it's already up.
+            if g_android_plat == null { return; }
+            g_plat = g_android_plat;
+
+            // EGL is already current — the #jni_main render thread sets
+            // up the GL context before invoking main(). Gles3Gpu can do
+            // its full init synchronously alongside the desktop / iOS
+            // branches below.
+            g_gles3_gpu = xx context.allocator.alloc_bytes(size_of(Gles3Gpu));
+            c.memset(xx g_gles3_gpu, 0, size_of(Gles3Gpu));
+        } else {
+            s : *SdlPlatform = xx context.allocator.alloc_bytes(size_of(SdlPlatform));
+            if !s.init("m3te", 800, 600) { return; }
+            g_plat = s;
+        }
+    }
+
+    fc := g_plat.begin_frame();
+    g_viewport_w = fc.viewport_w;
+    g_viewport_h = fc.viewport_h;
+    g_safe_insets = g_plat.safe_insets();
+
+    g_pipeline = xx context.allocator.alloc_bytes(size_of(UIPipeline));
+    // Same alloc caveat as above: zero so the optional `gpu` reads as null on
+    // the desktop path (where set_gpu is not called) and the Lists start empty.
+    c.memset(xx g_pipeline, 0, size_of(UIPipeline));
+    inline if OS == .ios {
+        g_pipeline.set_gpu(g_metal_gpu);
+    }
+    inline if OS == .android {
+        g_pipeline.set_gpu(g_gles3_gpu);
+        g_gles3_gpu.init(null, fc.pixel_w, fc.pixel_h);
+    }
+    g_pipeline.init(fc.viewport_w, fc.viewport_h);
+    g_pipeline.init_font("assets/fonts/default.ttf", 32.0, fc.dpi_scale);
+
+    g_board = xx context.allocator.alloc_bytes(size_of(Board));
+    g_board.init(BOARD_SEED);
+
+    g_assets = xx context.allocator.alloc_bytes(size_of(BoardAssets));
+    g_assets.init();
+    g_assets.load(g_pipeline.gpu);
+
+    g_sel = xx context.allocator.alloc_bytes(size_of(BoardSelection));
+    g_sel.init();
+
+    g_drag = xx context.allocator.alloc_bytes(size_of(DragInput));
+    g_drag.init();
+
+    g_anim = xx context.allocator.alloc_bytes(size_of(BoardAnim));
+    g_anim.init();
+
+    g_fx = xx context.allocator.alloc_bytes(size_of(BoardFx));
+    g_fx.init();
+
+    g_fxassets = xx context.allocator.alloc_bytes(size_of(BoardFxAssets));
+    g_fxassets.init();
+    g_fxassets.load(g_pipeline.gpu);
+
+    g_motion = xx context.allocator.alloc_bytes(size_of(GemMotion));
+    g_motion.init();
+
+    g_orient = xx context.allocator.alloc_bytes(size_of(OrientAnim));
+    g_orient.init();
+
+    // SFX (P10.2). Loads the cue bank once; board_view plays a cue per event.
+    // Purely additive — never touches score/board/move state. On iOS the
+    // platform has already chdir'd to the bundle, so each cue's relative path
+    // resolves; on Android the AAudio mixer (audio_android.sx) reads the cues
+    // from the APK via the AAssetManager. Silent on desktop.
+    g_audio = xx context.allocator.alloc_bytes(size_of(GameAudio));
+    c.memset(xx g_audio, 0, size_of(GameAudio));
+    g_audio.init();
+
+    // Session boot: load progress, then either the menu (normal play) or
+    // straight into level 1 (capture runs, where hooks pin board state).
+    g_session = xx context.allocator.alloc_bytes(size_of(Session));
+    g_capture = read_env("M3TE_ANIM_TIME") != null or read_env("M3TE_SELECT") != null
+        or read_env("M3TE_FX") != null or read_env("M3TE_BADSWAP") != null
+        or read_env("M3TE_TARGET") != null or read_env("M3TE_MOVE_LIMIT") != null
+        or read_env("M3TE_RESTART") != null or read_env("M3TE_FPS") != null;
+    g_session.start(save_load());
+    audio_apply_settings(g_session.sfx_on, g_session.music_on);
+    if g_capture {
+        g_session.in_menu = false;
+        // Capture runs stay silent so goldens / logs aren't noisy.
+        audio_apply_settings(false, false);
+        // The boot-seeded board (+ hook overrides below) must stand: tell the
+        // watcher this level_seq is already applied.
+        g_applied_seq = g_session.level_seq;
+    }
+    // Adopt the post-capture state so the first frame doesn't see a flip.
+    g_prev_in_menu = g_session.in_menu;
+
+    // Deterministic-capture hooks: pin the animation clock and/or preselect a
+    // cell so the always-on idle (and the select reaction) screenshot the same
+    // way every time. No env set → fully live.
+    if t := read_env("M3TE_ANIM_TIME") {
+        g_motion.pinned = true;
+        g_motion.clock = parse_f32(t);
+    }
+    if sc := read_env("M3TE_SELECT") {
+        idx := parse_i64(sc);
+        if idx >= 0 and idx < BOARD_CELLS {
+            g_sel.active = true;
+            g_sel.cell = Cell.{ col = idx % BOARD_COLS, row = idx / BOARD_COLS };
+            g_sel.since = g_motion.clock;
+        }
+    }
+
+    // FPS dev-overlay hook (P20.1): a non-zero M3TE_FPS turns on the corner FPS
+    // readout. Default (unset / =0) leaves it off, so normal play and every
+    // committed golden stay byte-identical. Purely a render overlay — no board /
+    // score / move / animation state changes and it never gates input.
+    if fp := read_env("M3TE_FPS") {
+        if parse_i64(fp) != 0 { g_fps_on = true; }
+    }
+
+    // Match-FX capture hook (P11.1). The bursts/popups spawn off a committed move,
+    // which the sim can't script (no public touch injection), so M3TE_FX forces a
+    // representative match at startup the same way a swipe would: it commits the
+    // n-th currently-legal swap (1-based, clamped; =1 is the first) via the normal
+    // plan_and_commit path, then begins the move timeline + its FX. M3TE_ANIM_TIME
+    // pins the phase — advancing both to that time, after which the frozen frame
+    // loop holds them there — so the burst + "+points" popup screenshot identically
+    // every run. A larger M3TE_ANIM_TIME lands past the timeline, capturing the
+    // settled board with the FX fully pruned. Startup-only and unset → fully live.
+    if fx := read_env("M3TE_FX") {
+        swaps := legal_swaps(g_board);
+        if swaps.len > 0 {
+            n := parse_i64(fx);
+            if n < 1 { n = 1; }
+            if n > swaps.len { n = swaps.len; }
+            sw := swaps.items[n - 1];
+            mv := plan_and_commit(g_board, sw.a, sw.b);
+            g_anim.begin(mv);
+            g_fx.begin(*mv);
+            g_anim.tick(g_motion.clock);
+            g_fx.tick(g_motion.clock);
+        }
+    }
+
+    // Illegal-swap bounce capture hook (P16.2). The springy bounce-back plays only
+    // for a REJECTED swap, which the sim can't script (no public touch injection),
+    // so M3TE_BADSWAP forces one at startup the way a swipe would. It commits the
+    // n-th currently-ILLEGAL orthogonally-adjacent pair — the complement of
+    // legal_swaps, enumerated in the SAME row-major order, 1-based + clamped — via
+    // the normal plan_and_commit (which reverts an illegal swap: zero rounds, board
+    // byte-identical, no score/move spent), then begins the move timeline and ticks
+    // it to M3TE_ANIM_TIME so the swap-segment bounce screenshots identically. No FX
+    // begins — a rejected swap clears nothing. Startup-only and unset → fully live.
+    if bs := read_env("M3TE_BADSWAP") {
+        bad := illegal_swaps(g_board);
+        if bad.len > 0 {
+            n := parse_i64(bs);
+            if n < 1 { n = 1; }
+            if n > bad.len { n = bad.len; }
+            sw := bad.items[n - 1];
+            mv := plan_and_commit(g_board, sw.a, sw.b);
+            g_anim.begin(mv);
+            g_anim.tick(g_motion.clock);
+        }
+    }
+
+    // Level-state capture hooks (P7.2): override the goal / move budget so a
+    // terminal status can be screenshot without scripting a swipe. M3TE_TARGET=0
+    // makes the fresh board read WON immediately (score 0 ≥ goal 0);
+    // M3TE_MOVE_LIMIT=0 makes it read LOST (budget spent below the goal). With
+    // M3TE_RESTART set non-zero the board is then restart()-ed, capturing the
+    // fresh in_progress board the restart button produces.
+    if tg := read_env("M3TE_TARGET") { g_board.target_score = parse_i64(tg); }
+    if ml := read_env("M3TE_MOVE_LIMIT") { g_board.move_limit = parse_i64(ml); }
+    if rs := read_env("M3TE_RESTART") {
+        if parse_i64(rs) != 0 { g_board.restart(BOARD_SEED); }
+    }
+
+    g_pipeline.set_body(build_ui);
+
+    g_plat.run_frame_loop(frame);
+    g_plat.shutdown();
+}

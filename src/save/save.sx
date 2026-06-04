@@ -1,0 +1,146 @@
+// Save data: which levels are unlocked + the best run total ever seen.
+// Two integers, so every backend stays trivial.
+//
+// Backends per target:
+//   - macOS / iOS / Android: a two-number text file at `$HOME/.m3te_save`
+//     (on iOS, $HOME is the app's writable sandbox container; on Android it
+//     depends on the runtime — if HOME is unset or unwritable the backend
+//     falls back to in-memory, so the game never breaks without a save).
+//   - wasm: localStorage keys `m3te.unlocked` / `m3te.best` through the
+//     tiny EM_ASM shim in save_wasm.c (int-only channel — sx's JNI-style
+//     string marshalling doesn't apply to the C shim, and none is needed).
+//
+// The text format ("<unlocked> <best>\n") is shared by the native backend
+// and locked by tests/save_format.sx through the pure save_encode/save_decode.
+#import "modules/std.sx";
+#import "modules/build.sx";
+
+#import c {
+    #source "save_wasm.c";
+};
+
+// The C shim's surface (implemented in save_wasm.c; real localStorage on
+// wasm, inert stubs elsewhere). Called only from the OS == .wasm branches.
+m3te_save_write :: (unlocked: i32, best: i32, sfx: i32, music: i32) extern;
+m3te_save_read_unlocked :: () -> i32 extern;
+m3te_save_read_best :: () -> i32 extern;
+m3te_save_read_sfx :: () -> i32 extern;
+m3te_save_read_music :: () -> i32 extern;
+
+SaveData :: struct {
+    unlocked: i64 = 1;   // levels 1..unlocked are playable
+    best:     i64 = 0;   // best run total across all sessions
+    sfx_on:   i64 = 1;   // 1 = play SFX, 0 = mute
+    music_on: i64 = 1;   // 1 = play BGM, 0 = mute
+}
+
+save_defaults :: () -> SaveData {
+    SaveData.{ unlocked = 1, best = 0, sfx_on = 1, music_on = 1 }
+}
+
+// ── Shared text format (native backend + tests) ───────────────────────
+// "<unlocked> <best> <sfx> <music>\n" — older two-number saves still load
+// (sfx/music fall back to on).
+
+save_encode :: (d: SaveData) -> string {
+    format("{} {} {} {}\n", d.unlocked, d.best, d.sfx_on, d.music_on)
+}
+
+// Tolerant parse: scans up to four integers; missing/garbage fields keep
+// their defaults (a missing file is a fresh player, not an error).
+save_decode :: (s: string) -> SaveData {
+    d := save_defaults();
+    a, b, c, e := scan_four_ints(s);
+    if a > 0 { d.unlocked = a; }
+    if b > 0 { d.best = b; }
+    // sfx/music are flags: present 0 stays off; missing keeps default on.
+    // A third/fourth token of 0 is a deliberate mute.
+    if c >= 0 { d.sfx_on = if c != 0 then 1 else 0; }
+    if e >= 0 { d.music_on = if e != 0 then 1 else 0; }
+    d
+}
+
+// Returns four values; unused slots are -1 so callers can tell "missing"
+// from an explicit zero (needed for sfx/music mute flags).
+scan_four_ints :: (s: string) -> (i64, i64, i64, i64) {
+    vals : [4]i64 = .[-1, -1, -1, -1];
+    n : i64 = 0;
+    i : i64 = 0;
+    v : i64 = 0;
+    in_num : bool = false;
+    while i < s.len and n < 4 {
+        ch : i64 = xx s[i];
+        if ch >= 48 and ch <= 57 {
+            v = v * 10 + (ch - 48);
+            in_num = true;
+        } else if in_num {
+            vals[n] = v;
+            n += 1;
+            v = 0;
+            in_num = false;
+        }
+        i += 1;
+    }
+    if in_num and n < 4 { vals[n] = v; }
+    return vals[0], vals[1], vals[2], vals[3];
+}
+
+// ── Native file backend (everything except wasm) ──────────────────────
+
+save_path :: () -> string {
+    home := process.env("HOME");
+    if home == null { return ""; }
+    concat(home, "/.m3te_save")
+}
+
+// NUL-terminated copy of a path for the fs backend (same shape as the
+// bundler's str_to_cstr — `cstring` no longer coerces to `[:0]u8`).
+str_to_z :: (s: string) -> [:0]u8 {
+    buf := alloc_string(s.len);
+    c.memcpy(buf.ptr, s.ptr, s.len);
+    buf
+}
+
+// In-memory fallback for the whole session when no writable path exists
+// (game stays fully playable; progress just doesn't outlive the process).
+g_mem_save : SaveData = ---;
+g_mem_valid : bool = false;
+
+save_load :: () -> SaveData {
+    inline if OS == .wasm {
+        u := m3te_save_read_unlocked();
+        b := m3te_save_read_best();
+        s := m3te_save_read_sfx();
+        m := m3te_save_read_music();
+        if u <= 0 { return save_defaults(); }
+        return SaveData.{
+            unlocked = u.(i64),
+            best = b.(i64),
+            sfx_on = if s == 0 then 0 else 1,
+            music_on = if m == 0 then 0 else 1,
+        };
+    } else {
+        path := save_path();
+        if path.len == 0 {
+            if g_mem_valid { return g_mem_save; }
+            return save_defaults();
+        }
+        text := fs.read_file(str_to_z(path));
+        if text == null { return save_defaults(); }
+        return save_decode(text);
+    }
+}
+
+save_store :: (d: SaveData) {
+    inline if OS == .wasm {
+        m3te_save_write(d.unlocked.(i32), d.best.(i32), d.sfx_on.(i32), d.music_on.(i32));
+    } else {
+        path := save_path();
+        if path.len == 0 {
+            g_mem_save = d;
+            g_mem_valid = true;
+            return;
+        }
+        fs.write_file(str_to_z(path), save_encode(d));
+    }
+}

@@ -1,0 +1,292 @@
+// Sound-effect bank (P10.2). Three native backends behind one API:
+//   - iOS: AudioToolbox System Sound Services (SystemSoundID per cue).
+//   - Android: AAudio stream (audio_android.sx) over the shared sx mixer.
+//   - macOS + wasm: SDL3 audio stream (audio_sdl.sx) over the same mixer.
+// The mixer (audio_mixer.sx) decodes the 9 WAV cues and blends up to 8
+// overlapping voices; each backend only owns its stream glue.
+//
+// A purely additive layer: it never reads or mutates score / board / move
+// state — board_view tells it an event happened and it plays one short clip.
+//
+// System Sound Services is plain C, so it is reached with sx's `extern` FFI
+// exactly as uikit.sx reaches UIApplicationMain / dlsym / CACurrentMediaTime —
+// no sx-library change. The AudioToolbox + CoreFoundation frameworks are linked
+// per-target in build.sx (as is libaaudio on Android, SDL3 on macOS/wasm).
+// Every iOS call is guarded by `inline if OS == .ios`, so other targets never
+// reference these symbols nor need the frameworks.
+
+#import "modules/std.sx";
+#import "modules/ffi/objc.sx";
+#import "modules/build.sx";
+inline if OS == .android or OS == .macos or OS == .wasm {
+    #import "audio_mixer.sx";
+}
+inline if OS == .android {
+    #import "audio_android.sx";
+}
+inline if OS == .macos or OS == .wasm {
+    #import "audio_sdl.sx";
+}
+
+// AudioToolbox — System Sound Services. SystemSoundID is a UInt32; OSStatus a
+// SInt32 (0 == noErr); the clip's file is passed as a CFURLRef (opaque ptr).
+AudioServicesCreateSystemSoundID :: (url: *void, out_id: *u32) -> i32 extern;
+AudioServicesPlaySystemSound     :: (sound_id: u32) extern;
+
+// CoreFoundation — build a file CFURL from an absolute path. `len` is a CFIndex
+// (long); `is_dir` a Boolean (unsigned char); a NULL allocator = default.
+CFURLCreateFromFileSystemRepresentation :: (allocator: *void, buffer: *u8, len: i64, is_dir: i8) -> *void extern;
+CFRelease :: (cf: *void) extern;
+
+// libc — getcwd to absolutize the bundle-relative asset path. The platform
+// chdir's to the bundle's resource dir at boot, so CWD is the .app and the
+// game's other relative `assets/...` loads already resolve against it.
+getcwd   :: (buf: *u8, size: usize) -> *u8 extern;
+c_strlen :: (s: *u8) -> usize extern "strlen";
+
+// The cascade clips combo1..combo5, in ascending pitch. `combo_ids` is indexed
+// by `cascade_cue_index`.
+COMBO_CLIPS :: 5;
+
+// The whole bank, each cue loaded once at startup into its own SystemSoundID;
+// every `play_*` is then a single C call. `loaded` is true only when every cue
+// loaded, so a partial/failed bank mutes rather than playing a 0 id.
+// Runtime mute flags (mirrored from Session / save). Defaults on.
+g_sfx_enabled : bool = true;
+g_music_enabled : bool = true;
+
+// iOS BGM player (AVAudioPlayer). Null until music loads. CFURLRef is
+// toll-free bridged to NSURL, so the init takes the CFURL we already build.
+inline if OS == .ios {
+    // Own `alloc` so it doesn't collide with std Allocator.alloc UFCS.
+    AVAudioPlayer :: #objc_class("AVAudioPlayer") extern {
+        #extends NSObject;
+        alloc :: () -> *AVAudioPlayer;
+        initWithContentsOfURL_error :: (self: *Self, url: *void, outError: *void) -> *AVAudioPlayer;
+        prepareToPlay :: (self: *Self) -> bool;
+        play :: (self: *Self) -> bool;
+        stop :: (self: *Self) -> void;
+        setNumberOfLoops :: (self: *Self, numberOfLoops: i64) -> void;
+        setVolume :: (self: *Self, volume: f32) -> void;
+    }
+    g_ios_music : *AVAudioPlayer = null;
+}
+
+GameAudio :: struct {
+    swap_id:  u32;
+    match_id: u32;
+    combo_ids: [COMBO_CLIPS]u32;
+    win_id:   u32;
+    lose_id:  u32;
+    loaded: bool;
+
+    init :: (self: *GameAudio) {
+        self.loaded = false;
+        inline if OS == .ios {
+            self.swap_id      = load_cue("swap.wav",   "[sx] audio: loaded swap",   "[sx] audio: load failed swap");
+            self.match_id     = load_cue("match.wav",  "[sx] audio: loaded match",  "[sx] audio: load failed match");
+            self.combo_ids[0] = load_cue("combo1.wav", "[sx] audio: loaded combo1", "[sx] audio: load failed combo1");
+            self.combo_ids[1] = load_cue("combo2.wav", "[sx] audio: loaded combo2", "[sx] audio: load failed combo2");
+            self.combo_ids[2] = load_cue("combo3.wav", "[sx] audio: loaded combo3", "[sx] audio: load failed combo3");
+            self.combo_ids[3] = load_cue("combo4.wav", "[sx] audio: loaded combo4", "[sx] audio: load failed combo4");
+            self.combo_ids[4] = load_cue("combo5.wav", "[sx] audio: loaded combo5", "[sx] audio: load failed combo5");
+            self.win_id       = load_cue("win.wav",    "[sx] audio: loaded win",    "[sx] audio: load failed win");
+            self.lose_id      = load_cue("lose.wav",   "[sx] audio: loaded lose",   "[sx] audio: load failed lose");
+
+            self.loaded = self.swap_id != 0 and self.match_id != 0
+                and self.combo_ids[0] != 0 and self.combo_ids[1] != 0 and self.combo_ids[2] != 0
+                and self.combo_ids[3] != 0 and self.combo_ids[4] != 0
+                and self.win_id != 0 and self.lose_id != 0;
+            ios_music_init();
+        }
+        inline if OS == .android {
+            self.loaded = android_audio_init();
+        }
+        inline if OS == .macos or OS == .wasm {
+            self.loaded = sdl_audio_init();
+        }
+    }
+
+    play_swap :: (self: *GameAudio) {
+        if !self.loaded or !g_sfx_enabled { return; }
+        inline if OS == .ios {
+            NSLog(xx "[sx] audio: cue swap");
+            AudioServicesPlaySystemSound(self.swap_id);
+        }
+        inline if OS == .android or OS == .macos or OS == .wasm {
+            mixer_play_swap();
+        }
+    }
+
+    play_match :: (self: *GameAudio) {
+        if !self.loaded or !g_sfx_enabled { return; }
+        inline if OS == .ios {
+            NSLog(xx "[sx] audio: cue match");
+            AudioServicesPlaySystemSound(self.match_id);
+        }
+        inline if OS == .android or OS == .macos or OS == .wasm {
+            mixer_play_match();
+        }
+    }
+
+    // Pick the ascending cascade clip by clamping the cascade depth into the
+    // combo1..combo5 range (see `cascade_cue_index`).
+    play_cascade :: (self: *GameAudio, depth: i64) {
+        if !self.loaded or !g_sfx_enabled { return; }
+        idx := cascade_cue_index(depth);
+        inline if OS == .ios {
+            NSLog(xx cascade_cue_name(idx));
+            AudioServicesPlaySystemSound(self.combo_ids[idx]);
+        }
+        inline if OS == .android or OS == .macos or OS == .wasm {
+            mixer_play_combo(idx);
+        }
+    }
+
+    play_win :: (self: *GameAudio) {
+        if !self.loaded or !g_sfx_enabled { return; }
+        inline if OS == .ios {
+            NSLog(xx "[sx] audio: cue win");
+            AudioServicesPlaySystemSound(self.win_id);
+        }
+        inline if OS == .android or OS == .macos or OS == .wasm {
+            mixer_play_win();
+        }
+    }
+
+    play_lose :: (self: *GameAudio) {
+        if !self.loaded or !g_sfx_enabled { return; }
+        inline if OS == .ios {
+            NSLog(xx "[sx] audio: cue lose");
+            AudioServicesPlaySystemSound(self.lose_id);
+        }
+        inline if OS == .android or OS == .macos or OS == .wasm {
+            mixer_play_lose();
+        }
+    }
+}
+
+// Apply mute flags to every backend. Called at boot from the save and when
+// the menu toggles SFX / MUSIC.
+audio_apply_settings :: (sfx_on: bool, music_on: bool) {
+    g_sfx_enabled = sfx_on;
+    g_music_enabled = music_on;
+    inline if OS == .android or OS == .macos or OS == .wasm {
+        mixer_set_sfx_on(sfx_on);
+        mixer_set_music_on(music_on);
+    }
+    inline if OS == .ios {
+        ios_music_set_on(music_on);
+    }
+}
+
+inline if OS == .ios {
+    // Load music.wav into a looping AVAudioPlayer (quiet under SFX).
+    // CFURLRef is toll-free bridged to NSURL, so the same path builder as
+    // System Sound Services feeds AVAudioPlayer.
+    ios_music_init :: () {
+        g_ios_music = null;
+        cwd_buf : [1024]u8 = ---;
+        if getcwd(*cwd_buf[0], 1024) == null { return; }
+        cwd : string = ---;
+        cwd.ptr = *cwd_buf[0];
+        cwd.len = c_strlen(*cwd_buf[0]).(i64);
+        path := format("{}/assets/audio/music.wav", cwd);
+        url := CFURLCreateFromFileSystemRepresentation(null, path.ptr, path.len, 0);
+        if url == null {
+            NSLog(xx "[sx] audio: music load failed");
+            return;
+        }
+        player := AVAudioPlayer.alloc().initWithContentsOfURL_error(xx url, null);
+        CFRelease(url);
+        if player == null {
+            NSLog(xx "[sx] audio: music load failed");
+            return;
+        }
+        player.setNumberOfLoops(-1);
+        player.setVolume(0.38);
+        player.prepareToPlay();
+        g_ios_music = player;
+        NSLog(xx "[sx] audio: music loaded");
+        if g_music_enabled { player.play(); }
+    }
+
+    ios_music_set_on :: (on: bool) {
+        if g_ios_music == null { return; }
+        if on {
+            g_ios_music.play();
+        } else {
+            g_ios_music.stop();
+        }
+    }
+}
+
+// The cascade cue's log line, one stable literal per combo clip so the play-time
+// `log show` shows the clip stepping up with cascade depth. Literals only — the
+// string→NSString bridge needs NUL-terminated bytes (a formatted string may not
+// be). `idx` is a clamped `cascade_cue_index`, so it is always 0..COMBO_CLIPS-1.
+cascade_cue_name :: (idx: i64) -> string {
+    if idx <= 0 { return "[sx] audio: cue combo1"; }
+    if idx == 1 { return "[sx] audio: cue combo2"; }
+    if idx == 2 { return "[sx] audio: cue combo3"; }
+    if idx == 3 { return "[sx] audio: cue combo4"; }
+    "[sx] audio: cue combo5"
+}
+
+// Cascade depth (number of cleared rounds) → combo clip index 0..COMBO_CLIPS-1
+// (combo1..combo5). Clamps: depth <= 1 → 0, depth >= 5 → 4. Pure arithmetic and
+// OS-agnostic so it can be snapshot-tested headlessly (P10.4).
+cascade_cue_index :: (depth: i64) -> i64 {
+    if depth <= 1 { return 0; }
+    if depth >= COMBO_CLIPS { return COMBO_CLIPS - 1; }
+    depth - 1
+}
+
+// Load one cue into a SystemSoundID and log the outcome. `loaded_msg` /
+// `failed_msg` are string literals (NUL-terminated, so safe to bridge to
+// NSString) naming the cue. Returns 0 on any failure, which the play methods
+// treat as "skip" via the `loaded` gate.
+load_cue :: (name: string, loaded_msg: string, failed_msg: string) -> u32 {
+    inline if OS != .ios { return 0; }
+    id := load_system_sound(name);
+    if id != 0 { NSLog(xx loaded_msg); }
+    else       { NSLog(xx failed_msg); }
+    return id;
+}
+
+// Create a SystemSoundID for `assets/audio/<name>` (relative to the bundle).
+// Returns 0 on any failure.
+load_system_sound :: (name: string) -> u32 {
+    inline if OS != .ios { return 0; }
+
+    cwd_buf : [1024]u8 = ---;
+    if getcwd(*cwd_buf[0], 1024) == null { return 0; }
+    cwd : string = ---;
+    cwd.ptr = *cwd_buf[0];
+    cwd.len = c_strlen(*cwd_buf[0]).(i64);
+
+    // CFURLCreateFromFileSystemRepresentation takes an explicit byte length, so
+    // the formatted path needs no NUL terminator.
+    path := format("{}/assets/audio/{}", cwd, name);
+
+    url := CFURLCreateFromFileSystemRepresentation(null, path.ptr, path.len, 0);
+    if url == null { return 0; }
+
+    sound_id : u32 = 0;
+    status := AudioServicesCreateSystemSoundID(url, *sound_id);
+    CFRelease(url);
+    if status != 0 { return 0; }
+    sound_id
+}
+
+// The process-wide instance. main() allocates + inits it; board_view triggers
+// the swap/match/cascade cues through the `sfx_*` shims on a committed gesture,
+// and main's frame loop fires the win/lose stinger edge-triggered. Null until
+// init, so every shim is a safe no-op before then.
+g_audio : *GameAudio = null;
+
+sfx_swap    :: ()           { if g_audio != null { g_audio.play_swap(); } }
+sfx_match   :: ()           { if g_audio != null { g_audio.play_match(); } }
+sfx_cascade :: (depth: i64) { if g_audio != null { g_audio.play_cascade(depth); } }
+sfx_win     :: ()           { if g_audio != null { g_audio.play_win(); } }
+sfx_lose    :: ()           { if g_audio != null { g_audio.play_lose(); } }

@@ -16,11 +16,15 @@ Requires the **sx** compiler on `PATH`, or set `SX` to the binary
 
 ## Gate
 
-Both halves must pass:
+The gate commands verify cross-target compilation and pure-sx test suite:
 
 ```bash
+export PATH="$HOME/projects/sx/zig-out/bin:$PATH"
 sx build --target ios-sim main.sx
 bash tools/run_tests.sh
+sx build main.sx
+sx build --target aarch64-linux-android26 main.sx
+sx build --target wasm main.sx
 ```
 
 Logic tests: any `tests/<name>.sx` with a `tests/expected/<name>.exit` marker.
@@ -42,8 +46,7 @@ xcrun simctl io "$udid" screenshot /tmp/m3te.png
 ```
 
 If more than one simulator is **Booted**, pass `$udid` explicitly (`booted` is
-ambiguous). Always wait ~2s after launch before screenshotting, or you capture
-the white launch screen. Goldens compare the board + HUD, not the status bar.
+ambiguous). Always wait ~2s after launch before screenshotting to bypass the white launch screen.
 
 ### Android (API 26+ — AAudio)
 
@@ -54,7 +57,7 @@ adb shell monkey -p co.swipelab.m3te -c android.intent.category.LAUNCHER 1
 adb exec-out screencap -p > /tmp/m3te_android.png
 ```
 
-Plain `--target android` expands to API 21 and cannot link `libaaudio`. Cue
+The `aarch64-linux-android26` target is required for `libaaudio` linking. Cue
 logs: `adb logcat -d -s sx`.
 
 ### macOS
@@ -72,6 +75,19 @@ sx build --target wasm main.sx
 ```
 
 Audio starts suspended (browser autoplay) and resumes on the first tap.
+Also builds for 64-bit web target via `sx build --target wasm64-unknown-emscripten main.sx`.
+
+---
+
+## Architecture & View Layer
+
+`main.sx` initializes `UiRoot` and `UIRenderer` runtimes, passing input events into the compose Router.
+
+- **Compose View Layer**: All UI screens, panels, buttons, chips, and banners build as compose trees (`View` hierarchy).
+- **Candy Components** (`src/views/candy.sx`): Design system providing glossy candy fills, bevel lips, top sheens, bright rims, shadowed labels, and custom layout frames.
+- **Compose Router**: Input taps route through `tappable` compose components and event handlers.
+- **App Compositor** (`src/views/app_view.sx`): Eased lock-step sliding page transition (`AppSlide`) between `menu.sx` and `board_view.sx` with depth parallax background.
+- **Custom Rendering**: Custom rendering is reserved strictly for grid cell tiles/gems (`BoardGridView`), transient match particle FX (`FxOverlay`), and background ambient decorations (orbs/sparkles).
 
 ---
 
@@ -79,10 +95,10 @@ Audio starts suspended (browser autoplay) and resumes on the first tap.
 
 | Path | Role |
 |------|------|
-| `main.sx` | Entry, frame loop, GPU setup, `M3TE_*` capture hooks |
+| `main.sx` | Entry, frame loop, GPU setup, `UiRoot` + `UIRenderer` runtime, `M3TE_*` capture hooks |
 | `build.sx` | Per-target build / bundle config |
 | `src/game/` | Headless model: board, layout, anim, FX, levels, session, swipe |
-| `src/views/` | Menu, board view, app compositor (menu↔game slide) |
+| `src/views/` | Compose view layer: `candy.sx`, `menu.sx`, `board_view.sx`, `app_view.sx` |
 | `src/audio/` | SFX + BGM mixer; iOS / AAudio / SDL backends |
 | `src/save/` | `{unlocked, best, sfx, music}` — file / localStorage |
 | `tests/` | Pure-sx snapshots (`tools/run_tests.sh`) |
@@ -131,11 +147,10 @@ On macOS, pass hooks in the shell env (`M3TE_FX=11 ./sx-out/macos/M3te`).
 
 - **SFX** — curated Triple Treat pack clips (not synthesized): mono WAV
   44100/Int16. Provenance per cue in `assets/audio/LICENSE.txt`. Read-only
-  pitch check: `tools/measure_pitch.py`. Do not regenerate with a synth script.
+  pitch check: `tools/measure_pitch.py`.
 - **Music** — `assets/audio/music.wav` (CC0 “Happy” by Alex McCulloch). Toggle
   on the main menu with SFX.
-- **Art** — candy gems / background under `assets/`. After art changes, refresh
-  affected goldens via `tools/regen_goldens.sh`.
+- **Art** — candy gems / background under `assets/`. Refresh goldens via `tools/regen_goldens.sh` after art changes.
 
 ---
 

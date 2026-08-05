@@ -46,7 +46,7 @@ xcrun simctl io "$udid" screenshot /tmp/m3te.png
 ```
 
 If more than one simulator is **Booted**, pass `$udid` explicitly (`booted` is
-ambiguous). Always wait ~2s after launch before screenshotting to bypass the white launch screen.
+ambiguous). Always wait ~2s after launch before screenshotting to bypass the white launch screen. Goldens compare the board + HUD region, not the status strip (which differs per grab).
 
 ### Android (API 26+ — AAudio)
 
@@ -147,7 +147,7 @@ On macOS, pass hooks in the shell env (`M3TE_FX=11 ./sx-out/macos/M3te`).
 
 - **SFX** — curated Triple Treat pack clips (not synthesized): mono WAV
   44100/Int16. Provenance per cue in `assets/audio/LICENSE.txt`. Read-only
-  pitch check: `tools/measure_pitch.py`.
+  pitch check: `tools/measure_pitch.py`. Do not regenerate with a synth script.
 - **Music** — `assets/audio/music.wav` (CC0 “Happy” by Alex McCulloch). Toggle
   on the main menu with SFX.
 - **Art** — candy gems / background under `assets/`. Refresh goldens via `tools/regen_goldens.sh` after art changes.

@@ -116,6 +116,7 @@ re-reads the pins.
 | var | effect |
 |-----|--------|
 | `M3TE_ANIM_TIME=t` | Freeze animation clock at phase `t` (`0` = rest) |
+| `M3TE_TRANS=t` | Mid-slide at progress `t` (menu to game) |
 | `M3TE_SELECT=i` | Force-select cell `i` (`row*8+col`) |
 | `M3TE_FX=n` | Commit n-th legal swap + FX/audio (`3` = single match, `11` = depth-5 cascade on seed 1337) |
 | `M3TE_BADSWAP=n` | Commit n-th illegal adjacent pair → bounce-back (`41` on seed 1337) |

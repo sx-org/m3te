@@ -70,5 +70,6 @@ shot p6_fx_after         SIMCTL_CHILD_M3TE_FX=3 SIMCTL_CHILD_M3TE_ANIM_TIME=2.0
 
 # New: the main menu (plain boot, no pins → menu screen).
 shot menu
+shot slide_mid           SIMCTL_CHILD_M3TE_TRANS=0.5
 
 echo "done: $(ls goldens/*.png | wc -l) goldens"

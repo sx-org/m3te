@@ -83,7 +83,7 @@ Also builds for 64-bit web target via `sx build --target wasm64-unknown-emscript
 
 `main.sx` initializes `UiRoot` and `UIRenderer` runtimes, passing input events into the compose Router.
 
-- **Compose View Layer**: All UI screens, panels, buttons, chips, and banners build as compose trees (`View` hierarchy).
+- **Compose View Layer**: All UI screens, panels, buttons, chips, and banners build as compose trees (`View` hierarchy). Compose is an sx example package, not a stdlib module, so its sources are vendored at `examples/ui/compose/` and imported as `examples/ui/compose/<file>.sx`.
 - **Candy Components** (`src/views/candy.sx`): Design system providing glossy candy fills, bevel lips, top sheens, bright rims, shadowed labels, and custom layout frames.
 - **Compose Router**: Input taps route through `tappable` compose components and event handlers.
 - **App Compositor** (`src/views/app_view.sx`): Eased lock-step sliding page transition (`AppSlide`) between `menu.sx` and `board_view.sx` with depth parallax background.

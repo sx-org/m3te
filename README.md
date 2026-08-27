@@ -81,11 +81,11 @@ Also builds for 64-bit web target via `sx build --target wasm64-unknown-emscript
 
 ## Architecture & View Layer
 
-`main.sx` initializes `UiRoot` and `UIRenderer` runtimes, passing input events into the compose Router.
+`main.sx` initializes `UiRoot` and `UIRenderer` runtimes, passing input events into the fluent Router.
 
-- **Compose View Layer**: All UI screens, panels, buttons, chips, and banners build as compose trees (`View` hierarchy).
+- **Fluent View Layer**: All UI screens, panels, buttons, chips, and banners build as fluent trees (`View` hierarchy) from `modules/ui/fluent`.
 - **Candy Components** (`src/views/candy.sx`): Design system providing glossy candy fills, bevel lips, top sheens, bright rims, shadowed labels, and custom layout frames.
-- **Compose Router**: Input taps route through `tappable` compose components and event handlers.
+- **Fluent Router**: Input taps route through `tappable` fluent components and event handlers.
 - **App Compositor** (`src/views/app_view.sx`): Eased lock-step sliding page transition (`AppSlide`) between `menu.sx` and `board_view.sx` with depth parallax background.
 - **Custom Rendering**: Custom rendering is reserved strictly for grid cell tiles/gems (`BoardGridView`), transient match particle FX (`FxOverlay`), and background ambient decorations (orbs/sparkles).
 

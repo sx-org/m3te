@@ -185,6 +185,7 @@ AnimRound :: struct {
 
 MoveReport :: struct {
     legal: bool;
+    tactical: bool = false;
     awarded: i64;
     cascade_depth: i64;
     max_link: i64;
@@ -199,6 +200,14 @@ MoveReport :: struct {
     reshuffled: bool;
     len4: i64;
     len5_plus: i64;
+}
+
+TACTICAL_MIN_MOVES :: 3;
+
+SwapKind :: enum {
+    match;
+    tactical;
+    refused;
 }
 
 // Every column in a board shape must remain a single contiguous vertical span
@@ -872,6 +881,40 @@ swap_legal :: (board: *Board, a: Cell, b: Cell) -> bool {
     legal
 }
 
+swap_is_tactical_candidate :: (board: *Board, a: Cell, b: Cell, allow_tactical: bool = true) -> bool {
+    if !allow_tactical return false;
+    if !board.is_active_cell(a.col, a.row) or !board.is_active_cell(b.col, b.row) return false;
+    if !adjacent(a, b) return false;
+    ga := board.at(a.col, a.row);
+    gb := board.at(b.col, b.row);
+    if !gem_is_normal(ga) or !gem_is_normal(gb) return false;
+    if ga == gb return false;
+    !swap_legal(board, a, b)
+}
+
+swap_kind :: (board: *Board, a: Cell, b: Cell, allow_tactical: bool = true) -> SwapKind {
+    if !board.is_active_cell(a.col, a.row) or !board.is_active_cell(b.col, b.row) return .refused;
+    if !adjacent(a, b) return .refused;
+    ga := board.at(a.col, a.row);
+    gb := board.at(b.col, b.row);
+    if ga == .empty or gb == .empty return .refused;
+    if gem_is_special(ga) or gem_is_special(gb) {
+        return if swap_legal(board, a, b) then .match else .refused;
+    }
+    if ga == gb return .refused;
+    if swap_legal(board, a, b) return .match;
+    if !allow_tactical or board.moves_remaining() < TACTICAL_MIN_MOVES return .refused;
+    .tactical
+}
+
+swap_creates_5line :: (board: *Board, sw: Swap) -> bool {
+    if !swap_legal(board, sw.a, sw.b) return false;
+    sim := board.*;
+    swap(*sim, sw.a, sw.b);
+    mr := plan_matches(*sim, Board.idx(sw.a.col, sw.a.row), Board.idx(sw.b.col, sw.b.row));
+    mr.len5_plus > 0
+}
+
 legal_swaps :: (board: *Board) -> List(Swap) {
     result := List(Swap){};
     for row in 0..BOARD_ROWS {
@@ -1470,27 +1513,27 @@ private blast_orthogonal_neighbors :: (board: *Board, st: *StepState, origin: i6
     if orow + 1 < BOARD_ROWS { hit_cell(board, st, origin + BOARD_COLS, wave, score_wave, null, hits); }
 }
 
-private blast_rocket :: (board: *Board, st: *StepState, origin: i64, is_vertical: bool, wave: i64, score_wave: i64, hits: *[BOARD_CELLS]bool) {
+special_line_cells :: (board: *Board, origin: i64, horiz: bool, out: *[BOARD_CELLS]bool) {
+    mem.fill(out.*, false);
+    if !board.is_active(origin) return;
     oc := origin % BOARD_COLS;
     orow := origin / BOARD_COLS;
-    if is_vertical {
-        for r in 0..BOARD_ROWS {
-            c := Board.idx(oc, r);
-            if c != origin {
-                hit_cell(board, st, c, wave, score_wave, .vertical, hits);
-            }
+    if horiz {
+        for col in 0..BOARD_COLS {
+            idx := Board.idx(col, orow);
+            if board.active[idx] { out[idx] = true; }
         }
     } else {
-        for col in 0..BOARD_COLS {
-            c := Board.idx(col, orow);
-            if c != origin {
-                hit_cell(board, st, c, wave, score_wave, .horizontal, hits);
-            }
+        for r in 0..BOARD_ROWS {
+            idx := Board.idx(oc, r);
+            if board.active[idx] { out[idx] = true; }
         }
     }
 }
 
-private blast_bomb_5x5 :: (board: *Board, st: *StepState, origin: i64, wave: i64, score_wave: i64, hits: *[BOARD_CELLS]bool) {
+special_blast_cells :: (board: *Board, origin: i64, out: *[BOARD_CELLS]bool) {
+    mem.fill(out.*, false);
+    if !board.is_active(origin) return;
     oc := origin % BOARD_COLS;
     orow := origin / BOARD_COLS;
     for r in 0..BOARD_ROWS {
@@ -1500,7 +1543,46 @@ private blast_bomb_5x5 :: (board: *Board, st: *StepState, origin: i64, wave: i64
             dc := math.abs(c - oc);
             if dc > 2 or (dr == 2 and dc == 2) continue;
             idx := Board.idx(c, r);
-            if idx != origin {
+            if board.active[idx] { out[idx] = true; }
+        }
+    }
+}
+
+private blast_rocket :: (board: *Board, st: *StepState, origin: i64, is_vertical: bool, wave: i64, score_wave: i64, hits: *[BOARD_CELLS]bool) {
+    mask : [BOARD_CELLS]bool;
+    special_line_cells(board, origin, !is_vertical, *mask);
+    oc := origin % BOARD_COLS;
+    orow := origin / BOARD_COLS;
+    if is_vertical {
+        for r in 0..BOARD_ROWS {
+            c := Board.idx(oc, r);
+            if mask[c] and c != origin {
+                hit_cell(board, st, c, wave, score_wave, .vertical, hits);
+            }
+        }
+    } else {
+        for col in 0..BOARD_COLS {
+            c := Board.idx(col, orow);
+            if mask[c] and c != origin {
+                hit_cell(board, st, c, wave, score_wave, .horizontal, hits);
+            }
+        }
+    }
+}
+
+private blast_bomb_5x5 :: (board: *Board, st: *StepState, origin: i64, wave: i64, score_wave: i64, hits: *[BOARD_CELLS]bool) {
+    mask : [BOARD_CELLS]bool;
+    special_blast_cells(board, origin, *mask);
+    oc := origin % BOARD_COLS;
+    orow := origin / BOARD_COLS;
+    r0 := math.max(0, orow - 2);
+    r1 := math.min(BOARD_ROWS - 1, orow + 2);
+    c0 := math.max(0, oc - 2);
+    c1 := math.min(BOARD_COLS - 1, oc + 2);
+    for r in r0..=r1 {
+        for c in c0..=c1 {
+            idx := Board.idx(c, r);
+            if mask[idx] and idx != origin {
                 hit_cell(board, st, idx, wave, score_wave, null, hits);
             }
         }
@@ -2353,3 +2435,174 @@ play_turn_action :: (board: *Board, act: MoveAction) -> TurnResult {
 
 play_turn :: (board: *Board, a: Cell, b: Cell) -> TurnResult =>
     play_turn_action(board, .swap(Swap{ a = a, b = b }));
+
+commit_tactical_swap :: (board: *Board, sw: Swap, allow_tactical: bool = true) -> MoveReport {
+    if swap_kind(board, sw.a, sw.b, allow_tactical) != .tactical return empty_report(board);
+    report := empty_report(board);
+    report.legal = true;
+    report.tactical = true;
+    swap(board, sw.a, sw.b);
+    board.moves_made += 2;
+    report.reshuffled = reshuffle_if_deadlocked(board);
+    report.awarded = 0;
+    report.moves_remaining = board.moves_remaining();
+    report.stars = board.stars_earned();
+    report
+}
+
+private pair_center_better :: (cand: Swap, cur: Swap) -> bool {
+    cx := (cand.a.col + cand.b.col) - 7;
+    cy := (cand.a.row + cand.b.row) - 7;
+    cd := cx * cx + cy * cy;
+    ox := (cur.a.col + cur.b.col) - 7;
+    oy := (cur.a.row + cur.b.row) - 7;
+    od := ox * ox + oy * oy;
+    if cd != od return cd < od;
+    cr := cand.a.row + cand.b.row;
+    orow := cur.a.row + cur.b.row;
+    if cr != orow return cr > orow;
+    (cand.a.col + cand.b.col) < (cur.a.col + cur.b.col)
+}
+
+// Returns a legal 3-match (or fallback legal swap) nearest board center (3.5, 3.5);
+// `a` is the mover cell and `b` is the destination cell entering the match.
+first_swap_hint_pair :: (board: *Board) -> ?Swap {
+    sim := board.*;
+    best_match3 : ?Swap = null;
+    best_normal : ?Swap = null;
+    best_normal_count : i64 = 0;
+    best_any : ?Swap = null;
+
+    for row in 0..BOARD_ROWS {
+        for col in 0..BOARD_COLS {
+            if !sim.is_active_cell(col, row) continue;
+            here := Cell{ col = col, row = row };
+            nbs : [2]Cell = .[
+                Cell{ col = col + 1, row = row },
+                Cell{ col = col, row = row + 1 },
+            ];
+            for nb in nbs {
+                if !sim.is_active_cell(nb.col, nb.row) continue;
+                if !swap_legal(*sim, here, nb) continue;
+                ga := sim.at(here.col, here.row);
+                gb := sim.at(nb.col, nb.row);
+                if gem_is_normal(ga) and gem_is_normal(gb) and ga != gb {
+                    i0 := Board.idx(here.col, here.row);
+                    i1 := Board.idx(nb.col, nb.row);
+                    swap(*sim, here, nb);
+                    mr := plan_matches(*sim, i0, i1);
+                    swap(*sim, here, nb);
+
+                    oriented := if mr.matched[i1] and !mr.matched[i0]
+                        then Swap{ a = here, b = nb }
+                        else if mr.matched[i0] and !mr.matched[i1]
+                        then Swap{ a = nb, b = here }
+                        else Swap{ a = here, b = nb };
+
+                    if mr.matched_count == 3 and mr.best_tier == .match3 {
+                        if cur := best_match3 {
+                            if pair_center_better(oriented, cur) { best_match3 = oriented; }
+                        } else {
+                            best_match3 = oriented;
+                        }
+                    } else if mr.matched_count > 0 {
+                        if cur := best_normal {
+                            if mr.matched_count < best_normal_count
+                            or (mr.matched_count == best_normal_count and pair_center_better(oriented, cur)) {
+                                best_normal = oriented;
+                                best_normal_count = mr.matched_count;
+                            }
+                        } else {
+                            best_normal = oriented;
+                            best_normal_count = mr.matched_count;
+                        }
+                    }
+                } else {
+                    cand := Swap{ a = here, b = nb };
+                    if cur := best_any {
+                        if pair_center_better(cand, cur) { best_any = cand; }
+                    } else {
+                        best_any = cand;
+                    }
+                }
+            }
+        }
+    }
+
+    if m3 := best_match3 { return m3; }
+    if nm := best_normal { return nm; }
+    best_any
+}
+
+special_seeker_target :: (board: *Board, origin: i64) -> ?i64 {
+    if !board.is_active(origin) return null;
+    sim := board.*;
+    reserved : [BOARD_CELLS]bool;
+    reserved[origin] = true;
+    rng := sim.rng;
+    seeker_target(*sim, *reserved, *rng)
+}
+
+special_prism_best_neighbor :: (board: *Board, origin: i64) -> ?Cell {
+    if !board.is_active(origin) return null;
+    counts : [GEM_COUNT]i64;
+    for i in 0..BOARD_CELLS {
+        if !board.active[i] continue;
+        if ci := gem_color_index(board.cells[i]) {
+            counts[ci] += 1;
+        }
+    }
+    oc := origin % BOARD_COLS;
+    orow := origin / BOARD_COLS;
+    dcols : [4]i64 = .[ 0, 1, 0, -1 ];
+    drows : [4]i64 = .[ -1, 0, 1, 0 ];
+    best : ?Cell = null;
+    best_n : i64 = 0;
+    for k in 0..4 {
+        nc := oc + dcols[k];
+        nr := orow + drows[k];
+        if !board.is_active_cell(nc, nr) continue;
+        ci := gem_color_index(board.at(nc, nr)) ?? continue;
+        if best == null or counts[ci] > best_n {
+            best_n = counts[ci];
+            best = Cell{ col = nc, row = nr };
+        }
+    }
+    best
+}
+
+special_prism_cells :: (board: *Board, origin: i64, color_idx: ?i64, out: *[BOARD_CELLS]bool) {
+    mem.fill(out.*, false);
+    if !board.is_active(origin) return;
+    out[origin] = true;
+    ci := color_idx ?? most_common_color(board, null) ?? return;
+    target_gem := ci as Gem;
+    for i in 0..BOARD_CELLS {
+        if board.active[i] and board.cells[i] == target_gem {
+            out[i] = true;
+        }
+    }
+}
+
+special_combo_cells :: (board: *Board, a: i64, b: i64, out: *[BOARD_CELLS]bool) {
+    mem.fill(out.*, false);
+    if !board.is_active(a) or !board.is_active(b) return;
+    ca := Cell{ col = a % BOARD_COLS, row = a / BOARD_COLS };
+    cb := Cell{ col = b % BOARD_COLS, row = b / BOARD_COLS };
+    if !adjacent(ca, cb) return;
+    sim := board.*;
+    mem.swap(*sim.cells[a], *sim.cells[b]);
+    ga := sim.cells[a];
+    gb := sim.cells[b];
+    pair := classify_pair(ga, gb) ?? return;
+    ev_list := List(SpecialEvent){};
+    defer ev_list.deinit();
+    st := step_state_init(1, SCORE_SCALE_UNIT, true, false, *ev_list, null);
+    execute_pair_combo(*sim, *st, pair, a, b, ga, gb);
+    drain_chains_max_wave(*sim, *st, 0);
+    for *ev in ev_list {
+        for i in 0..BOARD_CELLS {
+            if ev.hit_cells[i] and board.active[i] { out[i] = true; }
+        }
+    }
+}

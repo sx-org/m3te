@@ -1,0 +1,186 @@
+@import "modules/std.sx";
+@import "modules/std/endian.sx";
+@import "modules/std/math.sx";
+@import "modules/std/test.sx";
+@import "src/audio/qoa.sx";
+@import "src/audio/audio.sx";
+@import "src/game/board.sx";
+@import "src/game/board_anim.sx";
+@import "tests/helpers.sx";
+
+@test("qoa_decode rejects malformed headers and truncated frames without leaking, and decodes soundtrack") {
+    try test.expectNull(qoa_decode(""));
+    try test.expectNull(qoa_decode("not_qoa_header_at_all"));
+
+    hdr_zero_frames : [16]u8 = .[
+        'q', 'o', 'a', 'f',
+        0, 0, 0, 0,
+        1, 0, 0x7D, 0x00,
+        0, 20, 0, 32,
+    ];
+    try test.expectNull(qoa_decode(hdr_zero_frames[..]));
+
+    hdr_bad_ch : [16]u8 = .[
+        'q', 'o', 'a', 'f',
+        0, 0, 0, 20,
+        9, 0, 0x7D, 0x00,
+        0, 20, 0, 32,
+    ];
+    try test.expectNull(qoa_decode(hdr_bad_ch[..]));
+
+    hdr_too_many : [16]u8 = .[
+        'q', 'o', 'a', 'f',
+        0x10, 0, 0, 0,
+        1, 0, 0x7D, 0x00,
+        0, 20, 0, 32,
+    ];
+    try test.expectNull(qoa_decode(hdr_too_many[..]));
+
+    raw := try test.expectNonNull(assets.read("assets/audio/pastel-puzzle-time.qoa"));
+    defer context.allocator.free(raw);
+
+    // Frame-bound failures after PCM allocation must free `out` and return null.
+    first_fsize := endian.read(u16, raw[14..], .big) as i64;
+    try test.expectNull(qoa_decode(raw[0..(8 + first_fsize - 1)]));
+    try test.expectNull(qoa_decode(raw[0..(8 + first_fsize)]));
+
+    bad_fsize := context.allocator.clone(raw[0..(8 + first_fsize)]);
+    defer context.allocator.free(bad_fsize);
+    endian.write(bad_fsize[14..], (first_fsize - 8) as u16, .big);
+    try test.expectNull(qoa_decode(bad_fsize));
+
+    dec := try test.expectNonNull(qoa_decode(raw));
+    defer dec.deinit();
+
+    try test.expectEqual(dec.sample_rate, 32000 as u32);
+    try test.expectEqual(dec.channels, 1 as u32);
+    try test.expectEqual(dec.samples.len, 4428800);
+
+    peak : i64 = 0;
+    for s in dec.samples {
+        a := math.abs(s as i64);
+        if a > peak { peak = a; }
+    }
+    try test.expect(peak > 10000);
+
+    wav := qoa_to_wav(*dec);
+    defer context.allocator.free(wav);
+    try test.expectEqual(wav.len, 8857644);
+    try test.expectEqual(wav.len, 44 + dec.samples.len * 2);
+    try test.expectEqual(wav[0..4], "RIFF");
+    try test.expectEqual(wav[8..12], "WAVE");
+}
+
+@test("cascade_cue_index and cascade_cue_name clamp monotonically into combo1..combo5") {
+    want_idx : [10]i64 = .[ 0, 0, 1, 2, 3, COMBO_CLIPS - 1, COMBO_CLIPS - 1, COMBO_CLIPS - 1, COMBO_CLIPS - 1, COMBO_CLIPS - 1 ];
+    want_names : [COMBO_CLIPS]string = .[
+        "[sx] audio: cue combo1",
+        "[sx] audio: cue combo2",
+        "[sx] audio: cue combo3",
+        "[sx] audio: cue combo4",
+        "[sx] audio: cue combo5",
+    ];
+
+    prev : ?i64 = null;
+    for depth in 0..10 {
+        idx := cascade_cue_index(depth);
+        try test.expectEqual(idx, want_idx[depth]);
+        try test.expectEqual(cascade_cue_name(idx), want_names[idx]);
+        if p := prev { try test.expect(idx >= p); }
+        prev = idx;
+    }
+}
+
+@test("move_rounds_started tracks multi-round cascades, variable wave durations, and zero-fall finale rounds") {
+    empty_mv := AnimMove{};
+    try test.expectEqual(move_rounds_started(*empty_mv, 5.0), 0);
+
+    // BBB clears row 3, dropping R to complete vertical RRR in round 2.
+    b_casc := th.board_from_rows(.[
+        "OGOGOGOG",
+        "GOGOGOGO",
+        "RGOGOGOG",
+        "BBOBGOGO",
+        "RGOGOGOG",
+        "ROGOGOGO",
+        "OGOGOGOG",
+        "GOGOGOGO",
+    ], 10, DEFAULT_MOVE_LIMIT, 100000);
+    mv_casc := plan_and_commit(*b_casc, th.cell(2, 3), th.cell(3, 3));
+    defer mv_casc.deinit();
+    try test.expect(mv_casc.legal and mv_casc.rounds.len >= 2);
+    try test.expectEqual(move_rounds_started(*mv_casc, 0.0), 0);
+    try test.expectEqual(move_rounds_started(*mv_casc, SWAP_ANIM_DUR - 0.005), 0);
+    for k in 0..mv_casc.rounds.len {
+        t_k := round_start_time(*mv_casc, k);
+        try test.expectEqual(move_rounds_started(*mv_casc, t_k + 0.002), k + 1);
+    }
+    try test.expectEqual(move_rounds_started(*mv_casc, 10.0), mv_casc.rounds.len);
+
+    fired : i64 = 0;
+    elapsed : f32 = 0.0;
+    while fired < mv_casc.rounds.len {
+        started := move_rounds_started(*mv_casc, elapsed);
+        while fired < started {
+            fired += 1;
+            want_idx := cascade_cue_index(fired);
+            try test.expectEqual(cascade_cue_name(want_idx), cascade_cue_name(fired - 1));
+        }
+        elapsed += 0.02;
+    }
+    try test.expectEqual(fired, mv_casc.rounds.len);
+
+    b_wave := th.board_from_rows(.[
+        "OGOGOGOG",
+        "GOGOGOGO",
+        "RGOGOGOG",
+        "G-GGG-GO",
+        "RGOGOGOG",
+        "ROGOGOGO",
+        "OGOGOGOG",
+        "GOGOGOGO",
+    ], 11, DEFAULT_MOVE_LIMIT, 100000);
+    mv_wave := plan_and_commit_action(*b_wave, .activate(Board.idx(1, 3)));
+    defer mv_wave.deinit();
+    try test.expect(mv_wave.legal and mv_wave.rounds.len >= 2);
+    cdur0 := round_clear_dur(*mv_wave.rounds.items[0]);
+    try test.expect(cdur0 > CLEAR_ANIM_DUR + 0.1);
+    try test.expectEqual(move_rounds_started(*mv_wave, ACTIVATE_ANIM_DUR - 0.005), 0);
+    try test.expectEqual(move_rounds_started(*mv_wave, ACTIVATE_ANIM_DUR + 0.005), 1);
+    // Wave 1 extends round 0 past CLEAR_ANIM_DUR + FALL_ANIM_DUR.
+    try test.expectEqual(move_rounds_started(*mv_wave, ACTIVATE_ANIM_DUR + CLEAR_ANIM_DUR + FALL_ANIM_DUR + 0.01), 1);
+    t_wave1 := round_start_time(*mv_wave, 1);
+    try test.expectEqual(move_rounds_started(*mv_wave, t_wave1 - 0.005), 1);
+    try test.expectEqual(move_rounds_started(*mv_wave, t_wave1 + 0.005), 2);
+
+    b_fin := th.board_from_rows(.[
+        "RROGOGOG",
+        "GGROGOGO",
+        "OGOGOGOG",
+        "GOGOGOGO",
+        "OGOGOGOG",
+        "GOGOGOGO",
+        "OGOGOGOG",
+        "GOGOGOGO",
+    ], 42, 4, 30);
+    b_fin.move_bonus = 150;
+    mv_fin := plan_and_commit(*b_fin, th.cell(2, 0), th.cell(2, 1));
+    defer mv_fin.deinit();
+    try test.expect(mv_fin.legal and mv_fin.finale_triggered);
+
+    conv_idx : ?i64 = null;
+    for *rd, k in mv_fin.rounds, 0.. {
+        if rd.is_finale and rd.events.len > 0 and rd.events.items[0].kind == .finale_convert {
+            conv_idx = k;
+            break;
+        }
+    }
+    ck := try test.expectNonNull(conv_idx);
+    try test.expect(ck + 1 < mv_fin.rounds.len);
+    try test.expectEqual(round_fall_dur(*mv_fin.rounds.items[ck]), 0.0 as f32);
+    t_conv := round_start_time(*mv_fin, ck);
+    t_next := round_start_time(*mv_fin, ck + 1);
+    try test.expectApproxEqual(t_next - t_conv, round_clear_dur(*mv_fin.rounds.items[ck]), 0.0001 as f32);
+    try test.expectEqual(move_rounds_started(*mv_fin, t_next - 0.005), ck + 1);
+    try test.expectEqual(move_rounds_started(*mv_fin, t_next + 0.005), ck + 2);
+}

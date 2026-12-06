@@ -1,0 +1,173 @@
+// Pure-sx QOA v1 decoder.
+@import "modules/std.sx";
+@import "modules/std/endian.sx";
+@import "modules/std/math.sx";
+
+private QOA_MAGIC             :u32: 0x716F6166;
+private QOA_SLICE_LEN         :: 20;
+private QOA_MAX_FRAME_SAMPLES :: 5120;
+private QOA_MAX_TOTAL_SAMPLES :: 64_000_000;
+
+private QOA_SF_TAB : [16]i32 : .[
+    1, 7, 21, 45, 84, 138, 211, 304, 421, 562, 731, 928, 1157, 1419, 1715, 2048,
+];
+
+private qoa_build_dequant :: () -> [128]i32 {
+    muls : [8]f64 : .[0.75, -0.75, 2.5, -2.5, 4.5, -4.5, 7.0, -7.0];
+    tab : [128]i32;
+    for sf in 0..16 {
+        s := QOA_SF_TAB[sf] as f64;
+        for qr in 0..8 {
+            v := s * muls[qr];
+            tab[sf * 8 + qr] = if v >= 0.0 then (v + 0.5) as i32 else (v - 0.5) as i32;
+        }
+    }
+    tab
+}
+
+private QOA_DEQUANT :: @run qoa_build_dequant();
+
+private QoaLms :: struct {
+    h: [4]i32;
+    w: [4]i32;
+}
+
+QoaDecoded :: struct {
+    samples: []i16;
+    sample_rate: u32;
+    channels: u32;
+
+    deinit :: (self: *QoaDecoded) {
+        if self.samples.len > 0 {
+            context.allocator.free(self.samples);
+            self.samples = .[];
+        }
+    }
+}
+
+private qoa_lms_predict :: (l: *QoaLms) -> i32 =>
+    (l.w[0] * l.h[0] + l.w[1] * l.h[1] + l.w[2] * l.h[2] + l.w[3] * l.h[3]) >> 13;
+
+private qoa_lms_update :: (l: *QoaLms, sample: i32, residual: i32) {
+    delta := residual >> 4;
+    for i in 0..4 {
+        l.w[i] += if l.h[i] < 0 then -delta else delta;
+    }
+    l.h[0] = l.h[1];
+    l.h[1] = l.h[2];
+    l.h[2] = l.h[3];
+    l.h[3] = sample;
+}
+
+// Returned PCM is owned by the caller via context.allocator.
+qoa_decode :: (bytes: []u8) -> ?QoaDecoded {
+    if bytes.len < 16 return null;
+    if endian.read(u32, bytes, .big) != QOA_MAGIC return null;
+    total_frames := endian.read(u32, bytes[4..], .big) as i64;
+    if total_frames <= 0 return null;
+
+    first_hdr := endian.read(u32, bytes[8..], .big);
+    channels := (first_hdr >> 24) & 0xFF;
+    sample_rate := first_hdr & 0xFFFFFF;
+    if channels == 0 or channels > 8 or sample_rate == 0 return null;
+
+    total_samples := total_frames * (channels as i64);
+    if total_samples <= 0 or total_samples > QOA_MAX_TOTAL_SAMPLES return null;
+    out := context.allocator.alloc(i16, total_samples);
+    if out.ptr == null return null;
+    lms : [8]QoaLms;
+
+    p : i64 = 8;
+    frame_pos : i64 = 0;
+    while p + 8 <= bytes.len and frame_pos < total_frames {
+        hdr := endian.read(u32, bytes[p..], .big);
+        f_ch := ((hdr >> 24) & 0xFF) as i64;
+        f_sr := hdr & 0xFFFFFF;
+        f_samples := endian.read(u16, bytes[p + 4..], .big) as i64;
+        f_size := endian.read(u16, bytes[p + 6..], .big) as i64;
+        slices := (f_samples + QOA_SLICE_LEN - 1) / QOA_SLICE_LEN;
+        expected_size := 8 + f_ch * 16 + slices * f_ch * 8;
+        frame_end := p + f_size;
+        if f_ch != (channels as i64) or f_sr != sample_rate
+        or f_samples <= 0 or f_samples > QOA_MAX_FRAME_SAMPLES
+        or f_size != expected_size or frame_end > bytes.len {
+            context.allocator.free(out);
+            return null;
+        }
+        p += 8;
+
+        for c in 0..f_ch {
+            for k in 0..4 {
+                lms[c].h[k] = endian.read(i16, bytes[p..], .big) as i32;
+                p += 2;
+            }
+            for k in 0..4 {
+                lms[c].w[k] = endian.read(i16, bytes[p..], .big) as i32;
+                p += 2;
+            }
+        }
+
+        s : i64 = 0;
+        while s < f_samples {
+            slen := math.min(f_samples - s, QOA_SLICE_LEN);
+            for c in 0..f_ch {
+                if p + 8 > frame_end {
+                    context.allocator.free(out);
+                    return null;
+                }
+                slice := endian.read(u64, bytes[p..], .big);
+                p += 8;
+                sf := ((slice >> 60) & 0xF) as i32;
+                for j in 0..slen {
+                    shift := (57 - j * 3) as u64;
+                    qr := ((slice >> shift) & 7) as i32;
+                    predicted := qoa_lms_predict(*lms[c]);
+                    deq := QOA_DEQUANT[sf * 8 + qr];
+                    sample := math.clamp(predicted + deq, i16.min as i32, i16.max as i32) as i16;
+                    qoa_lms_update(*lms[c], sample as i32, deq);
+                    dst_frame := frame_pos + s + j;
+                    if dst_frame < total_frames {
+                        out[dst_frame * f_ch + c] = sample;
+                    }
+                }
+            }
+            s += QOA_SLICE_LEN;
+        }
+        frame_pos += f_samples;
+    }
+
+    if frame_pos != total_frames {
+        context.allocator.free(out);
+        return null;
+    }
+
+    QoaDecoded{
+        samples = out,
+        sample_rate = sample_rate,
+        channels = channels,
+    }
+}
+
+// Returned canonical RIFF WAVE buffer is owned by the caller via context.allocator.
+qoa_to_wav :: (d: *QoaDecoded) -> []u8 {
+    pcm_bytes := d.samples.len * 2;
+    buf := context.allocator.alloc(u8, 44 + pcm_bytes);
+    if buf.ptr == null return .[];
+    _ = mem.copy(buf[0..4], "RIFF");
+    endian.write(buf[4..], (36 + pcm_bytes) as u32, .little);
+    _ = mem.copy(buf[8..16], "WAVEfmt ");
+    endian.write(buf[16..], 16 as u32, .little);
+    endian.write(buf[20..], 1 as u16, .little);
+    endian.write(buf[22..], d.channels as u16, .little);
+    endian.write(buf[24..], d.sample_rate, .little);
+    block_align := (d.channels * 2) as u16;
+    endian.write(buf[28..], d.sample_rate * (block_align as u32), .little);
+    endian.write(buf[32..], block_align, .little);
+    endian.write(buf[34..], 16 as u16, .little);
+    _ = mem.copy(buf[36..40], "data");
+    endian.write(buf[40..], pcm_bytes as u32, .little);
+    for s, i in d.samples, 0.. {
+        endian.write(buf[44 + i * 2..], s, .little);
+    }
+    buf
+}

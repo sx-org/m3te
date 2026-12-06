@@ -1,24 +1,11 @@
-// Session state: menu ↔ game transitions, level progression, run score, and
-// when the save data changes. Pure logic, no rendering and no direct I/O —
-// persistence goes through the `persist` hook (main wires save_store into it;
-// tests capture instead of touching the disk).
-//
-// Model: a "run" starts when the player enters a level from the menu and ends
-// on a loss (win keeps it going). `run_total` accumulates each won level's
-// score; `best` is the highest total ever reached (run total + the in-progress
-// level's score counted at the loss). Winning the frontier level (level ==
-// unlocked) unlocks the next one; replaying earlier levels does not.
 @import "modules/std.sx";
-@import "levels.sx";
+@import "modules/std/math.sx";
 @import "src/save/save.sx";
 
-// Where persistence events go: the real save_store, unless a test has
-// flipped the capture switch — a static dispatcher instead of a function
-// pointer, so the wasm build (no runtime function-value assignment) is
-// happy too.
+// Test capture switch for session_persist.
 g_persist_capture : bool = false;
 g_persist_hook_calls : i64 = 0;
-g_persist_hook_data : SaveData = ---;
+g_persist_hook_data : SaveData = .{};
 
 session_persist :: (d: SaveData) {
     if g_persist_capture {
@@ -26,93 +13,112 @@ session_persist :: (d: SaveData) {
         g_persist_hook_data = d;
         return;
     }
-    save_store(d);
+    _ = save_store(d);
 }
 
 Session :: struct {
-    in_menu:   bool = true;
-    level:     i64 = 1;
-    run_total: i64 = 0;
-    unlocked:  i64 = 1;
-    best:      i64 = 0;
-    sfx_on:    bool = true;
-    music_on:  bool = true;
-    // Bumped on every level (re)entry (play_level / next_level / replay).
-    // main's frame loop watches it and applies the level to the board.
-    level_seq: i64 = 0;
+    in_menu:                bool = true;
+    level:                  i64 = 1;
+    save:                   SaveData = .{};
+    level_seq:              i64 = 0;
+    level_committed:        bool = false;
+    just_unlocked_level:    ?i64 = null;
+    selected_preview_level: ?i64 = null;
+    last_earned_stars:      u8 = 0;
+    last_was_new_best:      bool = false;
 
-    // Snapshot for persistence (progress + audio prefs).
-    save_snapshot :: (self: *Session) -> SaveData {
-        SaveData{
-            unlocked = self.unlocked,
-            best = self.best,
-            sfx_on = if self.sfx_on then 1 else 0,
-            music_on = if self.music_on then 1 else 0,
-        }
-    }
-
-    // Adopt the loaded save at boot: menu, fresh run, saved progress.
     start :: (self: *Session, d: SaveData) {
-        self.in_menu = true;
-        self.level = 1;
-        self.run_total = 0;
-        self.level_seq = 0;
-        self.unlocked = d.unlocked;
-        self.best = d.best;
-        self.sfx_on = d.sfx_on != 0;
-        self.music_on = d.music_on != 0;
+        self.* = Session{ save = d, level = save_frontier(d) };
     }
 
-    // Menu → game at level `i` (only unlocked levels; a fresh run begins).
-    play_level :: (self: *Session, i: i64) -> bool {
-        idx := i;
-        if idx < 1 { idx = 1; }
-        if idx > self.unlocked { return false; }
-        self.level = idx;
-        self.run_total = 0;
+    unlocked    :: (self: *Session) -> i64  => save_unlocked(self.save);
+    frontier    :: (self: *Session) -> i64  => save_frontier(self.save);
+    total_stars :: (self: *Session) -> i64  => save_total_stars(self.save);
+    all_cleared :: (self: *Session) -> bool => save_all_cleared(self.save);
+
+    cta_level :: (self: *Session) -> i64 =>
+        if self.all_cleared() then save_lowest_star_level(self.save) else self.frontier();
+
+    play_level :: (self: *Session, n: i64) -> bool {
+        if n < 1 or n > self.unlocked() return false;
+        self.level = n;
         self.in_menu = false;
+        self.level_committed = false;
+        self.selected_preview_level = null;
+        if self.just_unlocked_level == n {
+            self.just_unlocked_level = null;
+        }
+        self.last_earned_stars = 0;
+        self.last_was_new_best = false;
         self.level_seq += 1;
         true
     }
 
-    // The frontier win unlocks the next level; every win banks the level's
-    // score into the run and lifts the best when the run passes it.
-    on_win :: (self: *Session, level_score: i64) {
-        self.run_total += level_score;
-        if self.run_total > self.best { self.best = self.run_total; }
-        if self.level == self.unlocked and self.unlocked < LEVEL_COUNT {
-            self.unlocked += 1;
+    on_win_immediate :: (self: *Session, final_score: i64, earned_stars: u8) {
+        if self.level_committed return;
+        self.level_committed = true;
+        prev_unlocked := self.unlocked();
+        prev_best := save_level_best(self.save, self.level);
+        stars := math.clamp(earned_stars, 1, 3);
+        save_record_level(*self.save, self.level, final_score, stars);
+        self.last_earned_stars = stars;
+        self.last_was_new_best = final_score > prev_best;
+        if self.unlocked() > prev_unlocked {
+            self.just_unlocked_level = self.unlocked();
         }
-        session_persist(self.save_snapshot());
+        session_persist(self.save);
     }
 
-    // A loss ends the run: the final level's score still counts, then the
-    // total is recorded and the run resets.
     on_lose :: (self: *Session, final_score: i64) {
-        total := self.run_total + final_score;
-        if total > self.best { self.best = total; }
-        session_persist(self.save_snapshot());
-        self.run_total = 0;
+        if self.level_committed return;
+        self.level_committed = true;
+        prev_best := save_level_best(self.save, self.level);
+        save_record_level(*self.save, self.level, final_score, 0);
+        self.last_earned_stars = 0;
+        self.last_was_new_best = final_score > prev_best;
+        session_persist(self.save);
     }
 
-    // Persist audio prefs (SFX / music toggles) without touching run state.
-    persist_settings :: (self: *Session) {
-        session_persist(self.save_snapshot());
-    }
-
-    // Advance after a win (next level; at the cap the final level replays
-    // endlessly, run keeps accumulating).
-    next_level :: (self: *Session) {
-        if self.level < self.unlocked { self.level += 1; }
+    next_level :: (self: *Session) -> bool {
+        if self.level >= self.unlocked() or self.level >= SAVE_LEVEL_COUNT return false;
+        self.level += 1;
+        self.level_committed = false;
+        self.just_unlocked_level = null;
+        self.last_earned_stars = 0;
+        self.last_was_new_best = false;
         self.level_seq += 1;
+        true
     }
 
-    // Re-enter the same level (RETRY on the lose banner).
     replay :: (self: *Session) {
+        self.level_committed = false;
+        self.last_earned_stars = 0;
+        self.last_was_new_best = false;
         self.level_seq += 1;
     }
 
     to_menu :: (self: *Session) {
         self.in_menu = true;
+        self.selected_preview_level = null;
+    }
+
+    toggle_sfx :: (self: *Session) {
+        self.save.sfx_on = !self.save.sfx_on;
+        session_persist(self.save);
+    }
+
+    toggle_music :: (self: *Session) {
+        self.save.music_on = !self.save.music_on;
+        session_persist(self.save);
+    }
+
+    mark_tip_seen :: (self: *Session, bit: u32) -> bool {
+        if !save_mark_tip_seen(*self.save, bit) return false;
+        session_persist(self.save);
+        true
+    }
+
+    flush_save :: (self: *Session) {
+        session_persist(self.save);
     }
 }

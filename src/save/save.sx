@@ -1,146 +1,323 @@
-// Save data: which levels are unlocked + the best run total ever seen.
-// Two integers, so every backend stays trivial.
-//
-// Backends per target:
-//   - macOS / iOS / Android: a two-number text file at `$HOME/.m3te_save`
-//     (on iOS, $HOME is the app's writable sandbox container; on Android it
-//     depends on the runtime — if HOME is unset or unwritable the backend
-//     falls back to in-memory, so the game never breaks without a save).
-//   - wasm: localStorage keys `m3te.unlocked` / `m3te.best` through the
-//     tiny EM_ASM shim in save_wasm.c (int-only channel — sx's JNI-style
-//     string marshalling doesn't apply to the C shim, and none is needed).
-//
-// The text format ("<unlocked> <best>\n") is shared by the native backend
-// and locked by tests/save_format.sx through the pure save_encode/save_decode.
 @import "modules/std.sx";
-@import "modules/build.sx";
+@import "modules/std/ascii.sx";
+@import "modules/std/math.sx";
+@import "modules/std/strconv.sx";
+inline if @host.os != .wasm {
+    @import "modules/std/atomic.sx";
+    @import "modules/std/thread.sx";
+}
 
 @import c {
     @source "save_wasm.c";
 };
 
-// The C shim's surface (implemented in save_wasm.c; real localStorage on
-// wasm, inert stubs elsewhere). Called only from the OS == .wasm branches.
-m3te_save_write :: (unlocked: i32, best: i32, sfx: i32, music: i32) extern;
-m3te_save_read_unlocked :: () -> i32 extern;
-m3te_save_read_best :: () -> i32 extern;
-m3te_save_read_sfx :: () -> i32 extern;
-m3te_save_read_music :: () -> i32 extern;
+private m3te_save_write_str :: (data: [*:0]u8) -> i32 @extern();
+private m3te_save_read_len  :: () -> i32 @extern();
+private m3te_save_read_into :: (dst: [*]u8, max_bytes: i32) -> i32 @extern();
+
+SAVE_LEVEL_COUNT :: 15;
 
 SaveData :: struct {
-    unlocked: i64 = 1;   // levels 1..unlocked are playable
-    best:     i64 = 0;   // best run total across all sessions
-    sfx_on:   i64 = 1;   // 1 = play SFX, 0 = mute
-    music_on: i64 = 1;   // 1 = play BGM, 0 = mute
+    stars:      [SAVE_LEVEL_COUNT]u8;
+    level_best: [SAVE_LEVEL_COUNT]i64;
+    sfx_on:     bool = true;
+    music_on:   bool = true;
+    seen_tips:  u32 = 0;
 }
 
-save_defaults :: () -> SaveData {
-    SaveData{ unlocked = 1, best = 0, sfx_on = 1, music_on = 1 }
+save_defaults :: () -> SaveData => .{};
+
+private save_level_idx :: (level: i64) -> i64 => math.clamp(level, 1, SAVE_LEVEL_COUNT) - 1;
+
+save_total_stars :: (d: SaveData) -> i64 {
+    total : i64 = 0;
+    for s in d.stars { total += s as i64; }
+    total
 }
 
-// ── Shared text format (native backend + tests) ───────────────────────
-// "<unlocked> <best> <sfx> <music>\n" — older two-number saves still load
-// (sfx/music fall back to on).
+save_max_stars :: () -> i64 => SAVE_LEVEL_COUNT * 3;
+
+save_best_total :: (d: SaveData) -> i64 {
+    total : i64 = 0;
+    for b in d.level_best { total += b; }
+    total
+}
+
+save_level_stars :: (d: SaveData, level: i64) -> u8  => d.stars[save_level_idx(level)];
+save_level_best  :: (d: SaveData, level: i64) -> i64 => d.level_best[save_level_idx(level)];
+
+save_all_cleared :: (d: SaveData) -> bool {
+    for s in d.stars {
+        if s == 0 return false;
+    }
+    true
+}
+
+save_frontier :: (d: SaveData) -> i64 {
+    for s, i in d.stars, 0.. {
+        if s == 0 return i + 1;
+    }
+    SAVE_LEVEL_COUNT
+}
+
+save_unlocked :: (d: SaveData) -> i64 => save_frontier(d);
+
+save_lowest_star_level :: (d: SaveData) -> i64 {
+    best_idx : i64 = 0;
+    best_stars := d.stars[0];
+    for s, i in d.stars, 0.. {
+        if s < best_stars {
+            best_stars = s;
+            best_idx = i;
+        }
+    }
+    best_idx + 1
+}
+
+save_record_level :: (d: *SaveData, level: i64, score: i64, earned_stars: u8) {
+    if level < 1 or level > SAVE_LEVEL_COUNT return;
+    idx := level - 1;
+    d.stars[idx] = math.max(d.stars[idx], math.min(earned_stars, 3 as u8));
+    if score >= 0 { d.level_best[idx] = math.max(d.level_best[idx], score); }
+}
+
+save_tip_seen :: (d: SaveData, bit: u32) -> bool {
+    if bit >= 32 return false;
+    d.seen_tips & (1 as u32 << bit) != 0
+}
+
+save_mark_tip_seen :: (d: *SaveData, bit: u32) -> bool {
+    if bit >= 32 return false;
+    mask := 1 as u32 << bit;
+    if d.seen_tips & mask != 0 return false;
+    d.seen_tips |= mask;
+    true
+}
+
+private next_token :: (rest: *string) -> ?string {
+    s := ascii.trimSpaceLeft(rest.*);
+    if s.len == 0 {
+        rest.* = s;
+        return null;
+    }
+    end : i64 = 0;
+    while end < s.len and !ascii.isSpace(s[end]) { end += 1; }
+    rest.* = s[end..];
+    s[..end]
+}
+
+private parse_save_i64 :: (tok: string) -> ?i64 {
+    if tok.len == 0 or tok[0] == '+' return null;
+    strconv.parseInt(i64, tok) catch return null
+}
 
 save_encode :: (d: SaveData) -> string {
-    format("{} {} {} {}\n", d.unlocked, d.best, d.sfx_on, d.music_on)
+    sb := StringBuilder.init();
+    sb.write("v2\nflags ");
+    sb.write(if d.sfx_on then "1 " else "0 ");
+    sb.write(if d.music_on then "1 " else "0 ");
+    sb.writeUint(d.seen_tips as u64);
+    sb.write("\nstars");
+    for s in d.stars {
+        sb.write(" ");
+        sb.writeUint(math.min(s, 3 as u8) as u64);
+    }
+    sb.write("\nbest");
+    for b in d.level_best {
+        sb.write(" ");
+        sb.writeInt(math.max(b, 0));
+    }
+    sb.write("\n");
+    sb.finish()
 }
 
-// Tolerant parse: scans up to four integers; missing/garbage fields keep
-// their defaults (a missing file is a fresh player, not an error).
 save_decode :: (s: string) -> SaveData {
+    lines := ascii.lines(s);
+    first := lines.next() ?? return save_defaults();
+    hdr := first;
+    version := next_token(*hdr) ?? return save_defaults();
+    if version != "v2" return save_defaults();
+
     d := save_defaults();
-    a, b, c, e := scan_four_ints(s);
-    if a > 0 { d.unlocked = a; }
-    if b > 0 { d.best = b; }
-    // sfx/music are flags: present 0 stays off; missing keeps default on.
-    // A third/fourth token of 0 is a deliberate mute.
-    if c >= 0 { d.sfx_on = if c != 0 then 1 else 0; }
-    if e >= 0 { d.music_on = if e != 0 then 1 else 0; }
+    while line := lines.next() {
+        rest := line;
+        tag := next_token(*rest) ?? continue;
+        if tag == "flags" {
+            if tok := next_token(*rest) {
+                if v := parse_save_i64(tok) { d.sfx_on = v != 0; }
+            }
+            if tok := next_token(*rest) {
+                if v := parse_save_i64(tok) { d.music_on = v != 0; }
+            }
+            if tok := next_token(*rest) {
+                if v := parse_save_i64(tok) { d.seen_tips = math.clamp(v, 0, u32.max as i64) as u32; }
+            }
+        } else if tag == "stars" {
+            for *slot in d.stars {
+                tok := next_token(*rest) ?? break;
+                if v := parse_save_i64(tok) { slot.* = math.clamp(v, 0, 3) as u8; }
+            }
+        } else if tag == "best" {
+            for *slot in d.level_best {
+                tok := next_token(*rest) ?? break;
+                if v := parse_save_i64(tok) { slot.* = math.max(v, 0); }
+            }
+        }
+    }
     d
 }
 
-// Returns four values; unused slots are -1 so callers can tell "missing"
-// from an explicit zero (needed for sfx/music mute flags).
-scan_four_ints :: (s: string) -> (i64, i64, i64, i64) {
-    vals : [4]i64 = .[-1, -1, -1, -1];
-    n : i64 = 0;
-    i : i64 = 0;
-    v : i64 = 0;
-    in_num : bool = false;
-    while i < s.len and n < 4 {
-        ch : i64 = s[i];
-        if ch >= 48 and ch <= 57 {
-            v = v * 10 + (ch - 48);
-            in_num = true;
-        } else if in_num {
-            vals[n] = v;
-            n += 1;
-            v = 0;
-            in_num = false;
+private g_save_dir       : ?string = null;
+private g_save_dir_alloc : Allocator = mem.kAllocator;
+
+inline if @host.os != .wasm {
+    private g_save_mu       : thread.Mutex = .{};
+    private g_save_mu_state : atomic.Atomic(u32) = .{ value = 0 };
+
+    private save_lock :: () {
+        if g_save_mu_state.load(.acquire) != 2 {
+            if g_save_mu_state.compareExchange(0, 1, .acquire, .acquire) == null {
+                g_save_mu.setup() catch {};
+                g_save_mu_state.store(2, .release);
+            } else {
+                while g_save_mu_state.load(.acquire) != 2 {}
+            }
         }
-        i += 1;
+        g_save_mu.lock();
     }
-    if in_num and n < 4 { vals[n] = v; }
-    return vals[0], vals[1], vals[2], vals[3];
+
+    private save_unlock :: () {
+        g_save_mu.unlock();
+    }
 }
 
-// ── Native file backend (everything except wasm) ──────────────────────
-
-save_path :: () -> string {
-    home := process.env("HOME");
-    if home == null { return ""; }
-    concat(home, "/.m3te_save")
+save_init_dir :: (dir: string) {
+    next : ?string = if dir.len > 0 then context.allocator.clone(dir) else null;
+    next_alloc := context.allocator;
+    if prev := g_save_dir { g_save_dir_alloc.free(prev); }
+    g_save_dir = next;
+    g_save_dir_alloc = next_alloc;
 }
 
-// NUL-terminated copy of a path for the fs backend (same shape as the
-// bundler's str_to_cstr — `cstring` no longer coerces to `[:0]u8`).
-str_to_z :: (s: string) -> [:0]u8 {
-    buf := alloc_string(s.len);
-    c.memcpy(buf.ptr, s.ptr, s.len);
-    buf
+// Returned path is owned by the caller via context.allocator.
+save_dir :: () -> ?string {
+    inline if @host.os == .wasm {
+        return null;
+    } else {
+        if init_dir := g_save_dir {
+            return context.allocator.clone(init_dir);
+        }
+        if env_dir := process.env("M3TE_SAVE_DIR") {
+            if env_dir.len > 0 return env_dir;
+            context.allocator.free(env_dir);
+        }
+        inline if @host.os == .android {
+            return null;
+        } else {
+            home := process.env("HOME") ?? return null;
+            defer context.allocator.free(home);
+            if home.len == 0 return null;
+            // iOS container root is read-only on devices; Application Support is writable.
+            sub := ".local/share/m3te";
+            inline match @host.os {
+                case .ios:   sub = "Library/Application Support/m3te";
+                case .macos: sub = "Library/Application Support/co.swipelab.m3te";
+                else: {}
+            }
+            return pathJoin(home, sub);
+        }
+    }
 }
 
-// In-memory fallback for the whole session when no writable path exists
-// (game stays fully playable; progress just doesn't outlive the process).
-g_mem_save : SaveData = ---;
-g_mem_valid : bool = false;
+// Returned path is owned by the caller via context.allocator.
+save_file_path :: () -> ?string {
+    dir := save_dir() ?? return null;
+    defer context.allocator.free(dir);
+    pathJoin(dir, "save_v2.txt")
+}
 
 save_load :: () -> SaveData {
-    inline if OS == .wasm {
-        u := m3te_save_read_unlocked();
-        b := m3te_save_read_best();
-        s := m3te_save_read_sfx();
-        m := m3te_save_read_music();
-        if u <= 0 { return save_defaults(); }
-        return SaveData{
-            unlocked = u.(i64),
-            best = b.(i64),
-            sfx_on = if s == 0 then 0 else 1,
-            music_on = if m == 0 then 0 else 1,
-        };
+    inline if @host.os == .wasm {
+        n := m3te_save_read_len() as i64;
+        if n <= 0 or n > 65536 return save_defaults();
+        buf := context.allocator.alloc(u8, n + 1);
+        if buf.ptr == null return save_defaults();
+        defer context.allocator.free(buf);
+        got := m3te_save_read_into(buf.ptr, (n + 1) as i32) as i64;
+        if got <= 0 or got > n return save_defaults();
+        return save_decode(buf[0..got]);
     } else {
-        path := save_path();
-        if path.len == 0 {
-            if g_mem_valid { return g_mem_save; }
+        path := save_file_path() ?? return save_defaults();
+        defer context.allocator.free(path);
+        text := fs.readFile(path) catch |e| {
+            if e != .FileNotFound {
+                print("[m3te] save: read failed ({}): {}\n", @errorName(e), path);
+            }
             return save_defaults();
-        }
-        text := fs.read_file(str_to_z(path));
-        if text == null { return save_defaults(); }
+        };
+        defer context.allocator.free(text);
         return save_decode(text);
     }
 }
 
-save_store :: (d: SaveData) {
-    inline if OS == .wasm {
-        m3te_save_write(d.unlocked.(i32), d.best.(i32), d.sfx_on.(i32), d.music_on.(i32));
+save_store :: (d: SaveData) -> bool {
+    inline if @host.os == .wasm {
+        encoded := save_encode(d);
+        defer context.allocator.free(encoded);
+        z := context.allocator.cloneZ(encoded);
+        defer context.allocator.free(z);
+        return m3te_save_write_str(z) != 0;
     } else {
-        path := save_path();
-        if path.len == 0 {
-            g_mem_save = d;
-            g_mem_valid = true;
-            return;
+        save_lock();
+        defer save_unlock();
+
+        dir := save_dir() ?? {
+            print("[m3te] save: no writable directory\n");
+            return false;
+        };
+        defer context.allocator.free(dir);
+
+        fs.createDirAll(dir) catch |e| {
+            print("[m3te] save: create directory failed ({}): {}\n", @errorName(e), dir);
+            return false;
+        };
+
+        tmp_path := pathJoin(dir, "save_v2.tmp");
+        defer context.allocator.free(tmp_path);
+        dst_path := pathJoin(dir, "save_v2.txt");
+        defer context.allocator.free(dst_path);
+
+        encoded := save_encode(d);
+        defer context.allocator.free(encoded);
+
+        f := fs.openFile(tmp_path, .write) catch |e| {
+            print("[m3te] save: write failed ({}): {}\n", @errorName(e), tmp_path);
+            return false;
+        };
+        write_ok := true;
+        f.writeAll(encoded) catch |e| {
+            print("[m3te] save: write failed ({}): {}\n", @errorName(e), tmp_path);
+            write_ok = false;
+        };
+        if write_ok {
+            f.sync() catch |e| {
+                print("[m3te] save: sync failed ({}): {}\n", @errorName(e), tmp_path);
+                write_ok = false;
+            };
         }
-        fs.write_file(str_to_z(path), save_encode(d));
+        f.close();
+        if !write_ok {
+            fs.deleteFile(tmp_path) catch {};
+            return false;
+        }
+
+        // Atomic rename within the same directory prevents partial saves on crash.
+        fs.move(tmp_path, dst_path) catch |e| {
+            print("[m3te] save: rename failed ({}): {}\n", @errorName(e), dst_path);
+            fs.deleteFile(tmp_path) catch {};
+            return false;
+        };
+
+        return true;
     }
 }

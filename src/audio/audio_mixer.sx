@@ -1,293 +1,311 @@
-// Shared SFX mixer core — everything except the platform stream glue.
+// Shared audio cue table and software SFX/BGM mixer (Android, macOS, wasm).
 //
-// Holds the 9-cue bank (swap / match / combo1..5 / win / lose; see
-// assets/audio/LICENSE.txt), the WAV decoder (canonical WAVE
-// mono/44100/Int16 read via the AAssetManager-aware `read_file_bytes`,
-// which on desktop/wasm is a plain stdio read), and the voice mixer.
-//
-// Threading: the game thread (render / frame loop) never touches mixer
-// state — cue requests travel through a single-producer / single-consumer
-// ring that only the platform's audio callback drains, so every Voice is
-// owned by exactly one thread. Up to MAX_VOICES clips overlap (match pop
-// + ascending combo cues during a cascade).
-//
-// Backend glue lives in audio_android.sx (AAudio) and audio_sdl.sx
-// (SDL3 — macOS + wasm); each calls mixer_load_bank() once at startup,
-// mixer_play_*() from the game thread, and mix_into() from its audio
-// callback.
+// Threading: the game thread only pushes cue IDs into the SPSC ring; the
+// platform audio callback is the sole owner of Voice state and the BGM cursor.
 
 @import "modules/std.sx";
-@import "modules/std/atomic.sx";
-@import "vendors/file_utils/file_utils.sx";
-inline if OS == .android {
-    @import "modules/platform/android.sx";   // __android_log_print
+
+AudioCue :: enum {
+    swap;
+    match;
+    combo1;
+    combo2;
+    combo3;
+    combo4;
+    combo5;
+    win;
+    lose;
+    ui_tap;
+    bad_swap;
+    special_create;
+    rocket;
+    bomb;
+    seeker;
+    disco;
+    star1;
+    star2;
+    star3;
+    unlock;
+    select;
+    low_moves;
+    shuffle;
 }
 
-mx_log :: (msg: string) {
-    inline if OS == .android {
-        __android_log_print(4, "sx".ptr, msg.ptr);
+impl Default for AudioCue {
+    default :: (self: *AudioCue) { self.* = .swap; }
+}
+
+AUDIO_CUE_COUNT :: @typeInfo(AudioCue).enum.fields.len;
+
+AudioCueMeta :: struct {
+    name:       string;
+    asset_path: string;
+}
+
+AUDIO_CUES : [AUDIO_CUE_COUNT]AudioCueMeta : .[
+    .{ name = "[sx] audio: cue swap",           asset_path = "assets/audio/swap.wav" },
+    .{ name = "[sx] audio: cue match",          asset_path = "assets/audio/match.wav" },
+    .{ name = "[sx] audio: cue combo1",         asset_path = "assets/audio/combo1.wav" },
+    .{ name = "[sx] audio: cue combo2",         asset_path = "assets/audio/combo2.wav" },
+    .{ name = "[sx] audio: cue combo3",         asset_path = "assets/audio/combo3.wav" },
+    .{ name = "[sx] audio: cue combo4",         asset_path = "assets/audio/combo4.wav" },
+    .{ name = "[sx] audio: cue combo5",         asset_path = "assets/audio/combo5.wav" },
+    .{ name = "[sx] audio: cue win",            asset_path = "assets/audio/win.wav" },
+    .{ name = "[sx] audio: cue lose",           asset_path = "assets/audio/lose.wav" },
+    .{ name = "[sx] audio: cue ui_tap",         asset_path = "assets/audio/ui_tap.wav" },
+    .{ name = "[sx] audio: cue bad_swap",       asset_path = "assets/audio/bad_swap.wav" },
+    .{ name = "[sx] audio: cue special_create", asset_path = "assets/audio/special_create.wav" },
+    .{ name = "[sx] audio: cue rocket",         asset_path = "assets/audio/rocket.wav" },
+    .{ name = "[sx] audio: cue bomb",           asset_path = "assets/audio/bomb.wav" },
+    .{ name = "[sx] audio: cue seeker",         asset_path = "assets/audio/seeker.wav" },
+    .{ name = "[sx] audio: cue disco",          asset_path = "assets/audio/disco.wav" },
+    .{ name = "[sx] audio: cue star1",          asset_path = "assets/audio/star1.wav" },
+    .{ name = "[sx] audio: cue star2",          asset_path = "assets/audio/star2.wav" },
+    .{ name = "[sx] audio: cue star3",          asset_path = "assets/audio/star3.wav" },
+    .{ name = "[sx] audio: cue unlock",         asset_path = "assets/audio/unlock.wav" },
+    .{ name = "[sx] audio: cue select",         asset_path = "assets/audio/select.wav" },
+    .{ name = "[sx] audio: cue low_moves",      asset_path = "assets/audio/low_moves.wav" },
+    .{ name = "[sx] audio: cue shuffle",        asset_path = "assets/audio/shuffle.wav" },
+];
+
+inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
+    @import "modules/std/atomic.sx";
+    @import "modules/std/endian.sx";
+    @import "modules/std/math.sx";
+    @import "qoa.sx";
+    inline if @host.os == .android {
+        private ANDROID_LOG_INFO :: 4;
+        private __android_log_write :: (prio: i32, tag: [*:0]u8, text: [*:0]u8) -> i32 @extern();
     }
-    inline if OS == .macos or OS == .wasm {
-        // stdout — visible in a terminal on macOS, and routed to the JS
-        // console by emscripten on wasm (SDL_Log's varargs prototype
-        // doesn't survive the wasm signature check).
-        out(msg);
-        out("\n");
-    }
-}
 
-// ── Cue bank ──────────────────────────────────────────────────────────
-// Clip indices: 0 swap, 1 match, 2..6 combo1..5, 7 win, 8 lose.
-
-CLIP_SWAP  :: 0;
-CLIP_MATCH :: 1;
-CLIP_COMBO1 :: 2;   // comboN = CLIP_COMBO1 + (N-1)
-CLIP_WIN   :: 7;
-CLIP_LOSE  :: 8;
-N_CLIPS    :: 9;
-
-clip_file :: (idx: i64) -> string {
-    if idx == CLIP_SWAP  { return "assets/audio/swap.wav"; }
-    if idx == CLIP_MATCH { return "assets/audio/match.wav"; }
-    if idx == CLIP_WIN   { return "assets/audio/win.wav"; }
-    if idx == CLIP_LOSE  { return "assets/audio/lose.wav"; }
-    if idx == CLIP_COMBO1     { return "assets/audio/combo1.wav"; }
-    if idx == CLIP_COMBO1 + 1 { return "assets/audio/combo2.wav"; }
-    if idx == CLIP_COMBO1 + 2 { return "assets/audio/combo3.wav"; }
-    if idx == CLIP_COMBO1 + 3 { return "assets/audio/combo4.wav"; }
-    "assets/audio/combo5.wav"
-}
-
-// The log line for a cue, same text the iOS path NSLog's, so every
-// platform's log tells the same story ("[sx] audio: cue combo3" etc.).
-clip_name :: (idx: i64) -> string {
-    if idx == CLIP_SWAP  { return "[sx] audio: cue swap"; }
-    if idx == CLIP_MATCH { return "[sx] audio: cue match"; }
-    if idx == CLIP_WIN   { return "[sx] audio: cue win"; }
-    if idx == CLIP_LOSE  { return "[sx] audio: cue lose"; }
-    if idx == CLIP_COMBO1     { return "[sx] audio: cue combo1"; }
-    if idx == CLIP_COMBO1 + 1 { return "[sx] audio: cue combo2"; }
-    if idx == CLIP_COMBO1 + 2 { return "[sx] audio: cue combo3"; }
-    if idx == CLIP_COMBO1 + 3 { return "[sx] audio: cue combo4"; }
-    "[sx] audio: cue combo5"
-}
-
-AudioClip :: struct { pcm: [*]i16; frames: i64; }
-Voice     :: struct { active: u32; clip: i64; pos: i64; }
-
-MAX_VOICES :: 8;
-CUE_RING   :: 64;
-
-g_clips : [N_CLIPS]AudioClip = ---;
-g_voices : [MAX_VOICES]Voice = ---;
-g_cue_q : [CUE_RING]u32 = ---;
-g_cue_head : Atomic(i64) = ---;   // written by the game thread (producer)
-g_cue_tail : Atomic(i64) = ---;   // written by the audio callback (consumer)
-
-// Looping BGM (music.wav) — mixed under SFX. Game thread toggles `g_music_on`
-// and optionally reloads; the audio callback only reads pcm/pos/on.
-MUSIC_GAIN :f32: 0.38;   // keep BGM under candy SFX peaks
-g_music : AudioClip = ---;
-g_music_pos : i64 = 0;             // audio-callback only
-g_music_on : Atomic(i64) = ---;    // 1 = play loop, 0 = silence
-g_music_loaded : bool = false;
-g_sfx_on : Atomic(i64) = ---;      // 1 = allow cue queue, 0 = drop
-
-// Decode the canonical WAVE: skip the 12-byte RIFF header, walk chunks to
-// "data", return (pcm, frame count) into the caller-kept buffer. Mono
-// Int16, so frames = bytes/2. Returns (null, 0) on any malformed shape.
-wav_pcm :: (buf: [*]u8, size: i64) -> ([*]i16, i64) {
-    i : i64 = 12;
-    while i + 8 <= size {
-        chunk_size : i64 = buf[i + 4].(i64) | buf[i + 5].(i64) << 8 | buf[i + 6].(i64) << 16 | buf[i + 7].(i64) << 24;
-        if buf[i] == 100 and buf[i + 1] == 97 and buf[i + 2] == 116 and buf[i + 3] == 97 {  // "data"
-            if i + 8 + chunk_size > size { return null, 0; }
-            pcm : [*]i16 = xx *buf[i + 8];
-            return pcm, chunk_size / 2;
+    mx_log :: (msg: string) {
+        inline match @host.os {
+            case .android: {
+                z := context.allocator.cloneZ(msg);
+                defer context.allocator.free(z);
+                _ = __android_log_write(ANDROID_LOG_INFO, "sx", z);
+            }
+            // stdout reaches the JS console on wasm (SDL_Log's varargs ABI does not).
+            case .macos:   print("{}\n", msg);
+            case .wasm:    print("{}\n", msg);
+            else: {}
         }
-        i += 8 + chunk_size + (chunk_size & 1);   // chunks are word-aligned
     }
-    return null, 0;
-}
 
-load_clip :: (idx: i64) -> bool {
-    size : i32 = 0;
-    buf := read_file_bytes(to_cstring(clip_file(idx)), *size);
-    if buf == null { return false; }
-    // The buffer stays alive for the process lifetime — the mixer reads
-    // straight out of it (no per-cue copy, cues are a few hundred KB total).
-    pcm, frames := wav_pcm(buf, size.(i64));
-    if pcm == null or frames <= 0 { return false; }
-    g_clips[idx].pcm = pcm;
-    g_clips[idx].frames = frames;
-    true
-}
-
-load_music :: () -> bool {
-    size : i32 = 0;
-    buf := read_file_bytes(to_cstring("assets/audio/music.wav"), *size);
-    if buf == null { return false; }
-    pcm, frames := wav_pcm(buf, size.(i64));
-    if pcm == null or frames <= 0 { return false; }
-    g_music.pcm = pcm;
-    g_music.frames = frames;
-    g_music_pos = 0;
-    g_music_loaded = true;
-    true
-}
-
-// Reset all mixer state and load the cue bank (+ optional BGM). Called once
-// from the platform backend's init, before its stream starts.
-mixer_load_bank :: () -> bool {
-    v : i64 = 0;
-    while v < MAX_VOICES {
-        g_voices[v].active = 0;
-        g_voices[v].clip = 0;
-        g_voices[v].pos = 0;
-        v += 1;
+    private AudioClip :: struct {
+        raw: []u8 = .[];
+        pcm: []i16 = .[];
     }
-    g_cue_head = Atomic(i64).init(0);
-    g_cue_tail = Atomic(i64).init(0);
-    g_sfx_on = Atomic(i64).init(1);
-    g_music_on = Atomic(i64).init(1);
-    g_music_loaded = false;
-    g_music.pcm = null;
-    g_music.frames = 0;
-    g_music_pos = 0;
+    private Voice     :: struct { active: bool; clip: AudioCue = .swap; pos: i64; }
 
-    n : i64 = 0;
-    i : i64 = 0;
-    while i < N_CLIPS {
-        if load_clip(i) { n += 1; }
-        i += 1;
-    }
-    if n != N_CLIPS {
-        mx_log("[sx] audio: bank load failed");
-        return false;
-    }
-    mx_log("[sx] audio: bank loaded (9 cues)");
-    if load_music() {
-        mx_log("[sx] audio: music loaded");
-    } else {
-        mx_log("[sx] audio: music load failed (BGM silent)");
-    }
-    true
-}
+    private MAX_VOICES      :: 12;
+    private CUE_RING        :: 64;
+    private SFX_GAIN        :f32: 0.55;
+    private MUSIC_GAIN      :f32: 0.28;
+    private MUSIC_RAMP_STEP :f32: MUSIC_GAIN / 220.0;
+    private FULL_SCALE      :f32: 32767.0;
+    private LIMIT_KNEE      :f32: 0.85 * FULL_SCALE;
+    private LIMIT_HEADROOM  :f32: (0.995 - 0.85) * FULL_SCALE;
+    private MIXER_RATE      :u64: 44100;
 
-mixer_set_sfx_on :: (on: bool) {
-    g_sfx_on.store(if on then 1 else 0, .release);
-}
+    private g_clips    : [AUDIO_CUE_COUNT]AudioClip;
+    private g_voices   : [MAX_VOICES]Voice;
+    private g_cue_q    : [CUE_RING]AudioCue;
+    private g_cue_head : atomic.Atomic(i64) = .{ value = 0 };
+    private g_cue_tail : atomic.Atomic(i64) = .{ value = 0 };
 
-mixer_set_music_on :: (on: bool) {
-    g_music_on.store(if on then 1 else 0, .release);
-}
+    private g_music       : AudioClip;
+    private g_music_phase : u64 = 0;      // 16.16 fixed-point frame cursor
+    private g_music_step  : u64 = 65536;  // (source_rate << 16) / MIXER_RATE
+    private g_music_gain  : f32 = 0.0;
+    private g_music_on    : atomic.Atomic(i64) = .{ value = 0 };
+    private g_sfx_on      : atomic.Atomic(i64) = .{ value = 1 };
 
-// ── Mixer (audio-callback thread only) ────────────────────────────────
-
-start_voice :: (clip_id: u32) {
-    v : i64 = 0;
-    free : i64 = -1;
-    while v < MAX_VOICES {
-        if g_voices[v].active == 0 { free = v; break; }
-        v += 1;
-    }
-    if free < 0 { free = 0; }   // all busy: steal the oldest slot (rare; cues are short)
-    g_voices[free].clip = clip_id.(i64);
-    g_voices[free].pos = 0;
-    g_voices[free].active = 1;
-    mx_log(clip_name(clip_id.(i64)));
-}
-
-mix_voice :: (v: i64, out: [*]i16, frames: i64, ch: i64) {
-    clip := g_voices[v].clip;
-    remain := g_clips[clip].frames - g_voices[v].pos;
-    n := if frames < remain then frames else remain;
-    i : i64 = 0;
-    while i < n {
-        s := g_clips[clip].pcm[g_voices[v].pos + i].(i32);
-        c : i64 = 0;
-        while c < ch {
-            idx := i * ch + c;
-            mixed := out[idx].(i32) + s;
-            if mixed > 32767 { mixed = 32767; }
-            if mixed < -32768 { mixed = -32768; }
-            out[idx] = mixed.(i16);
-            c += 1;
+    // Walks canonical mono Int16 RIFF WAVE chunks past the 12-byte header to "data".
+    private wav_pcm :: (data: []u8) -> ?[]i16 {
+        i : i64 = 12;
+        while i + 8 <= data.len {
+            chunk_size := endian.read(u32, data[i + 4..], .little) as i64;
+            if data[i..i + 4] == "data" {
+                if chunk_size < 2 or i + 8 + chunk_size > data.len return null;
+                return .{ ptr = (*data[i + 8]) as *void as [*]i16, len = chunk_size / 2 };
+            }
+            i += 8 + chunk_size + (chunk_size & 1);
         }
-        i += 1;
+        null
     }
-    g_voices[v].pos += n;
-    if g_voices[v].pos >= g_clips[clip].frames { g_voices[v].active = 0; }
-}
 
-// Mix the looping BGM under the current buffer (gain-scaled mono).
-mix_music :: (out: [*]i16, frames: i64, ch: i64) {
-    if !g_music_loaded or g_music.frames <= 0 { return; }
-    if g_music_on.load(.acquire) == 0 { return; }
-    pos := g_music_pos;
-    total_frames := g_music.frames;
-    i : i64 = 0;
-    while i < frames {
-        s := (g_music.pcm[pos].(f32) * MUSIC_GAIN).(i32);
-        c : i64 = 0;
-        while c < ch {
-            idx := i * ch + c;
-            mixed := out[idx].(i32) + s;
-            if mixed > 32767 { mixed = 32767; }
-            if mixed < -32768 { mixed = -32768; }
-            out[idx] = mixed.(i16);
-            c += 1;
+    private load_clip :: (cue: AudioCue) -> bool {
+        data := assets.read(AUDIO_CUES[cue].asset_path) ?? return false;
+        // Keeps raw WAV bytes owned by the clip; pcm slices directly into raw.
+        pcm := wav_pcm(data) ?? {
+            context.allocator.free(data);
+            return false;
+        };
+        g_clips[cue].raw = data;
+        g_clips[cue].pcm = pcm;
+        true
+    }
+
+    private load_music :: () -> bool {
+        data := assets.read("assets/audio/pastel-puzzle-time.qoa") ?? return false;
+        defer context.allocator.free(data);
+        decoded := qoa_decode(data) ?? return false;
+        if decoded.samples.len <= 0 or decoded.channels != 1 {
+            decoded.deinit();
+            return false;
         }
-        pos += 1;
-        if pos >= total_frames { pos = 0; }
-        i += 1;
+        g_music.pcm = decoded.samples;
+        g_music_phase = 0;
+        step := ((decoded.sample_rate as u64) << 16) / MIXER_RATE;
+        g_music_step = if step == 0 then 65536 else step;
+        true
     }
-    g_music_pos = pos;
+
+    mixer_unload_bank :: () {
+        mem.zero(g_voices[..]);
+        g_cue_head.store(0, .relaxed);
+        g_cue_tail.store(0, .relaxed);
+        for *c in g_clips {
+            if c.raw.len > 0 {
+                context.allocator.free(c.raw);
+                c.raw = .[];
+            }
+            c.pcm = .[];
+        }
+        if g_music.pcm.len > 0 {
+            context.allocator.free(g_music.pcm);
+            g_music.pcm = .[];
+        }
+        g_music.raw = .[];
+        g_music_phase = 0;
+        g_music_step = 65536;
+        g_music_gain = 0.0;
+    }
+
+    mixer_load_bank :: () -> bool {
+        mixer_unload_bank();
+
+        n : i64 = 0;
+        for i in 0..AUDIO_CUE_COUNT {
+            if load_clip(i as AudioCue) { n += 1; }
+        }
+        if n != AUDIO_CUE_COUNT {
+            mixer_unload_bank();
+            mx_log("[sx] audio: bank load failed");
+            return false;
+        }
+        mx_log("[sx] audio: bank loaded (23 cues)");
+        if load_music() {
+            mx_log("[sx] audio: music loaded");
+        } else {
+            mx_log("[sx] audio: music load failed (BGM silent)");
+        }
+        true
+    }
+
+    mixer_set_sfx_on   :: (on: bool) => g_sfx_on.store(if on then 1 else 0, .release);
+    mixer_set_music_on :: (on: bool) => g_music_on.store(if on then 1 else 0, .release);
+
+    private start_voice :: (cue: AudioCue) {
+        free : ?i64 = null;
+        oldest_slot : i64 = 0;
+        oldest_pos := g_voices[0].pos;
+        for v, i in g_voices, 0.. {
+            if !v.active { free = i; break; }
+            if v.pos > oldest_pos {
+                oldest_pos = v.pos;
+                oldest_slot = i;
+            }
+        }
+        slot := free ?? oldest_slot;
+        g_voices[slot] = .{ active = true, clip = cue, pos = 0 };
+    }
+
+    // Unity gain below LIMIT_KNEE; C1 rational saturation asymptotically bounded by 0.995 full scale.
+    private soft_limit :: (x: f32) -> f32 {
+        ax := math.abs(x);
+        if ax <= LIMIT_KNEE return x;
+        excess := ax - LIMIT_KNEE;
+        mag := LIMIT_KNEE + (LIMIT_HEADROOM * excess) / (LIMIT_HEADROOM + excess);
+        if x < 0.0 then -mag else mag
+    }
+
+    // Drains the SPSC cue ring and mixes BGM + active voices into `out`. Audio callback only.
+    mix_into :: (out: []i16, frames: i64, ch: i64) {
+        head := g_cue_head.load(.acquire);
+        tail := g_cue_tail.load(.relaxed);
+        if g_sfx_on.load(.acquire) == 0 {
+            g_cue_tail.store(head, .release);
+            for *v in g_voices { v.active = false; }
+        } else {
+            while tail != head {
+                start_voice(g_cue_q[tail]);
+                tail = (tail + 1) % CUE_RING;
+            }
+            g_cue_tail.store(tail, .release);
+        }
+
+        if frames <= 0 or ch <= 0 return;
+
+        music_pcm := g_music.pcm;
+        target_music_gain : f32 = if g_music_on.load(.acquire) != 0 and music_pcm.len > 0 then MUSIC_GAIN else 0.0;
+        music_phase := g_music_phase;
+        music_step := g_music_step;
+        music_limit := (music_pcm.len as u64) << 16;
+        music_gain := g_music_gain;
+
+        for i in 0..frames {
+            acc : f32 = 0.0;
+            if music_pcm.len > 0 and (music_gain > 0.0 or target_music_gain > 0.0) {
+                if music_gain < target_music_gain {
+                    music_gain = math.min(music_gain + MUSIC_RAMP_STEP, target_music_gain);
+                } else if music_gain > target_music_gain {
+                    music_gain = math.max(music_gain - MUSIC_RAMP_STEP, target_music_gain);
+                }
+                idx0 := (music_phase >> 16) as i64;
+                idx1 := if idx0 + 1 >= music_pcm.len then 0 else idx0 + 1;
+                frac := (music_phase & 0xFFFF) as i64;
+                s0 := music_pcm[idx0] as i64;
+                s1 := music_pcm[idx1] as i64;
+                interp := s0 + (((s1 - s0) * frac) >> 16);
+                acc += (interp as f32) * music_gain;
+                music_phase += music_step;
+                if music_phase >= music_limit { music_phase -= music_limit; }
+            }
+
+            for *v in g_voices {
+                if !v.active continue;
+                pcm := g_clips[v.clip].pcm;
+                if v.pos < pcm.len {
+                    acc += (pcm[v.pos] as f32) * SFX_GAIN;
+                    v.pos += 1;
+                    if v.pos >= pcm.len { v.active = false; }
+                } else {
+                    v.active = false;
+                }
+            }
+
+            sample := math.clamp(soft_limit(acc), i16.min as f32, i16.max as f32) as i16;
+            base := i * ch;
+            for c in 0..ch {
+                out[base + c] = sample;
+            }
+        }
+
+        g_music_phase = music_phase;
+        g_music_gain = music_gain;
+    }
+
+    // Lock-free SPSC enqueue from the game thread; drops the cue if the ring is full.
+    mixer_play_cue :: (cue: AudioCue) {
+        if g_sfx_on.load(.acquire) == 0 return;
+        mx_log(AUDIO_CUES[cue].name);
+        head := g_cue_head.load(.relaxed);
+        next := (head + 1) % CUE_RING;
+        if next != g_cue_tail.load(.acquire) {
+            g_cue_q[head] = cue;
+            g_cue_head.store(next, .release);
+        }
+    }
 }
-
-// Drain the cue ring, then mix BGM + every active voice into `out` (zero
-// filled first). Mono clip data is replicated across `ch` channels.
-// Called only from the platform's audio callback.
-mix_into :: (out: [*]i16, frames: i64, ch: i64) {
-    head := g_cue_head.load(.acquire);
-    tail := g_cue_tail.load(.relaxed);
-    while tail != head {
-        start_voice(g_cue_q[tail]);
-        tail = (tail + 1) % CUE_RING;
-    }
-    g_cue_tail.store(tail, .release);
-
-    total := frames * ch;
-    i : i64 = 0;
-    while i < total { out[i] = 0; i += 1; }
-
-    mix_music(out, frames, ch);
-
-    v : i64 = 0;
-    while v < MAX_VOICES {
-        if g_voices[v].active != 0 { mix_voice(v, out, frames, ch); }
-        v += 1;
-    }
-}
-
-// ── Producer side (game thread) ───────────────────────────────────────
-
-// Queue a cue for the mixer. Lock-free SPSC: the ring slot store is
-// published by the release store of the head; the callback pairs it with
-// an acquire load. A full ring drops the cue (64 pending cues never
-// happens in practice — cues are a handful per gesture).
-mixer_play_cue :: (clip: i64) {
-    if g_sfx_on.load(.acquire) == 0 { return; }
-    head := g_cue_head.load(.relaxed);
-    next := (head + 1) % CUE_RING;
-    if next != g_cue_tail.load(.acquire) {
-        g_cue_q[head] = clip.(u32);
-        g_cue_head.store(next, .release);
-    }
-}
-
-mixer_play_swap  :: () { mixer_play_cue(CLIP_SWAP); }
-mixer_play_match :: () { mixer_play_cue(CLIP_MATCH); }
-mixer_play_combo :: (idx: i64) { mixer_play_cue(CLIP_COMBO1 + idx); }
-mixer_play_win   :: () { mixer_play_cue(CLIP_WIN); }
-mixer_play_lose  :: () { mixer_play_cue(CLIP_LOSE); }

@@ -1,77 +1,81 @@
-// SDL SFX backend (macOS desktop + wasm): SDL3 audio-stream glue over the
-// shared mixer (audio_mixer.sx).
+// SDL3 audio-stream backend (macOS + wasm) over the shared mixer.
 //
-// One SDL_AudioStream bound to the default playback device, fed by a
-// get-callback on SDL's audio thread: the callback mixes into a scratch
-// buffer via mix_into() and SDL_PutAudioStreamData's it into the stream.
-// Cues are queued from the game thread via mixer_play_*(); up to
-// MAX_VOICES clips overlap. The stream's put side stays in our spec
-// (mono/44100/Int16) — SDL converts to whatever the device wants.
-//
-// On wasm the browser suspends the AudioContext until the first user
-// gesture; SDL resumes it on input, and any cues queued meanwhile drain
-// right after (SDL_AudioStream buffers).
-//
-// Linking is per-target in build.sx: -lSDL3 on macOS (Homebrew),
-// -sUSE_SDL=3 on wasm (emscripten port).
+// The stream runs in mono/44100/Int16; SDL converts to the playback device's format.
 
 @import "modules/std.sx";
+@import "modules/std/math.sx";
 @import "audio_mixer.sx";
 
-SDL_InitSubSystem :: (flags: u32) -> bool extern;
-SDL_OpenAudioDeviceStream :: (devid: u32, spec: *SdlAudioSpec, cb: *void, userdata: *void) -> *void extern;
-SDL_PutAudioStreamData :: (stream: *void, buf: *void, len: i32) -> bool extern;
-SDL_ResumeAudioDevice :: (devid: u32) -> bool extern;
-SDL_GetAudioStreamDevice :: (stream: *void) -> u32 extern;
+private SDL_InitSubSystem :: (flags: u32) -> bool @extern();
+private SDL_OpenAudioDeviceStream :: (devid: u32, spec: *SdlAudioSpec, cb: (*void, *void, i32, i32) -> void @abi(.c), userdata: *void) -> *void @extern();
+private SDL_PutAudioStreamData :: (stream: *void, buf: *void, len: i32) -> bool @extern();
+private SDL_ResumeAudioDevice :: (devid: u32) -> bool @extern();
+private SDL_GetAudioStreamDevice :: (stream: *void) -> u32 @extern();
+private SDL_DestroyAudioStream :: (stream: *void) @extern();
 
-SDL_INIT_AUDIO :u32: 0x10;
-SDL_AUDIO_S16LE :i32: 0x8010;
-SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK :u32: 0xFFFFFFFF;
+private SDL_INIT_AUDIO :u32: 0x10;
+private SDL_AUDIO_S16LE :i32: 0x8010;
+private SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK :u32: 0xFFFFFFFF;
 
-// Mirrors SDL_AudioSpec (SDL_audio.h): enum (int) + two ints.
-SdlAudioSpec :: struct { format: i32; channels: i32; freq: i32; }
+private SdlAudioSpec :: struct { format: i32; channels: i32; freq: i32; }
 
-// Scratch the callback mixes into before putting. 8192 frames covers
-// ~185 ms per pull — SDL's asks are an order of magnitude smaller.
-SCRATCH_FRAMES :: 8192;
+private SCRATCH_FRAMES :: 8192;
 
-g_sdl_stream : *void = null;
-g_scratch : [*]i16 = null;
+private g_sdl_stream : *void = null;
+private g_scratch    : []i16 = .[];
 
-// SDL_AudioStreamCallback (get side): called on SDL's audio thread when
-// the device wants `additional_amount` more BYTES of stream input.
-sx_sdl_audio_cb :: (userdata: *void, stream: *void, additional_amount: i32, total_amount: i32) -> void abi(.c) {
-    if additional_amount <= 0 { return; }
-    frames := additional_amount.(i64) / 2;   // mono Int16: 2 bytes per frame
-    if frames > SCRATCH_FRAMES { frames = SCRATCH_FRAMES; }
-    mix_into(g_scratch, frames, 1);
-    SDL_PutAudioStreamData(stream, g_scratch, (frames * 2).(i32));
+// SDL_AudioStreamCallback (get side): `additional_amount` is in bytes.
+private sx_sdl_audio_cb :: (userdata: *void, stream: *void, additional_amount: i32, total_amount: i32) @abi(.c) {
+    remaining := additional_amount as i64;
+    while remaining >= 2 {
+        frames := math.min(remaining / 2, SCRATCH_FRAMES);
+        mix_into(g_scratch[..frames], frames, 1);
+        bytes := frames * 2;
+        if !SDL_PutAudioStreamData(stream, g_scratch.ptr, bytes as i32) break;
+        remaining -= bytes;
+    }
 }
 
-// Load the bank, open the default playback stream and resume it. Called
-// once from GameAudio.init; SDL_Init(SDL_INIT_VIDEO) has already run in
-// the platform module (init is refcounted per-subsystem).
 sdl_audio_init :: () -> bool {
-    if !mixer_load_bank() { return false; }
-
-    g_scratch = xx context.allocator.alloc_bytes(SCRATCH_FRAMES * 2);
-    if g_scratch == null { return false; }
+    if g_sdl_stream != null {
+        SDL_DestroyAudioStream(g_sdl_stream);
+        g_sdl_stream = null;
+    }
+    if g_scratch.len > 0 {
+        context.allocator.free(g_scratch);
+        g_scratch = .[];
+    }
+    if !mixer_load_bank() return false;
 
     if !SDL_InitSubSystem(SDL_INIT_AUDIO) {
+        mixer_unload_bank();
         mx_log("[sx] audio: SDL_InitSubSystem(AUDIO) failed");
         return false;
     }
+    g_scratch = context.allocator.alloc(i16, SCRATCH_FRAMES);
+    if g_scratch.ptr == null {
+        mixer_unload_bank();
+        return false;
+    }
+
     spec := SdlAudioSpec{ format = SDL_AUDIO_S16LE, channels = 1, freq = 44100 };
-    stream := SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, *spec, xx sx_sdl_audio_cb, null);
+    stream := SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, *spec, sx_sdl_audio_cb, null);
     if stream == null {
+        context.allocator.free(g_scratch);
+        g_scratch = .[];
+        mixer_unload_bank();
         mx_log("[sx] audio: SDL_OpenAudioDeviceStream failed");
         return false;
     }
-    g_sdl_stream = stream;
     if !SDL_ResumeAudioDevice(SDL_GetAudioStreamDevice(stream)) {
+        SDL_DestroyAudioStream(stream);
+        context.allocator.free(g_scratch);
+        g_scratch = .[];
+        mixer_unload_bank();
         mx_log("[sx] audio: SDL_ResumeAudioDevice failed");
         return false;
     }
+    g_sdl_stream = stream;
     mx_log("[sx] audio: SDL stream started (44100 Hz)");
     true
 }

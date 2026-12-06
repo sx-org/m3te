@@ -1,63 +1,77 @@
-// Android SFX backend: native AAudio stream glue over the shared mixer
-// (audio_mixer.sx) — no JNI, no Java side.
-//
-// One AAudio output stream whose data callback runs on AAudio's own
-// thread and calls mix_into() directly into the output buffer. Cues are
-// queued from the game thread via mixer_play_*(); up to MAX_VOICES clips
-// overlap (match pop + ascending combo cues during a cascade).
-//
-// Linked via `-laaudio` (build.sx, android case). AAudio needs API 26+;
-// the debug builds target the emulator, which is far newer.
+// Android AAudio backend over the shared mixer (requires API 26+, linked with -laaudio).
 
 @import "modules/std.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/math.sx";
+@import "modules/std/thread.sx";
 @import "audio_mixer.sx";
 
-// ── AAudio C API (<aaudio/AAudio.h>) — opaque handles as *void ────────
+private AAudio_createStreamBuilder :: (builder: **void) -> i32 @extern();
+private AAudioStreamBuilder_setDirection :: (b: *void, direction: i32) @extern();
+private AAudioStreamBuilder_setSharingMode :: (b: *void, mode: i32) @extern();
+private AAudioStreamBuilder_setPerformanceMode :: (b: *void, mode: i32) @extern();
+private AAudioStreamBuilder_setFormat :: (b: *void, format: i32) @extern();
+private AAudioStreamBuilder_setSampleRate :: (b: *void, rate: i32) @extern();
+private AAudioStreamBuilder_setChannelCount :: (b: *void, count: i32) @extern();
+private AAudioStreamBuilder_setDataCallback :: (b: *void, cb: (*void, *void, *void, i32) -> i32 @abi(.c), user_data: *void) @extern();
+private AAudioStreamBuilder_openStream :: (b: *void, stream: **void) -> i32 @extern();
+private AAudioStreamBuilder_delete :: (b: *void) @extern();
+private AAudioStream_requestStart :: (s: *void) -> i32 @extern();
+private AAudioStream_requestPause :: (s: *void) -> i32 @extern();
+private AAudioStream_requestStop :: (s: *void) -> i32 @extern();
+private AAudioStream_getChannelCount :: (s: *void) -> i32 @extern();
+private AAudioStream_getSampleRate :: (s: *void) -> i32 @extern();
+private AAudioStream_getState :: (s: *void) -> i32 @extern();
+private AAudioStream_close :: (s: *void) -> i32 @extern();
 
-AAudio_createStreamBuilder :: (builder: **void) -> i32 extern;
-AAudioStreamBuilder_setDirection :: (b: *void, direction: i32) extern;
-AAudioStreamBuilder_setSharingMode :: (b: *void, mode: i32) extern;
-AAudioStreamBuilder_setPerformanceMode :: (b: *void, mode: i32) extern;
-AAudioStreamBuilder_setFormat :: (b: *void, format: i32) extern;
-AAudioStreamBuilder_setSampleRate :: (b: *void, rate: i32) extern;
-AAudioStreamBuilder_setChannelCount :: (b: *void, count: i32) extern;
-AAudioStreamBuilder_setDataCallback :: (b: *void, cb: (*void, *void, *void, i32) -> i32 abi(.c), user_data: *void) extern;
-AAudioStreamBuilder_openStream :: (b: *void, stream: **void) -> i32 extern;
-AAudioStreamBuilder_delete :: (b: *void) extern;
-AAudioStream_requestStart :: (s: *void) -> i32 extern;
-AAudioStream_getChannelCount :: (s: *void) -> i32 extern;
-AAudioStream_getSampleRate :: (s: *void) -> i32 extern;
-AAudioStream_getState :: (s: *void) -> i32 extern;
-AAudioStream_close :: (s: *void) -> i32 extern;
+// AAudio constants and AAudioStream_state_t subset (<aaudio/AAudio.h>).
+private AAUDIO_DIRECTION_OUTPUT         :: 0;
+private AAUDIO_SHARING_MODE_SHARED      :: 0;
+private AAUDIO_PERFORMANCE_MODE_NONE    :: 10;
+private AAUDIO_FORMAT_PCM_I16           :: 1;
+private AAUDIO_CALLBACK_RESULT_CONTINUE :: 0;
+private AAUDIO_STATE_PAUSED             :: 5;
+private AAUDIO_STATE_FLUSHED            :: 6;
+private AAUDIO_STATE_STOPPED            :: 7;
+private AAUDIO_STATE_DISCONNECTED       :: 9;
 
-AAUDIO_DIRECTION_OUTPUT        :: 0;
-AAUDIO_SHARING_MODE_SHARED     :: 0;
-AAUDIO_PERFORMANCE_MODE_NONE   :: 10;
-AAUDIO_FORMAT_PCM_I16          :: 1;
-AAUDIO_CALLBACK_RESULT_CONTINUE :: 0;
-// AAudioStream_state_t subset (aaudio/AAudio.h).
-AAUDIO_STATE_STARTED      :: 3;
-AAUDIO_STATE_STARTING     :: 2;
-AAUDIO_STATE_DISCONNECTED :: 9;
+private g_stream_mu           : thread.Mutex = .{};
+private g_stream_mu_state     : atomic.Atomic(u32) = .{ value = 0 };
+private g_stream              : *void = null;
+private g_channels            : atomic.Atomic(i32) = .{ value = 1 };
+private g_android_bank_loaded : bool = false;
+private g_android_inited      : bool = false;
+private g_android_bg          : atomic.Atomic(i64) = .{ value = 0 };
+private g_watchdog_t          : f32 = 0.0;
+private g_watchdog_last       : ?i32 = null;
 
-g_stream : *void = null;
-g_channels : i32 = 1;
+private android_audio_lock :: () {
+    if g_stream_mu_state.load(.acquire) != 2 {
+        if g_stream_mu_state.compareExchange(0, 1, .acquire, .acquire) == null {
+            g_stream_mu.setup() catch {};
+            g_stream_mu_state.store(2, .release);
+        } else {
+            while g_stream_mu_state.load(.acquire) != 2 {}
+        }
+    }
+    g_stream_mu.lock();
+}
 
-// AAudio data callback. Runs on AAudio's thread: mixes straight into the
-// output buffer (mono clip data replicated across however many channels
-// the stream actually has).
-sx_audio_mix_cb :: (stream: *void, user: *void, audio_data: *void, num_frames: i32) -> i32 abi(.c) {
-    out : [*]i16 = xx audio_data;
-    mix_into(out, num_frames.(i64), g_channels.(i64));
+private android_audio_unlock :: () {
+    g_stream_mu.unlock();
+}
+
+private sx_audio_mix_cb :: (stream: *void, user: *void, audio_data: *void, num_frames: i32) -> i32 @abi(.c) {
+    frames := num_frames as i64;
+    ch := g_channels.load(.acquire) as i64;
+    out : []i16 = .{ ptr = audio_data as [*]i16, len = frames * ch };
+    mix_into(out, frames, ch);
     AAUDIO_CALLBACK_RESULT_CONTINUE
 }
 
-// Load the bank and open + start the AAudio stream. Called once from
-// GameAudio.init on the render thread; the asset manager is already
-// installed (SxApp.onCreate ran before the render thread exists).
-android_audio_init :: () -> bool {
-    if !mixer_load_bank() { return false; }
-
+// Opens and starts a fresh AAudio output stream over the loaded mixer bank.
+// Caller holds g_stream_mu and ensures g_stream is null.
+private android_audio_open_stream :: () -> bool {
     builder : *void = null;
     if AAudio_createStreamBuilder(*builder) != 0 {
         mx_log("[sx] audio: AAudio_createStreamBuilder failed");
@@ -78,55 +92,99 @@ android_audio_init :: () -> bool {
         mx_log("[sx] audio: AAudio openStream failed");
         return false;
     }
-    g_stream = stream;
-    g_channels = AAudioStream_getChannelCount(stream);
-    if g_channels < 1 { g_channels = 1; }
+    g_channels.store(math.max(AAudioStream_getChannelCount(stream), 1 as i32), .release);
 
     if AAudioStream_requestStart(stream) != 0 {
         mx_log("[sx] audio: AAudio requestStart failed");
+        _ = AAudioStream_close(stream);
         return false;
     }
+    g_stream = stream;
     mx_log(if AAudioStream_getSampleRate(stream) == 44100
         then "[sx] audio: stream started (44100 Hz)"
         else "[sx] audio: stream started (NON-44100 rate — cues will play off-pitch)");
     true
 }
 
-// Stream watchdog (call once per frame from the game loop). Rotation / other
-// audio-route reconfigurations on Android can pause or disconnect the stream
-// — and with a data callback AAudio gives NO error return and NO notification
-// (only an optional error callback would tell us), so the mixer keeps
-// queueing cues into silence while the cue logs look fine. Poll the state
-// ~1/s: requestStart from paused/stopped, close + re-open on a disconnect —
-// exactly the two recoveries the AAudio guide prescribes. Transient states
-// (STARTING/PAUSING) are left alone: transitions are asynchronous, and
-// requestStart there only errors.
-g_watchdog_t : f32 = 0.0;
-g_watchdog_last : i32 = -1;
+android_audio_init :: () -> bool {
+    android_audio_lock();
+    defer android_audio_unlock();
 
-AAUDIO_STATE_PAUSED  :: 5;
-AAUDIO_STATE_STOPPED :: 7;
-AAUDIO_STATE_FLUSHED :: 6;
+    if g_stream != null {
+        _ = AAudioStream_requestStop(g_stream);
+        _ = AAudioStream_close(g_stream);
+        g_stream = null;
+    }
+    if !g_android_bank_loaded {
+        if !mixer_load_bank() return false;
+        g_android_bank_loaded = true;
+    }
+    g_android_inited = true;
+    if g_android_bg.load(.acquire) != 0 return true;
+    android_audio_open_stream()
+}
 
+android_audio_pause :: () {
+    g_android_bg.store(1, .release);
+    android_audio_lock();
+    defer android_audio_unlock();
+    if g_stream != null {
+        _ = AAudioStream_requestPause(g_stream);
+    }
+}
+
+android_audio_resume :: () {
+    g_android_bg.store(0, .release);
+    android_audio_lock();
+    defer android_audio_unlock();
+    if g_stream != null {
+        if AAudioStream_getState(g_stream) == AAUDIO_STATE_DISCONNECTED
+        or AAudioStream_requestStart(g_stream) != 0 {
+            _ = AAudioStream_close(g_stream);
+            g_stream = null;
+            _ = android_audio_open_stream();
+        }
+        return;
+    }
+    if g_android_inited {
+        _ = android_audio_open_stream();
+    }
+}
+
+// Polls AAudio state ~1/s: route changes pause or disconnect the callback stream
+// without signaling an error, so transient states are skipped while paused/stopped
+// streams restart and disconnected streams reopen without reloading audio assets.
 android_audio_watchdog :: (dt: f32) {
     g_watchdog_t += dt;
-    if g_watchdog_t < 1.0 { return; }
+    if g_watchdog_t < 1.0 return;
     g_watchdog_t = 0.0;
-    if g_stream == null { return; }
+    if g_android_bg.load(.acquire) != 0 return;
+
+    android_audio_lock();
+    defer android_audio_unlock();
+    if !g_android_inited or g_android_bg.load(.acquire) != 0 return;
+
+    if g_stream == null {
+        _ = android_audio_open_stream();
+        g_watchdog_last = null;
+        return;
+    }
     st := AAudioStream_getState(g_stream);
     if st == AAUDIO_STATE_DISCONNECTED {
         mx_log("[sx] audio: stream disconnected — reopening");
-        AAudioStream_close(g_stream);
+        _ = AAudioStream_close(g_stream);
         g_stream = null;
-        android_audio_init();
-        g_watchdog_last = -1;
+        _ = android_audio_open_stream();
+        g_watchdog_last = null;
         return;
     }
     if st == AAUDIO_STATE_PAUSED or st == AAUDIO_STATE_STOPPED or st == AAUDIO_STATE_FLUSHED {
-        if st != g_watchdog_last {
-            mx_log(format("[sx] audio: stream not flowing (state {}) — restarting", st));
+        if g_watchdog_last != st {
+            msg := format("[sx] audio: stream not flowing (state {}) — restarting", st);
+            defer context.allocator.free(msg);
+            mx_log(msg);
         }
-        AAudioStream_requestStart(g_stream);
+        _ = AAudioStream_requestStart(g_stream);
     }
     g_watchdog_last = st;
 }

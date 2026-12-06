@@ -1,5 +1,6 @@
 @import "modules/std.sx";
 @import "modules/std/math.sx";
+@import "modules/ui/types.sx";
 @import "board.sx";
 @import "board_anim.sx";
 
@@ -8,6 +9,12 @@ GemPose :: struct {
     scale_y: f32 = 1.0;
     dx: f32 = 0.0;
     dy: f32 = 0.0;
+}
+
+Scale2 :: struct {
+    x: f32 = 1.0;
+    y: f32 = 1.0;
+    pivot_dy: f32 = 0.0;
 }
 
 gem_pose_rest :: () -> GemPose => .{};
@@ -64,6 +71,56 @@ land_squash :: (tl: ?f32) -> f32 {
     LAND_SQUASH_A * squash_envelope(t / LAND_DUR)
 }
 
+LAND_SPRING_HZ      :f32: 9.0;
+LAND_SPRING_DAMP    :f32: 0.45;
+LAND_SETTLE_DUR     :f32: 0.38;
+LAND_RIPPLE_DELAY   :f32: 0.022;
+LAND_RIPPLE_1_SCALE :f32: 0.35;
+LAND_RIPPLE_2_SCALE :f32: 0.12;
+LAND_DEFAULT_VEL    :f32: 12.0;
+
+KNOCK_SPRING_HZ       :f32: 6.0;
+KNOCK_SPRING_DAMP     :f32: 0.35;
+KNOCK_SETTLE_DUR      :f32: 0.65;
+KNOCK_NIGHTBLOOM_PEAK :f32: 0.14;
+KNOCK_NIGHTBLOOM_R    :f32: 2.5;
+KNOCK_MEGA_BOMB_R     :f32: 3.5;
+KNOCK_SWIFT_PEAK      :f32: 0.08;
+KNOCK_SWIFT_R         :f32: 1.0;
+
+private damped_spring_cos :: (t: f32, hz: f32, damp: f32) -> f32 {
+    w0 := math.TAU * hz;
+    sq := math.sqrt(1.0 - damp * damp);
+    wd := w0 * sq;
+    math.exp(-damp * w0 * t) * (math.cos(wd * t) + (damp / sq) * math.sin(wd * t))
+}
+
+land_squash_q :: (vel_cs: f32) -> f32 => math.clamp(0.012 * vel_cs, 0.06, 0.22);
+
+land_spring_eval :: (local_t: f32, q: f32) -> f32 {
+    if local_t < 0.0 or local_t >= LAND_SETTLE_DUR or q <= 0.0 return 0.0;
+    q * damped_spring_cos(local_t, LAND_SPRING_HZ, LAND_SPRING_DAMP)
+}
+
+knock_spring_eval :: (local_t: f32) -> f32 {
+    if local_t < 0.0 or local_t >= KNOCK_SETTLE_DUR return 0.0;
+    damped_spring_cos(local_t, KNOCK_SPRING_HZ, KNOCK_SPRING_DAMP)
+}
+
+CLEAR_CRACK_DUR  :f32: 0.050;
+CLEAR_SHRINK_DUR :f32: 0.040;
+
+clear_gem_scale :: (elapsed_s: f32) -> f32 {
+    if elapsed_s <= 0.0 return 1.0;
+    if elapsed_s <= CLEAR_CRACK_DUR return 1.0 + 0.12 * (elapsed_s / CLEAR_CRACK_DUR);
+    t := elapsed_s - CLEAR_CRACK_DUR;
+    if t >= CLEAR_SHRINK_DUR return 0.0;
+    1.12 * (1.0 - t / CLEAR_SHRINK_DUR)
+}
+
+clear_crack_alpha :: (elapsed_s: f32) -> f32 =>
+    if 0.0 <= elapsed_s < CLEAR_CRACK_DUR then 0.9 else 0.0;
+
 CLEAR_DIP_T    :f32: 0.16;
 CLEAR_DIP_A    :f32: 0.08;
 CLEAR_POP_RISE :f32: 0.52;
@@ -89,6 +146,12 @@ GemMotion :: struct {
     clock: f32 = 0.0;
     pinned: bool = false;
     land_at: [BOARD_CELLS]?f32;
+    land_q: [BOARD_CELLS]f32;
+    ripple_at: [BOARD_CELLS]?f32;
+    ripple_q: [BOARD_CELLS]f32;
+    knock_at: [BOARD_CELLS]?f32;
+    knock_dx: [BOARD_CELLS]f32;
+    knock_dy: [BOARD_CELLS]f32;
 
     init :: (self: *GemMotion) {
         self.* = GemMotion{};
@@ -96,18 +159,101 @@ GemMotion :: struct {
 
     reset_landings :: (self: *GemMotion) {
         mem.fill(self.land_at, null);
+        mem.fill(self.land_q, 0.0);
+        mem.fill(self.ripple_at, null);
+        mem.fill(self.ripple_q, 0.0);
+        mem.fill(self.knock_at, null);
+        mem.fill(self.knock_dx, 0.0);
+        mem.fill(self.knock_dy, 0.0);
+    }
+
+    stamp_land_vel_at :: (self: *GemMotion, col: i64, row: i64, vel_cs: f32, at: f32) {
+        if col < 0 or col >= BOARD_COLS or row < 0 or row >= BOARD_ROWS return;
+        q := land_squash_q(vel_cs);
+        idx := Board.idx(col, row);
+        self.land_at[idx] = at;
+        self.land_q[idx] = q;
+        gem_motion_apply_ripple(self, col, row + 1, q * LAND_RIPPLE_1_SCALE, at + LAND_RIPPLE_DELAY);
+        gem_motion_apply_ripple(self, col, row + 2, q * LAND_RIPPLE_2_SCALE, at + LAND_RIPPLE_DELAY * 2.0);
+    }
+
+    stamp_land_vel :: (self: *GemMotion, col: i64, row: i64, vel_cs: f32) {
+        self.stamp_land_vel_at(col, row, vel_cs, self.clock);
     }
 
     stamp_land :: (self: *GemMotion, i: i64) {
-        self.stamp_land_at(i, self.clock);
-    }
-
-    stamp_land_at :: (self: *GemMotion, i: i64, at: f32) {
-        self.land_at[i] = at;
+        self.stamp_land_vel_at(i % BOARD_COLS, i / BOARD_COLS, LAND_DEFAULT_VEL, self.clock);
     }
 
     land_local :: (self: *GemMotion, i: i64) -> ?f32 {
+        if i < 0 or i >= BOARD_CELLS return null;
         at := self.land_at[i] ?? return null;
         self.clock - at
     }
+
+    land_scale :: (self: *GemMotion, i: i64) -> Scale2 {
+        if i < 0 or i >= BOARD_CELLS return Scale2{};
+        qc : f32 = 0.0;
+        if at := self.land_at[i] {
+            qc += land_spring_eval(self.clock - at, self.land_q[i]);
+        }
+        if rat := self.ripple_at[i] {
+            qc += land_spring_eval(self.clock - rat, self.ripple_q[i]);
+        }
+        if qc == 0.0 return Scale2{};
+        qc = math.clamp(qc, -0.25, 0.25);
+        sx := 1.0 + 0.6 * qc;
+        sy := 1.0 - qc;
+        Scale2{ x = sx, y = sy, pivot_dy = 0.5 * (1.0 - sy) }
+    }
+
+    stamp_knockback :: (self: *GemMotion, origin_col: f32, origin_row: f32, blast_r: f32, peak_cs: f32, clock: f32) {
+        if peak_cs <= 0.0 return;
+        for row in 0..BOARD_ROWS {
+            for col in 0..BOARD_COLS {
+                dx := (col as f32) - origin_col;
+                dy := (row as f32) - origin_row;
+                d := math.hypot(dx, dy);
+                if d < 0.001 or d >= blast_r + 2.0 continue;
+                falloff := 1.0 - math.clamp((d - blast_r) / 2.0, 0.0, 1.0);
+                mag := peak_cs * falloff;
+                if mag <= 0.0005 continue;
+                idx := Board.idx(col, row);
+                cur := gem_motion_knockback_at(self, idx, clock);
+                nx := cur.x + (dx / d) * mag;
+                ny := cur.y + (dy / d) * mag;
+                nlen := math.hypot(nx, ny);
+                if nlen > 0.22 {
+                    sc := 0.22 / nlen;
+                    nx *= sc;
+                    ny *= sc;
+                }
+                self.knock_at[idx] = clock;
+                self.knock_dx[idx] = nx;
+                self.knock_dy[idx] = ny;
+            }
+        }
+    }
+
+    knockback_offset :: (self: *GemMotion, i: i64) -> Point =>
+        gem_motion_knockback_at(self, i, self.clock);
+}
+
+private gem_motion_apply_ripple :: (self: *GemMotion, col: i64, row: i64, rq: f32, at: f32) {
+    if col < 0 or col >= BOARD_COLS or row < 0 or row >= BOARD_ROWS return;
+    idx := Board.idx(col, row);
+    if prev_at := self.ripple_at[idx] {
+        env := self.ripple_q[idx] * math.exp(-LAND_SPRING_DAMP * math.TAU * LAND_SPRING_HZ * math.max(0.0, at - prev_at));
+        if env >= rq return;
+    }
+    self.ripple_at[idx] = at;
+    self.ripple_q[idx] = rq;
+}
+
+private gem_motion_knockback_at :: (self: *GemMotion, i: i64, at_clock: f32) -> Point {
+    if i < 0 or i >= BOARD_CELLS return Point.zero();
+    at := self.knock_at[i] ?? return Point.zero();
+    env := knock_spring_eval(at_clock - at);
+    if env == 0.0 return Point.zero();
+    Point{ x = self.knock_dx[i] * env, y = self.knock_dy[i] * env }
 }

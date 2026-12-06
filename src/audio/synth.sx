@@ -1,0 +1,227 @@
+// Procedural synthesis for the ornament globe clink.
+
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+
+GLOBE_CLINK_B6_HZ        :f64: 1975.5;
+GLOBE_CLINK_D7_HZ        :f64: 2349.3;
+GLOBE_CLINK_ATTACK_S     :f64: 0.001;
+GLOBE_CLINK_TICK_DUR_S   :f64: 0.004;
+GLOBE_CLINK_TICK_HZ      :f64: 6000.0;
+GLOBE_CLINK_TICK_Q       :f64: 2.0;
+GLOBE_CLINK_TICK_DB      :f64: -14.0;
+GLOBE_CLINK_MIN_VN       :f32: 45.0;
+GLOBE_CLINK_VN_SPAN      :f32: 600.0;
+GLOBE_CLINK_MIN_DB       :f32: -22.0;
+GLOBE_CLINK_DB_SPAN      :f32: 14.0;
+GLOBE_CLINK_MAX_DB       :f32: GLOBE_CLINK_MIN_DB + GLOBE_CLINK_DB_SPAN;
+GLOBE_CLINK_DETUNE_CENTS :f64: 6.0;
+GLOBE_CLINK_PAN          :f32: 0.35;
+GLOBE_CLINK_DURATION_S   :f64: 0.55;
+GLOBE_CLINK_MAX_VOICES   :: 3;
+
+GLOBE_CLINK_PARTIAL_RATIOS : [4]f64 : .[ 1.0, 2.76, 5.40, 8.93 ];
+GLOBE_CLINK_PARTIAL_LEVELS : [4]f64 : .[ 1.0, 0.45, 0.22, 0.10 ];
+GLOBE_CLINK_PARTIAL_T60    : [4]f64 : .[ 0.420, 0.260, 0.140, 0.080 ];
+
+StereoGains :: struct {
+    left:  f32;
+    right: f32;
+}
+
+private LN1000        :f64: 6.907755278982137;
+private TICK_SEED_MIX :u64: 0xA5A5A5A55A5A5A5A;
+private TICK_TAIL_S   :f64: 0.025;
+private TAIL_FADE_S   :f64: 0.012;
+private INV_2_53      :f64: 1.0 / 9007199254740992.0;
+
+private splitmix64_next :: (state: *u64) -> u64 {
+    s, _ := math.addOverflow(state.*, 0x9E3779B97F4A7C15 as u64);
+    state.* = s;
+    z1, _ := math.mulOverflow(s ^ (s >> 30), 0xBF58476D1CE4E5B9 as u64);
+    z2, _ := math.mulOverflow(z1 ^ (z1 >> 27), 0x94D049BB133111EB as u64);
+    z2 ^ (z2 >> 31)
+}
+
+private rng_bipolar :: (state: *u64) -> f64 {
+    r := splitmix64_next(state);
+    ((r >> 11) as f64) * INV_2_53 * 2.0 - 1.0
+}
+
+// 0 dB center equal-power stereo balance: dominant channel stays at unity.
+synth_pan_gains :: (pan: f32) -> StereoGains {
+    p := math.clamp(pan, -1.0 as f32, 1.0 as f32);
+    if p >= 0.0 {
+        return .{ left = math.sqrt(1.0 - p), right = 1.0 };
+    }
+    .{ left = 1.0, right = math.sqrt(1.0 + p) }
+}
+
+synth_globe_clink_level_db :: (vn_abs: f32) -> f32 {
+    t := math.clamp((math.abs(vn_abs) - GLOBE_CLINK_MIN_VN) / GLOBE_CLINK_VN_SPAN, 0.0 as f32, 1.0 as f32);
+    GLOBE_CLINK_MIN_DB + GLOBE_CLINK_DB_SPAN * t
+}
+
+synth_globe_clink_frames :: (sample_rate: i64) -> i64 {
+    if sample_rate <= 0 return 0;
+    math.round((sample_rate as f64) * GLOBE_CLINK_DURATION_S) as i64
+}
+
+private render_clink_mono_strided :: (vn_abs: f32, detune_seed: ?u64, sample_rate: i64, out: []f32, frames: i64, stride: i64) {
+    sr := sample_rate as f64;
+    total_frames := synth_globe_clink_frames(sample_rate);
+
+    det_b6 : f64 = 0.0;
+    det_d7 : f64 = 0.0;
+    if seed := detune_seed {
+        rng := seed;
+        det_b6 = rng_bipolar(*rng) * GLOBE_CLINK_DETUNE_CENTS;
+        det_d7 = rng_bipolar(*rng) * GLOBE_CLINK_DETUNE_CENTS;
+    }
+
+    f_b6 := GLOBE_CLINK_B6_HZ * math.exp2(det_b6 / 1200.0);
+    f_d7 := GLOBE_CLINK_D7_HZ * math.exp2(det_d7 / 1200.0);
+    nyquist_lim := 0.495 * sr;
+
+    omega_b6  : [4]f64;
+    omega_d7  : [4]f64;
+    active_b6 : [4]bool;
+    active_d7 : [4]bool;
+    decay_mul : [4]f64;
+    env       : [4]f64;
+
+    for k in 0..4 {
+        fb := f_b6 * GLOBE_CLINK_PARTIAL_RATIOS[k];
+        fd := f_d7 * GLOBE_CLINK_PARTIAL_RATIOS[k];
+        active_b6[k] = fb < nyquist_lim;
+        active_d7[k] = fd < nyquist_lim;
+        omega_b6[k] = math.TAU * fb / sr;
+        omega_d7[k] = math.TAU * fd / sr;
+        decay_mul[k] = math.exp(-LN1000 / (GLOBE_CLINK_PARTIAL_T60[k] * sr));
+        env[k] = GLOBE_CLINK_PARTIAL_LEVELS[k];
+    }
+
+    atk_samples := math.max(GLOBE_CLINK_ATTACK_S * sr, 1.0);
+    note0_peak : f64 = 0.0;
+
+    for i in 0..frames {
+        fi := i as f64;
+        atk := math.min(fi / atk_samples, 1.0);
+        s0 : f64 = 0.0;
+        s1 : f64 = 0.0;
+        for k in 0..4 {
+            a := env[k];
+            if active_b6[k] { s0 += a * math.sin(omega_b6[k] * fi); }
+            if active_d7[k] { s1 += a * math.sin(omega_d7[k] * fi); }
+            env[k] = a * decay_mul[k];
+        }
+        s0 *= atk;
+        s1 *= atk;
+        abs_s0 := math.abs(s0);
+        if abs_s0 > note0_peak { note0_peak = abs_s0; }
+        out[i * stride] = (s0 + s1) as f32;
+    }
+
+    // 4-ms noise tick through a constant-0-dB-peak 6 kHz Q=2 bandpass biquad.
+    if GLOBE_CLINK_TICK_HZ < 0.45 * sr and note0_peak > 0.0 {
+        w0 := math.TAU * GLOBE_CLINK_TICK_HZ / sr;
+        alpha := math.sin(w0) / (2.0 * GLOBE_CLINK_TICK_Q);
+        a0 := 1.0 + alpha;
+        b0 := alpha / a0;
+        b2 := -alpha / a0;
+        a1 := (-2.0 * math.cos(w0)) / a0;
+        a2 := (1.0 - alpha) / a0;
+
+        n_tick := math.max(1 as i64, math.round(GLOBE_CLINK_TICK_DUR_S * sr) as i64);
+        n_run := math.min(frames, n_tick + (math.round(TICK_TAIL_S * sr) as i64));
+        inv_n_tick := 1.0 / (n_tick as f64);
+
+        tick_peak : f64 = 0.0;
+        tick_seed := (detune_seed ?? 0) ^ TICK_SEED_MIX;
+        nstate := tick_seed;
+        x1 : f64 = 0.0;
+        x2 : f64 = 0.0;
+        y1 : f64 = 0.0;
+        y2 : f64 = 0.0;
+        for i in 0..n_run {
+            x0 : f64 = 0.0;
+            if i < n_tick {
+                u := rng_bipolar(*nstate);
+                x0 = u * math.sin(math.PI * (i as f64) * inv_n_tick);
+            }
+            y0 := b0 * x0 + b2 * x2 - a1 * y1 - a2 * y2;
+            x2 = x1;
+            x1 = x0;
+            y2 = y1;
+            y1 = y0;
+            ay := math.abs(y0);
+            if ay > tick_peak { tick_peak = ay; }
+        }
+
+        if tick_peak > 0.0 {
+            tick_scale := (note0_peak * math.pow(10.0, GLOBE_CLINK_TICK_DB / 20.0)) / tick_peak;
+            nstate = tick_seed;
+            x1 = 0.0;
+            x2 = 0.0;
+            y1 = 0.0;
+            y2 = 0.0;
+            for i in 0..n_run {
+                x0 : f64 = 0.0;
+                if i < n_tick {
+                    u := rng_bipolar(*nstate);
+                    x0 = u * math.sin(math.PI * (i as f64) * inv_n_tick);
+                }
+                y0 := b0 * x0 + b2 * x2 - a1 * y1 - a2 * y2;
+                x2 = x1;
+                x1 = x0;
+                y2 = y1;
+                y1 = y0;
+                idx := i * stride;
+                out[idx] = ((out[idx] as f64) + y0 * tick_scale) as f32;
+            }
+        }
+    }
+
+    fade_n := math.min(total_frames, math.max(1 as i64, math.round(TAIL_FADE_S * sr) as i64));
+    fade_start := total_frames - fade_n;
+    raw_peak : f64 = 0.0;
+    for i in 0..frames {
+        idx := i * stride;
+        v := out[idx] as f64;
+        if i >= fade_start {
+            k := (i - fade_start + 1) as f64;
+            v *= 0.5 * (1.0 + math.cos(math.PI * k / (fade_n as f64)));
+            out[idx] = v as f32;
+        }
+        av := math.abs(v);
+        if av > raw_peak { raw_peak = av; }
+    }
+
+    target_amp := math.pow(10.0, (synth_globe_clink_level_db(vn_abs) as f64) / 20.0);
+    scale := if raw_peak > 0.0 then target_amp / raw_peak else 0.0;
+    for i in 0..frames {
+        idx := i * stride;
+        out[idx] = ((out[idx] as f64) * scale) as f32;
+    }
+}
+
+// Renders interleaved stereo (L, R) frames and returns the frame count written.
+// `detune_seed = null` renders nominal pitch; non-null applies +-6 cent SplitMix64 detune.
+// When `sfx_on` is false, fills `out_stereo` with zeros and returns the frame count.
+synth_render_globe_clink :: (vn_abs: f32, sfx_on: bool, detune_seed: ?u64 = null, sample_rate: i64, out_stereo: []f32) -> i64 {
+    for *s in out_stereo { s.* = 0.0; }
+    if sample_rate <= 0 or out_stereo.len < 2 return 0;
+    frames := math.min(out_stereo.len / 2, synth_globe_clink_frames(sample_rate));
+    if !sfx_on return frames;
+
+    render_clink_mono_strided(vn_abs, detune_seed, sample_rate, out_stereo, frames, 2);
+    g := synth_pan_gains(GLOBE_CLINK_PAN);
+    gl := g.left as f64;
+    gr := g.right as f64;
+    for i in 0..frames {
+        m := out_stereo[i * 2] as f64;
+        out_stereo[i * 2] = (m * gl) as f32;
+        out_stereo[i * 2 + 1] = (m * gr) as f32;
+    }
+    frames
+}

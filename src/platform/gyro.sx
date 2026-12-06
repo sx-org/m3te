@@ -1,50 +1,145 @@
-// Device gravity/gyroscope reader (iOS CoreMotion) and damped pendulum physics.
+// Device gravity, linear acceleration, and gyroscope reader (iOS CoreMotion)
+// plus deterministic motion scripts.
 //
-// Angle convention: screen +X is right and +Y is down. `grav_angle = atan2(dx, dy)`
-// where (dx, dy) is gravity in screen coordinates: 0.0 is straight down, positive
-// pulls right (+X), negative pulls left (-X). A charm at angle `theta` hangs at
-// (L * sin(theta), L * cos(theta)).
+// Screen axes: +X right, +Y down, +Z into the display (clockwise rotation positive).
 
 @import "modules/std.sx";
 @import "modules/std/math.sx";
+@import "modules/ui/types.sx";
 
-private PENDULUM_MAX_DT   :f32: 0.05;
-private PENDULUM_OMEGA_K  :f32: 3.1;
-private PENDULUM_BREEZE_A :f32: 0.14;
-private PENDULUM_GYRO_K   :f32: 0.42;
-private PENDULUM_MAX_VEL  :f32: 10.0;
+MOTION_ACCEL_CLAMP :f32: 3.0;
 
-PendulumState :: struct {
-    angle: f32 = 0.0;
-    vel: f32 = 0.0;
-    length_scale: f32 = 1.0;
-    damping: f32 = 1.75;
+// Named by where hardware top (+Y) sits on screen: UIInterfaceOrientation 3 is LandscapeRight, 4 is LandscapeLeft.
+ScreenOrient :: enum {
+    portrait;
+    portrait_upside_down;
+    landscape_top_left;
+    landscape_top_right;
+}
 
-    step :: (self: *PendulumState, dt: f32, grav_angle: f32, gyro_z: f32, breeze_phase: f32) {
-        if dt <= 0.0 return;
-        h := math.min(dt, PENDULUM_MAX_DT) * 0.5;
-        omega0 := PENDULUM_OMEGA_K / math.sqrt(math.max(0.4, self.length_scale));
-        omega2 := omega0 * omega0;
-        breeze := PENDULUM_BREEZE_A * math.sin(breeze_phase);
+MotionSample :: struct {
+    g2: Point = .{ x = 0.0, y = 1.0 };
+    a_true: Point = .{ x = 0.0, y = 0.0 };
+    omega_x: f32 = 0.0;
+    omega_y: f32 = 0.0;
+    omega_z: f32 = 0.0;
+    active: bool = false;
+}
 
-        for _ in 0..2 {
-            acc := -omega2 * math.sin(self.angle - grav_angle)
-                - self.damping * self.vel
-                - gyro_z * PENDULUM_GYRO_K
-                + breeze;
-            self.vel = math.clamp(self.vel + acc * h, -PENDULUM_MAX_VEL, PENDULUM_MAX_VEL);
-            self.angle += self.vel * h;
-            while self.angle > math.PI { self.angle -= math.TAU; }
-            while self.angle <= -math.PI { self.angle += math.TAU; }
-        }
-    }
+MotionScript :: enum {
+    none;
+    tilt20;
+    tilt_left20;
+    jerk_right;
+    roll_right;
+    flat;
+}
 
-    kick :: (self: *PendulumState, impulse: f32) {
-        self.vel += impulse;
+gyro_map_screen :: (x: f32, y: f32, orient: ScreenOrient) -> Point => match orient {
+    case .portrait:             .{ x =  x, y = -y };
+    case .portrait_upside_down: .{ x = -x, y =  y };
+    case .landscape_top_left:   .{ x = -y, y = -x };
+    case .landscape_top_right:  .{ x =  y, y =  x };
+};
+
+// CoreMotion reports total = gravity + userAcceleration = g - a_true, so real linear
+// acceleration is -userAcceleration. Screen +Z points into the display, opposite device +Z.
+gyro_map_motion :: (
+    gx: f32, gy: f32,
+    ux: f32, uy: f32,
+    rx: f32, ry: f32, rz: f32,
+    orient: ScreenOrient,
+) -> MotionSample {
+    g2 := gyro_map_screen(gx, gy, orient);
+    u2 := gyro_map_screen(ux, uy, orient);
+    a_raw := Point{ x = -u2.x, y = -u2.y };
+    a_mag := math.hypot(a_raw.x, a_raw.y);
+    a_clamped := if a_mag > MOTION_ACCEL_CLAMP
+        then a_raw.scale(MOTION_ACCEL_CLAMP / a_mag)
+        else a_raw;
+    w2 := gyro_map_screen(rx, ry, orient);
+    MotionSample{
+        g2 = g2,
+        a_true = a_clamped,
+        omega_x = w2.x,
+        omega_y = w2.y,
+        omega_z = -rz,
+        active = true,
     }
 }
 
-inline if @host.os == .ios {
+private g_script       : MotionScript = .none;
+private g_script_clock : f32 = 0.0;
+
+private parse_motion_script :: (script: string) -> MotionScript {
+    if script == "tilt20"      return .tilt20;
+    if script == "tilt_left20" return .tilt_left20;
+    if script == "jerk_right"  return .jerk_right;
+    if script == "roll_right"  return .roll_right;
+    if script == "flat"        return .flat;
+    .none
+}
+
+gyro_set_script :: (script: string) {
+    g_script = parse_motion_script(script);
+    g_script_clock = 0.0;
+}
+
+gyro_set_script_time :: (t: f32) {
+    g_script_clock = math.max(0.0, t);
+}
+
+gyro_has_script :: () -> bool => g_script != .none;
+
+gyro_sample_script_kind :: (kind: MotionScript, t: f32) -> MotionSample {
+    tc := math.max(0.0, t);
+    match kind {
+        case .none: return .{};
+        case .tilt20: {
+            ang : f32 = 20.0 * math.DEG2RAD;
+            return MotionSample{
+                g2 = .{ x = math.sin(ang), y = math.cos(ang) },
+                active = true,
+            };
+        }
+        case .tilt_left20: {
+            ang : f32 = -20.0 * math.DEG2RAD;
+            return MotionSample{
+                g2 = .{ x = math.sin(ang), y = math.cos(ang) },
+                active = true,
+            };
+        }
+        case .jerk_right: {
+            dur : f32 = 0.12;
+            ax := if tc < dur then 1.5 * math.sin(math.PI * tc / dur) else 0.0;
+            return MotionSample{
+                g2 = .{ x = 0.0, y = 1.0 },
+                a_true = .{ x = ax, y = 0.0 },
+                active = true,
+            };
+        }
+        case .roll_right: {
+            dur : f32 = 1.5;
+            max_ang : f32 = 25.0 * math.DEG2RAD;
+            u := math.clamp(tc / dur, 0.0, 1.0);
+            ang := max_ang * (3.0 * u * u - 2.0 * u * u * u);
+            omega_z := if tc < dur then max_ang * (6.0 * u * (1.0 - u)) / dur else 0.0;
+            return MotionSample{
+                g2 = .{ x = math.sin(ang), y = math.cos(ang) },
+                omega_z = omega_z,
+                active = true,
+            };
+        }
+        case .flat: {
+            return MotionSample{
+                g2 = .{ x = 0.0, y = 0.0 },
+                active = true,
+            };
+        }
+    }
+}
+
+inline if @host.os == .ios and !@host.isSimulator {
     @import "modules/ffi/objc.sx";
     @import "modules/platform/uikit.sx";
     @import "modules/platform/uikit_app.sx";
@@ -59,8 +154,9 @@ inline if @host.os == .ios {
     }
 
     private CMDeviceMotion :: @ObjcClass("CMDeviceMotion", extends = NSObject) @extern() {
-        gravity      :: (self: *Self) -> CMVec3;
-        rotationRate :: (self: *Self) -> CMVec3;
+        gravity          :: (self: *Self) -> CMVec3;
+        userAcceleration :: (self: *Self) -> CMVec3;
+        rotationRate     :: (self: *Self) -> CMVec3;
     }
 
     private CMMotionManager :: @ObjcClass("CMMotionManager", extends = NSObject) @extern() {
@@ -77,14 +173,6 @@ inline if @host.os == .ios {
         interfaceOrientation :: (self: *Self) -> i64;
     }
 
-    // Named by where hardware top (+Y) sits on screen: UIInterfaceOrientation 3 is LandscapeRight, 4 is LandscapeLeft.
-    private ScreenOrient :: enum {
-        portrait;
-        portrait_upside_down;
-        landscape_top_left;
-        landscape_top_right;
-    }
-
     private orient_from_raw :: (raw: i64) -> ?ScreenOrient {
         match raw {
             case 1: return .portrait;
@@ -95,65 +183,73 @@ inline if @host.os == .ios {
         }
     }
 
-    private FLAT_ENTER        :f32: 0.15;
-    private FLAT_EXIT         :f32: 0.22;
-    private FLAT_DECAY_RATE   :f32: 4.5;
-    private GRAV_SMOOTH_RATE  :f32: 18.0;
-    private ROT_Z_SMOOTH_RATE :f32: 10.0;
-    private ROT_Z_CLAMP       :f32: 6.0;
-
     private g_motion_mgr     : ?*CMMotionManager = null;
     private g_motion_running : bool = false;
-    private g_is_flat        : bool = false;
+    private g_foreground     : bool = true;
+    private g_map_visible    : bool = false;
     private g_orient         : ScreenOrient = .portrait;
-    private g_grav_angle     : f32 = 0.0;
-    private g_rot_z          : f32 = 0.0;
+    private g_latest_sample  : MotionSample = .{};
+
+    private gyro_sync_running :: () {
+        mgr := g_motion_mgr ?? return;
+        want := g_foreground and g_map_visible;
+        if want and !g_motion_running {
+            if mgr.isDeviceMotionAvailable() != 0 {
+                mgr.setDeviceMotionUpdateInterval(1.0 / 60.0);
+                mgr.startDeviceMotionUpdates();
+                g_motion_running = true;
+            }
+        } else if !want and g_motion_running {
+            mgr.stopDeviceMotionUpdates();
+            g_motion_running = false;
+            g_latest_sample = .{};
+        }
+    }
 }
 
 gyro_init :: () {
-    inline if @host.os == .ios {
+    inline if @host.os == .ios and !@host.isSimulator {
         if g_motion_mgr != null return;
         mgr := CMMotionManager.alloc().init();
         g_motion_mgr = mgr;
         if mgr.isDeviceMotionAvailable() != 0 {
             mgr.setDeviceMotionUpdateInterval(1.0 / 60.0);
-            mgr.startDeviceMotionUpdates();
-            g_motion_running = true;
         }
+        gyro_sync_running();
+    }
+}
+
+gyro_set_map_visible :: (visible: bool) {
+    inline if @host.os == .ios and !@host.isSimulator {
+        g_map_visible = visible;
+        gyro_sync_running();
     }
 }
 
 gyro_on_background :: () {
-    inline if @host.os == .ios {
-        if mgr := g_motion_mgr {
-            if g_motion_running {
-                mgr.stopDeviceMotionUpdates();
-                g_motion_running = false;
-            }
-        }
-        g_is_flat = false;
-        g_rot_z = 0.0;
+    inline if @host.os == .ios and !@host.isSimulator {
+        g_foreground = false;
+        gyro_sync_running();
     }
 }
 
 gyro_on_foreground :: () {
-    inline if @host.os == .ios {
-        if mgr := g_motion_mgr {
-            if !g_motion_running and mgr.isDeviceMotionAvailable() != 0 {
-                mgr.startDeviceMotionUpdates();
-                g_motion_running = true;
-            }
-        }
+    inline if @host.os == .ios and !@host.isSimulator {
+        g_foreground = true;
+        gyro_sync_running();
     }
 }
 
 gyro_tick :: (dt: f32) {
-    inline if @host.os == .ios {
-        dt_c := math.clamp(dt, 0.0, PENDULUM_MAX_DT);
+    if g_script != .none and dt > 0.0 {
+        g_script_clock += dt;
+    }
+
+    inline if @host.os == .ios and !@host.isSimulator {
+        if !g_motion_running return;
         mgr := g_motion_mgr ?? return;
         motion := mgr.deviceMotion() ?? {
-            g_grav_angle *= math.exp(-dt_c * FLAT_DECAY_RATE);
-            g_rot_z = 0.0;
+            g_latest_sample = .{};
             return;
         };
 
@@ -169,51 +265,23 @@ gyro_tick :: (dt: f32) {
         }
 
         g := motion.gravity();
+        u := motion.userAcceleration();
         r := motion.rotationRate();
-        sdx : f64;
-        sdy : f64;
-        match g_orient {
-            case .portrait:             { sdx =  g.x; sdy = -g.y; }
-            case .portrait_upside_down: { sdx = -g.x; sdy =  g.y; }
-            case .landscape_top_left:   { sdx = -g.y; sdy = -g.x; }
-            case .landscape_top_right:  { sdx =  g.y; sdy =  g.x; }
-        }
-
-        mag := math.hypot(sdx, sdy) as f32;
-        if g_is_flat {
-            if mag > FLAT_EXIT { g_is_flat = false; }
-        } else if mag < FLAT_ENTER {
-            g_is_flat = true;
-        }
-
-        if g_is_flat {
-            g_grav_angle *= math.exp(-dt_c * FLAT_DECAY_RATE);
-        } else {
-            raw_angle := math.atan2(sdx, sdy) as f32;
-            diff := raw_angle - g_grav_angle;
-            if diff > math.PI { diff -= math.TAU; }
-            if diff < -math.PI { diff += math.TAU; }
-            g_grav_angle += diff * (1.0 - math.exp(-dt_c * GRAV_SMOOTH_RATE));
-            if g_grav_angle > math.PI { g_grav_angle -= math.TAU; }
-            if g_grav_angle <= -math.PI { g_grav_angle += math.TAU; }
-        }
-        raw_rot_z := math.clamp(r.z as f32, -ROT_Z_CLAMP, ROT_Z_CLAMP);
-        g_rot_z += (raw_rot_z - g_rot_z) * (1.0 - math.exp(-dt_c * ROT_Z_SMOOTH_RATE));
+        g_latest_sample = gyro_map_motion(
+            g.x as f32, g.y as f32,
+            u.x as f32, u.y as f32,
+            r.x as f32, r.y as f32, r.z as f32,
+            g_orient);
     }
 }
 
-gyro_gravity_angle :: () -> f32 {
-    inline if @host.os == .ios {
-        return g_grav_angle;
-    } else {
-        return 0.0;
+gyro_sample :: (reduce_motion: bool = false) -> MotionSample {
+    if g_script != .none {
+        return gyro_sample_script_kind(g_script, g_script_clock);
     }
-}
-
-gyro_rotation_z :: () -> f32 {
-    inline if @host.os == .ios {
-        return g_rot_z;
-    } else {
-        return 0.0;
+    if reduce_motion return .{};
+    inline if @host.os == .ios and !@host.isSimulator {
+        if g_motion_running return g_latest_sample;
     }
+    .{}
 }

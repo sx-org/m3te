@@ -25,6 +25,7 @@ inline match @host.os {
         @import "modules/gpu/metal.sx";
         @import "modules/platform/uikit.sx";
         @import "modules/platform/uikit_app.sx";
+        private UI_ORIENTATION_MASK_PORTRAIT :u64: 2;
     }
     case .macos: {
         @import "modules/gpu/metal.sx";
@@ -47,6 +48,11 @@ inline match @host.os {
         private g_android_bench : ?string = null;
         private g_android_annotate : bool = false;
         private g_android_layout_dump : bool = false;
+        private g_android_hinge : ?string = null;
+        private g_android_hinge_t : ?f32 = null;
+        private g_android_hinge_log : ?string = null;
+        private g_android_display : ?string = null;
+        private g_android_reduce_motion : bool = false;
 
         private FilesContext :: @JniClass("android/content/Context") @extern() {
             getFilesDir :: (self: *Self) -> *JFile;
@@ -57,6 +63,9 @@ inline match @host.os {
     }
 }
 @import "src/game/board.sx";
+@import "src/game/layout_tier.sx";
+@import "src/platform/hinge.sx";
+@import "src/audio/hinge_audio.sx";
 @import "src/views/board_view.sx";
 @import "src/game/board_anim.sx";
 @import "src/game/board_fx.sx";
@@ -210,6 +219,196 @@ private g_trans_dir : SlideDir = .idle;
 private g_trans_t0 : f32 = 0.0;
 private g_prev_in_menu : bool = true;
 private g_pending_unlock_level : ?i64 = null;
+
+private g_hinge : HingeState = .{};
+private g_hinge_audio : HingeAudioController = .{};
+private g_hinge_script : ?HingeScript = null;
+private g_hinge_target_t : ?f32 = null;
+private g_hinge_log_path : ?string = null;
+private g_hinge_log_flushed : bool = false;
+private g_hinge_clock : f32 = 0.0;
+private g_display_override : ?DisplayOverride = null;
+private g_fold : FoldInfo = .{};
+private g_board_trans : *BoardTransitionState = null;
+private g_reduce_motion : bool = false;
+private g_hinge_attached : bool = false;
+private g_prev_fold_cover : bool = false;
+
+private g_hinge_script_seeded : bool = false;
+private g_hinge_log_last_total : i64 = 0;
+private g_reduce_motion_override : bool = false;
+private g_print_duo_metrics : bool = false;
+private g_duo_metrics_valid : bool = false;
+private g_duo_last_w : f32 = 0.0;
+private g_duo_last_h : f32 = 0.0;
+private g_duo_last_safe : EdgeInsets = .{};
+private g_duo_last_div : ?Frame = null;
+private g_duo_last_status : HingeStatus = .unknown;
+private g_duo_last_angle_deg : ?i64 = null;
+private g_along : f32 = 0.0;
+private g_across : f32 = 0.0;
+private g_onboarding_scene : bool = false;
+private g_onboarding_fold_orient : FoldOrientation = .none;
+
+private hinge_status_name :: (st: HingeStatus) -> string => match st {
+    case .closed:         "closed";
+    case .partially_open: "partially_open";
+    case .fully_open:     "fully_open";
+    case .unknown:        "unknown";
+};
+
+private fold_orient_name :: (o: FoldOrientation) -> string => match o {
+    case .none:       "none";
+    case .vertical:   "vertical";
+    case .horizontal: "horizontal";
+};
+
+private is_m3_globe_regression_scene :: () -> bool {
+    sc := g_capture_scene_name ?? return false;
+    sc == "globes_rest"
+        or sc == "globes_tilt20"
+        or sc == "globe_stretch80"
+        or sc == "globe_slack"
+        or sc == "globes_clink"
+        or sc == "globe_off"
+}
+
+private scale_pointer_event :: (d: PointerEvent, sx: f32, sy: f32) -> PointerEvent {
+    p := d;
+    p.position.x *= sx;
+    p.position.y *= sy;
+    p.delta.x *= sx;
+    p.delta.y *= sy;
+    p
+}
+
+private scale_input_event :: (ev: InputEvent, sx: f32, sy: f32) -> InputEvent => match ev {
+    case .pointerDown:   |d| .pointerDown(scale_pointer_event(d, sx, sy));
+    case .pointerMove:   |d| .pointerMove(scale_pointer_event(d, sx, sy));
+    case .pointerUp:     |d| .pointerUp(scale_pointer_event(d, sx, sy));
+    case .pointerCancel: |d| .pointerCancel(scale_pointer_event(d, sx, sy));
+    case .pointerHover:  |d| .pointerHover(scale_pointer_event(d, sx, sy));
+    case .scroll: |s| {
+        ns := s;
+        ns.position.x *= sx;
+        ns.position.y *= sy;
+        .scroll(ns)
+    }
+    else: ev;
+};
+
+private step_hinge_script_deterministic :: (
+    script: *HingeScript,
+    target_t: f32,
+    root_frame: Frame,
+    drive_globes: bool,
+    sfx_on: bool,
+    reduce_motion: bool,
+) {
+    s0 := script.sample(0.0);
+    g_hinge.reset(s0.status, s0.angle);
+    g_hinge_audio.reset();
+    g_hinge_audio.step(
+        0.0, g_hinge.theta, g_hinge.omega, g_hinge.energy,
+        g_hinge.status, sfx_on, true, reduce_motion, false,
+    );
+    if target_t <= 0.0 return;
+
+    dt : f32 = 1.0 / 120.0;
+    steps := math.floor(target_t / dt) as i64;
+    t : f32 = 0.0;
+    motion := gyro_sample(reduce_motion);
+    for k in 0..steps {
+        t = ((k + 1) as f32) * dt;
+        s := script.sample(t);
+        g_hinge.update(s.status, s.angle, dt, reduce_motion);
+        g_hinge_audio.step(
+            dt, g_hinge.theta, g_hinge.omega, g_hinge.energy,
+            g_hinge.status, sfx_on, true, reduce_motion, false,
+        );
+        if drive_globes and g_map_state != null {
+            g_map_state.globes.step_hinge(dt, *g_hinge, motion.g2.x, -motion.g2.y, -1.0, reduce_motion);
+            _ = g_map_state.globes.step(dt, root_frame, motion, reduce_motion);
+        }
+    }
+    rem := target_t - t;
+    if rem > 1e-5 {
+        s := script.sample(target_t);
+        g_hinge.update(s.status, s.angle, rem, reduce_motion);
+        g_hinge_audio.step(
+            rem, g_hinge.theta, g_hinge.omega, g_hinge.energy,
+            g_hinge.status, sfx_on, true, reduce_motion, false,
+        );
+        if drive_globes and g_map_state != null {
+            g_map_state.globes.step_hinge(rem, *g_hinge, motion.g2.x, -motion.g2.y, -1.0, reduce_motion);
+            _ = g_map_state.globes.step(rem, root_frame, motion, reduce_motion);
+        }
+    }
+}
+
+private flush_hinge_log_if_needed :: (force: bool) {
+    path := g_hinge_log_path ?? return;
+    if !force and g_hinge_audio.log_total == g_hinge_log_last_total return;
+    if g_hinge_audio.flush_hinge_log(path) {
+        g_hinge_log_last_total = g_hinge_audio.log_total;
+        g_hinge_log_flushed = true;
+    }
+}
+
+private opt_frame_eq :: (a: ?Frame, b: ?Frame) -> bool {
+    if fa := a {
+        if fb := b {
+            return fa.origin.x == fb.origin.x
+                and fa.origin.y == fb.origin.y
+                and fa.size.width == fb.size.width
+                and fa.size.height == fb.size.height;
+        }
+        return false;
+    }
+    b == null
+}
+
+private maybe_print_duo_metrics :: (w: f32, h: f32, safe: EdgeInsets, fold: FoldInfo) {
+    if !g_print_duo_metrics return;
+    sample := HingeSample{ status = g_hinge.status, angle = g_hinge.theta };
+    inline if @host.os == .ios {
+        sample = hinge_ios_sample();
+    }
+    div_rect := hinge_ios_last_division_rect();
+    angle_deg := math.round((sample.angle as f64) * (180.0 / math.PI)) as i64;
+
+    changed := !g_duo_metrics_valid
+        or g_duo_last_w != w
+        or g_duo_last_h != h
+        or g_duo_last_safe.top != safe.top
+        or g_duo_last_safe.left != safe.left
+        or g_duo_last_safe.bottom != safe.bottom
+        or g_duo_last_safe.right != safe.right
+        or !opt_frame_eq(g_duo_last_div, div_rect)
+        or g_duo_last_status != sample.status
+        or g_duo_last_angle_deg != angle_deg;
+    if !changed return;
+
+    g_duo_metrics_valid = true;
+    g_duo_last_w = w;
+    g_duo_last_h = h;
+    g_duo_last_safe = safe;
+    g_duo_last_div = div_rect;
+    g_duo_last_status = sample.status;
+    g_duo_last_angle_deg = angle_deg;
+
+    div_str := if dr := div_rect {
+        format("({:.1f},{:.1f},{:.1f}x{:.1f})", dr.origin.x, dr.origin.y, dr.size.width, dr.size.height)
+    } else {
+        format("none")
+    };
+    defer context.allocator.free(div_str);
+
+    print("[DUO_METRICS] bounds={:.1f}x{:.1f} safe=({:.1f},{:.1f},{:.1f},{:.1f}) div={} fold={}@{:.1f} cover={} status={} angle={}deg\n",
+        w, h, safe.top, safe.left, safe.bottom, safe.right, div_str,
+        fold_orient_name(fold.orientation), fold.pos, fold.is_cover,
+        hinge_status_name(sample.status), angle_deg);
+}
 
 private reset_move_trackers :: () {
     g_round_sfx_fired = 0;
@@ -785,18 +984,22 @@ private build_app :: (root_frame: Frame) -> AppSlide {
         }
     }
 
+    hinge_ptr : ?*HingeState = if g_hinge.is_active() then *g_hinge else null;
+    cover_r_spine : f32 = if g_display_override != null and g_fold.is_cover then g_fold.corner_r_spine else 0.0;
+    cover_r_outer : f32 = if g_display_override != null and g_fold.is_cover then g_fold.corner_r_outer else 0.0;
+
     pages := List(SlidePage){};
     if sliding or g_session.in_menu {
         // +1 pt right overlap sits under the board page so fractional DPI cannot expose a seam.
         menu_clip := Frame.make(menu_frame.origin.x, menu_frame.origin.y, menu_frame.size.width + 1.0, menu_frame.size.height);
         pages.append(SlidePage{
             view = build_menu(g_session, g_map_state, g_assets, g_safe_insets, menu_frame, clock,
-                !sliding and g_session.in_menu, g_ripples, g_guide),
-            clip = if sliding then menu_clip else null,
+                !sliding and g_session.in_menu, g_ripples, g_guide,
+                g_fold, hinge_ptr, g_along, g_across, g_reduce_motion),
+            clip = if sliding then menu_clip else if g_display_override != null then root_frame else null,
         });
     }
     if sliding or !g_session.in_menu {
-        board_update_orient(g_orient, board_frame, g_safe_insets, clock);
         b_age : f32 = 0.0;
         if s := g_banner_since { b_age = math.max(0.0, clock - s); }
         readout_opt : ?FrameReadout = if g_show_frame_ms
@@ -811,11 +1014,12 @@ private build_app :: (root_frame: Frame) -> AppSlide {
                 g_board, g_assets, g_sel, g_anim, g_fx, g_motion, g_orient,
                 g_safe_insets, g_session, g_fps_on, fps,
                 board_frame, !sliding and !g_session.in_menu, b_age, g_drag, g_ripples,
-                *g_hitstop, *g_rumble, g_swift_state, readout_opt, g_tactical, g_guide),
-            clip = if sliding then board_frame else null,
+                *g_hitstop, *g_rumble, g_swift_state, readout_opt, g_tactical, g_guide,
+                g_fold, hinge_ptr, g_along, g_across, g_reduce_motion, g_board_trans),
+            clip = if sliding then board_frame else if g_display_override != null then root_frame else null,
         });
     }
-    AppSlide{ pages = pages }
+    AppSlide{ pages = pages, cover_r_spine = cover_r_spine, cover_r_outer = cover_r_outer }
 }
 
 // Returns true when the event is consumed and must not reach the UI tree.
@@ -888,11 +1092,21 @@ private board_gesture :: (ev: *InputEvent) -> bool {
         return false;
     }
     g_banner_skip_pointer = null;
+    hinge_ptr : ?*HingeState = if g_hinge.is_active() then *g_hinge else null;
+    if board_enforce_input_guard(hinge_ptr, g_board_trans, g_drag, g_sel, g_tactical) {
+        sfx_stop_tac_tension();
+        match ev {
+            case .pointerCancel: return false;
+            else: return true;
+        }
+    }
+    active_lay := if g_board_trans != null and g_board_trans.seeded then g_board_trans.disp_layout else g_orient.disp_layout;
+    active_chip := if g_board_trans != null and g_board_trans.seeded then g_board_trans.disp_chip else g_orient.disp_chip;
     match ev {
         case .pointerDown: |d| {
             if !accepts_input(g_anim) return false;
             if g_drag.active return false;
-            if g_orient.disp_chip.expand(2.0).contains(d.position) {
+            if active_chip.expand(2.0).contains(d.position) {
                 if g_tactical != null and g_tactical.phase == .tap_preview {
                     g_tactical.reset();
                     g_sel.clear();
@@ -900,7 +1114,7 @@ private board_gesture :: (ev: *InputEvent) -> bool {
                 return false;
             }
             g_drag.begin(d.pointer.value, d.position);
-            lay := g_orient.disp_layout;
+            lay := active_lay;
             if lay.point_to_active_cell(g_board, d.position) != null {
                 haptic_tap();
             }
@@ -908,7 +1122,7 @@ private board_gesture :: (ev: *InputEvent) -> bool {
         case .pointerMove: |d| {
             if !g_drag.matches(d.pointer.value) return false;
             g_drag.move(d.position);
-            lay := g_orient.disp_layout;
+            lay := active_lay;
             cs := lay.cell_size;
             if cs <= 1.0 return false;
             dx := d.position.x - g_drag.start.x;
@@ -971,7 +1185,7 @@ private board_gesture :: (ev: *InputEvent) -> bool {
         }
         case .pointerUp: |d| {
             if !g_drag.matches(d.pointer.value) return false;
-            if g_orient.disp_chip.expand(2.0).contains(d.position) {
+            if active_chip.expand(2.0).contains(d.position) {
                 g_drag.clear();
                 if g_tactical != null and (g_tactical.pointer == d.pointer.value or g_tactical.phase == .tap_preview) {
                     g_tactical.reset();
@@ -982,7 +1196,7 @@ private board_gesture :: (ev: *InputEvent) -> bool {
             }
             start := g_drag.start;
             g_drag.clear();
-            lay := g_orient.disp_layout;
+            lay := active_lay;
             allow := tactical_allowed();
             drag_dist := math.hypot(d.position.x - start.x, d.position.y - start.y);
 
@@ -1195,8 +1409,8 @@ private finish_bench_report :: (plat: Platform) {
 private finalize_med_burst_scene :: (root_frame: Frame, lv: i64) {
     anchors_map : [LEVEL_COUNT]Point;
     radii : [LEVEL_COUNT]f32;
-    map_node_anchors_map(root_frame, *anchors_map, *radii, g_session);
-    s := map_med_scale(root_frame);
+    map_node_anchors_map(root_frame, *anchors_map, *radii, g_session, g_safe_insets, g_fold);
+    s := map_med_scale(root_frame, g_safe_insets, g_fold);
     g_map_state.medallions.reset();
     g_map_state.medallions.release_from_offset(lv, anchors_map[lv - 1], Point{ x = 33.7 * s, y = 0.0 }, s);
 
@@ -1302,8 +1516,8 @@ private finalize_deferred_scene :: (root_frame: Frame) {
         case .med_pull: {
             anchors_map : [LEVEL_COUNT]Point;
             radii : [LEVEL_COUNT]f32;
-            map_node_anchors_map(root_frame, *anchors_map, *radii, g_session);
-            s := map_med_scale(root_frame);
+            map_node_anchors_map(root_frame, *anchors_map, *radii, g_session, g_safe_insets, g_fold);
+            s := map_med_scale(root_frame, g_safe_insets, g_fold);
             lv : i64 = 8;
             ang : f32 = 45.0 * math.DEG2RAD;
             f_delta := Point{ x = 90.0 * s * math.cos(ang), y = 90.0 * s * math.sin(ang) };
@@ -1319,8 +1533,8 @@ private finalize_deferred_scene :: (root_frame: Frame) {
         case .med_snap: {
             anchors_map : [LEVEL_COUNT]Point;
             radii : [LEVEL_COUNT]f32;
-            map_node_anchors_map(root_frame, *anchors_map, *radii, g_session);
-            s := map_med_scale(root_frame);
+            map_node_anchors_map(root_frame, *anchors_map, *radii, g_session, g_safe_insets, g_fold);
+            s := map_med_scale(root_frame, g_safe_insets, g_fold);
             lv : i64 = 8;
             g_map_state.medallions.reset();
             g_map_state.medallions.release_from_offset(lv, anchors_map[lv - 1], Point{ x = 33.7 * s, y = 0.0 }, s);
@@ -1343,7 +1557,7 @@ private seed_bench_layout :: (root_frame: Frame) {
     if g_bench_seeded or g_bench_mode == .none return;
     g_bench_seeded = true;
     if g_bench_mode == .map_active {
-        g_map_state.focus_level(8, root_frame, false);
+        g_map_state.focus_level(8, root_frame, false, g_safe_insets, g_fold, g_session);
         g_map_state.globes.reset(root_frame);
         s := g_map_state.globes.scale;
         g_map_state.globes.globes[GLOBE_SFX].vel = Point{ x = 420.0 * s, y = 40.0 * s };
@@ -1353,8 +1567,8 @@ private seed_bench_layout :: (root_frame: Frame) {
 
         anchors_map : [LEVEL_COUNT]Point;
         radii : [LEVEL_COUNT]f32;
-        map_node_anchors_map(root_frame, *anchors_map, *radii, g_session);
-        ms := map_med_scale(root_frame);
+        map_node_anchors_map(root_frame, *anchors_map, *radii, g_session, g_safe_insets, g_fold);
+        ms := map_med_scale(root_frame, g_safe_insets, g_fold);
         ang : f32 = 45.0 * math.DEG2RAD;
         f_delta := Point{ x = 90.0 * ms * math.cos(ang), y = 90.0 * ms * math.sin(ang) };
         g_map_state.medallions.reset();
@@ -1415,8 +1629,8 @@ private emit_g3_layout_dump :: (root_frame: Frame, dpi: f32) {
         defer context.allocator.free(globes_s);
 
         if scene == "tip_map_start" {
-            s_med := map_med_scale(root_frame);
-            l1_pos := map_level_node_screen_pos(1, root_frame, g_map_state.scroll_y)
+            s_med := map_med_scale(root_frame, g_safe_insets, g_fold);
+            l1_pos := map_level_node_screen_pos(1, root_frame, g_map_state.scroll_y, g_safe_insets, g_fold)
                 .add(g_map_state.medallions.nodes[0].u);
             l1_r := map_node_radius(g_session, 1, s_med);
             hole := guide_map_start_hole(l1_pos, s_med);
@@ -1430,7 +1644,7 @@ private emit_g3_layout_dump :: (root_frame: Frame, dpi: f32) {
         } else if is_med_socket_scene(scene) {
             anchors_map : [LEVEL_COUNT]Point;
             radii : [LEVEL_COUNT]f32;
-            map_node_anchors_map(root_frame, *anchors_map, *radii, g_session);
+            map_node_anchors_map(root_frame, *anchors_map, *radii, g_session, g_safe_insets, g_fold);
             med_r := radii[math.clamp(g_initial_map_focus, 1, LEVEL_COUNT) - 1];
             max_err : f32 = 0.0;
             for seg in 0..(LEVEL_COUNT - 1) {
@@ -1448,11 +1662,13 @@ private emit_g3_layout_dump :: (root_frame: Frame, dpi: f32) {
             line = format("{} {}", base, globes_s);
         }
     } else {
-        lay := g_orient.disp_layout;
+        lay := if g_board_trans != null and g_board_trans.seeded then g_board_trans.disp_layout else g_orient.disp_layout;
         grid := lay.grid_frame();
         cs := lay.cell_size;
         grid_rel_w : f32 = if cs > 0.0 then grid.size.width / cs else 0.0;
-        mrect := board_moves_counter_rect(lay, g_orient.disp_hud);
+        mrect := if g_board_trans != null and g_board_trans.seeded
+            then board_spec_moves_rect(*g_board_trans.disp_spec)
+            else board_moves_counter_rect(lay, g_orient.disp_hud);
         counter_dx := mrect.midX() - grid.maxX();
         lit_count : i64 = 0;
         if g_guide != null {
@@ -1474,11 +1690,11 @@ private emit_g3_layout_dump :: (root_frame: Frame, dpi: f32) {
     }
 }
 
-private render_scene :: () {
+private render_scene :: (proj_w: f32, proj_h: f32) {
     if g_swift_gpu_ready and g_swift_state != null and g_swift_state.active_slots > 0 {
         g_renderer.setBonePalette(g_swift_palette[0..SWIFT_TOTAL_BONES]);
     }
-    g_renderer.begin(g_viewport_w, g_viewport_h, g_glyphs.textureId());
+    g_renderer.begin(proj_w, proj_h, g_glyphs.textureId());
     g_renderer.process(*g_root.snapshot.scene);
     g_glyphs.uploadAtlasToGpu();
     g_renderer.flush();
@@ -1492,9 +1708,12 @@ private frame :: () {
         pw := gAndroidPlat.pixelW;
         ph := gAndroidPlat.pixelH;
         if pw > 0 and ph > 0 {
-            mn := math.min(pw, ph) as f32;
-            wf := pw as f32;
-            want := wf * 414.0 / mn;
+            want := if ov := g_display_override {
+                ov.width
+            } else {
+                mn := math.min(pw, ph) as f32;
+                (pw as f32) * 414.0 / mn
+            };
             if gAndroidPlat.logicalW != want {
                 gAndroidPlat.logicalW = want;
                 sxAndroidRecomputeScale(gAndroidPlat);
@@ -1504,21 +1723,107 @@ private frame :: () {
 
     fc := plat.beginFrame();
     g_delta_time = math.clamp(fc.deltaTime, 0.0, 0.1);
-    g_viewport_w = fc.viewportW;
-    g_viewport_h = fc.viewportH;
-    g_safe_insets = plat.safeInsets();
+    raw_vp_w := fc.viewportW;
+    raw_vp_h := fc.viewportH;
 
-    reduce_motion := plat.reduceMotion();
-    g_root.reduceMotion = reduce_motion;
-    if g_guide != null { g_guide.reduce_motion = reduce_motion; }
+    inline if @host.os == .ios {
+        if gUikitPlat != null {
+            if view := gUikitPlat.glView {
+                if !g_hinge_attached {
+                    hinge_ios_attach(view as *void);
+                    g_hinge_attached = true;
+                    if ori := env_nonempty("M3TE_ORIENT") {
+                        defer context.allocator.free(ori);
+                        if win := gUikitPlat.window {
+                            mask_opt : ?u64 = if ori == "landscape"
+                                then UI_ORIENTATION_MASK_LANDSCAPE
+                                else if ori == "portrait"
+                                then UI_ORIENTATION_MASK_PORTRAIT
+                                else null;
+                            if mask := mask_opt {
+                                pref := UIWindowSceneGeometryPreferencesIOS.alloc().initWithInterfaceOrientations(mask);
+                                defer pref.release();
+                                win.windowScene().requestGeometryUpdateWithPreferences_errorHandler(pref, null);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if ov := g_display_override {
+        g_viewport_w = ov.width;
+        g_viewport_h = ov.height;
+        g_safe_insets = ov.safe;
+        if !ov.is_duo and ov.safe.top == 0.0 and ov.safe.bottom == 0.0 {
+            g_safe_insets = plat.safeInsets();
+        }
+        g_fold = ov.fold;
+    } else {
+        g_viewport_w = fc.viewportW;
+        g_viewport_h = fc.viewportH;
+        g_safe_insets = plat.safeInsets();
+        inline if @host.os == .ios {
+            view_opt : ?*void = null;
+            if gUikitPlat != null {
+                if view := gUikitPlat.glView { view_opt = view as *void; }
+            }
+            g_fold = hinge_ios_poll_division_region(view_opt, g_viewport_w, g_viewport_h);
+            // Fallback for frame 1 on Duo simulator before UIKit delivers the initial hinge callback.
+            if g_hinge_script != null and g_fold.orientation == .none and !g_fold.is_cover {
+                long_s := math.max(g_viewport_w, g_viewport_h);
+                short_s := math.min(g_viewport_w, g_viewport_h);
+                if 900.0 <= long_s and long_s <= 980.0 and 640.0 <= short_s and short_s <= 700.0 {
+                    if g_viewport_w >= g_viewport_h {
+                        g_fold = FoldInfo{ orientation = .vertical, pos = g_viewport_w * 0.5, band_half = 12.0 };
+                    } else {
+                        g_fold = FoldInfo{ orientation = .horizontal, pos = g_viewport_h * 0.5, band_half = 12.0 };
+                    }
+                } else if 450.0 <= g_viewport_w and g_viewport_w <= 480.0 and 660.0 <= g_viewport_h and g_viewport_h <= 700.0 {
+                    g_fold = FoldInfo{
+                        orientation = .none,
+                        pos = 0.0,
+                        band_half = 12.0,
+                        is_cover = true,
+                        corner_r_spine = 8.0,
+                        corner_r_outer = 59.0,
+                    };
+                }
+            }
+        } else {
+            g_fold = .{};
+        }
+    }
+
+    // Keep 1:1 unstretched scale when M3TE_DISPLAY is smaller than the physical surface,
+    // and match renderer dpiScale to the projected scale so pushClip scissor rects align.
+    proj_w := g_viewport_w;
+    proj_h := g_viewport_h;
+    proj_dpi := fc.dpiScale;
+    if g_display_override != null and raw_vp_w > 0.0 and raw_vp_h > 0.0 {
+        if raw_vp_w >= g_viewport_w and raw_vp_h >= g_viewport_h {
+            proj_w = raw_vp_w;
+            proj_h = raw_vp_h;
+        } else {
+            s := math.max(g_viewport_w / raw_vp_w, g_viewport_h / raw_vp_h);
+            proj_w = raw_vp_w * s;
+            proj_h = raw_vp_h * s;
+            proj_dpi = fc.dpiScale / s;
+        }
+    }
+
+    g_reduce_motion = plat.reduceMotion() or g_reduce_motion_override;
+    g_root.reduceMotion = g_reduce_motion;
+    if g_guide != null { g_guide.reduce_motion = g_reduce_motion; }
 
     if g_fps_on and g_delta_time > 0.0 {
         g_fps_avg_dt = g_fps_avg_dt * FPS_DT_SMOOTH + g_delta_time * (1.0 - FPS_DT_SMOOTH);
     }
 
     g_root.viewport = Size{ width = g_viewport_w, height = g_viewport_h };
-    if g_renderer.dpiScale != fc.dpiScale {
-        g_renderer.dpiScale = fc.dpiScale;
+    if g_renderer.dpiScale != proj_dpi {
+        g_renderer.dpiScale = proj_dpi;
     }
 
     root_frame := Frame{
@@ -1528,7 +1833,7 @@ private frame :: () {
 
     inline if @host.os == .android {
         if g_android_pause_reset.swap(0, .acqRel) != 0 {
-            g_map_state.stop_all_pointers(map_med_scale(root_frame));
+            g_map_state.stop_all_pointers(map_med_scale(root_frame, g_safe_insets, g_fold));
             g_drag.clear();
             g_sel.clear();
             if g_tactical != null { g_tactical.reset(); }
@@ -1538,22 +1843,138 @@ private frame :: () {
     }
 
     if !g_map_seeded and root_frame.size.width > 0.0 and root_frame.size.height > 0.0 {
-        g_map_state.focus_level(g_initial_map_focus, root_frame, false);
+        g_map_state.focus_level(g_initial_map_focus, root_frame, false, g_safe_insets, g_fold, g_session);
         g_map_state.globes.reset(root_frame);
         finalize_deferred_scene(root_frame);
+        if !is_m3_globe_regression_scene() and g_bench_mode == .none {
+            seed_spec := g_map_state.resolve_layout(root_frame, g_safe_insets, g_fold);
+            g_map_state.globes.configure_map_hud(seed_spec.globe_right_x, seed_spec.globe_diam, seed_spec.globe_k, root_frame);
+        }
         seed_bench_layout(root_frame);
         g_map_seeded = true;
     }
 
+    if g_prev_fold_cover and !g_fold.is_cover and g_fold.orientation != .none {
+        g_map_state.notify_display_swap(g_reduce_motion);
+    }
+    g_prev_fold_cover = g_fold.is_cover;
+
+    if g_onboarding_scene and g_guide != null and g_fold.orientation != g_onboarding_fold_orient {
+        g_onboarding_fold_orient = g_fold.orientation;
+        if !tip_seen(g_session.save.seen_tips, TIP_FIRST_SWAP) {
+            bctx := GuideBoardContext{
+                board = g_board,
+                level = g_session.level,
+                moves_remaining = g_board.moves_remaining(),
+                settled = true,
+                fold_orient = g_fold.orientation,
+                resolve_footprint = resolve_guide_footprint,
+            };
+            guide_freeze_for_scene(g_guide, .first_swap, g_capture_t_ms ?? 1200.0, *bctx);
+        }
+    }
+
+    hinge_sfx_on := g_session != null and g_session.save.sfx_on;
+    emit_hinge_hw := !g_capture and g_hinge_target_t == null;
+    hw_haptics_ticked := false;
+    if scr := g_hinge_script {
+        if tt := g_hinge_target_t {
+            if !g_hinge_script_seeded and root_frame.size.width > 0.0 {
+                drive_globes := g_session.in_menu and !is_m3_globe_regression_scene() and g_fold.orientation != .none;
+                step_hinge_script_deterministic(*scr, tt, root_frame, drive_globes, hinge_sfx_on, g_reduce_motion);
+                g_hinge_script_seeded = true;
+                flush_hinge_log_if_needed(true);
+            }
+        } else {
+            if !g_hinge_script_seeded {
+                s0 := scr.sample(0.0);
+                g_hinge.reset(s0.status, s0.angle);
+                g_hinge_audio.reset();
+                g_hinge_audio.step(
+                    0.0, g_hinge.theta, g_hinge.omega, g_hinge.energy,
+                    g_hinge.status, hinge_sfx_on, true, g_reduce_motion, false,
+                );
+                g_hinge_clock = 0.0;
+                g_hinge_script_seeded = true;
+            } else {
+                g_hinge_clock += g_delta_time;
+                s := scr.sample(g_hinge_clock);
+                g_hinge.update(s.status, s.angle, g_delta_time, g_reduce_motion);
+                g_hinge_audio.step(
+                    g_delta_time, g_hinge.theta, g_hinge.omega, g_hinge.energy,
+                    g_hinge.status, hinge_sfx_on, true, g_reduce_motion, emit_hinge_hw,
+                );
+                if emit_hinge_hw { hw_haptics_ticked = true; }
+                script_finished := g_hinge_clock >= scr.duration() + 0.25 and !g_hinge_log_flushed;
+                flush_hinge_log_if_needed(script_finished);
+            }
+        }
+    } else {
+        inline if @host.os == .ios {
+            s := hinge_ios_sample();
+            g_hinge.update(s.status, s.angle, g_delta_time, g_reduce_motion);
+        } else {
+            g_hinge.update(.unknown, HINGE_PI, g_delta_time, g_reduce_motion);
+        }
+        g_hinge_audio.step(
+            g_delta_time, g_hinge.theta, g_hinge.omega, g_hinge.energy,
+            g_hinge.status, hinge_sfx_on, true, g_reduce_motion, emit_hinge_hw,
+        );
+        if emit_hinge_hw { hw_haptics_ticked = true; }
+        flush_hinge_log_if_needed(false);
+    }
+    if !hw_haptics_ticked and !g_capture {
+        haptic_tick(g_delta_time);
+    }
+    maybe_print_duo_metrics(g_viewport_w, g_viewport_h, g_safe_insets, g_fold);
+
+    hinge_ptr : ?*HingeState = if g_hinge.is_active() then *g_hinge else null;
+    pinned := g_motion != null and g_motion.pinned;
+    if !pinned {
+        gyro_tick(g_delta_time);
+    }
+    motion_s := gyro_sample(g_reduce_motion);
+    if motion_s.active and !g_reduce_motion {
+        match g_fold.orientation {
+            case .vertical: {
+                g_along = math.clamp(motion_s.g2.y, -1.0, 1.0);
+                g_across = math.clamp(motion_s.g2.x, -1.0, 1.0);
+            }
+            case .horizontal: {
+                g_along = math.clamp(motion_s.g2.x, -1.0, 1.0);
+                g_across = math.clamp(motion_s.g2.y, -1.0, 1.0);
+            }
+            case .none: {
+                g_along = 0.0;
+                g_across = 0.0;
+            }
+        }
+    } else {
+        g_along = 0.0;
+        g_across = 0.0;
+    }
+
+    if !g_session.in_menu or g_trans_dir != .idle {
+        if g_board_trans != null {
+            g_board_trans.update(root_frame, g_safe_insets, g_fold, g_delta_time, g_reduce_motion, hinge_ptr);
+        }
+    }
+
+    ev_scale_x : f32 = if raw_vp_w > 0.0 then proj_w / raw_vp_w else 1.0;
+    ev_scale_y : f32 = if raw_vp_h > 0.0 then proj_h / raw_vp_h else 1.0;
+    need_ev_scale := ev_scale_x != 1.0 or ev_scale_y != 1.0;
+
     for *ev in plat.pollEvents() {
         match ev {
             case .quit: {
+                flush_hinge_log_if_needed(true);
                 if g_session != null and !g_capture { g_session.flush_save(); }
                 plat.stop();
             }
             case .background: {
                 g_in_background = true;
-                g_map_state.stop_all_pointers(map_med_scale(root_frame));
+                flush_hinge_log_if_needed(true);
+                g_map_state.stop_all_pointers(map_med_scale(root_frame, g_safe_insets, g_fold));
                 g_drag.clear();
                 g_sel.clear();
                 if g_tactical != null { g_tactical.reset(); }
@@ -1569,7 +1990,7 @@ private frame :: () {
                 gyro_on_foreground();
             }
             case .input: |ie| {
-                input_ev := ie;
+                input_ev := if need_ev_scale then scale_input_event(ie, ev_scale_x, ev_scale_y) else ie;
                 inline if @host.os != .ios and @host.os != .wasm and @host.os != .android {
                     match input_ev {
                         case .keyUp: |e| {
@@ -1602,21 +2023,34 @@ private frame :: () {
                     }
                     push_to_ui := true;
                     if g_session.in_menu {
-                        med_s := map_med_scale(root_frame);
-                        if g_session.selected_preview_level == null {
+                        map_spec := g_map_state.resolve_layout(root_frame, g_safe_insets, g_fold);
+                        if !is_m3_globe_regression_scene() and g_bench_mode == .none {
+                            g_map_state.globes.configure_map_hud(
+                                map_spec.globe_right_x, map_spec.globe_diam, map_spec.globe_k, root_frame);
+                        }
+                        med_s := map_spec.scale_s;
+                        modal_crest_open := !map_spec.crest_is_docked and g_session.selected_preview_level != null;
+                        if !modal_crest_open {
                             match input_ev {
                                 case .pointerDown: |d| {
-                                    if g_map_state.globes.on_pointer_down(d.pointer.value, d.position, map_clock, root_frame) {
+                                    in_verso := map_spec.crest_is_docked
+                                        and d.position.x < root_frame.origin.x + map_spec.plate_rect.origin.x;
+                                    if in_verso {
+                                        // Verso clicks target the docked preview crest and Play medallion.
+                                    } else if g_map_state.globes.on_pointer_down(d.pointer.value, d.position, map_clock, root_frame) {
                                         push_to_ui = false;
                                     } else if g_map_state.dragging {
                                         push_to_ui = false;
                                     } else {
                                         mask := map_mask_bounds(root_frame, g_safe_insets);
-                                        in_mask := d.position.y >= mask.origin.y and d.position.y <= mask.maxY();
+                                        plate_l := root_frame.origin.x + map_spec.plate_rect.origin.x;
+                                        plate_r := plate_l + map_spec.plate_rect.size.width;
+                                        in_mask := d.position.y >= mask.origin.y and d.position.y <= mask.maxY()
+                                            and d.position.x >= plate_l and d.position.x <= plate_r;
                                         if in_mask {
                                             anchors_map : [LEVEL_COUNT]Point;
                                             radii : [LEVEL_COUNT]f32;
-                                            map_node_anchors_map(root_frame, *anchors_map, *radii, g_session);
+                                            map_node_anchors_for_spec(map_spec, root_frame, *anchors_map, *radii, g_session);
                                             down_out := g_map_state.medallions.on_pointer_down(
                                                 d.pointer.value, d.position,
                                                 g_map_state.scroll_y, g_map_state.scroll_vel,
@@ -1751,7 +2185,7 @@ private frame :: () {
                                 }
                                 case .scroll: |s| {
                                     if g_guide != null { g_guide.yield(); }
-                                    g_map_state.on_wheel(s.delta.y, root_frame);
+                                    g_map_state.on_wheel(s.delta.y, root_frame, g_safe_insets, g_fold);
                                     g_map_state.medallions.sync_pull_scroll(g_map_state.scroll_y, med_s);
                                 }
                                 else: {}
@@ -1808,13 +2242,14 @@ private frame :: () {
         android_audio_watchdog(g_delta_time);
     }
 
-    pinned := g_motion != null and g_motion.pinned;
-
     if g_session.in_menu and g_motion != null and !pinned {
         g_motion.clock += g_delta_time;
     }
 
     if !g_session.in_menu {
+        if board_enforce_input_guard(hinge_ptr, g_board_trans, g_drag, g_sel, g_tactical) {
+            sfx_stop_tac_tension();
+        }
         if !pinned {
             if g_tactical != null and g_tactical.is_active() {
                 if level_status(g_board) == .in_progress {
@@ -1902,7 +2337,7 @@ private frame :: () {
     clock := if g_motion != null then g_motion.clock else 0.0;
 
     if g_session.in_menu != g_prev_in_menu {
-        g_map_state.stop_all_pointers(map_med_scale(root_frame));
+        g_map_state.stop_all_pointers(map_med_scale(root_frame, g_safe_insets, g_fold));
         g_drag.clear();
         g_sel.clear();
         if g_tactical != null { g_tactical.reset(); }
@@ -1925,17 +2360,24 @@ private frame :: () {
                 g_map_state.arm_pending_unlock(u);
                 g_session.just_unlocked_level = null;
             }
-            g_map_state.focus_level(g_session.level, root_frame, true);
+            g_map_state.focus_level(g_session.level, root_frame, true, g_safe_insets, g_fold, g_session);
             if g_guide != null { g_guide.on_map_entered(); }
         } else {
             g_pending_unlock_level = null;
             if g_orient != null { g_orient.seeded = false; }
+            if g_board_trans != null {
+                g_board_trans.reset();
+                g_board_trans.update(root_frame, g_safe_insets, g_fold, 0.0, g_reduce_motion, hinge_ptr);
+            }
         }
     }
 
+    map_spec_now := g_map_state.resolve_layout(root_frame, g_safe_insets, g_fold);
+    modal_crest_now := !map_spec_now.crest_is_docked and g_session.selected_preview_level != null;
     gyro_set_map_visible(
-        g_session.in_menu and g_session.selected_preview_level == null
-        and !reduce_motion and !gyro_has_script());
+        ((g_session.in_menu and !modal_crest_now)
+            or (g_hinge.is_active() and g_fold.orientation != .none))
+        and !g_reduce_motion and !gyro_has_script());
 
     if g_trans_dir != .idle and (clock - g_trans_t0) / TRANS_DUR >= 1.0 {
         g_trans_dir = .idle;
@@ -1944,7 +2386,7 @@ private frame :: () {
     if g_session.in_menu and g_trans_dir == .idle {
         if g_pending_unlock_level != null {
             g_pending_unlock_level = null;
-            g_map_state.start_pending_unlock(clock, root_frame);
+            g_map_state.start_pending_unlock(clock, root_frame, g_safe_insets, g_fold);
             sfx_unlock();
             if !g_capture { haptic_success(); }
         }
@@ -1983,37 +2425,45 @@ private frame :: () {
         g_banner_prev_up = banner_now;
     }
 
-    if (g_session.in_menu or g_trans_dir != .idle) and !pinned {
-        g_map_state.tick(g_delta_time, root_frame, clock);
-        gyro_tick(g_delta_time);
-        gev := g_map_state.globes.step(g_delta_time, root_frame, gyro_sample(reduce_motion), reduce_motion);
-        if c := gev.clink {
-            sfx_globe_clink(c.speed);
-            if !g_capture {
-                if h := c.haptic_intensity { haptic_rigid(h); }
+    if g_session.in_menu or g_trans_dir != .idle {
+        if !is_m3_globe_regression_scene() and g_bench_mode == .none {
+            g_map_state.globes.configure_map_hud(
+                map_spec_now.globe_right_x, map_spec_now.globe_diam, map_spec_now.globe_k, root_frame);
+        }
+        if !pinned {
+            g_map_state.tick(g_delta_time, root_frame, clock, g_safe_insets, g_fold, g_reduce_motion, g_session);
+            if g_hinge.is_active() and g_fold.orientation != .none {
+                g_map_state.globes.step_hinge(g_delta_time, *g_hinge, motion_s.g2.x, -motion_s.g2.y, -1.0, g_reduce_motion);
             }
+            gev := g_map_state.globes.step(g_delta_time, root_frame, motion_s, g_reduce_motion);
+            if c := gev.clink {
+                sfx_globe_clink(c.speed);
+                if !g_capture {
+                    if h := c.haptic_intensity { haptic_rigid(h); }
+                }
+            }
+            if gev.edge != null {
+                sfx_globe_edge();
+                if !g_capture { haptic_soft(0.3); }
+            }
+            if g_bench_mode == .map_active and g_map_state.globes.is_asleep() {
+                s := g_map_state.globes.scale;
+                g_map_state.globes.globes[GLOBE_SFX].vel = Point{ x = 420.0 * s, y = 40.0 * s };
+                g_map_state.globes.globes[GLOBE_SFX].asleep = false;
+                g_map_state.globes.globes[GLOBE_MUSIC].vel = Point{ x = -380.0 * s, y = -30.0 * s };
+                g_map_state.globes.globes[GLOBE_MUSIC].asleep = false;
+            }
+            med_s := map_spec_now.scale_s;
+            mev := g_map_state.medallions.tick(g_delta_time, med_s, g_map_state.scroll_y);
+            for k in 0..mev.pluck_count { fire_med_pluck(mev.plucks[k]); }
+            for k in 0..mev.haptic_count { fire_med_haptic(mev.haptics[k]); }
         }
-        if gev.edge != null {
-            sfx_globe_edge();
-            if !g_capture { haptic_soft(0.3); }
-        }
-        if g_bench_mode == .map_active and g_map_state.globes.is_asleep() {
-            s := g_map_state.globes.scale;
-            g_map_state.globes.globes[GLOBE_SFX].vel = Point{ x = 420.0 * s, y = 40.0 * s };
-            g_map_state.globes.globes[GLOBE_SFX].asleep = false;
-            g_map_state.globes.globes[GLOBE_MUSIC].vel = Point{ x = -380.0 * s, y = -30.0 * s };
-            g_map_state.globes.globes[GLOBE_MUSIC].asleep = false;
-        }
-        med_s := map_med_scale(root_frame);
-        mev := g_map_state.medallions.tick(g_delta_time, med_s, g_map_state.scroll_y);
-        for k in 0..mev.pluck_count { fire_med_pluck(mev.plucks[k]); }
-        for k in 0..mev.haptic_count { fire_med_haptic(mev.haptics[k]); }
     }
 
     if !pinned and g_guide != null and g_trans_dir == .idle {
         if g_session.in_menu {
             mctx := GuideMapContext{
-                map_visible = g_session.selected_preview_level == null,
+                map_visible = !modal_crest_now,
                 map_settled = g_map_state.is_settled(),
                 level1_current = map_node_is_current(g_session, 1),
                 total_stars = g_session.total_stars(),
@@ -2039,8 +2489,10 @@ private frame :: () {
                 level = g_session.level,
                 moves_remaining = g_board.moves_remaining(),
                 settled = !cascade_running and g_trans_dir == .idle and !g_drag.active
-                    and (g_tactical == null or !g_tactical.is_active()),
+                    and (g_tactical == null or !g_tactical.is_active())
+                    and !board_input_guarded(hinge_ptr, g_board_trans),
                 cascade_running = cascade_running,
+                fold_orient = g_fold.orientation,
                 resolve_footprint = resolve_guide_footprint,
                 tactical_tension = tac_tension,
                 tactical_q = tac_q,
@@ -2087,6 +2539,8 @@ private frame :: () {
         g_last_path_count = pa_cnt;
     }
 
+    g_renderer.dpiScale = proj_dpi;
+
     inline match @host.os {
         case .ios: {
             layer := gUikitPlat.glLayer;
@@ -2100,7 +2554,7 @@ private frame :: () {
                 g_metal_gpu.resize(gUikitPlat.pixelW, gUikitPlat.pixelH);
             }
             if !g_metal_gpu.beginFrame(CLEAR_COLOR) return;
-            render_scene();
+            render_scene(proj_w, proj_h);
             g_metal_gpu.endFrame(fc.targetPresentTime);
         }
         case .android: {
@@ -2108,7 +2562,7 @@ private frame :: () {
                 g_gles3_gpu.resize(fc.pixelW, fc.pixelH);
             }
             if g_gles3_gpu.beginFrame(CLEAR_COLOR) {
-                render_scene();
+                render_scene(proj_w, proj_h);
                 g_gles3_gpu.endFrame(0.0);
             }
         }
@@ -2122,20 +2576,20 @@ private frame :: () {
                     g_metal_gpu.resize(fc.pixelW, fc.pixelH);
                 }
                 if !g_metal_gpu.beginFrame(CLEAR_COLOR) return;
-                render_scene();
+                render_scene(proj_w, proj_h);
                 g_metal_gpu.endFrame(0.0);
             } else {
                 glViewport(0, 0, fc.pixelW, fc.pixelH);
                 glClearColor(CLEAR_R, CLEAR_G, CLEAR_B, 1.0);
                 glClear(GL_COLOR_BUFFER_BIT);
-                render_scene();
+                render_scene(proj_w, proj_h);
             }
         }
         else: {
             glViewport(0, 0, fc.pixelW, fc.pixelH);
             glClearColor(CLEAR_R, CLEAR_G, CLEAR_B, 1.0);
             glClear(GL_COLOR_BUFFER_BIT);
-            render_scene();
+            render_scene(proj_w, proj_h);
         }
     }
     plat.endFrame();
@@ -2295,6 +2749,70 @@ inline if @host.os == .android {
                                 jniDeleteLocalRef(context.jni, v_ld as *void);
                                 g_android_layout_dump = (strconv.parseInt(i64, ld_s) catch 0) != 0;
                                 context.allocator.free(ld_s);
+                            }
+                            k_hg := jniString(context.jni, "m3te_hinge") as *JString;
+                            v_hg := intent.getStringExtra(k_hg);
+                            jniDeleteLocalRef(context.jni, k_hg as *void);
+                            if v_hg != null {
+                                hg_s := jniStringUtf8(context.jni, v_hg as *void);
+                                jniDeleteLocalRef(context.jni, v_hg as *void);
+                                if hg_s.len > 0 {
+                                    if old := g_android_hinge { context.allocator.free(old); }
+                                    g_android_hinge = hg_s;
+                                } else {
+                                    context.allocator.free(hg_s);
+                                }
+                            }
+                            k_ht := jniString(context.jni, "m3te_hinge_t") as *JString;
+                            v_ht := intent.getStringExtra(k_ht);
+                            jniDeleteLocalRef(context.jni, k_ht as *void);
+                            if v_ht != null {
+                                ht_s := jniStringUtf8(context.jni, v_ht as *void);
+                                jniDeleteLocalRef(context.jni, v_ht as *void);
+                                if ht_s.len > 0 {
+                                    parsed_ok := true;
+                                    ht_v := strconv.parseFloat(f32, ht_s) catch {
+                                        parsed_ok = false;
+                                        0.0
+                                    };
+                                    if parsed_ok { g_android_hinge_t = math.max(0.0, ht_v); }
+                                }
+                                context.allocator.free(ht_s);
+                            }
+                            k_hl := jniString(context.jni, "m3te_hinge_log") as *JString;
+                            v_hl := intent.getStringExtra(k_hl);
+                            jniDeleteLocalRef(context.jni, k_hl as *void);
+                            if v_hl != null {
+                                hl_s := jniStringUtf8(context.jni, v_hl as *void);
+                                jniDeleteLocalRef(context.jni, v_hl as *void);
+                                if hl_s.len > 0 {
+                                    if old := g_android_hinge_log { context.allocator.free(old); }
+                                    g_android_hinge_log = hl_s;
+                                } else {
+                                    context.allocator.free(hl_s);
+                                }
+                            }
+                            k_disp := jniString(context.jni, "m3te_display") as *JString;
+                            v_disp := intent.getStringExtra(k_disp);
+                            jniDeleteLocalRef(context.jni, k_disp as *void);
+                            if v_disp != null {
+                                dp_s := jniStringUtf8(context.jni, v_disp as *void);
+                                jniDeleteLocalRef(context.jni, v_disp as *void);
+                                if dp_s.len > 0 {
+                                    if old := g_android_display { context.allocator.free(old); }
+                                    g_android_display = dp_s;
+                                } else {
+                                    context.allocator.free(dp_s);
+                                }
+                            }
+                            k_rm := jniString(context.jni, "m3te_reduce_motion") as *JString;
+                            v_rm := intent.getStringExtra(k_rm);
+                            jniDeleteLocalRef(context.jni, k_rm as *void);
+                            if v_rm != null {
+                                rm_s := jniStringUtf8(context.jni, v_rm as *void);
+                                jniDeleteLocalRef(context.jni, v_rm as *void);
+                                g_android_reduce_motion = (strconv.parseInt(i64, rm_s) catch 0) != 0;
+                                context.allocator.free(rm_s);
                             }
                             jniDeleteLocalRef(context.jni, intent as *void);
                         }
@@ -2589,22 +3107,48 @@ private apply_verification_scene :: (
     if scene == "map" {
         sess.in_menu = true;
         sess.selected_preview_level = null;
-        g_initial_map_focus = sess.frontier();
+        if !env_is_set("M3TE_MAP_FOCUS") { g_initial_map_focus = sess.frontier(); }
         g_deferred_scene = .globes_rest;
         return;
     }
-    if scene == "preview" {
+    if scene == "preview" or scene == "crest" {
+        lv := sess.selected_preview_level ?? sess.frontier();
         sess.in_menu = true;
-        sess.selected_preview_level = 1;
-        g_initial_map_focus = 1;
+        sess.selected_preview_level = lv;
+        g_initial_map_focus = lv;
         g_deferred_scene = .globes_rest;
         return;
     }
     if scene == "board" {
-        sess.level = 1;
+        lvl : i64 = 1;
+        if slv := env_nonempty("M3TE_START_LEVEL") {
+            defer context.allocator.free(slv);
+            lvl = math.clamp(strconv.parseInt(i64, slv) catch 1, 1, LEVEL_COUNT);
+        }
+        sess.level = lvl;
         sess.in_menu = false;
-        start_level(1);
+        start_level(lvl);
         g_applied_seq = sess.level_seq;
+        return;
+    }
+    if scene == "win_crest" {
+        lvl : i64 = 1;
+        if slv := env_nonempty("M3TE_START_LEVEL") {
+            defer context.allocator.free(slv);
+            lvl = math.clamp(strconv.parseInt(i64, slv) catch 1, 1, LEVEL_COUNT);
+        }
+        sess.level = lvl;
+        sess.in_menu = false;
+        start_level(lvl);
+        g_applied_seq = sess.level_seq;
+        lv := level(lvl);
+        g_board.score = lv.t3 + 450;
+        g_board.moves_made = lv.moves;
+        g_board.finale_move_bonus = 4 * lv.move_bonus;
+        g_fx.arch.reset(g_board.score, lv.t1, lv.t2, lv.t3);
+        sess.last_earned_stars = g_board.stars_earned();
+        sess.last_was_new_best = true;
+        g_banner_since = g_motion.clock - 2.0;
         return;
     }
 
@@ -2628,17 +3172,20 @@ private apply_verification_scene :: (
         }
         return;
     }
-    if scene == "tip_first_swap" {
+    if scene == "tip_first_swap" or scene == "m4_onboarding" {
         sess.level = 1;
         sess.in_menu = false;
         start_level(1);
         g_applied_seq = sess.level_seq;
+        g_onboarding_scene = true;
+        g_onboarding_fold_orient = g_fold.orientation;
         if !tip_seen(sess.save.seen_tips, TIP_FIRST_SWAP) {
             bctx := GuideBoardContext{
                 board = g_board,
                 level = 1,
                 moves_remaining = g_board.moves_remaining(),
                 settled = true,
+                fold_orient = g_fold.orientation,
                 resolve_footprint = resolve_guide_footprint,
             };
             guide_freeze_for_scene(g_guide, .first_swap, t_ms ?? 1200.0, *bctx);
@@ -2754,6 +3301,7 @@ private apply_verification_scene :: (
                 level = 8,
                 moves_remaining = g_board.moves_remaining(),
                 settled = true,
+                fold_orient = g_fold.orientation,
                 resolve_footprint = resolve_guide_footprint,
             };
             guide_freeze_for_scene(g_guide, .mega_combo, t_ms, *bctx);
@@ -2771,6 +3319,7 @@ private apply_verification_scene :: (
                 level = TACTICAL_PROACTIVE_MIN_LEVEL,
                 moves_remaining = g_board.moves_remaining(),
                 settled = true,
+                fold_orient = g_fold.orientation,
                 resolve_footprint = resolve_guide_footprint,
             };
             guide_freeze_for_scene(g_guide, .tactical_proactive, t_ms ?? 1100.0, *bctx);
@@ -3283,6 +3832,11 @@ private AndroidCaptureHook :: struct {
     tips: ?u32 = null;
     motion: ?string = null;
     bench: ?string = null;
+    hinge: ?string = null;
+    hinge_t: ?f32 = null;
+    hinge_log: ?string = null;
+    display: ?string = null;
+    reduce_motion: bool = false;
 
     deinit :: (self: *AndroidCaptureHook) {
         if sc := self.scene {
@@ -3296,6 +3850,18 @@ private AndroidCaptureHook :: struct {
         if bn := self.bench {
             context.allocator.free(bn);
             self.bench = null;
+        }
+        if hg := self.hinge {
+            context.allocator.free(hg);
+            self.hinge = null;
+        }
+        if hl := self.hinge_log {
+            context.allocator.free(hl);
+            self.hinge_log = null;
+        }
+        if dp := self.display {
+            context.allocator.free(dp);
+            self.display = null;
         }
     }
 }
@@ -3325,11 +3891,59 @@ private read_android_capture_hook :: () -> AndroidCaptureHook {
             hook.bench = bn;
             g_android_bench = null;
         }
+        if hg := g_android_hinge {
+            hook.hinge = hg;
+            g_android_hinge = null;
+        }
+        hook.hinge_t = g_android_hinge_t;
+        g_android_hinge_t = null;
+        if hl := g_android_hinge_log {
+            hook.hinge_log = hl;
+            g_android_hinge_log = null;
+        }
+        if dp := g_android_display {
+            hook.display = dp;
+            g_android_display = null;
+        }
+        hook.reduce_motion = g_android_reduce_motion;
+        g_android_reduce_motion = false;
     }
     hook
 }
 
 private shutdown_globals :: () {
+    flush_hinge_log_if_needed(!g_hinge_log_flushed);
+    if lp := g_hinge_log_path {
+        context.allocator.free(lp);
+        g_hinge_log_path = null;
+    }
+    hinge_ios_detach();
+    g_hinge_attached = false;
+    g_display_override = null;
+    g_hinge_script = null;
+    g_hinge_target_t = null;
+    g_hinge_log_flushed = false;
+    g_hinge_log_last_total = 0;
+    g_hinge_script_seeded = false;
+    g_hinge_clock = 0.0;
+    g_hinge = .{};
+    g_hinge_audio.reset();
+    g_fold = .{};
+    g_prev_fold_cover = false;
+    g_reduce_motion = false;
+    g_reduce_motion_override = false;
+    g_print_duo_metrics = false;
+    g_duo_metrics_valid = false;
+    g_duo_last_w = 0.0;
+    g_duo_last_h = 0.0;
+    g_duo_last_safe = .{};
+    g_duo_last_div = null;
+    g_duo_last_status = .unknown;
+    g_duo_last_angle_deg = null;
+    g_along = 0.0;
+    g_across = 0.0;
+    g_onboarding_scene = false;
+    g_onboarding_fold_orient = .none;
     if g_audio != null {
         audio_apply_settings(false, false);
         audio_shutdown();
@@ -3342,6 +3956,7 @@ private shutdown_globals :: () {
         g_capture_scene_name = null;
     }
     if g_map_state != null { context.allocator.free(g_map_state); g_map_state = null; }
+    if g_board_trans != null { context.allocator.free(g_board_trans); g_board_trans = null; }
     if g_ripples != null { context.allocator.free(g_ripples); g_ripples = null; }
     if g_orient != null { context.allocator.free(g_orient); g_orient = null; }
     if g_motion != null { context.allocator.free(g_motion); g_motion = null; }
@@ -3412,6 +4027,20 @@ private shutdown_globals :: () {
                 context.allocator.free(bn);
                 g_android_bench = null;
             }
+            if hg := g_android_hinge {
+                context.allocator.free(hg);
+                g_android_hinge = null;
+            }
+            if hl := g_android_hinge_log {
+                context.allocator.free(hl);
+                g_android_hinge_log = null;
+            }
+            if dp := g_android_display {
+                context.allocator.free(dp);
+                g_android_display = null;
+            }
+            g_android_hinge_t = null;
+            g_android_reduce_motion = false;
         }
         else: {
             if gSdlPlat != null {
@@ -3424,6 +4053,7 @@ private shutdown_globals :: () {
 }
 
 main :: () {
+    g_display_override = display_override_from_env();
     inline match @host.os {
         case .ios: {
             u := context.allocator.make(UIKitPlatform{});
@@ -3454,19 +4084,34 @@ main :: () {
             s.gpuMode = if env_is_set("M3TE_OPENGL") then .opengl else .metal;
             win_w : i32 = 800;
             win_h : i32 = 600;
-            if ww := env_nonempty("M3TE_WIN_W") {
-                defer context.allocator.free(ww);
-                v := strconv.parseInt(i64, ww) catch 800;
-                if v > 0 { win_w = v as i32; }
-            }
-            if wh := env_nonempty("M3TE_WIN_H") {
-                defer context.allocator.free(wh);
-                v := strconv.parseInt(i64, wh) catch 600;
-                if v > 0 { win_h = v as i32; }
+            explicit_size := false;
+            if ov := g_display_override {
+                win_w = math.max(1, math.round(ov.width) as i32);
+                win_h = math.max(1, math.round(ov.height) as i32);
+                explicit_size = true;
+            } else {
+                if ww := env_nonempty("M3TE_WIN_W") {
+                    defer context.allocator.free(ww);
+                    v := strconv.parseInt(i64, ww) catch 800;
+                    if v > 0 { win_w = v as i32; explicit_size = true; }
+                }
+                if wh := env_nonempty("M3TE_WIN_H") {
+                    defer context.allocator.free(wh);
+                    v := strconv.parseInt(i64, wh) catch 600;
+                    if v > 0 { win_h = v as i32; explicit_size = true; }
+                }
             }
             if !s.init("m3te", win_w, win_h) {
                 context.allocator.free(s);
                 return;
+            }
+            if explicit_size {
+                _ = SDL_SetWindowSize(s.window, win_w, win_h);
+                SDL_GetWindowSize(s.window, *s.width, *s.height);
+                SDL_GetWindowSizeInPixels(s.window, *s.pixelW, *s.pixelH);
+                wf : f32 = s.width as f32;
+                pw : f32 = s.pixelW as f32;
+                s.dpiScale = if wf > 0.0 then pw / wf else 1.0;
             }
             g_plat = s as Platform;
             gSdlPlat = s;
@@ -3482,9 +4127,25 @@ main :: () {
         else: {
             s := context.allocator.make(SdlPlatform{});
             s.gpuMode = .opengl;
-            if !s.init("m3te", 800, 600) {
+            win_w : i32 = 800;
+            win_h : i32 = 600;
+            explicit_size := false;
+            if ov := g_display_override {
+                win_w = math.max(1, math.round(ov.width) as i32);
+                win_h = math.max(1, math.round(ov.height) as i32);
+                explicit_size = true;
+            }
+            if !s.init("m3te", win_w, win_h) {
                 context.allocator.free(s);
                 return;
+            }
+            if explicit_size {
+                _ = SDL_SetWindowSize(s.window, win_w, win_h);
+                SDL_GetWindowSize(s.window, *s.width, *s.height);
+                SDL_GetWindowSizeInPixels(s.window, *s.pixelW, *s.pixelH);
+                wf : f32 = s.width as f32;
+                pw : f32 = s.pixelW as f32;
+                s.dpiScale = if wf > 0.0 then pw / wf else 1.0;
             }
             g_plat = s as Platform;
             gSdlPlat = s;
@@ -3493,9 +4154,20 @@ main :: () {
 
     plat := g_plat ?? return;
     fc := plat.beginFrame();
-    g_viewport_w = fc.viewportW;
-    g_viewport_h = fc.viewportH;
-    g_safe_insets = plat.safeInsets();
+    if ov := g_display_override {
+        g_viewport_w = ov.width;
+        g_viewport_h = ov.height;
+        g_safe_insets = ov.safe;
+        if !ov.is_duo and ov.safe.top == 0.0 and ov.safe.bottom == 0.0 {
+            g_safe_insets = plat.safeInsets();
+        }
+        g_fold = ov.fold;
+    } else {
+        g_viewport_w = fc.viewportW;
+        g_viewport_h = fc.viewportH;
+        g_safe_insets = plat.safeInsets();
+        g_fold = .{};
+    }
 
     gpu : ?GPU = null;
     inline match @host.os {
@@ -3562,16 +4234,56 @@ main :: () {
     g_orient = context.allocator.make(OrientAnim{});
     g_ripples = context.allocator.make(TouchRipples{});
     g_map_state = context.allocator.make(MapState{});
+    g_board_trans = context.allocator.make(BoardTransitionState{});
     g_guide = context.allocator.make(GuideState.init());
     g_tactical = context.allocator.make(TacticalGesture{});
 
     android_hook := read_android_capture_hook();
     defer android_hook.deinit();
 
+    if g_display_override == null {
+        if ad := android_hook.display {
+            g_display_override = parse_display_override(ad);
+        }
+    }
+    if ov := g_display_override {
+        g_viewport_w = ov.width;
+        g_viewport_h = ov.height;
+        g_safe_insets = ov.safe;
+        if !ov.is_duo and ov.safe.top == 0.0 and ov.safe.bottom == 0.0 {
+            g_safe_insets = plat.safeInsets();
+        }
+        g_fold = ov.fold;
+    }
+
+    g_hinge_script = hinge_script_from_env();
+    if g_hinge_script == null {
+        if ah := android_hook.hinge {
+            g_hinge_script = parse_hinge_script(ah);
+        }
+    }
+    g_hinge_target_t = hinge_target_time_from_env();
+    if g_hinge_target_t == null {
+        g_hinge_target_t = android_hook.hinge_t;
+    }
+    g_hinge_log_path = hinge_log_path_from_env();
+    if g_hinge_log_path == null {
+        if ahl := android_hook.hinge_log {
+            g_hinge_log_path = context.allocator.clone(ahl);
+        }
+    }
+    g_reduce_motion_override = android_hook.reduce_motion or env_flag_on("M3TE_REDUCE_MOTION");
+    g_reduce_motion = plat.reduceMotion() or g_reduce_motion_override;
+    g_print_duo_metrics = env_flag_on("M3TE_PRINT_DUO_METRICS");
+
     t_ms_override : ?f32 = android_hook.t_ms;
     if tms := env_nonempty("M3TE_T") {
         defer context.allocator.free(tms);
         t_ms_override = strconv.parseFloat(f32, tms) catch 0.0;
+    }
+    if tms2 := env_nonempty("M3TE_T_MS") {
+        defer context.allocator.free(tms2);
+        t_ms_override = strconv.parseFloat(f32, tms2) catch 0.0;
     }
     tips_override : ?u32 = android_hook.tips;
     if tps := env_nonempty("M3TE_TIPS") {
@@ -3599,7 +4311,8 @@ main :: () {
     has_anim_hook := env_is_set("M3TE_ANIM_TIME") or android_hook.anim_time != null;
     has_motion_hook := env_is_set("M3TE_MOTION") or android_hook.motion != null;
     g_capture = has_map_hook or has_board_hook or has_anim_hook
-        or t_ms_override != null or tips_override != null or has_motion_hook or bench_mode != .none;
+        or t_ms_override != null or tips_override != null or has_motion_hook
+        or bench_mode != .none or g_hinge_target_t != null;
     start_on_board := has_board_hook or (has_anim_hook and !has_map_hook);
 
     if android_hook.annotate or env_flag_on("M3TE_ANNOTATE") {
@@ -3695,6 +4408,7 @@ main :: () {
                     level = 1,
                     moves_remaining = g_board.moves_remaining(),
                     settled = true,
+                    fold_orient = g_fold.orientation,
                     resolve_footprint = resolve_guide_footprint,
                 };
                 guide_freeze_for_scene(g_guide, .first_swap, 1200.0, *bctx);
@@ -3746,6 +4460,7 @@ main :: () {
         g_trans_dir = .to_game;
         g_trans_t0 = g_motion.clock - (strconv.parseFloat(f32, tr) catch 0.0) * TRANS_DUR;
         if g_orient != null { g_orient.seeded = false; }
+        if g_board_trans != null { g_board_trans.reset(); }
     }
 
     if env_flag_on("M3TE_FPS") {
@@ -3838,6 +4553,7 @@ main :: () {
     g_session = sess;
 
     plat.runFrameLoop(frame);
+    hinge_ios_detach();
     plat.shutdown();
     shutdown_globals();
 }

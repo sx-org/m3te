@@ -56,6 +56,54 @@ inline match @host.os {
         private g_android_display : ?string = null;
         private g_android_reduce_motion : bool = false;
 
+        private ANDROID_BACK_PRIORITY_DEFAULT :i32: 0;
+        private ANDROID_HAPTIC_CLOCK_TICK     :i32: 4;
+
+        private g_android_back_want       : atomic.Atomic(i64) = .{ value = 0 };
+        private g_android_back_started    : atomic.Atomic(i64) = .{ value = 0 };
+        private g_android_back_invoked    : atomic.Atomic(i64) = .{ value = 0 };
+        private g_android_back_cancelled  : atomic.Atomic(i64) = .{ value = 0 };
+        private g_android_back_progress_q : atomic.Atomic(i64) = .{ value = 0 };
+        private g_android_back_tick_req   : atomic.Atomic(i64) = .{ value = 0 };
+
+        private g_android_back_ref_mutex  : c.MutexBuf = .{};
+        private g_android_vm              : ?*void = null;
+        private g_android_activity_ref    : ?*void = null;
+        private g_android_back_view_ref   : ?*void = null;
+        private g_android_back_runnable   : ?*void = null;
+        private g_android_back_cb_ref     : ?*void = null;
+        private g_android_back_sdk        : i32 = 0;
+        private g_android_back_registered : bool = false;
+        private g_android_render_attached : bool = false;
+        private g_android_back_seen_start : i64 = 0;
+        private g_android_back_seen_inv   : i64 = 0;
+        private g_android_back_seen_can   : i64 = 0;
+        private g_android_back_last_want  : ?bool = null;
+
+        private JRunnable :: @JniClass("java/lang/Runnable") @extern() { }
+
+        private JBackEvent :: @JniClass("android/window/BackEvent") @extern() {
+            getProgress :: (self: *Self) -> f32;
+        }
+
+        private OnBackInvokedCallback :: @JniClass("android/window/OnBackInvokedCallback") @extern() { }
+
+        private OnBackAnimationCallback :: @JniClass("android/window/OnBackAnimationCallback") @extern() { }
+
+        private OnBackInvokedDispatcher :: @JniClass("android/window/OnBackInvokedDispatcher") @extern() {
+            registerOnBackInvokedCallback   :: (self: *Self, priority: i32, callback: *OnBackInvokedCallback);
+            unregisterOnBackInvokedCallback :: (self: *Self, callback: *OnBackInvokedCallback);
+        }
+
+        private BackActivity :: @JniClass("android/app/Activity", extends = JContext) @extern() {
+            getOnBackInvokedDispatcher :: (self: *Self) -> *OnBackInvokedDispatcher;
+            runOnUiThread              :: (self: *Self, action: *JRunnable);
+        }
+
+        private HapticView :: @JniClass("android/view/View") @extern() {
+            performHapticFeedback :: (self: *Self, feedbackConstant: i32) -> bool;
+        }
+
         private FilesContext :: @JniClass("android/content/Context") @extern() {
             getFilesDir :: (self: *Self) -> *JFile;
         }
@@ -137,12 +185,113 @@ inline match @host.os {
                 }
             }
         }
+
+        private android_ui_unregister_back :: (env: *void, act: *BackActivity) {
+            if g_android_back_sdk < 33 or !g_android_back_registered return;
+            cb_ref := g_android_back_cb_ref ?? {
+                g_android_back_registered = false;
+                return;
+            };
+            push .{ jni = env } {
+                disp := act.getOnBackInvokedDispatcher();
+                if disp != null {
+                    disp.unregisterOnBackInvokedCallback(cb_ref as *OnBackInvokedCallback);
+                }
+                if jniExceptionCheck(env) { jniExceptionClear(env); }
+            }
+            g_android_back_registered = false;
+        }
+
+        private android_ui_unregister_back_current :: (env: *void) {
+            if act_ref := g_android_activity_ref {
+                android_ui_unregister_back(env, act_ref as *BackActivity);
+            }
+        }
+
+        private android_ui_sync_back_and_tick :: (env: *void) {
+            push .{ jni = env } {
+                if g_android_back_tick_req.swap(0, .acqRel) != 0 {
+                    if v := g_android_back_view_ref {
+                        _ = (v as *HapticView).performHapticFeedback(ANDROID_HAPTIC_CLOCK_TICK);
+                    }
+                }
+                if g_android_back_sdk >= 33 {
+                    if act_ref := g_android_activity_ref {
+                        act := act_ref as *BackActivity;
+                        want := g_android_back_want.load(.acquire) != 0;
+                        if want and !g_android_back_registered {
+                            // Instantiate each callback class only at its minimum API level.
+                            if g_android_back_cb_ref == null {
+                                if g_android_back_sdk >= 34 {
+                                    cb := SxBackCallback.new();
+                                    g_android_back_cb_ref = jniNewGlobalRef(env, cb as *void);
+                                } else {
+                                    cb := SxBackInvokedCallback.new();
+                                    g_android_back_cb_ref = jniNewGlobalRef(env, cb as *void);
+                                }
+                            }
+                            if cb_ref := g_android_back_cb_ref {
+                                disp := act.getOnBackInvokedDispatcher();
+                                if disp != null {
+                                    disp.registerOnBackInvokedCallback(
+                                        ANDROID_BACK_PRIORITY_DEFAULT,
+                                        cb_ref as *OnBackInvokedCallback);
+                                    g_android_back_registered = true;
+                                }
+                            }
+                        } else if !want and g_android_back_registered {
+                            android_ui_unregister_back(env, act);
+                        }
+                    }
+                }
+                if jniExceptionCheck(env) { jniExceptionClear(env); }
+            }
+        }
+
+        private android_post_back_sync :: () {
+            vm := g_android_vm ?? return;
+            env : *void = null;
+            if existing := jniThreadEnv(vm) {
+                env = existing;
+            } else {
+                env = jniAttachThread(vm);
+                g_android_render_attached = true;
+            }
+            c.pthread_mutex_lock(*g_android_back_ref_mutex);
+            if act_ref := g_android_activity_ref {
+                if run_ref := g_android_back_runnable {
+                    if jniPushLocalFrame(env, 8) {
+                        push .{ jni = env } {
+                            (act_ref as *BackActivity).runOnUiThread(run_ref as *JRunnable);
+                        }
+                        if jniExceptionCheck(env) { jniExceptionClear(env); }
+                        jniPopLocalFrame(env);
+                    }
+                }
+            }
+            c.pthread_mutex_unlock(*g_android_back_ref_mutex);
+        }
+
+        private android_sync_back_want :: (want_board: bool) {
+            if g_android_back_last_want == want_board return;
+            g_android_back_last_want = want_board;
+            g_android_back_want.store(if want_board then 1 else 0, .release);
+            if g_android_back_sdk >= 33 {
+                android_post_back_sync();
+            }
+        }
+
+        private android_request_back_tick :: () {
+            g_android_back_tick_req.store(1, .release);
+            android_post_back_sync();
+        }
     }
     else: {
         @import "modules/platform/sdl3.sx";
     }
 }
 @import "src/game/board.sx";
+@import "src/game/board_layout.sx";
 @import "src/game/layout_tier.sx";
 @import "src/platform/hinge.sx";
 @import "src/audio/hinge_audio.sx";
@@ -161,6 +310,7 @@ inline match @host.os {
 @import "src/game/medallions.sx";
 @import "src/game/map_perspective.sx";
 @import "src/game/map_zoom.sx";
+@import "src/game/swipe_back.sx";
 @import "src/game/map_swift.sx";
 @import "src/game/shrine3d.sx";
 @import "src/save/save.sx";
@@ -301,6 +451,7 @@ private g_bench_done     : bool = false;
 private g_bench_samples  : [BENCH_FRAMES]f32;
 
 private g_trans_dir : ZoomDir = .idle;
+private g_trans_curve : ZoomCurve = .timed;
 private g_trans_t0 : f32 = 0.0;
 private g_trans_dur : f32 = ZOOM_IN_DUR;
 private g_trans_level : i64 = 1;
@@ -313,6 +464,9 @@ private g_pending_post_zoom_at : ?f32 = null;
 private g_prev_in_menu : bool = true;
 private g_pending_unlock_level : ?i64 = null;
 private g_pending_star_improve : ?StarImprove = null;
+private g_back : SwipeBack = .{};
+private g_back_last_w : f32 = 0.0;
+private g_back_last_h : f32 = 0.0;
 
 private g_hinge : HingeState = .{};
 private g_hinge_audio : HingeAudioController = .{};
@@ -1065,6 +1219,122 @@ private current_board_focus :: (root_frame: Frame) -> Point {
     }
 }
 
+private current_board_grid_frame :: (root_frame: Frame) -> Frame {
+    if g_board_trans != null and g_board_trans.seeded {
+        return g_board_trans.disp_layout.grid_frame();
+    }
+    if g_orient != null and g_orient.seeded {
+        return g_orient.disp_layout.grid_frame();
+    }
+    bs := solve_board_layout(root_frame.size.width, root_frame.size.height, g_safe_insets, g_fold);
+    lay := BoardLayout{};
+    lay.compute_from_spec(*bs);
+    g := lay.grid_frame();
+    Frame.make(
+        root_frame.origin.x + g.origin.x,
+        root_frame.origin.y + g.origin.y,
+        g.size.width,
+        g.size.height,
+    )
+}
+
+private apply_swipe_back_out :: (out: SwipeBackOut, root_frame: Frame, cancel_ev: ?PointerEvent = null) {
+    if out.stole {
+        if ce := cancel_ev {
+            g_root.queue.push(.pointerCancel(ce));
+        }
+        g_drag.clear();
+        g_sel.clear();
+        if g_tactical != null { g_tactical.reset(); }
+        g_banner_skip_pointer = null;
+        sfx_stop_tac_tension();
+        g_map_state.focus_level(g_session.level, root_frame, false, g_safe_insets, g_fold, g_session);
+        capture_map_zoom_start(g_session.level, root_frame);
+        g_prev_map_scroll_y = g_map_state.scroll_y;
+        g_trans_dir = .to_menu;
+        g_trans_curve = .scrub;
+    }
+    if out.tick and !g_capture {
+        haptic_soft(0.35);
+        inline if @host.os == .android {
+            android_request_back_tick();
+        }
+    }
+    if out.committed {
+        g_session.to_menu();
+    }
+    if out.commit_cold {
+        if !g_session.in_menu {
+            g_session.to_menu();
+        }
+    }
+    if out.finished_commit {
+        clock := if g_motion != null then g_motion.clock else 0.0;
+        g_trans_dir = .idle;
+        g_trans_curve = .timed;
+        g_pending_post_zoom_at = clock + 0.10;
+    }
+    if out.restored {
+        g_trans_dir = .idle;
+        g_trans_curve = .timed;
+    }
+}
+
+private drain_android_back :: (root_frame: Frame) {
+    inline if @host.os == .android {
+        started := g_android_back_started.load(.acquire);
+        invoked := g_android_back_invoked.load(.acquire);
+        cancelled := g_android_back_cancelled.load(.acquire);
+        has_start := started != g_android_back_seen_start;
+        has_inv := invoked != g_android_back_seen_inv;
+        has_can := cancelled != g_android_back_seen_can;
+        g_android_back_seen_start = started;
+        g_android_back_seen_inv = invoked;
+        g_android_back_seen_can = cancelled;
+
+        if g_session.in_menu return;
+        now_ns_raw := time.monoNs();
+        now_ns : u64 = if now_ns_raw > 0 then now_ns_raw as u64 else 0;
+        prog_q := g_android_back_progress_q.load(.acquire);
+        raw_p := math.clamp((prog_q as f32) / 65536.0, 0.0 as f32, 1.0 as f32);
+
+        if g_back.phase == .tracking and g_back.source == .system {
+            if has_can and has_start {
+                apply_swipe_back_out(g_back.system_cancel(g_reduce_motion), root_frame);
+                apply_swipe_back_out(g_back.system_start(now_ns), root_frame);
+                apply_swipe_back_out(g_back.system_progress(raw_p, now_ns), root_frame);
+                if has_inv {
+                    apply_swipe_back_out(g_back.system_invoke(g_reduce_motion), root_frame);
+                }
+            } else if has_can {
+                apply_swipe_back_out(g_back.system_cancel(g_reduce_motion), root_frame);
+            } else if has_inv {
+                apply_swipe_back_out(g_back.system_progress(raw_p, now_ns), root_frame);
+                apply_swipe_back_out(g_back.system_invoke(g_reduce_motion), root_frame);
+            } else {
+                apply_swipe_back_out(g_back.system_progress(raw_p, now_ns), root_frame);
+            }
+            return;
+        }
+
+        if has_start {
+            if g_trans_dir == .idle or g_back.is_active() {
+                apply_swipe_back_out(g_back.system_start(now_ns), root_frame);
+                apply_swipe_back_out(g_back.system_progress(raw_p, now_ns), root_frame);
+                if has_inv {
+                    apply_swipe_back_out(g_back.system_invoke(g_reduce_motion), root_frame);
+                } else if has_can {
+                    apply_swipe_back_out(g_back.system_cancel(g_reduce_motion), root_frame);
+                }
+            }
+        } else if has_inv {
+            apply_swipe_back_out(g_back.system_invoke(g_reduce_motion), root_frame);
+        }
+    } else {
+        _ = root_frame;
+    }
+}
+
 private capture_map_zoom_start :: (lv: i64, root_frame: Frame) {
     spec := g_map_state.resolve_layout(root_frame, g_safe_insets, g_fold, g_reduce_motion);
     m := map_metrics_for_spec(spec, root_frame);
@@ -1146,10 +1416,16 @@ private build_app :: (root_frame: Frame) -> AppZoom {
     }
 
     t : f32 = 1.0;
-    if g_trans_dir != .idle {
+    if g_back.is_active() {
+        t = g_back.p;
+    } else if g_trans_dir != .idle {
         dur := math.max(0.001, g_trans_dur);
         t = (clock - g_trans_t0) / dur;
-        if t >= 1.0 { g_trans_dir = .idle; t = 1.0; }
+        if t >= 1.0 {
+            g_trans_dir = .idle;
+            g_trans_curve = .timed;
+            t = 1.0;
+        }
     }
     zooming := g_trans_dir != .idle;
 
@@ -1174,7 +1450,7 @@ private build_app :: (root_frame: Frame) -> AppZoom {
         tc := math.clamp(t, 0.0, 1.0);
         zf := if g_trans_dir == .to_game
             then eval_zoom_to_game(tc, g_trans_map_rect, b_rect, g_trans_plate_rect, root_frame, g_trans_level, g_trans_node_r, g_trans_scale_s, g_reduce_motion)
-            else eval_zoom_to_menu(tc, g_trans_map_rect, b_rect, g_trans_plate_rect, root_frame, g_trans_level, g_trans_scale_s, g_reduce_motion);
+            else eval_zoom_to_menu(tc, g_trans_map_rect, b_rect, g_trans_plate_rect, root_frame, g_trans_level, g_trans_scale_s, g_reduce_motion, g_trans_curve);
         zoom_frame = zf;
         want_map = zf.build_map;
         want_board = true;
@@ -2037,8 +2313,20 @@ private frame :: () {
         size = Size{ width = g_viewport_w, height = g_viewport_h },
     };
 
+    if g_back_last_w > 0.0 and g_back_last_h > 0.0
+        and (math.abs(g_viewport_w - g_back_last_w) > 0.5 or math.abs(g_viewport_h - g_back_last_h) > 0.5) {
+        if g_back.phase != .idle {
+            apply_swipe_back_out(g_back.abort(), root_frame);
+        }
+    }
+    g_back_last_w = g_viewport_w;
+    g_back_last_h = g_viewport_h;
+
     inline if @host.os == .android {
         if g_android_pause_reset.swap(0, .acqRel) != 0 {
+            if g_back.phase != .idle {
+                apply_swipe_back_out(g_back.abort(), root_frame);
+            }
             g_map_state.stop_all_pointers(map_med_scale(root_frame, g_safe_insets, g_fold));
             g_drag.clear();
             g_sel.clear();
@@ -2184,6 +2472,9 @@ private frame :: () {
             case .background: {
                 g_in_background = true;
                 flush_hinge_log_if_needed(true);
+                if g_back.phase != .idle {
+                    apply_swipe_back_out(g_back.abort(), root_frame);
+                }
                 g_map_state.stop_all_pointers(map_med_scale(root_frame, g_safe_insets, g_fold));
                 g_drag.clear();
                 g_sel.clear();
@@ -2217,7 +2508,62 @@ private frame :: () {
                     }
                     else: {}
                 }
-                if g_trans_dir != .idle {
+                swipe_swallowed := false;
+                if !g_session.in_menu or g_back.phase != .idle {
+                    back_grid := current_board_grid_frame(root_frame);
+                    back_banner := banner_up(g_board, g_anim);
+                    back_guarded := board_input_guarded(hinge_ptr, g_board_trans);
+                    if back_guarded and g_back.phase != .idle {
+                        apply_swipe_back_out(g_back.abort(), root_frame);
+                    } else {
+                        match input_ev {
+                            case .pointerDown: |d| {
+                                if !g_session.in_menu and g_trans_dir == .idle and !back_guarded
+                                    and d.button != .secondary and d.button != .middle {
+                                    ev_ns : u64 = if d.header.timeNs > 0 then d.header.timeNs as u64 else 0;
+                                    bout := g_back.on_pointer_down(
+                                        d.pointer.value, d.position, ev_ns,
+                                        g_safe_insets.left, g_viewport_w, back_grid, back_banner);
+                                    apply_swipe_back_out(bout, root_frame);
+                                }
+                            }
+                            case .pointerMove: |d| {
+                                if g_back.phase == .armed or (g_back.phase == .tracking and g_back.source == .touch) {
+                                    was_tracking := g_back.phase == .tracking and g_back.pointer == d.pointer.value;
+                                    ev_ns : u64 = if d.header.timeNs > 0 then d.header.timeNs as u64 else 0;
+                                    bout := g_back.on_pointer_move(d.pointer.value, d.position, ev_ns, g_viewport_w);
+                                    if bout.stole {
+                                        apply_swipe_back_out(bout, root_frame, d);
+                                        swipe_swallowed = true;
+                                    } else {
+                                        apply_swipe_back_out(bout, root_frame);
+                                        if was_tracking { swipe_swallowed = true; }
+                                    }
+                                }
+                            }
+                            case .pointerUp: |d| {
+                                if g_back.phase == .armed or (g_back.phase == .tracking and g_back.source == .touch) {
+                                    was_tracking := g_back.phase == .tracking and g_back.pointer == d.pointer.value;
+                                    ev_ns : u64 = if d.header.timeNs > 0 then d.header.timeNs as u64 else 0;
+                                    bout := g_back.on_pointer_up(d.pointer.value, d.position, ev_ns, g_reduce_motion);
+                                    apply_swipe_back_out(bout, root_frame);
+                                    if was_tracking { swipe_swallowed = true; }
+                                }
+                            }
+                            case .pointerCancel: |d| {
+                                if g_back.phase == .armed or (g_back.phase == .tracking and g_back.source == .touch) {
+                                    was_tracking := g_back.phase == .tracking and g_back.pointer == d.pointer.value;
+                                    bout := g_back.on_pointer_cancel(d.pointer.value);
+                                    apply_swipe_back_out(bout, root_frame);
+                                    if was_tracking { swipe_swallowed = true; }
+                                }
+                            }
+                            else: {}
+                        }
+                    }
+                }
+                if swipe_swallowed {
+                } else if g_trans_dir != .idle {
                     match input_ev {
                         case .pointerUp:     g_root.queue.push(input_ev);
                         case .pointerCancel: g_root.queue.push(input_ev);
@@ -2448,6 +2794,8 @@ private frame :: () {
     // Never touch the GPU while backgrounded.
     if g_in_background return;
 
+    drain_android_back(root_frame);
+
     g_root.parity = 1 - g_root.parity;
     g_root.arenas[g_root.parity].reset();
     g_root.paragraphs.beginFrame();
@@ -2483,6 +2831,9 @@ private frame :: () {
     if !g_session.in_menu {
         if board_enforce_input_guard(hinge_ptr, g_board_trans, g_drag, g_sel, g_tactical) {
             sfx_stop_tac_tension();
+            if g_back.phase != .idle {
+                apply_swipe_back_out(g_back.abort(), root_frame);
+            }
         }
         if !pinned {
             if g_tactical != null and g_tactical.is_active() {
@@ -2574,9 +2925,13 @@ private frame :: () {
         g_banner_skip_pointer = null;
         sfx_stop_tac_tension();
 
-        g_trans_dir = if g_session.in_menu then .to_menu else .to_game;
-        g_trans_dur = active_zoom_dur(g_trans_dir, g_reduce_motion);
-        g_trans_t0 = clock;
+        from_swipe := g_session.in_menu and g_back.phase == .settle_commit;
+        if !from_swipe {
+            g_trans_dir = if g_session.in_menu then .to_menu else .to_game;
+            g_trans_curve = .timed;
+            g_trans_dur = active_zoom_dur(g_trans_dir, g_reduce_motion);
+            g_trans_t0 = clock;
+        }
         g_prev_in_menu = g_session.in_menu;
         if g_session.in_menu {
             g_anim.init();
@@ -2596,12 +2951,17 @@ private frame :: () {
                 g_map_state.arm_pending_star_improve(si);
                 g_session.just_improved = null;
             }
-            g_pending_post_zoom_at = clock + g_trans_dur + 0.10;
-            g_map_state.focus_level(g_session.level, root_frame, false, g_safe_insets, g_fold, g_session);
-            capture_map_zoom_start(g_session.level, root_frame);
-            g_prev_map_scroll_y = g_map_state.scroll_y;
+            if !from_swipe {
+                g_pending_post_zoom_at = clock + g_trans_dur + 0.10;
+                g_map_state.focus_level(g_session.level, root_frame, false, g_safe_insets, g_fold, g_session);
+                capture_map_zoom_start(g_session.level, root_frame);
+                g_prev_map_scroll_y = g_map_state.scroll_y;
+            } else {
+                g_pending_post_zoom_at = null;
+            }
             if g_guide != null { g_guide.on_map_entered(); }
         } else {
+            if g_back.phase != .idle { g_back.reset(); }
             capture_map_zoom_start(g_session.level, root_frame);
             g_pending_post_zoom_at = null;
             g_pending_unlock_level = null;
@@ -2616,14 +2976,23 @@ private frame :: () {
         }
     }
 
+    if !pinned and g_back.is_active() {
+        apply_swipe_back_out(g_back.tick(g_delta_time), root_frame);
+    }
+
+    inline if @host.os == .android {
+        android_sync_back_want(!g_session.in_menu);
+    }
+
     map_spec_now := g_map_state.resolve_layout(root_frame, g_safe_insets, g_fold);
     gyro_set_map_visible(
         (g_session.in_menu
             or (g_hinge.is_active() and g_fold.orientation != .none))
         and !g_reduce_motion and !gyro_has_script());
 
-    if g_trans_dir != .idle and (clock - g_trans_t0) / math.max(0.001, g_trans_dur) >= 1.0 {
+    if !g_back.is_active() and g_trans_dir != .idle and (clock - g_trans_t0) / math.max(0.001, g_trans_dur) >= 1.0 {
         g_trans_dir = .idle;
+        g_trans_curve = .timed;
     }
 
     post_zoom_ready := true;
@@ -2922,6 +3291,48 @@ private frame :: () {
 }
 
 inline if @host.os == .android {
+    SxBackCallback :: @JniClass("co/swipelab/m3te/SxBackCallback", implements = .[OnBackAnimationCallback]) {
+        new :: () -> *Self;
+
+        onBackStarted :: (self: *Self, backEvent: *JBackEvent) {
+            _ = backEvent;
+            g_android_back_progress_q.store(0, .release);
+            _ = g_android_back_started.fetchAdd(1, .acqRel);
+        }
+
+        onBackProgressed :: (self: *Self, backEvent: *JBackEvent) {
+            p := math.clamp(backEvent.getProgress(), 0.0 as f32, 1.0 as f32);
+            q := math.round(p * 65536.0) as i64;
+            g_android_back_progress_q.store(q, .release);
+        }
+
+        onBackInvoked :: (self: *Self) {
+            _ = g_android_back_invoked.fetchAdd(1, .acqRel);
+            android_ui_unregister_back_current(context.jni);
+        }
+
+        onBackCancelled :: (self: *Self) {
+            _ = g_android_back_cancelled.fetchAdd(1, .acqRel);
+        }
+    }
+
+    SxBackInvokedCallback :: @JniClass("co/swipelab/m3te/SxBackInvokedCallback", implements = .[OnBackInvokedCallback]) {
+        new :: () -> *Self;
+
+        onBackInvoked :: (self: *Self) {
+            _ = g_android_back_invoked.fetchAdd(1, .acqRel);
+            android_ui_unregister_back_current(context.jni);
+        }
+    }
+
+    SxBackSyncRunnable :: @JniClass("co/swipelab/m3te/SxBackSyncRunnable", implements = .[JRunnable]) {
+        new :: () -> *Self;
+
+        run :: (self: *Self) {
+            android_ui_sync_back_and_tick(context.jni);
+        }
+    }
+
     SxApp :: @JniClass("co/swipelab/m3te/SxApp", main = true, implements = .[SurfaceHolderCallback]) {
         onCreate :: (self: *Self, b: *Bundle) {
             super.onCreate(b);
@@ -3127,6 +3538,23 @@ inline if @host.os == .android {
             android_configure_edge_to_edge(context.jni, a);
             android_update_display_density(context.jni, a);
             android_update_display_rotation(context.jni, a);
+
+            if g_android_vm == null {
+                g_android_vm = jniJavaVm(context.jni);
+                g_android_back_sdk = jniStaticIntField(context.jni, "android/os/Build$VERSION", "SDK_INT");
+                push .{ jni = context.jni } {
+                    r := SxBackSyncRunnable.new();
+                    g_android_back_runnable = jniNewGlobalRef(context.jni, r as *void);
+                }
+            }
+            c.pthread_mutex_lock(*g_android_back_ref_mutex);
+            if old_a := g_android_activity_ref { jniDeleteGlobalRef(context.jni, old_a); }
+            if old_v := g_android_back_view_ref { jniDeleteGlobalRef(context.jni, old_v); }
+            g_android_activity_ref = jniNewGlobalRef(context.jni, self);
+            g_android_back_view_ref = jniNewGlobalRef(context.jni, view);
+            c.pthread_mutex_unlock(*g_android_back_ref_mutex);
+            g_android_back_registered = false;
+            android_ui_sync_back_and_tick(context.jni);
         }
 
         onConfigurationChanged :: (self: *Self, newConfig: *JConfiguration) {
@@ -3157,8 +3585,27 @@ inline if @host.os == .android {
         }
 
         onDestroy :: (self: *Self) {
+            android_ui_unregister_back(context.jni, self as *BackActivity);
+            c.pthread_mutex_lock(*g_android_back_ref_mutex);
+            if old_a := g_android_activity_ref {
+                jniDeleteGlobalRef(context.jni, old_a);
+                g_android_activity_ref = null;
+            }
+            if old_v := g_android_back_view_ref {
+                jniDeleteGlobalRef(context.jni, old_v);
+                g_android_back_view_ref = null;
+            }
+            c.pthread_mutex_unlock(*g_android_back_ref_mutex);
             if g_session != null and !g_capture { g_session.flush_save(); }
             super.onDestroy();
+        }
+
+        onBackPressed :: (self: *Self) {
+            if g_android_back_want.load(.acquire) != 0 {
+                _ = g_android_back_invoked.fetchAdd(1, .acqRel);
+                return;
+            }
+            super.onBackPressed();
         }
 
         surfaceCreated :: (self: *Self, holder: *SurfaceHolder) {
@@ -3444,6 +3891,50 @@ private apply_verification_scene :: (
         g_deferred_scene = .globes_rest;
         return;
     }
+    if scene == "shrine_day" {
+        apply_demo_progress(sess, 0);
+        sess.save.seen_tips = tips_override ?? TIP_VALID_MASK;
+        sess.in_menu = true;
+        g_initial_map_focus = LEVEL_COUNT;
+        g_motion.clock = (t_ms ?? 0.0) / 1000.0;
+        g_deferred_scene = .globes_rest;
+        return;
+    }
+    if scene == "shrine_golden" {
+        apply_demo_progress(sess, LEVEL_COUNT);
+        sess.save.seen_tips = tips_override ?? TIP_VALID_MASK;
+        sess.in_menu = true;
+        g_initial_map_focus = LEVEL_COUNT;
+        g_motion.clock = (t_ms ?? 0.0) / 1000.0;
+        g_deferred_scene = .globes_rest;
+        return;
+    }
+    if scene == "swipe_back_p034" or scene == "swipe_back_p070" or scene == "swipe_back_p050" {
+        lvl : i64 = 8;
+        if slv := env_nonempty("M3TE_START_LEVEL") {
+            defer context.allocator.free(slv);
+            lvl = math.clamp(strconv.parseInt(i64, slv) catch 8, 1, LEVEL_COUNT);
+        }
+        p_def : f32 = if scene == "swipe_back_p070"
+            then 0.70
+            else if scene == "swipe_back_p050" then 0.50 else 0.34;
+        p_val : f32 = if ms := t_ms { math.clamp(ms / 1000.0, 0.0 as f32, 1.0 as f32) } else { p_def };
+        apply_demo_progress(sess, lvl);
+        sess.level = lvl;
+        sess.in_menu = false;
+        start_level(lvl);
+        g_applied_seq = sess.level_seq;
+        g_initial_map_focus = lvl;
+        g_back.reset();
+        g_back.phase = .tracking;
+        g_back.source = .touch;
+        g_back.p = p_val;
+        g_trans_dir = .to_menu;
+        g_trans_curve = .scrub;
+        g_trans_level = lvl;
+        g_trans_has_snap = false;
+        return;
+    }
     if scene == "board" {
         lvl : i64 = 1;
         if slv := env_nonempty("M3TE_START_LEVEL") {
@@ -3469,6 +3960,7 @@ private apply_verification_scene :: (
         g_applied_seq = sess.level_seq;
         g_initial_map_focus = lvl;
         g_trans_dir = .to_game;
+        g_trans_curve = .timed;
         g_trans_dur = active_zoom_dur(.to_game, g_reduce_motion);
         g_trans_t0 = g_motion.clock - ((t_ms ?? 450.0) / 1000.0) * g_trans_dur;
         g_trans_level = lvl;
@@ -4347,6 +4839,10 @@ private shutdown_globals :: () {
     g_across = 0.0;
     g_onboarding_scene = false;
     g_onboarding_fold_orient = .none;
+    g_back.reset();
+    g_trans_curve = .timed;
+    g_back_last_w = 0.0;
+    g_back_last_h = 0.0;
     if g_audio != null {
         audio_apply_settings(false, false);
         audio_shutdown();
@@ -4445,6 +4941,13 @@ private shutdown_globals :: () {
             }
             g_android_hinge_t = null;
             g_android_reduce_motion = false;
+            g_android_back_last_want = null;
+            if g_android_render_attached {
+                if vm := g_android_vm {
+                    jniDetachThread(vm);
+                }
+                g_android_render_attached = false;
+            }
         }
         else: {
             if gSdlPlat != null {
@@ -4859,6 +5362,7 @@ main :: () {
         defer context.allocator.free(tr);
         g_motion.pinned = true;
         g_trans_dir = .to_game;
+        g_trans_curve = .timed;
         g_trans_dur = active_zoom_dur(.to_game, g_reduce_motion);
         g_trans_t0 = g_motion.clock - (strconv.parseFloat(f32, tr) catch 0.0) * g_trans_dur;
         g_trans_level = sess.level;

@@ -1,0 +1,375 @@
+// Pure lock-step swipe-back state machine driven by edge touch or system predictive back.
+
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/ui/types.sx";
+
+SWIPE_BACK_SLOP          :f32: 10.0;
+SWIPE_BACK_BEZEL         :f32: 12.0;
+SWIPE_BACK_EDGE_MIN      :f32: 28.0;
+SWIPE_BACK_EDGE_SAFE     :f32: 20.0;
+SWIPE_BACK_DIR_RATIO     :f32: 1.4;
+SWIPE_BACK_TRAVEL_FRAC   :f32: 0.80;
+SWIPE_BACK_TRAVEL_MIN    :f32: 240.0;
+SWIPE_BACK_TRAVEL_MAX    :f32: 420.0;
+SWIPE_BACK_COMMIT_P      :f32: 0.34;
+SWIPE_BACK_REARM_P       :f32: 0.30;
+SWIPE_BACK_COMMIT_VX     :f32: 520.0;
+SWIPE_BACK_CANCEL_VX     :f32: -120.0;
+SWIPE_BACK_VEL_WINDOW_NS :u64: 80_000_000;
+SWIPE_BACK_SYS_GAIN      :f32: 1.25;
+
+SwipeBackPhase :: enum {
+    idle;
+    armed;
+    tracking;
+    settle_commit;
+    settle_cancel;
+}
+
+SwipeBackSource :: enum {
+    touch;
+    system;
+}
+
+SwipeBackOut :: struct {
+    began: bool = false;
+    stole: bool = false;
+    tick: bool = false;
+    committed: bool = false;
+    commit_cold: bool = false;
+    finished_commit: bool = false;
+    restored: bool = false;
+}
+
+SwipeSample :: struct {
+    x: f32 = 0.0;
+    t_ns: u64 = 0;
+}
+
+swipe_back_travel :: (view_w: f32) -> f32 =>
+    math.clamp(SWIPE_BACK_TRAVEL_FRAC * view_w, SWIPE_BACK_TRAVEL_MIN, SWIPE_BACK_TRAVEL_MAX);
+
+swipe_back_in_zone :: (pos: Point, safe_left: f32, grid: Frame, banner_visible: bool) -> bool {
+    if pos.x <= safe_left + SWIPE_BACK_BEZEL return true;
+    edge_w := math.max(SWIPE_BACK_EDGE_MIN, safe_left + SWIPE_BACK_EDGE_SAFE);
+    has_grid := grid.size.width > 0.0 and grid.size.height > 0.0;
+    if banner_visible {
+        return pos.x <= edge_w or (has_grid and pos.x < grid.origin.x);
+    }
+    if has_grid and pos.x < grid.origin.x return true;
+    if pos.x <= edge_w and (!has_grid or !grid.contains(pos)) return true;
+    false
+}
+
+SwipeBack :: struct {
+    phase: SwipeBackPhase = .idle;
+    source: SwipeBackSource = .touch;
+    pointer: ?u64 = null;
+    start: Point = .{ x = 0.0, y = 0.0 };
+    anchor_x: f32 = 0.0;
+    travel: f32 = 320.0;
+    p: f32 = 0.0;
+    v: f32 = 0.0;
+    above: bool = false;
+    samples: [4]SwipeSample;
+    sample_count: i64 = 0;
+    s_p0: f32 = 0.0;
+    s_v0: f32 = 0.0;
+    s_dur: f32 = 0.0;
+    s_t: f32 = 0.0;
+    s_reduce_motion: bool = false;
+
+    reset :: (self: *SwipeBack) {
+        self.phase = .idle;
+        self.source = .touch;
+        self.pointer = null;
+        self.start = Point.zero();
+        self.anchor_x = 0.0;
+        self.travel = 320.0;
+        self.p = 0.0;
+        self.v = 0.0;
+        self.above = false;
+        self.sample_count = 0;
+        self.s_p0 = 0.0;
+        self.s_v0 = 0.0;
+        self.s_dur = 0.0;
+        self.s_t = 0.0;
+        self.s_reduce_motion = false;
+    }
+
+    is_active :: (self: *SwipeBack) -> bool =>
+        self.phase == .tracking or self.phase == .settle_commit or self.phase == .settle_cancel;
+
+    is_armed :: (self: *SwipeBack) -> bool => self.phase == .armed;
+
+    on_pointer_down :: (
+        self: *SwipeBack,
+        pointer_id: u64,
+        pos: Point,
+        time_ns: u64,
+        safe_left: f32,
+        view_w: f32,
+        grid: Frame,
+        banner_visible: bool,
+    ) -> SwipeBackOut {
+        _ = time_ns;
+        if self.phase != .idle return SwipeBackOut{};
+        if !swipe_back_in_zone(pos, safe_left, grid, banner_visible) return SwipeBackOut{};
+        self.phase = .armed;
+        self.source = .touch;
+        self.pointer = pointer_id;
+        self.start = pos;
+        self.anchor_x = pos.x;
+        self.travel = swipe_back_travel(view_w);
+        self.p = 0.0;
+        self.v = 0.0;
+        self.above = false;
+        self.sample_count = 0;
+        SwipeBackOut{}
+    }
+
+    on_pointer_move :: (
+        self: *SwipeBack,
+        pointer_id: u64,
+        pos: Point,
+        time_ns: u64,
+        view_w: f32,
+    ) -> SwipeBackOut {
+        out := SwipeBackOut{};
+        if self.phase == .armed {
+            if self.pointer != pointer_id return out;
+            dx := pos.x - self.start.x;
+            dy := pos.y - self.start.y;
+            if math.hypot(dx, dy) < SWIPE_BACK_SLOP return out;
+            if dx > 0.0 and dx >= SWIPE_BACK_DIR_RATIO * math.abs(dy) {
+                self.phase = .tracking;
+                self.source = .touch;
+                self.anchor_x = pos.x;
+                self.travel = swipe_back_travel(view_w);
+                self.p = 0.0;
+                self.v = 0.0;
+                self.above = false;
+                self.sample_count = 0;
+                swipe_push_sample(self, pos.x, time_ns);
+                out.began = true;
+                out.stole = true;
+            } else {
+                self.phase = .idle;
+                self.pointer = null;
+            }
+            return out;
+        }
+        if self.phase == .tracking and self.source == .touch {
+            if self.pointer != pointer_id return out;
+            self.p = math.clamp((pos.x - self.anchor_x) / self.travel, 0.0, 1.0);
+            swipe_push_sample(self, pos.x, time_ns);
+            vx := swipe_velocity_raw(self);
+            self.v = if self.travel > 0.0 then vx / self.travel else 0.0;
+            if !self.above and self.p >= SWIPE_BACK_COMMIT_P {
+                self.above = true;
+                out.tick = true;
+            } else if self.above and self.p < SWIPE_BACK_REARM_P {
+                self.above = false;
+            }
+        }
+        out
+    }
+
+    on_pointer_up :: (
+        self: *SwipeBack,
+        pointer_id: u64,
+        pos: Point,
+        time_ns: u64,
+        reduce_motion: bool,
+    ) -> SwipeBackOut {
+        out := SwipeBackOut{};
+        if self.phase == .armed {
+            if self.pointer == pointer_id {
+                self.phase = .idle;
+                self.pointer = null;
+            }
+            return out;
+        }
+        if self.phase != .tracking or self.source != .touch or self.pointer != pointer_id {
+            return out;
+        }
+        self.p = math.clamp((pos.x - self.anchor_x) / self.travel, 0.0, 1.0);
+        swipe_push_sample(self, pos.x, time_ns);
+        vx := swipe_velocity_raw(self);
+        self.v = if self.travel > 0.0 then vx / self.travel else 0.0;
+
+        commit := vx > SWIPE_BACK_CANCEL_VX
+            and (self.p >= SWIPE_BACK_COMMIT_P or vx >= SWIPE_BACK_COMMIT_VX);
+        swipe_begin_settle(self, commit, reduce_motion);
+        if commit { out.committed = true; }
+        out
+    }
+
+    on_pointer_cancel :: (self: *SwipeBack, pointer_id: u64) -> SwipeBackOut {
+        if self.phase == .armed {
+            if self.pointer == pointer_id {
+                self.phase = .idle;
+                self.pointer = null;
+            }
+            return SwipeBackOut{};
+        }
+        if self.phase == .tracking and self.source == .touch and self.pointer == pointer_id {
+            return self.abort();
+        }
+        SwipeBackOut{}
+    }
+
+    system_start :: (self: *SwipeBack, time_ns: u64 = 0) -> SwipeBackOut {
+        if self.phase == .settle_commit return SwipeBackOut{};
+        self.phase = .tracking;
+        self.source = .system;
+        self.pointer = null;
+        self.anchor_x = 0.0;
+        self.travel = 1.0;
+        self.p = 0.0;
+        self.v = 0.0;
+        self.above = false;
+        self.sample_count = 0;
+        swipe_push_sample(self, 0.0, time_ns);
+        SwipeBackOut{ began = true, stole = true }
+    }
+
+    system_progress :: (self: *SwipeBack, raw_p: f32, time_ns: u64 = 0) -> SwipeBackOut {
+        if self.phase != .tracking or self.source != .system return SwipeBackOut{};
+        next_p := math.clamp(SWIPE_BACK_SYS_GAIN * raw_p, 0.0, 1.0);
+        self.p = next_p;
+        swipe_push_sample(self, next_p, time_ns);
+        self.v = swipe_velocity_raw(self);
+        SwipeBackOut{}
+    }
+
+    system_invoke :: (self: *SwipeBack, reduce_motion: bool) -> SwipeBackOut {
+        if self.phase == .tracking and self.source == .system {
+            swipe_begin_settle(self, true, reduce_motion);
+            return SwipeBackOut{ committed = true };
+        }
+        if self.phase == .settle_commit return SwipeBackOut{};
+        self.reset();
+        SwipeBackOut{ commit_cold = true }
+    }
+
+    system_cancel :: (self: *SwipeBack, reduce_motion: bool) -> SwipeBackOut {
+        if self.phase == .tracking and self.source == .system {
+            swipe_begin_settle(self, false, reduce_motion);
+        }
+        SwipeBackOut{}
+    }
+
+    tick :: (self: *SwipeBack, dt: f32) -> SwipeBackOut {
+        out := SwipeBackOut{};
+        if dt <= 0.0 return out;
+        if self.phase != .settle_commit and self.phase != .settle_cancel return out;
+
+        is_commit := self.phase == .settle_commit;
+        target : f32 = if is_commit then 1.0 else 0.0;
+        self.s_t += dt;
+        if self.s_dur <= 1e-6 or self.s_t >= self.s_dur {
+            self.p = target;
+            self.v = 0.0;
+            self.phase = .idle;
+            self.pointer = null;
+            self.above = false;
+            if is_commit { out.finished_commit = true; } else { out.restored = true; }
+            return out;
+        }
+
+        u := math.clamp(self.s_t / self.s_dur, 0.0, 1.0);
+        if self.s_reduce_motion {
+            self.p = math.clamp(math.lerp(self.s_p0, target, u), 0.0, 1.0);
+            self.v = (target - self.s_p0) / self.s_dur;
+        } else {
+            u2 := u * u;
+            u3 := u2 * u;
+            h00 := 2.0 * u3 - 3.0 * u2 + 1.0;
+            h10 := u3 - 2.0 * u2 + u;
+            h01 := -2.0 * u3 + 3.0 * u2;
+            val := h00 * self.s_p0 + h10 * (self.s_v0 * self.s_dur) + h01 * target;
+            self.p = math.clamp(val, 0.0, 1.0);
+
+            dh00 := 6.0 * u2 - 6.0 * u;
+            dh10 := 3.0 * u2 - 4.0 * u + 1.0;
+            dh01 := -6.0 * u2 + 6.0 * u;
+            self.v = (dh00 * self.s_p0 + dh10 * (self.s_v0 * self.s_dur) + dh01 * target) / self.s_dur;
+        }
+        out
+    }
+
+    abort :: (self: *SwipeBack) -> SwipeBackOut {
+        match self.phase {
+            case .idle: SwipeBackOut{};
+            case .armed: {
+                self.reset();
+                SwipeBackOut{}
+            }
+            case .settle_commit: {
+                self.reset();
+                self.p = 1.0;
+                SwipeBackOut{ finished_commit = true }
+            }
+            case .tracking: {
+                self.reset();
+                SwipeBackOut{ restored = true }
+            }
+            case .settle_cancel: {
+                self.reset();
+                SwipeBackOut{ restored = true }
+            }
+        }
+    }
+}
+
+private swipe_push_sample :: (self: *SwipeBack, x: f32, t_ns: u64) {
+    if self.sample_count > 0 and self.samples[self.sample_count - 1].t_ns == t_ns {
+        self.samples[self.sample_count - 1].x = x;
+        return;
+    }
+    if self.sample_count < 4 {
+        self.samples[self.sample_count] = SwipeSample{ x = x, t_ns = t_ns };
+        self.sample_count += 1;
+    } else {
+        self.samples[0] = self.samples[1];
+        self.samples[1] = self.samples[2];
+        self.samples[2] = self.samples[3];
+        self.samples[3] = SwipeSample{ x = x, t_ns = t_ns };
+    }
+}
+
+private swipe_velocity_raw :: (self: *SwipeBack) -> f32 {
+    if self.sample_count < 2 return 0.0;
+    latest := self.samples[self.sample_count - 1];
+    for i in 0..(self.sample_count - 1) {
+        s := self.samples[i];
+        if latest.t_ns <= s.t_ns continue;
+        dt_ns := latest.t_ns - s.t_ns;
+        if dt_ns <= SWIPE_BACK_VEL_WINDOW_NS {
+            dt_s := (dt_ns as f64) * 1e-9;
+            if dt_s >= 1e-6 {
+                return (((latest.x - s.x) as f64) / dt_s) as f32;
+            }
+        }
+    }
+    0.0
+}
+
+private swipe_begin_settle :: (self: *SwipeBack, commit: bool, reduce_motion: bool) {
+    target : f32 = if commit then 1.0 else 0.0;
+    self.phase = if commit then .settle_commit else .settle_cancel;
+    self.pointer = null;
+    self.s_p0 = math.clamp(self.p, 0.0, 1.0);
+    self.s_v0 = self.v;
+    self.s_t = 0.0;
+    self.s_reduce_motion = reduce_motion;
+    if reduce_motion {
+        self.s_dur = math.max(0.08 as f32, 0.24 * math.abs(target - self.s_p0));
+    } else if commit {
+        self.s_dur = math.clamp(2.0 * (1.0 - self.s_p0) / math.max(self.s_v0, 1.0), 0.14 as f32, 0.50 as f32);
+    } else {
+        self.s_dur = math.clamp(2.0 * self.s_p0 / math.max(-self.s_v0, 1.0), 0.14 as f32, 0.36 as f32);
+    }
+}

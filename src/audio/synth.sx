@@ -888,24 +888,115 @@ synth_render_map_guitar :: (freq_hz: f32, pull_strength: f32 = 0.75, unlocked: b
 SHRINE_NOTE_DUR_S        :f64: 1.35;
 SHRINE_NOTE_ACCENT_DUR_S :f64: 2.05;
 SHRINE_NOTE_MAX_PEAK     :f64: 0.42;
+SHRINE_NOTE_LH_MAX_PEAK  :f64: 0.45;
 
 private SHRINE_NOTE_PARTIALS     :: 5;
 private SHRINE_NOTE_ATTACK_S     :f64: 0.003;
 private SHRINE_NOTE_UNISON_CENTS :f64: 2.2;
 private SHRINE_NOTE_TAU_SCALES   : [SHRINE_NOTE_PARTIALS]f64 : .[ 1.00, 0.62, 0.38, 0.24, 0.15 ];
 private SHRINE_NOTE_TAIL_FADE_S  :f64: 0.035;
+private SHRINE_LH_VOICE_DUR_S    :f64: 1.65;
+private SHRINE_LH_ATTACK_S       :f64: 0.006;
+private SHRINE_LH_TAU_S          :f64: 0.65;
+private SHRINE_LH_PARTIAL_AMPS   : [3]f64 : .[ 1.00, 0.38, 0.14 ];
+private SHRINE_LH_PARTIAL_TAUS   : [3]f64 : .[ 1.00, 0.58, 0.34 ];
+private SHRINE_LH_PARTIAL_NORM   :f64: 1.0 / (1.00 + 0.38 + 0.14);
 
-synth_shrine_note_frames :: (accent: bool, sample_rate: i64) -> i64 {
+synth_shrine_note_frames_with_lh :: (accent: bool, lh_count: i64, lh_step_s: f32, sample_rate: i64) -> i64 {
     if sample_rate <= 0 return 0;
     dur := if accent then SHRINE_NOTE_ACCENT_DUR_S else SHRINE_NOTE_DUR_S;
+    n_lh := math.clamp(lh_count, 0 as i64, 3 as i64);
+    if n_lh > 0 {
+        step := math.max(lh_step_s as f64, 0.0);
+        lh_end := ((n_lh - 1) as f64) * step + SHRINE_LH_VOICE_DUR_S;
+        if lh_end > dur { dur = lh_end; }
+    }
     math.round(dur * (sample_rate as f64)) as i64
 }
 
-synth_render_shrine_note :: (freq_hz: f32, beam_power: f32, accent: bool, sample_rate: i64, out: []f32) -> i64 {
+synth_shrine_note_frames :: (accent: bool, sample_rate: i64) -> i64 =>
+    synth_shrine_note_frames_with_lh(accent, 0, 0.0, sample_rate);
+
+private mix_shrine_lh_voice_into :: (
+    freq_hz: f64,
+    voice_amp: f64,
+    start_frame: i64,
+    sample_rate: i64,
+    out: []f32,
+    frames: i64,
+) {
+    if freq_hz <= 0.0 or voice_amp <= 0.0 or start_frame >= frames return;
+    sr := sample_rate as f64;
+    nyquist_lim := 0.495 * sr;
+    if freq_hz >= nyquist_lim return;
+
+    tau_base := SHRINE_LH_TAU_S * math.pow(165.0 / math.clamp(freq_hz, 70.0, 350.0), 0.12);
+    cw        : [3]f64;
+    sw        : [3]f64;
+    ps        : [3]f64;
+    pc        : [3]f64;
+    active    : [3]bool;
+    decay_mul : [3]f64;
+    env       : [3]f64;
+    for k in 0..3 {
+        fk := freq_hz * ((k + 1) as f64);
+        active[k] = fk < nyquist_lim;
+        w := math.TAU * fk / sr;
+        cw[k] = math.cos(w);
+        sw[k] = math.sin(w);
+        ps[k] = 0.0;
+        pc[k] = 1.0;
+        decay_mul[k] = math.exp(-1.0 / ((tau_base * SHRINE_LH_PARTIAL_TAUS[k]) * sr));
+        env[k] = SHRINE_LH_PARTIAL_AMPS[k];
+    }
+
+    atk_n := math.max(1 as i64, math.round(SHRINE_LH_ATTACK_S * sr) as i64);
+    inv_atk := 1.0 / (atk_n as f64);
+    lp_cut := math.min(math.min(4.5 * freq_hz, 950.0), 0.45 * sr);
+    lp_alpha := 1.0 - math.exp(-math.TAU * lp_cut / sr);
+    lp_y : f64 = 0.0;
+    scale := voice_amp * SHRINE_LH_PARTIAL_NORM;
+
+    n := frames - start_frame;
+    for i in 0..n {
+        atk := if i < atk_n then 0.5 * (1.0 - math.cos(math.PI * (i as f64) * inv_atk)) else 1.0;
+        s : f64 = 0.0;
+        for k in 0..3 {
+            a := env[k];
+            if active[k] {
+                s += a * ps[k];
+                ns := ps[k] * cw[k] + pc[k] * sw[k];
+                nc := pc[k] * cw[k] - ps[k] * sw[k];
+                ps[k] = ns;
+                pc[k] = nc;
+            }
+            env[k] = a * decay_mul[k];
+        }
+        v := s * atk * scale;
+        lp_y += lp_alpha * (v - lp_y);
+        idx := start_frame + i;
+        out[idx] = ((out[idx] as f64) + lp_y) as f32;
+    }
+}
+
+synth_render_shrine_note_with_lh :: (
+    freq_hz: f32,
+    beam_power: f32,
+    accent: bool,
+    lh_hz: [3]f32,
+    lh_count: i64,
+    lh_step_s: f32,
+    lh_gain: f32,
+    sample_rate: i64,
+    out: []f32,
+) -> i64 {
     for *s in out { s.* = 0.0; }
     if sample_rate <= 0 or out.len == 0 or freq_hz <= 0.0 return 0;
 
-    total_frames := synth_shrine_note_frames(accent, sample_rate);
+    n_lh := math.clamp(lh_count, 0 as i64, 3 as i64);
+    has_lh := n_lh > 0 and lh_gain > 0.001;
+    eff_lh_count : i64 = if has_lh then n_lh else 0;
+    total_frames := synth_shrine_note_frames_with_lh(accent, eff_lh_count, lh_step_s, sample_rate);
     frames := math.min(out.len, total_frames);
     sr := sample_rate as f64;
     f0 := freq_hz as f64;
@@ -974,6 +1065,7 @@ synth_render_shrine_note :: (freq_hz: f32, beam_power: f32, accent: bool, sample
     atk_n := math.max(1 as i64, math.round(SHRINE_NOTE_ATTACK_S * sr) as i64);
     inv_atk := 1.0 / (atk_n as f64);
 
+    rh_peak : f64 = 0.0;
     for i in 0..frames {
         atk := if i < atk_n then 0.5 * (1.0 - math.cos(math.PI * (i as f64) * inv_atk)) else 1.0;
         s : f64 = 0.0;
@@ -1017,7 +1109,29 @@ synth_render_shrine_note :: (freq_hz: f32, beam_power: f32, accent: bool, sample
             v += hs * halo_gain * hatk * halo_env;
             halo_env *= halo_dec;
         }
+        av := math.abs(v);
+        if av > rh_peak { rh_peak = av; }
         out[i] = v as f32;
+    }
+
+    base_peak := 0.24 + 0.14 * math.clamp(bright, 0.0, 1.0);
+    target_peak := math.min(SHRINE_NOTE_MAX_PEAK, base_peak + (if accent then 0.04 else 0.0));
+
+    if has_lh {
+        // Normalize right-hand chime before mixing left-hand voices so melody level stays steady.
+        if rh_peak > 0.0 {
+            rh_scale := target_peak / rh_peak;
+            for i in 0..frames {
+                out[i] = ((out[i] as f64) * rh_scale) as f32;
+            }
+        }
+        step := math.max(lh_step_s as f64, 0.0);
+        chord_scale := if n_lh > 1 and step <= 0.02 then 1.0 / math.sqrt(n_lh as f64) else 1.0;
+        voice_amp := 0.18 * math.clamp(lh_gain as f64, 0.0, 1.0) * (0.45 + 0.30 * math.clamp(p, 0.0, 1.0)) * chord_scale;
+        for j in 0..n_lh {
+            start_frame := math.round(((j as f64) * step) * sr) as i64;
+            mix_shrine_lh_voice_into(lh_hz[j] as f64, voice_amp, start_frame, sample_rate, out, frames);
+        }
     }
 
     dc_r := math.clamp(1.0 - math.TAU * MAP_NOTE_DC_CUT_HZ / sr, 0.9, 0.9999);
@@ -1042,11 +1156,21 @@ synth_render_shrine_note :: (freq_hz: f32, beam_power: f32, accent: bool, sample
         if ay > raw_peak { raw_peak = ay; }
     }
 
-    base_peak := 0.24 + 0.14 * math.clamp(bright, 0.0, 1.0);
-    target_peak := math.min(SHRINE_NOTE_MAX_PEAK, base_peak + (if accent then 0.04 else 0.0));
-    scale := if raw_peak > 0.0 then target_peak / raw_peak else 0.0;
-    for i in 0..frames {
-        out[i] = ((out[i] as f64) * scale) as f32;
+    if has_lh {
+        if raw_peak > SHRINE_NOTE_LH_MAX_PEAK {
+            scale := SHRINE_NOTE_LH_MAX_PEAK / raw_peak;
+            for i in 0..frames {
+                out[i] = ((out[i] as f64) * scale) as f32;
+            }
+        }
+    } else {
+        scale := if raw_peak > 0.0 then target_peak / raw_peak else 0.0;
+        for i in 0..frames {
+            out[i] = ((out[i] as f64) * scale) as f32;
+        }
     }
     frames
 }
+
+synth_render_shrine_note :: (freq_hz: f32, beam_power: f32, accent: bool, sample_rate: i64, out: []f32) -> i64 =>
+    synth_render_shrine_note_with_lh(freq_hz, beam_power, accent, .[ 0.0, 0.0, 0.0 ], 0, 0.0, 0.0, sample_rate, out);

@@ -259,14 +259,16 @@ cat > "$work/AndroidManifest.xml" <<EOF
         android:label="M3te"
         android:icon="@mipmap/ic_launcher"
         android:hasCode="true"
-        android:allowBackup="true">
+        android:allowBackup="true"
+        android:enableOnBackInvokedCallback="true">
         <activity
             android:name="${activity_class}"
             android:exported="true"
             android:label="M3te"
             android:launchMode="singleTask"
-            android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
-            android:configChanges="orientation|keyboardHidden|screenSize">
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|keyboardHidden|keyboard|navigation|screenSize|smallestScreenSize|screenLayout|density|uiMode">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

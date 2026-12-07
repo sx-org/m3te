@@ -257,9 +257,8 @@ inline if @host.os == .android {
     private ASensorManager_getInstanceForPackage :: (pkg: [*:0]u8) -> ?*void @extern();
     private ASensorManager_getDefaultSensor :: (mgr: *void, sensor_type: i32) -> ?*void @extern();
     private ASensorManager_createEventQueue :: (mgr: *void, looper: *void, ident: i32, cb: ?*void, data: ?*void) -> ?*void @extern();
-    private ASensorEventQueue_enableSensor :: (q: *void, sensor: *void) -> i32 @extern();
+    private ASensorEventQueue_registerSensor :: (q: *void, sensor: *void, sampling_period_us: i32, max_batch_report_latency_us: i64) -> i32 @extern();
     private ASensorEventQueue_disableSensor :: (q: *void, sensor: *void) -> i32 @extern();
-    private ASensorEventQueue_setEventRate :: (q: *void, sensor: *void, usec: i32) -> i32 @extern();
     private ASensorEventQueue_getEvents :: (q: *void, events: [*]ASensorEvent, count: usize) -> isize @extern();
     private ASensor_getMinDelay :: (sensor: *void) -> i32 @extern();
 
@@ -286,11 +285,9 @@ inline if @host.os == .android {
 
     private android_enable_sensor :: (q: *void, s_opt: ?*void) {
         s := s_opt ?? return;
-        if ASensorEventQueue_enableSensor(q, s) == 0 {
-            min_us := ASensor_getMinDelay(s);
-            rate := if min_us > ANDROID_SENSOR_PERIOD_US then min_us else ANDROID_SENSOR_PERIOD_US;
-            if rate > 0 { _ = ASensorEventQueue_setEventRate(q, s, rate); }
-        }
+        min_us := ASensor_getMinDelay(s);
+        rate := if min_us > ANDROID_SENSOR_PERIOD_US then min_us else ANDROID_SENSOR_PERIOD_US;
+        _ = ASensorEventQueue_registerSensor(q, s, rate, 0);
     }
 
     private android_disable_sensor :: (q: *void, s_opt: ?*void) {
@@ -298,10 +295,18 @@ inline if @host.os == .android {
         _ = ASensorEventQueue_disableSensor(q, s);
     }
 
+    private android_flush_queue :: (q: *void) {
+        evs : [32]ASensorEvent;
+        for _ in 0..4096 {
+            if ASensorEventQueue_getEvents(q, *evs[0], 32) <= 0 break;
+        }
+    }
+
     private android_gyro_sync :: () {
         q := g_and_queue ?? return;
         want := g_and_fg.load(.acquire) != 0 and g_and_map_vis;
         if want and !g_and_running {
+            android_flush_queue(q);
             if g_and_s_grav != null {
                 android_enable_sensor(q, g_and_s_grav);
                 android_enable_sensor(q, g_and_s_lin);
@@ -318,6 +323,7 @@ inline if @host.os == .android {
                 android_disable_sensor(q, g_and_s_accel);
             }
             android_disable_sensor(q, g_and_s_gyro);
+            android_flush_queue(q);
             g_and_running = false;
             g_and_has_grav = false;
             g_and_lin_x = 0.0;
@@ -435,8 +441,9 @@ gyro_tick :: (dt: f32) {
         if !g_and_running return;
         q := g_and_queue ?? return;
         evs : [32]ASensorEvent;
-        total := 0;
-        while total < 128 {
+        // ASensorEventQueue uses a SOCK_SEQPACKET socket, so each getEvents call returns one packet.
+        // Drain until EAGAIN (<= 0) so the socket and SensorService cache never build a multi-second backlog.
+        for _ in 0..4096 {
             n := ASensorEventQueue_getEvents(q, *evs[0], 32);
             if n <= 0 break;
             for i in 0..n {
@@ -469,8 +476,6 @@ gyro_tick :: (dt: f32) {
                     g_and_lin_y = ev.data[1] - g_and_grav_y;
                 }
             }
-            total += n as i64;
-            if n < 32 break;
         }
         if g_and_has_grav {
             orient := gyro_orient_from_android_rotation(g_and_rot.load(.acquire) as i32);

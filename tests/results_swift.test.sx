@@ -4,8 +4,19 @@
 @import "modules/gpu/types.sx";
 @import "modules/ui/types.sx";
 @import "modules/ui/render.sx";
+@import "modules/ui/fluent/view.sx";
+@import "modules/ui/fluent/identity.sx";
+@import "src/save/save.sx";
+@import "src/game/levels.sx";
+@import "src/game/map_zoom.sx";
+@import "src/game/session.sx";
 @import "src/game/swift3d.sx";
+@import "src/game/map_perspective.sx";
+@import "src/game/map_sun.sx";
+@import "src/game/map_swift.sx";
 @import "src/game/results_swift.sx";
+@import "src/views/board_view.sx";
+@import "src/views/menu.sx";
 
 rsTest :: scope {
     CARD :: Frame.make(50.0, 220.0, 302.0, 276.0);
@@ -42,6 +53,33 @@ rsTest :: scope {
         }
         n
     }
+
+    make_map_anchors :: (out_pts: *[LEVEL_COUNT]Point, out_radii: *[LEVEL_COUNT]f32) {
+        for i in 0..LEVEL_COUNT {
+            n := level_map_norm(i + 1);
+            out_pts.*[i] = Point{
+                x = 40.0 + n.x * 322.0,
+                y = 140.0 + n.y * 1200.0 - 620.0,
+            };
+            out_radii.*[i] = 34.0;
+        }
+    }
+
+    poses_approx_equal :: (a: SwiftPose, b: SwiftPose, eps: f32) -> bool =>
+        math.abs(a.yaw - b.yaw) <= eps
+            and math.abs(a.pitch - b.pitch) <= eps
+            and math.abs(a.roll - b.roll) <= eps
+            and math.abs(a.body_scale_y - b.body_scale_y) <= eps
+            and math.abs(a.head_yaw - b.head_yaw) <= eps
+            and math.abs(a.head_pitch - b.head_pitch) <= eps
+            and math.abs(a.wing_in_flap - b.wing_in_flap) <= eps
+            and math.abs(a.wing_in_sweep - b.wing_in_sweep) <= eps
+            and math.abs(a.wing_in_twist - b.wing_in_twist) <= eps
+            and math.abs(a.wing_out_flap - b.wing_out_flap) <= eps
+            and math.abs(a.wing_out_sweep - b.wing_out_sweep) <= eps
+            and math.abs(a.tail_spread - b.tail_spread) <= eps
+            and math.abs(a.tail_steer - b.tail_steer) <= eps
+            and math.abs(a.tail_lift - b.tail_lift) <= eps;
 }
 
 @test("results_swift_tints separates cool twilight palette for loss from vivid standard palette for wins") {
@@ -478,6 +516,429 @@ rsTest :: scope {
         try test.expect(tree.nodes.len > 2 * SWIFT_TRIS);
         for i in 16..GPU_MAX_BONES {
             try test.expect(rsTest.bones_equal(palette[i], sentinel));
+        }
+    }
+}
+
+@test("ResultsToMapFlight captures exact launch pose, staggers skip_mask release, warms tints, and converges on live map targets") {
+    pts : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    rsTest.make_map_anchors(*pts, *radii);
+
+    sw := MapSwift{};
+    light := map_scene_light(200.0, 874.0, 128.0, 1949.0, 10, 40.0, 322.0, 0.0, 1.0, null);
+    targets : [MAP_SWIFT_FAMILY_MAX]MapFamilyTarget;
+    t_count := map_swift_family_targets(*sw, *pts, *radii, 4, 2.5, 1.0, null, false, *targets, *light);
+    try test.expectEqual(t_count, 4);
+    for i in 0..4 {
+        try test.expect(targets[i].valid);
+    }
+
+    want_counts : [4]i64 = .[ 1, 1, 2, 4 ];
+    want_masks : [4]u8 = .[ 0b0001, 0b0001, 0b0011, 0b1111 ];
+    ages : [4]f32 = .[ 2.0, 1.2, 1.5, RESULTS_STAR3_LAUNCH + 1.0 ];
+
+    for stars in 0..4 {
+        frames := results_flock_frames(stars, ages[stars], rsTest.CARD, 1.0, false);
+        fl := ResultsToMapFlight{};
+        fl.begin(*frames, RESULTS_SWIFT_MAX, stars, 402.0, 874.0, false);
+
+        try test.expect(fl.active);
+        try test.expectEqual(fl.count, want_counts[stars]);
+        try test.expectEqual(fl.skip_mask(), want_masks[stars]);
+
+        exp_start_tints := results_swift_tints(stars);
+        for i in 0..fl.count {
+            try test.expectEqual(fl.birds[i].slot, i);
+            try test.expectApproxEqual(fl.birds[i].delay, (i as f32) * RESULTS_FLIGHT_STAGGER, 0.0001 as f32);
+
+            s0 := results_flight_sample_bird(*fl, i, *targets, t_count);
+            try test.expect(s0.visible);
+            try test.expectApproxEqual(s0.u, 0.0 as f32, 0.0001 as f32);
+            try test.expectApproxEqual(s0.anchor.x, frames[i].anchor.x, 0.001 as f32);
+            try test.expectApproxEqual(s0.anchor.y, frames[i].anchor.y, 0.001 as f32);
+            try test.expectApproxEqual(s0.sc, frames[i].sc, 0.001 as f32);
+            try test.expect(rsTest.poses_approx_equal(s0.pose, frames[i].pose, 0.001));
+            for m in 0..SWIFT_MAT_COUNT {
+                try test.expectEqual(s0.tints[m], exp_start_tints[m]);
+            }
+
+            mid_age := fl.birds[i].delay + fl.birds[i].dur * 0.5;
+            sm := results_flight_eval_bird(*fl.birds[i], mid_age, false, *targets, t_count);
+            try test.expect(sm.visible);
+            try test.expect(rsTest.pose_is_finite(sm.pose));
+            try test.expect(math.abs(sm.pose.roll) <= 28.5 * rsTest.DEG);
+            chord_mid := Point{
+                x = 0.5 * (frames[i].anchor.x + targets[i].anchor.x),
+                y = 0.5 * (frames[i].anchor.y + targets[i].anchor.y),
+            };
+            try test.expect(sm.anchor.distance(chord_mid) > 8.0);
+            if stars == 0 {
+                try test.expect(sm.tints[SWIFT_MAT_PEARL].r > exp_start_tints[SWIFT_MAT_PEARL].r);
+            }
+
+            end_age := fl.birds[i].delay + fl.birds[i].dur;
+            s1 := results_flight_eval_bird(*fl.birds[i], end_age, false, *targets, t_count);
+            try test.expect(s1.visible);
+            try test.expectApproxEqual(s1.anchor.x, targets[i].anchor.x, 0.001 as f32);
+            try test.expectApproxEqual(s1.anchor.y, targets[i].anchor.y, 0.001 as f32);
+            try test.expectApproxEqual(s1.sc, targets[i].sc, 0.001 as f32);
+            try test.expect(rsTest.poses_approx_equal(s1.pose, targets[i].pose, 0.001));
+            for m in 0..SWIFT_MAT_COUNT {
+                try test.expectEqual(s1.tints[m], targets[i].tints[m]);
+            }
+        }
+    }
+
+    frames3 := results_flock_frames(3, RESULTS_STAR3_LAUNCH + 1.0, rsTest.CARD, 1.0, false);
+    fl3 := ResultsToMapFlight{};
+    fl3.begin(*frames3, RESULTS_SWIFT_MAX, 3, 402.0, 874.0, false);
+    try test.expectEqual(fl3.skip_mask(), 0b1111 as u8);
+    try test.expect(fl3.tick(0.95));
+    try test.expect(fl3.birds[0].arrived and !fl3.birds[1].arrived);
+    try test.expectEqual(fl3.skip_mask(), 0b1110 as u8);
+    try test.expect(fl3.tick(0.085));
+    try test.expect(fl3.birds[1].arrived and !fl3.birds[2].arrived);
+    try test.expectEqual(fl3.skip_mask(), 0b1100 as u8);
+    try test.expect(fl3.tick(0.085));
+    try test.expect(fl3.birds[2].arrived and !fl3.birds[3].arrived);
+    try test.expectEqual(fl3.skip_mask(), 0b1000 as u8);
+    try test.expect(!fl3.tick(0.10));
+    try test.expect(!fl3.active);
+    try test.expectEqual(fl3.skip_mask(), 0 as u8);
+
+    t3 : [MAP_SWIFT_FAMILY_MAX]MapFamilyTarget;
+    t3_count := map_swift_family_targets(*sw, *pts, *radii, 1, 2.5, 1.0, null, false, *t3, *light);
+    try test.expectEqual(t3_count, 3);
+    fl_extra := ResultsToMapFlight{};
+    fl_extra.begin(*frames3, RESULTS_SWIFT_MAX, 3, 402.0, 874.0, false, t3_count);
+    try test.expectEqual(fl_extra.skip_mask(), 0b0111 as u8);
+    try test.expect(fl_extra.birds[3].target_member == null);
+    b3_mid := results_flight_eval_bird(*fl_extra.birds[3], fl_extra.birds[3].delay + fl_extra.birds[3].dur * 0.50, false, *t3, t3_count);
+    b3_fade := results_flight_eval_bird(*fl_extra.birds[3], fl_extra.birds[3].delay + fl_extra.birds[3].dur * 0.92, false, *t3, t3_count);
+    b3_end := results_flight_eval_bird(*fl_extra.birds[3], fl_extra.birds[3].delay + fl_extra.birds[3].dur, false, *t3, t3_count);
+    try test.expect(b3_mid.extra_fade);
+    try test.expectApproxEqual(b3_mid.opacity, 1.0 as f32, 0.001 as f32);
+    try test.expect(b3_fade.opacity > 0.05 and b3_fade.opacity < 0.60);
+    try test.expectApproxEqual(b3_end.opacity, 0.0 as f32, 0.001 as f32);
+
+    pre := results_flock_frames(3, 0.10, rsTest.CARD, 1.0, false);
+    fl_empty := ResultsToMapFlight{};
+    fl_empty.begin(*pre, RESULTS_SWIFT_MAX, 3, 402.0, 874.0, false);
+    try test.expect(!fl_empty.active);
+    try test.expectEqual(fl_empty.count, 0);
+    try test.expectEqual(fl_empty.skip_mask(), 0 as u8);
+}
+
+@test("ResultsToMapFlight under reduce_motion glides linearly and completes within 0.30 s") {
+    pts : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    rsTest.make_map_anchors(*pts, *radii);
+
+    sw := MapSwift{};
+    targets : [MAP_SWIFT_FAMILY_MAX]MapFamilyTarget;
+    t_count := map_swift_family_targets(*sw, *pts, *radii, 4, 1.0, 1.0, null, true, *targets);
+
+    frames := results_flock_frames(3, 0.5, rsTest.CARD, 1.0, true);
+    fl := ResultsToMapFlight{};
+    fl.begin(*frames, RESULTS_SWIFT_MAX, 3, 402.0, 874.0, true);
+    try test.expect(fl.active);
+    try test.expectEqual(fl.count, 4);
+    for i in 0..4 {
+        try test.expectApproxEqual(fl.birds[i].delay, 0.0 as f32, 0.0001 as f32);
+        try test.expect(fl.birds[i].dur <= 0.30);
+    }
+
+    try test.expect(fl.tick(fl.birds[0].dur * 0.5));
+    s_mid := results_flight_sample_bird(*fl, 0, *targets, t_count);
+    try test.expect(s_mid.visible);
+    try test.expectApproxEqual(s_mid.anchor.x, 0.5 * (frames[0].anchor.x + targets[0].anchor.x), 0.05 as f32);
+    try test.expectApproxEqual(s_mid.anchor.y, 0.5 * (frames[0].anchor.y + targets[0].anchor.y), 0.05 as f32);
+    try test.expectApproxEqual(s_mid.ribbon_alpha, 0.0 as f32, 0.0001 as f32);
+
+    vp := Frame.make(0.0, 0.0, 402.0, 874.0);
+    {
+        tree := RenderTree.init();
+        defer tree.deinit();
+        rc := RenderContext.init(*tree);
+        ov := ResultsFlightOverlay{
+            flight = *fl,
+            targets = targets,
+            target_count = t_count,
+        };
+        ov.layout(vp);
+        ov.render(*rc, vp);
+        try test.expect(tree.nodes.len > 4 * SWIFT_TRIS);
+    }
+
+    try test.expect(!fl.tick(0.30 - fl.age));
+    try test.expect(!fl.active);
+    try test.expectEqual(fl.skip_mask(), 0 as u8);
+}
+
+@test("ResultsFlightOverlay writes only GPU slots 0..3 in one coalesced pass alongside map family without bone collision") {
+    pts : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    rsTest.make_map_anchors(*pts, *radii);
+
+    sw := MapSwift{};
+    sin := MapSwiftInput{
+        node_pts = *pts,
+        node_radii = *radii,
+        frontier = 4,
+        scale_s = 1.0,
+        clock = 2.0,
+        unlocked = 4,
+    };
+    targets : [MAP_SWIFT_FAMILY_MAX]MapFamilyTarget;
+    t_count := map_swift_family_targets(*sw, *pts, *radii, 4, 2.0, 1.0, null, false, *targets);
+    try test.expectEqual(t_count, 4);
+
+    bank := SwiftMeshBank{};
+    swift_build_template(*bank);
+    bank.uploaded = true;
+
+    sentinel := BoneMatrix{
+        rows = .[
+            .[ 7.0, 0.0, 0.0, 1.5 ],
+            .[ 0.0, 7.0, 0.0, 2.5 ],
+            .[ 0.0, 0.0, 7.0, 3.5 ],
+        ],
+    };
+    palette : [GPU_MAX_BONES]BoneMatrix;
+    for i in 0..GPU_MAX_BONES { palette[i] = sentinel; }
+
+    frames := results_flock_frames(3, RESULTS_STAR3_LAUNCH + 1.0, rsTest.CARD, 1.0, false);
+    fl := ResultsToMapFlight{};
+    fl.begin(*frames, RESULTS_SWIFT_MAX, 3, 402.0, 874.0, false);
+    _ = fl.tick(0.45);
+
+    vp := Frame.make(0.0, 0.0, 402.0, 874.0);
+    active_slots : i64 = 0;
+    map_live := false;
+    {
+        tree := RenderTree.init();
+        defer tree.deinit();
+        rc := RenderContext.init(*tree);
+        ov := ResultsFlightOverlay{
+            flight = *fl,
+            targets = targets,
+            target_count = t_count,
+            bank = *bank,
+            palette = *palette,
+            gpu_ready = true,
+            active_slots_out = *active_slots,
+            map_live_out = *map_live,
+        };
+        ov.layout(vp);
+        ov.render(*rc, vp);
+
+        try test.expectEqual(active_slots, 4);
+        try test.expect(map_live);
+
+        // Bones 0..31 populated; Guardian (32..39), Map Family (40..71), and Shrine (72..79) untouched.
+        changed : i64 = 0;
+        for i in 0..32 {
+            if !rsTest.bones_equal(palette[i], sentinel) { changed += 1; }
+        }
+        try test.expectEqual(changed, 32);
+        for i in 32..GPU_MAX_BONES {
+            try test.expect(rsTest.bones_equal(palette[i], sentinel));
+        }
+
+        mesh_runs : i64 = 0;
+        mesh_draws : i64 = 0;
+        in_mesh := false;
+        for n in tree.nodes {
+            if n.type == .skinnedMesh {
+                mesh_draws += 1;
+                try test.expect(n.meshIndexFirst >= 0 and n.meshIndexFirst < (4 * SWIFT_VERTS) as i32);
+                if !in_mesh {
+                    mesh_runs += 1;
+                    in_mesh = true;
+                }
+            } else {
+                in_mesh = false;
+            }
+        }
+        try test.expectEqual(mesh_runs, 1);
+        try test.expectEqual(mesh_draws, 4 * SWIFT_MAT_COUNT);
+    }
+
+    // Slots: overlay 0..3 (0..31), Guardian 4 (32..39), map family 5..8 (40..71), Shrine (72..79).
+    _ = fl.tick(0.50);
+    try test.expectEqual(fl.skip_mask(), 0b1110 as u8);
+    for i in 0..GPU_MAX_BONES { palette[i] = sentinel; }
+    {
+        tree := RenderTree.init();
+        defer tree.deinit();
+        rc := RenderContext.init(*tree);
+        fam := map_swift_family_frame(*sw, *sin, .{});
+        map_swift_draw_family(*rc, *sin, .{}, *fam, 402.0, 874.0, vp, Point.zero(),
+            *bank, *palette, true, *map_live, false, *sw, null, null, fl.skip_mask());
+        ov := ResultsFlightOverlay{
+            flight = *fl,
+            targets = targets,
+            target_count = t_count,
+            bank = *bank,
+            palette = *palette,
+            gpu_ready = true,
+            active_slots_out = *active_slots,
+            map_live_out = *map_live,
+        };
+        ov.render(*rc, vp);
+
+        for i in 0..8 { try test.expect(rsTest.bones_equal(palette[i], sentinel)); }
+        for i in 32..64 { try test.expect(rsTest.bones_equal(palette[i], sentinel)); }
+        for i in 72..GPU_MAX_BONES { try test.expect(rsTest.bones_equal(palette[i], sentinel)); }
+
+        fly_changed : i64 = 0;
+        for i in 8..32 {
+            if !rsTest.bones_equal(palette[i], sentinel) { fly_changed += 1; }
+        }
+        map0_changed : i64 = 0;
+        for i in 64..72 {
+            if !rsTest.bones_equal(palette[i], sentinel) { map0_changed += 1; }
+        }
+        try test.expectEqual(fly_changed, 24);
+        try test.expectEqual(map0_changed, 8);
+    }
+}
+
+@test("map_swift_family_targets matches tilted projection and map_swift_draw_family skip_mask 0b0101 skips members 0 and 2") {
+    pts : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    rsTest.make_map_anchors(*pts, *radii);
+
+    sw := MapSwift{};
+    sin := MapSwiftInput{
+        node_pts = *pts,
+        node_radii = *radii,
+        frontier = 4,
+        scale_s = 1.0,
+        clock = 2.5,
+        unlocked = 4,
+    };
+
+    persp := MapPerspectiveState{};
+    persp.landscape_sp.snap(1.0);
+    cam := persp.camera(0.0, 402.0, 874.0, 0.0, -300.0, 1002.0);
+    cam_ptr : ?*MapCamera = if cam.active then *cam else null;
+
+    targets : [MAP_SWIFT_FAMILY_MAX]MapFamilyTarget;
+    t_count := map_swift_family_targets(*sw, *pts, *radii, 4, 2.5, 1.0, cam_ptr, false, *targets);
+    try test.expectEqual(t_count, 4);
+    for i in 0..4 {
+        try test.expect(targets[i].valid);
+        try test.expect(math.isFinite(targets[i].anchor.x) and math.isFinite(targets[i].anchor.y));
+        try test.expect(targets[i].sc > 0.0 and math.isFinite(targets[i].sc));
+        try test.expect(rsTest.pose_is_finite(targets[i].pose));
+    }
+
+    // Map family slot order is [8, 7, 6, 5]; mask 0b0101 skips members 0 (slot 8) and 2 (slot 6).
+    bank := SwiftMeshBank{};
+    swift_build_template(*bank);
+    bank.uploaded = true;
+    sentinel := BoneMatrix{
+        rows = .[
+            .[ 9.0, 0.0, 0.0, 1.25 ],
+            .[ 0.0, 9.0, 0.0, 2.25 ],
+            .[ 0.0, 0.0, 9.0, 3.25 ],
+        ],
+    };
+    palette : [GPU_MAX_BONES]BoneMatrix;
+    for i in 0..GPU_MAX_BONES { palette[i] = sentinel; }
+
+    vp := Frame.make(0.0, 0.0, 402.0, 874.0);
+    fam := map_swift_family_frame(*sw, *sin, .{});
+    map_live := false;
+    tree := RenderTree.init();
+    defer tree.deinit();
+    rc := RenderContext.init(*tree);
+    map_swift_draw_family(*rc, *sin, .{}, *fam, 402.0, 874.0, vp, Point.zero(),
+        *bank, *palette, true, *map_live, false, *sw, cam_ptr, null, 0b0101 as u8);
+
+    try test.expect(map_live);
+
+    for i in 0..40 { try test.expect(rsTest.bones_equal(palette[i], sentinel)); }
+    for i in 48..56 { try test.expect(rsTest.bones_equal(palette[i], sentinel)); }
+    for i in 64..GPU_MAX_BONES { try test.expect(rsTest.bones_equal(palette[i], sentinel)); }
+
+    ref_m1 : [SWIFT_BONES_PER_BIRD]BoneMatrix;
+    ref_m3 : [SWIFT_BONES_PER_BIRD]BoneMatrix;
+    swift_fill_bones_local(*targets[1].pose, *ref_m1, true);
+    swift_fill_bones_local(*targets[3].pose, *ref_m3, true);
+    for b in 0..SWIFT_BONES_PER_BIRD {
+        try test.expect(rsTest.bones_equal(palette[56 + b], ref_m1[b]));
+        try test.expect(rsTest.bones_equal(palette[40 + b], ref_m3[b]));
+    }
+
+    mesh_runs : i64 = 0;
+    mesh_draws : i64 = 0;
+    in_mesh := false;
+    slot5_base : i32 = (5 * SWIFT_VERTS) as i32;
+    slot5_end  : i32 = (6 * SWIFT_VERTS) as i32;
+    slot7_base : i32 = (7 * SWIFT_VERTS) as i32;
+    slot7_end  : i32 = (8 * SWIFT_VERTS) as i32;
+    for n in tree.nodes {
+        if n.type == .skinnedMesh {
+            mesh_draws += 1;
+            in_slot5 := n.meshIndexFirst >= slot5_base and n.meshIndexFirst < slot5_end;
+            in_slot7 := n.meshIndexFirst >= slot7_base and n.meshIndexFirst < slot7_end;
+            try test.expect(in_slot5 or in_slot7);
+            if !in_mesh {
+                mesh_runs += 1;
+                in_mesh = true;
+            }
+        } else {
+            in_mesh = false;
+        }
+    }
+    try test.expectEqual(mesh_runs, 1);
+    try test.expectEqual(mesh_draws, 2 * SWIFT_MAT_COUNT);
+
+    sess := Session{};
+    d := save_defaults();
+    save_record_level(*d, 1, 3000, 3);
+    save_record_level(*d, 2, 3000, 3);
+    save_record_level(*d, 3, 3000, 3);
+    sess.start(d);
+    ms := MapState{};
+    ms.focus_level(4, vp, false, EdgeInsets.zero(), .{}, *sess);
+    menu_targets : [MAP_SWIFT_FAMILY_MAX]MapFamilyTarget;
+    menu_light := map_scene_light_neutral();
+    menu_t_count := map_compute_family_targets(
+        *sess, *ms, vp, 2.5, *menu_targets, EdgeInsets.zero(), .{}, false, null, *menu_light);
+    try test.expectEqual(menu_t_count, 4);
+    for i in 0..4 {
+        try test.expect(menu_targets[i].valid);
+    }
+
+    for i in 0..GPU_MAX_BONES { palette[i] = sentinel; }
+    assets := BoardAssets{};
+    st := SwiftRenderState{ bank = *bank, palette = *palette, gpu_ready = true };
+    arena := mem.Arena.init(512 * 1024);
+    defer arena.deinit();
+    ident := Identity.init(arena);
+    push .{ allocator = arena, fluentUi = *ident } {
+        mtree := RenderTree.init();
+        mrc := RenderContext.init(*mtree);
+        mv := build_menu(*sess, *ms, *assets, EdgeInsets.zero(), vp, 2.5, false,
+            null, null, .{}, null, 0.0, 0.0, false, *st, null, 0b0101 as u8);
+        mv.layout(vp);
+        mv.render(*mrc, vp);
+
+        try test.expect(st.map_live);
+        for i in 48..56 { try test.expect(rsTest.bones_equal(palette[i], sentinel)); }
+        for i in 64..72 { try test.expect(rsTest.bones_equal(palette[i], sentinel)); }
+
+        ref_menu_m1 : [SWIFT_BONES_PER_BIRD]BoneMatrix;
+        ref_menu_m3 : [SWIFT_BONES_PER_BIRD]BoneMatrix;
+        swift_fill_bones_local(*menu_targets[1].pose, *ref_menu_m1, true);
+        swift_fill_bones_local(*menu_targets[3].pose, *ref_menu_m3, true);
+        for b in 0..SWIFT_BONES_PER_BIRD {
+            try test.expect(rsTest.bones_equal(palette[56 + b], ref_menu_m1[b]));
+            try test.expect(rsTest.bones_equal(palette[40 + b], ref_menu_m3[b]));
         }
     }
 }

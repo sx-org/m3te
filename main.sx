@@ -108,6 +108,16 @@ inline match @host.os {
             getFilesDir :: (self: *Self) -> *JFile;
         }
 
+        private JDrawable :: @JniClass("android/graphics/drawable/Drawable") @extern() { }
+
+        private JColorDrawable :: @JniClass("android/graphics/drawable/ColorDrawable", extends = JDrawable) @extern() {
+            new :: (color: i32) -> *Self;
+        }
+
+        private BgView :: @JniClass("android/view/View") @extern() {
+            setBackgroundColor :: (self: *Self, color: i32);
+        }
+
         private EdgeInsetsController :: @JniClass("android/view/WindowInsetsController") @extern() {
             setSystemBarsAppearance :: (self: *Self, appearance: i32, mask: i32);
         }
@@ -117,6 +127,7 @@ inline match @host.os {
             addFlags              :: (self: *Self, flags: i32);
             setStatusBarColor     :: (self: *Self, color: i32);
             setNavigationBarColor :: (self: *Self, color: i32);
+            setBackgroundDrawable :: (self: *Self, drawable: *JDrawable);
             getInsetsController   :: (self: *Self) -> *EdgeInsetsController;
         }
 
@@ -167,8 +178,15 @@ inline match @host.os {
                 ew.addFlags(-2147483648);
                 ew.setStatusBarColor(0);
                 ew.setNavigationBarColor(0);
+                // Opaque ARGB lavender (0xFFC3BBEE) matches CLEAR_COLOR behind SurfaceView.
+                bg_col : i32 = (0xFFC3BBEE as u32) as i32;
+                bg_drawable := JColorDrawable.new(bg_col);
+                ew.setBackgroundDrawable(bg_drawable as *JDrawable);
                 sdk := jniStaticIntField(env, "android/os/Build$VERSION", "SDK_INT");
                 decor := win.getDecorView();
+                if decor != null {
+                    ((decor as *void) as *BgView).setBackgroundColor(bg_col);
+                }
                 if sdk >= 30 {
                     if decor != null {
                         ic := ew.getInsetsController();
@@ -314,10 +332,13 @@ inline match @host.os {
 @import "src/game/globes.sx";
 @import "src/game/medallions.sx";
 @import "src/game/map_perspective.sx";
+@import "src/game/map_sun.sx";
 @import "src/game/map_zoom.sx";
 @import "src/game/swipe_back.sx";
 @import "src/game/map_swift.sx";
+@import "src/game/results_swift.sx";
 @import "src/game/shrine3d.sx";
+@import "src/game/shrine_guardian.sx";
 @import "src/save/save.sx";
 @import "src/game/session.sx";
 @import "src/views/candy.sx";
@@ -441,6 +462,7 @@ private DeferredSceneKind :: enum {
     med_burst_grove;
     med_burst_cliffs;
     med_burst_summit;
+    results_fly;
 }
 
 private BenchMode :: enum {
@@ -478,6 +500,7 @@ private g_pending_star_improve : ?StarImprove = null;
 private g_back : SwipeBack = .{};
 private g_back_last_w : f32 = 0.0;
 private g_back_last_h : f32 = 0.0;
+private g_results_flight : *ResultsToMapFlight = null;
 
 private g_hinge : HingeState = .{};
 private g_hinge_audio : HingeAudioController = .{};
@@ -735,6 +758,7 @@ private start_level :: (i: i64) {
     g_banner_since = null;
     g_banner_stars_played = 0;
     g_banner_skip_pointer = null;
+    if g_results_flight != null { g_results_flight.reset(); }
 }
 
 private fire_round_special_sfx :: (rd: *AnimRound, wave: i64) {
@@ -784,70 +808,6 @@ private round_has_event_on_wave :: (rd: *AnimRound, wave: i64) -> bool {
     false
 }
 
-private twist_event_rel_time :: (rd: *AnimRound, tl: ?*RoundTimeline, te: *TwistEvent) -> f32 {
-    wave_t0 := if t := tl { timeline_wave_start_time(rd, t, te.wave) } else { round_wave_start_time(rd, te.wave) };
-    te_rel := wave_t0 + BEAM_IMPACT_BASE_S;
-
-    if te.kind == .mirror_hit and te.bounce >= 1 {
-        bidx := te.bounce as i64;
-        for *ev, ei in rd.events, 0.. {
-            if ev.wave != te.wave or ev.beam_count == 0 continue;
-            ev_t0 := if t := tl { t.event_start.items[ei] } else { event_start_time(rd, ei) };
-            cnt := math.min(ev.beam_count as i64, SPECIAL_EVENT_MAX_BEAMS);
-            for bi in 0..cnt {
-                poly : *BeamPolyline = *ev.beams[bi];
-                n := math.min(poly.len as i64, BEAM_MAX_PTS);
-                if bidx < n and (poly.pts[bidx] as i64) == te.cell {
-                    dist : f32 = 0.0;
-                    for s in 0..bidx {
-                        a := poly.pts[s] as i64;
-                        b := poly.pts[s + 1] as i64;
-                        dist += (math.abs((b % BOARD_COLS) - (a % BOARD_COLS))
-                            + math.abs((b / BOARD_COLS) - (a / BOARD_COLS))) as f32;
-                    }
-                    flank_d : f32 = if ev.kind == .mega_cross and bi >= 4 then 0.045 else 0.0;
-                    return ev_t0 + flank_d + beam_impact_delay(dist);
-                }
-            }
-        }
-    }
-
-    if 0 <= te.cell < BOARD_CELLS {
-        best_ei : ?i64 = null;
-        best_t : f32 = 0.0;
-        for *ev, ei in rd.events, 0.. {
-            if ev.wave != te.wave or !ev.hit_cells[te.cell] continue;
-            t0 := if t := tl { t.event_start.items[ei] } else { event_start_time(rd, ei) };
-            if best_ei == null or t0 < best_t {
-                best_ei = ei;
-                best_t = t0;
-            }
-        }
-        if ei := best_ei {
-            ev : *SpecialEvent = *rd.events.items[ei];
-            ev_t0 := if t := tl { t.event_start.items[ei] } else { event_start_time(rd, ei) };
-            if hit := beam_polyline_hit(ev, te.cell) {
-                flank_d : f32 = if ev.kind == .mega_cross and hit.beam_idx >= 4 then 0.045 else 0.0;
-                te_rel = ev_t0 + flank_d + beam_impact_delay(hit.dist);
-            } else if ev.kind == .seeker_flight and ev.target == te.cell {
-                ev_dur := if t := tl { t.event_dur.items[ei] } else { event_duration(rd, ev) };
-                te_rel = ev_t0 + 0.92 * ev_dur;
-            } else if ev.kind == .bomb {
-                te_rel = ev_t0 + 0.110;
-            } else if ev.kind == .mega_bomb {
-                te_rel = ev_t0 + 0.180;
-            } else if ev.kind == .disco_beams {
-                te_rel = ev_t0 + 0.420;
-            } else if ev.kind == .disco_wipe {
-                te_rel = ev_t0 + 0.040;
-            }
-        }
-    }
-
-    if te.kind == .objective_done { te_rel += 0.030; }
-    te_rel
-}
-
 private schedule_ready_twist_waves :: (rd: *AnimRound, tl: ?*RoundTimeline, clear_e: ?f32, board_dt: f32) {
     if g_conductor == null or rd.twist_events.len == 0 return;
     wave_has : [64]bool;
@@ -866,7 +826,7 @@ private schedule_ready_twist_waves :: (rd: *AnimRound, tl: ?*RoundTimeline, clea
         g_twist_wave_fired[w] = true;
         for *te in rd.twist_events {
             if te.wave != w continue;
-            te_rel := twist_event_rel_time(rd, tl, te);
+            te_rel := twist_event_rel_time_tl(rd, tl, te);
             due : f32 = if ce := clear_e { math.max(0.0 as f32, te_rel - ce + board_dt) } else { 0.0 };
             g_conductor.twist(te.*, due);
         }
@@ -1078,6 +1038,13 @@ private step_board_simulation :: (real_dt: f32, play_audio: bool) {
                 if play_audio and g_twist_sfx_round == k {
                     schedule_ready_twist_waves(rd, tl, clear_e, board_dt);
                 }
+                if g_fx != null and g_board != null and g_board.twist.kind != null and rd.twist_events.len > 0 and cur_e < t_fall {
+                    tw_now := eval_twist_at_time(rd, clear_e, tl);
+                    rem_now := objective_remaining(*tw_now);
+                    if rem_now < g_fx.arch.objective_remaining {
+                        g_fx.arch.on_objective(rem_now);
+                    }
+                }
             }
 
             if cur_e >= t_fall {
@@ -1268,7 +1235,28 @@ private fire_med_haptic :: (h: MedHapticEvent) {
     }
 }
 
+private sync_music_track :: () {
+    if g_session == null return;
+    audio_set_music_track(if g_session.all_levels_completed() then .upbeat else .atmosphere);
+}
+
 private play_reject_bounce :: (sw: Swap, silent_sfx: bool) {
+    had_fs := g_board.foresight != null;
+    if commit_illegal_swap(g_board, sw.a, sw.b) {
+        if had_fs {
+            if g_fx != null { g_fx.foresight.expire(); }
+            if g_conductor != null { g_conductor.foresight_expired(); }
+        }
+        if !g_capture {
+            st := level_status(g_board);
+            if st == .won {
+                g_session.on_win_immediate(g_board.score, g_board.stars_earned());
+                sync_music_track();
+            } else if st == .lost {
+                g_session.on_lose(g_board.score);
+            }
+        }
+    }
     mv := plan_and_commit(g_board, sw.a, sw.b);
     reset_move_trackers();
     if g_anim != null {
@@ -1324,6 +1312,7 @@ private commit_tactical_swap_move :: (sw: Swap, allow_tactical: bool, ghost: ?Fo
             st := level_status(g_board);
             if st == .won {
                 g_session.on_win_immediate(g_board.score, g_board.stars_earned());
+                sync_music_track();
             } else if st == .lost {
                 g_session.on_lose(g_board.score);
             }
@@ -1340,6 +1329,10 @@ private commit_board_action :: (act: MoveAction) {
     pre_b := Gem.empty;
     match act {
         case .swap: |sw| {
+            if !swap_legal(g_board, sw.a, sw.b) {
+                play_reject_bounce(sw, false);
+                return;
+            }
             if g_board.is_active_cell(sw.a.col, sw.a.row) { pre_a = g_board.at(sw.a.col, sw.a.row); }
             if g_board.is_active_cell(sw.b.col, sw.b.row) { pre_b = g_board.at(sw.b.col, sw.b.row); }
         }
@@ -1430,6 +1423,7 @@ private commit_board_action :: (act: MoveAction) {
             st := level_status(g_board);
             if st == .won {
                 g_session.on_win_immediate(g_board.score, g_board.stars_earned());
+                sync_music_track();
             } else if st == .lost {
                 g_session.on_lose(g_board.score);
             }
@@ -1611,6 +1605,100 @@ private capture_map_zoom_start :: (lv: i64, root_frame: Frame) {
     g_trans_has_snap = true;
 }
 
+private launch_results_sparrow_flight :: (root_frame: Frame, clock: f32) {
+    if g_results_flight == null return;
+    since := g_banner_since ?? return;
+    if g_board == null or g_session == null return;
+    status := level_status(g_board);
+    if status == .in_progress return;
+    if root_frame.size.width <= 0.0 or root_frame.size.height <= 0.0 return;
+
+    hinge_ptr : ?*HingeState = if g_hinge.is_active() then *g_hinge else null;
+    spec : BoardLayoutSpec;
+    if g_board_trans != null {
+        g_board_trans.sync_clock(root_frame, g_safe_insets, g_fold, clock, g_reduce_motion, hinge_ptr);
+        spec = g_board_trans.disp_spec;
+    } else {
+        local_spec := solve_board_layout(root_frame.size.width, root_frame.size.height, g_safe_insets, g_fold);
+        spec = offset_board_spec(local_spec, root_frame.origin);
+    }
+
+    is_win := status == .won;
+    is_final := g_session.level >= LEVEL_COUNT;
+    bl := compute_banner_card_from_spec(root_frame, *spec, is_win, is_final);
+    h_sc := math.clamp(math.min(bl.card.size.width / 301.0, bl.card.size.height / 276.0), 0.78, 1.50);
+    stars : i64 = if is_win {
+        earned_raw := if g_session.last_earned_stars > 0
+            then g_session.last_earned_stars as i64
+            else g_board.stars_earned() as i64;
+        math.clamp(earned_raw, 1, 3)
+    } else {
+        0
+    };
+    b_age := math.max(0.0, clock - since);
+    frames := results_flock_frames(stars, b_age, bl.card, h_sc, g_reduce_motion);
+    dancing := g_map_state != null and g_map_state.swift.is_dancing();
+    fam_count := map_swift_family_count(g_session.unlocked(), dancing);
+    g_results_flight.begin(
+        *frames, RESULTS_SWIFT_MAX, stars,
+        root_frame.size.width, root_frame.size.height,
+        g_reduce_motion, fam_count);
+}
+
+private try_shrine_tap :: (
+    screen_pos: Point,
+    flat_pos: Point,
+    root_frame: Frame,
+    map_m: *MapMetrics,
+    map_cam: *MapCamera,
+    scale_s: f32,
+) -> bool {
+    if g_map_state == null return false;
+    if g_map_state.drag_moved > DRAG_TAP_SLOP or g_map_state.drag_max_disp > DRAG_TAP_SLOP return false;
+    if flat_pos.distance(Point{ x = g_map_state.drag_start_x, y = g_map_state.drag_start_y }) > DRAG_TAP_SLOP return false;
+
+    scroll_y := g_map_state.scroll_y;
+    art_y := root_frame.origin.y + map_m.top_pad - scroll_y;
+    top_over : f32 = if scroll_y < 0.0 then -scroll_y else 0.0;
+    stretch_band_h := math.clamp(g_map_state.overscroll_stretch_band * scale_s, 0.0, map_m.art_h * 0.45);
+    has_top_ext := g_assets != null and g_assets.map_top_ext_tex != 0;
+    art_top_over : f32 = 0.0;
+    if top_over > 0.01 {
+        if has_top_ext {
+            art_top_over = top_over * MAP_OVERSCROLL_ELASTIC_FRAC;
+        } else {
+            top_zone := map_m.top_pad + stretch_band_h;
+            art_top_over = if top_zone > 1e-4 then top_over * (stretch_band_h / top_zone) else 0.0;
+        }
+    }
+    shrine_art_y := art_y;
+    if art_top_over > 0.01 and stretch_band_h > 1.0 and map_m.art_h > 1e-4 {
+        band_uv := stretch_band_h / map_m.art_h;
+        if SHRINE_MAP_V < band_uv {
+            t_top := 1.0 - SHRINE_MAP_V / band_uv;
+            shrine_art_y -= art_top_over * map_overscroll_stretch_curve(t_top);
+        }
+    }
+    scfg := ShrineDrawConfig{
+        col_x = map_m.col_x,
+        col_w = map_m.col_w,
+        art_y = shrine_art_y,
+        art_h = map_m.art_h,
+        scale_s = scale_s,
+        view_w = root_frame.size.width,
+        view_h = root_frame.size.height,
+        reduce_motion = g_reduce_motion,
+        landscape_t = g_map_state.persp.landscape_sp.val,
+        sensor_roll = g_map_state.persp.sensor_roll,
+        sensor_pitch = g_map_state.persp.sensor_pitch,
+    };
+    cam_ptr : ?*MapCamera = if map_cam.active then map_cam else null;
+    if hr := shrine_hit_rect(*scfg, cam_ptr) {
+        return hr.contains(screen_pos);
+    }
+    false
+}
+
 private build_app :: (root_frame: Frame) -> AppZoom {
     fps : f32 = if g_fps_avg_dt > 0.0 then 1.0 / g_fps_avg_dt else 0.0;
     clock : f32 = if g_motion != null then g_motion.clock else 0.0;
@@ -1701,11 +1789,14 @@ private build_app :: (root_frame: Frame) -> AppZoom {
     }
 
     pages := List(ZoomPage){};
+    flight_active := g_results_flight != null and g_results_flight.active;
+    flight_skip : u8 = if g_results_flight != null then g_results_flight.skip_mask() else 0;
     if want_map {
         pages.append(ZoomPage{
             view = build_menu(g_session, g_map_state, g_assets, g_safe_insets, root_frame, clock,
                 !zooming and g_session.in_menu, g_ripples, g_guide,
-                g_fold, hinge_ptr, g_along, g_across, g_reduce_motion, g_swift_state, g_shrine_mesh),
+                g_fold, hinge_ptr, g_along, g_across, g_reduce_motion, g_swift_state, g_shrine_mesh,
+                flight_skip),
             clip = page_clip,
         });
     }
@@ -1725,7 +1816,36 @@ private build_app :: (root_frame: Frame) -> AppZoom {
                 g_safe_insets, g_session, g_fps_on, fps,
                 root_frame, !zooming and !g_session.in_menu, b_age, g_drag, g_ripples,
                 *g_hitstop, *g_rumble, g_swift_state, readout_opt, g_tactical, g_guide,
-                g_fold, hinge_ptr, g_along, g_across, g_reduce_motion, g_board_trans, zoom_frame),
+                g_fold, hinge_ptr, g_along, g_across, g_reduce_motion, g_board_trans, zoom_frame,
+                flight_active),
+            clip = page_clip,
+        });
+    }
+    if flight_active {
+        targets : [MAP_SWIFT_FAMILY_MAX]MapFamilyTarget;
+        light := MapSceneLight{};
+        tc := map_compute_family_targets(
+            g_session, g_map_state, root_frame, clock, *targets,
+            g_safe_insets, g_fold, g_reduce_motion, g_guide, *light);
+        fl_bank : ?*SwiftMeshBank = if g_swift_state != null and g_swift_state.bank != null
+            then g_swift_state.bank else null;
+        fl_pal : ?*[GPU_MAX_BONES]BoneMatrix = if g_swift_state != null and g_swift_state.palette != null
+            then g_swift_state.palette else null;
+        fl_gpu := g_swift_state != null and g_swift_state.gpu_ready;
+        fl_slots : ?*i64 = if g_swift_state != null then *g_swift_state.active_slots else null;
+        fl_live : ?*bool = if g_swift_state != null then *g_swift_state.map_live else null;
+        pages.append(ZoomPage{
+            view = ResultsFlightOverlay{
+                flight = g_results_flight,
+                targets = targets,
+                target_count = tc,
+                bank = fl_bank,
+                palette = fl_pal,
+                gpu_ready = fl_gpu,
+                active_slots_out = fl_slots,
+                map_live_out = fl_live,
+                key_dir = light.key_dir,
+            },
             clip = page_clip,
         });
     }
@@ -2265,6 +2385,21 @@ private finalize_deferred_scene :: (root_frame: Frame) {
         case .med_burst_grove:  finalize_med_burst_scene(root_frame, 8);
         case .med_burst_cliffs: finalize_med_burst_scene(root_frame, 11);
         case .med_burst_summit: finalize_med_burst_scene(root_frame, 14);
+        case .results_fly: {
+            g_map_state.globes.reset(root_frame);
+            local_spec := solve_board_layout(root_frame.size.width, root_frame.size.height, g_safe_insets, g_fold);
+            spec := offset_board_spec(local_spec, root_frame.origin);
+            bl := compute_banner_card_from_spec(root_frame, *spec, true, false);
+            h_sc := math.clamp(math.min(bl.card.size.width / 301.0, bl.card.size.height / 276.0), 0.78, 1.50);
+            frames := results_flock_frames(3, 1.6, bl.card, h_sc, g_reduce_motion);
+            fam_count := map_swift_family_count(g_session.unlocked(), false);
+            g_results_flight.begin(
+                *frames, RESULTS_SWIFT_MAX, 3,
+                root_frame.size.width, root_frame.size.height,
+                g_reduce_motion, fam_count);
+            target_s := (g_capture_t_ms ?? 420.0) / 1000.0;
+            _ = g_results_flight.tick(target_s);
+        }
         case .none: {}
     }
 }
@@ -2424,6 +2559,7 @@ private frame :: () {
     t_frame_start := time.monoNs();
 
     inline if @host.os == .android {
+        c.pthread_mutex_lock(*gAndroidPlat.uiMutex);
         pw := gAndroidPlat.pixelW;
         ph := gAndroidPlat.pixelH;
         if pw > 0 and ph > 0 {
@@ -2437,6 +2573,7 @@ private frame :: () {
                 sxAndroidRecomputeScale(gAndroidPlat);
             }
         }
+        c.pthread_mutex_unlock(*gAndroidPlat.uiMutex);
     }
 
     fc := plat.beginFrame();
@@ -2936,15 +3073,32 @@ private frame :: () {
                                         } else {
                                             g_session.toggle_music();
                                         }
+                                        audio_set_volumes(g_session.save.sfx_volume, g_session.save.music_volume);
                                         audio_apply_settings(
                                             g_session.save.sfx_on and !g_capture,
                                             g_session.save.music_on and !g_capture);
+                                        audio_set_cord_stretch(0.0, 0.0, 0.0);
                                         if !g_capture { haptic_tap(); }
                                         sfx_ui_tap();
                                         push_to_ui = false;
                                     }
-                                    case .catch_release: { push_to_ui = false; }
-                                    case .drag_release:  { push_to_ui = false; }
+                                    case .catch_release: {
+                                        audio_set_cord_stretch(0.0, 0.0, 0.0);
+                                        push_to_ui = false;
+                                    }
+                                    case .drag_release: |gidx| {
+                                        if gidx == GLOBE_SFX {
+                                            g_session.set_sfx_volume(g_session.save.sfx_volume, !g_capture);
+                                        } else {
+                                            g_session.set_music_volume(g_session.save.music_volume, !g_capture);
+                                        }
+                                        audio_set_volumes(g_session.save.sfx_volume, g_session.save.music_volume);
+                                        audio_apply_settings(
+                                            g_session.save.sfx_on and !g_capture,
+                                            g_session.save.music_on and !g_capture);
+                                        audio_set_cord_stretch(0.0, 0.0, 0.0);
+                                        push_to_ui = false;
+                                    }
                                     case .none: {
                                         if g_map_state.medallions.captures_pointer(d.pointer.value) {
                                             was_scroll_owner := g_map_state.pointer == d.pointer.value;
@@ -3000,6 +3154,11 @@ private frame :: () {
                                             was_map_drag := g_map_state.dragging and g_map_state.pointer == d.pointer.value;
                                             if g_map_state.on_pointer_up(d.pointer.value) {
                                                 g_root.queue.push(.pointerCancel(d));
+                                                push_to_ui = false;
+                                            } else if was_map_drag and try_shrine_tap(d.position, flat_pos, root_frame, *map_m, *map_cam, med_s) {
+                                                g_map_state.shrine_anim.trigger_sun_beam();
+                                                sfx_shrine_beam();
+                                                if !g_capture { haptic_soft(0.45); }
                                                 push_to_ui = false;
                                             } else if was_map_drag and g_map_state.try_bird_tap(flat_pos, map_clock, med_s) {
                                                 push_to_ui = false;
@@ -3168,7 +3327,7 @@ private frame :: () {
                     }
                 }
                 if mv.reshuffled { sfx_shuffle(); }
-                if mv.legal and level_status(g_board) == .in_progress {
+                if level_status(g_board) == .in_progress {
                     rem := g_board.moves_remaining();
                     if 1 <= rem <= 3 { sfx_low_moves(); }
                 }
@@ -3178,6 +3337,10 @@ private frame :: () {
     }
 
     clock := if g_motion != null then g_motion.clock else 0.0;
+
+    if !pinned and g_results_flight != null and g_results_flight.active {
+        _ = g_results_flight.tick(g_delta_time);
+    }
 
     if g_session.in_menu != g_prev_in_menu {
         g_map_state.stop_all_pointers(map_med_scale(root_frame, g_safe_insets, g_fold));
@@ -3196,6 +3359,7 @@ private frame :: () {
         }
         g_prev_in_menu = g_session.in_menu;
         if g_session.in_menu {
+            launch_results_sparrow_flight(root_frame, clock);
             g_anim.init();
             g_fx.clear();
             g_hitstop.reset();
@@ -3228,6 +3392,8 @@ private frame :: () {
             }
             if g_guide != null { g_guide.on_map_entered(); }
         } else {
+            audio_set_cord_stretch(0.0, 0.0, 0.0);
+            if g_results_flight != null { g_results_flight.reset(); }
             if g_back.phase != .idle { g_back.reset(); }
             capture_map_zoom_start(g_session.level, root_frame);
             g_pending_post_zoom_at = null;
@@ -3332,6 +3498,22 @@ private frame :: () {
                 g_map_state.globes.step_hinge(g_delta_time, *g_hinge, motion_s.g2.x, -motion_s.g2.y, -1.0, g_reduce_motion);
             }
             gev := g_map_state.globes.step(g_delta_time, root_frame, motion_s, g_reduce_motion);
+            pull := globes_pull_volume(*g_map_state.globes);
+            if pull.active and !g_capture {
+                if pull.globe == GLOBE_SFX {
+                    g_session.set_sfx_volume(pull.volume, false);
+                } else {
+                    g_session.set_music_volume(pull.volume, false);
+                }
+                audio_set_volumes(g_session.save.sfx_volume, g_session.save.music_volume);
+                audio_apply_settings(
+                    g_session.save.sfx_on and !g_capture,
+                    g_session.save.music_on and !g_capture);
+                gain_scale : f32 = if pull.globe == GLOBE_SFX then math.max(0.18, pull.volume) else 0.55;
+                audio_set_cord_stretch(pull.tension, pull.pull_vel, gain_scale);
+            } else {
+                audio_set_cord_stretch(0.0, 0.0, 0.0);
+            }
             if c := gev.clink {
                 sfx_globe_clink(c.speed);
                 if !g_capture {
@@ -3802,8 +3984,8 @@ inline if @host.os == .android {
             view := androidAppAttach(gAndroidPlat, context.jni, a, b);
             holder := (view as *SurfaceView).getHolder();
             holder.addCallback(self as *SurfaceHolderCallback);
-            a.setContentView(view as *JView);
             android_configure_edge_to_edge(context.jni, a);
+            a.setContentView(view as *JView);
             android_update_display_density(context.jni, a);
             android_update_display_rotation(context.jni, a);
 
@@ -3884,10 +4066,16 @@ inline if @host.os == .android {
             a := self as *ActivityClass;
             android_update_display_density(context.jni, a);
             android_update_display_rotation(context.jni, a);
-            if gAndroidPlat != null and g_display_override == null and w > 0 {
-                gAndroidPlat.logicalW = (w as f32) / android_display_density();
+            if gAndroidPlat != null {
+                c.pthread_mutex_lock(*gAndroidPlat.uiMutex);
+                if g_display_override == null and w > 0 {
+                    gAndroidPlat.logicalW = (w as f32) / android_display_density();
+                }
+                gAndroidPlat.pixelW = w;
+                gAndroidPlat.pixelH = h;
+                sxAndroidRecomputeScale(gAndroidPlat);
+                c.pthread_mutex_unlock(*gAndroidPlat.uiMutex);
             }
-            sxAndroidSetViewport(gAndroidPlat, w, h);
         }
         surfaceDestroyed :: (self: *Self, holder: *SurfaceHolder) {
             sxAndroidDetachWindow(gAndroidPlat);
@@ -4773,6 +4961,32 @@ private apply_verification_scene :: (
         g_deferred_scene = .globes_rest;
         return;
     }
+    if scene == "shrine_beam" {
+        apply_demo_progress(sess, LEVEL_COUNT);
+        if to := tips_override { sess.save.seen_tips = to; }
+        sess.in_menu = true;
+        g_initial_map_focus = LEVEL_COUNT;
+        beam_t := (t_ms ?? 200.0) / 1000.0;
+        g_motion.clock = beam_t;
+        g_map_state.shrine_anim.trigger_sun_beam();
+        rem_dt := beam_t;
+        while rem_dt > 0.0001 {
+            h := math.min(rem_dt, 0.05);
+            g_map_state.shrine_anim.tick(h, 0.0, false, g_reduce_motion);
+            rem_dt -= h;
+        }
+        g_deferred_scene = .globes_rest;
+        return;
+    }
+    if scene == "results_fly" {
+        if !env_is_set("M3TE_DEMO_PROGRESS") { apply_demo_progress(sess, 6); }
+        if to := tips_override { sess.save.seen_tips = to; }
+        sess.in_menu = true;
+        if !env_is_set("M3TE_MAP_FOCUS") { g_initial_map_focus = sess.frontier(); }
+        g_motion.clock = (t_ms ?? 420.0) / 1000.0;
+        g_deferred_scene = .results_fly;
+        return;
+    }
 
     if scene == "F1" {
         sess.level = 8;
@@ -5229,6 +5443,7 @@ private shutdown_globals :: () {
     }
     if g_map_state != null { context.allocator.free(g_map_state); g_map_state = null; }
     if g_board_trans != null { context.allocator.free(g_board_trans); g_board_trans = null; }
+    if g_results_flight != null { context.allocator.free(g_results_flight); g_results_flight = null; }
     if g_ripples != null { context.allocator.free(g_ripples); g_ripples = null; }
     if g_orient != null { context.allocator.free(g_orient); g_orient = null; }
     if g_motion != null { context.allocator.free(g_motion); g_motion = null; }
@@ -5522,6 +5737,7 @@ main :: () {
     g_ripples = context.allocator.make(TouchRipples{});
     g_map_state = context.allocator.make(MapState{});
     g_board_trans = context.allocator.make(BoardTransitionState{});
+    g_results_flight = context.allocator.make(ResultsToMapFlight{});
     g_guide = context.allocator.make(GuideState.init());
     g_tactical = context.allocator.make(TacticalGesture{});
 
@@ -5630,6 +5846,8 @@ main :: () {
     g_audio = context.allocator.make(GameAudio{});
     audio_apply_settings(false, false);
     g_audio.init();
+    audio_set_volumes(sess.save.sfx_volume, sess.save.music_volume);
+    sync_music_track();
     audio_apply_settings(sess.save.sfx_on and !g_capture, sess.save.music_on and !g_capture);
     gyro_init();
     hinge_android_init();

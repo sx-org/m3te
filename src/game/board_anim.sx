@@ -2,6 +2,7 @@
 @import "modules/std/math.sx";
 @import "modules/ui/types.sx";
 @import "board.sx";
+@import "twist.sx";
 @import "foresight.sx";
 
 SWAP_ANIM_DUR          :f32: 0.16;
@@ -643,6 +644,114 @@ clear_rank :: (span: ClearDiag, col: i64, row: i64) -> f32 {
     (((col + row) - span.lo) as f32) / ((span.hi - span.lo) as f32)
 }
 
+BEAM_IMPACT_BASE_S     :f32: 0.050;
+BEAM_IMPACT_STEP_S     :f32: 0.018;
+TWIST_DEW_FADE_DUR     :f32: 0.085;
+TWIST_CLOVER_BLOOM_DUR :f32: 0.095;
+
+BeamCellHit :: struct {
+    dist:     f32;
+    dir_x:    f32;
+    dir_y:    f32;
+    beam_idx: i64;
+}
+
+beam_impact_delay :: (dist: f32) -> f32 =>
+    BEAM_IMPACT_BASE_S + math.max(0.0, dist) * BEAM_IMPACT_STEP_S;
+
+beam_polyline_hit :: (ev: *SpecialEvent, cell_idx: i64) -> ?BeamCellHit {
+    if ev.beam_count == 0 or cell_idx < 0 or cell_idx >= BOARD_CELLS return null;
+    tc := cell_idx % BOARD_COLS;
+    tr := cell_idx / BOARD_COLS;
+    best : ?BeamCellHit = null;
+
+    cnt := math.min(ev.beam_count as i64, SPECIAL_EVENT_MAX_BEAMS);
+    for bi in 0..cnt {
+        poly : *BeamPolyline = *ev.beams[bi];
+        n := math.min(poly.len as i64, BEAM_MAX_PTS);
+        if n < 2 continue;
+
+        cum : f32 = 0.0;
+        for s in 0..(n - 1) {
+            a := poly.pts[s] as i64;
+            b := poly.pts[s + 1] as i64;
+            ac := a % BOARD_COLS;
+            ar := a / BOARD_COLS;
+            bc := b % BOARD_COLS;
+            br := b / BOARD_COLS;
+            seg_len := (math.abs(bc - ac) + math.abs(br - ar)) as f32;
+
+            hit_d : ?f32 = null;
+            dx : f32 = 0.0;
+            dy : f32 = 0.0;
+            if ar == br and tr == ar and math.min(ac, bc) <= tc <= math.max(ac, bc) {
+                hit_d = cum + (math.abs(tc - ac) as f32);
+                dx = if bc >= ac then 1.0 else -1.0;
+            } else if ac == bc and tc == ac and math.min(ar, br) <= tr <= math.max(ar, br) {
+                hit_d = cum + (math.abs(tr - ar) as f32);
+                dy = if br >= ar then 1.0 else -1.0;
+            }
+
+            if d := hit_d {
+                cand := BeamCellHit{ dist = d, dir_x = dx, dir_y = dy, beam_idx = bi };
+                if cur := best {
+                    if d < cur.dist { best = cand; }
+                } else {
+                    best = cand;
+                }
+            }
+            cum += seg_len;
+        }
+    }
+    best
+}
+
+beam_polyline_bounce_hit :: (ev: *SpecialEvent, cell_idx: i64, bounce: i64) -> ?BeamCellHit {
+    if ev.beam_count == 0 or bounce <= 0 or cell_idx < 0 or cell_idx >= BOARD_CELLS return null;
+    best : ?BeamCellHit = null;
+
+    cnt := math.min(ev.beam_count as i64, SPECIAL_EVENT_MAX_BEAMS);
+    for bi in 0..cnt {
+        poly : *BeamPolyline = *ev.beams[bi];
+        n := math.min(poly.len as i64, BEAM_MAX_PTS);
+        if bounce >= n continue;
+        if (poly.pts[bounce] as i64) != cell_idx continue;
+
+        cum : f32 = 0.0;
+        dx : f32 = 0.0;
+        dy : f32 = 0.0;
+        for s in 0..bounce {
+            a := poly.pts[s] as i64;
+            b := poly.pts[s + 1] as i64;
+            ac := a % BOARD_COLS;
+            ar := a / BOARD_COLS;
+            bc := b % BOARD_COLS;
+            br := b / BOARD_COLS;
+            cum += (math.abs(bc - ac) + math.abs(br - ar)) as f32;
+            if s == bounce - 1 {
+                dx = if bc > ac then 1.0 else if bc < ac then -1.0 else 0.0;
+                dy = if br > ar then 1.0 else if br < ar then -1.0 else 0.0;
+            }
+        }
+        cand := BeamCellHit{ dist = cum, dir_x = dx, dir_y = dy, beam_idx = bi };
+        if cur := best {
+            if cum < cur.dist { best = cand; }
+        } else {
+            best = cand;
+        }
+    }
+    best
+}
+
+cell_clear_stagger_with_span :: (span: ?ClearDiag, cell: i64) -> f32 {
+    if cell < 0 or cell >= BOARD_CELLS return 0.0;
+    sd := span ?? return 0.0;
+    CLEAR_STAGGER_MAX * clear_rank(sd, cell % BOARD_COLS, cell / BOARD_COLS) * 0.06
+}
+
+cell_clear_stagger :: (rd: *AnimRound, cell: i64) -> f32 =>
+    cell_clear_stagger_with_span(clear_diag_span(*rd.cleared), cell);
+
 wave_start_offset :: (wave: i64, is_finale_convert: bool) -> f32 {
     if wave <= 0 return 0.0;
     if is_finale_convert {
@@ -925,6 +1034,342 @@ timeline_wave_start_time :: (rd: *AnimRound, tl: *RoundTimeline, wave: i64) -> f
         }
     }
     best ?? wave_start_offset(wave, false)
+}
+
+private special_cell_impact_time :: (
+    rd: *AnimRound,
+    tl: ?*RoundTimeline,
+    ev_idx: i64,
+    cell: i64,
+    bounce: u8 = 0,
+) -> f32 {
+    ev : *SpecialEvent = *rd.events.items[ev_idx];
+    ev_t0 := if t := tl { t.event_start.items[ev_idx] } else { event_start_time(rd, ev_idx) };
+    ev_dur := if t := tl { t.event_dur.items[ev_idx] } else { event_duration(rd, ev) };
+    oc := ev.origin % BOARD_COLS;
+    orow := ev.origin / BOARD_COLS;
+    col := cell % BOARD_COLS;
+    row := cell / BOARD_COLS;
+
+    match ev.kind {
+        case .rocket_h: {
+            if bounce > 0 {
+                if bh := beam_polyline_bounce_hit(ev, cell, bounce as i64) {
+                    return ev_t0 + beam_impact_delay(bh.dist);
+                }
+            }
+            if hit := beam_polyline_hit(ev, cell) {
+                return ev_t0 + beam_impact_delay(hit.dist);
+            }
+            ev_t0 + beam_impact_delay(math.abs(col - oc) as f32)
+        }
+        case .rocket_v: {
+            if bounce > 0 {
+                if bh := beam_polyline_bounce_hit(ev, cell, bounce as i64) {
+                    return ev_t0 + beam_impact_delay(bh.dist);
+                }
+            }
+            if hit := beam_polyline_hit(ev, cell) {
+                return ev_t0 + beam_impact_delay(hit.dist);
+            }
+            ev_t0 + beam_impact_delay(math.abs(row - orow) as f32)
+        }
+        case .rocket_cross: {
+            if bounce > 0 {
+                if bh := beam_polyline_bounce_hit(ev, cell, bounce as i64) {
+                    return ev_t0 + beam_impact_delay(bh.dist);
+                }
+            }
+            if hit := beam_polyline_hit(ev, cell) {
+                return ev_t0 + beam_impact_delay(hit.dist);
+            }
+            ev_t0 + beam_impact_delay((math.abs(col - oc) + math.abs(row - orow)) as f32)
+        }
+        case .mega_cross: {
+            if bounce > 0 {
+                if bh := beam_polyline_bounce_hit(ev, cell, bounce as i64) {
+                    flank_d : f32 = if bh.beam_idx >= 4 then 0.045 else 0.0;
+                    return ev_t0 + flank_d + beam_impact_delay(bh.dist);
+                }
+            }
+            if hit := beam_polyline_hit(ev, cell) {
+                flank_d : f32 = if hit.beam_idx >= 4 then 0.045 else 0.0;
+                return ev_t0 + flank_d + beam_impact_delay(hit.dist);
+            }
+            dc := math.abs(col - oc);
+            dr := math.abs(row - orow);
+            horiz := dr <= 1 and (dc > 1 or dr <= dc);
+            flank := if horiz then dr == 1 else dc == 1;
+            dist := (if horiz then dc else dr) as f32;
+            flank_d : f32 = if flank then 0.045 else 0.0;
+            ev_t0 + flank_d + beam_impact_delay(dist)
+        }
+        case .bomb:           ev_t0 + 0.110;
+        case .mega_bomb:      ev_t0 + 0.180;
+        case .seeker_flight:  if ev.target == cell then ev_t0 + 0.92 * ev_dur else ev_t0 + 0.07 * ev_dur;
+        case .disco_beams:    ev_t0 + 0.420;
+        case .disco_wipe:     ev_t0 + 0.040;
+        case .finale_convert: ev_t0;
+    }
+}
+
+private thread_connects :: (tw: *TwistField, a: i64, b: i64) -> bool {
+    cnt := math.min(tw.thread_count, THREAD_MAX);
+    for k in 0..cnt {
+        th := tw.threads[k];
+        if (th.a == a and th.b == b) or (th.a == b and th.b == a) return true;
+    }
+    false
+}
+
+private twist_cell_event_rel_time :: (
+    rd: *AnimRound,
+    tl: ?*RoundTimeline,
+    cell: i64,
+    wave: i64,
+    kind: TwistEventKind,
+    bounce: u8,
+    depth: i64,
+) -> f32 {
+    if 0 <= cell < BOARD_CELLS {
+        if kind == .mirror_hit and bounce > 0 {
+            best_b : ?f32 = null;
+            for *ev, ei in rd.events, 0.. {
+                if ev.wave != wave or ev.kind == .finale_convert continue;
+                if beam_polyline_bounce_hit(ev, cell, bounce as i64) == null continue;
+                t := special_cell_impact_time(rd, tl, ei, cell, bounce);
+                best_b = if b := best_b { math.min(b, t) } else { t };
+            }
+            if t := best_b { return t; }
+        }
+
+        best : ?f32 = null;
+        for *ev, ei in rd.events, 0.. {
+            if ev.wave != wave or ev.kind == .finale_convert continue;
+            if !ev.hit_cells[cell] and ev.origin != cell and ev.target != cell continue;
+            t := special_cell_impact_time(rd, tl, ei, cell, bounce);
+            best = if b := best { math.min(b, t) } else { t };
+        }
+        if t := best { return t; }
+
+        if kind == .socket_tick or kind == .socket_lit {
+            best_th : ?f32 = null;
+            for *ev, ei in rd.events, 0.. {
+                if ev.wave != wave or ev.kind == .finale_convert continue;
+                if !thread_connects(*rd.twist_before, ev.origin, cell) continue;
+                t := special_cell_impact_time(rd, tl, ei, ev.origin, 0);
+                best_th = if b := best_th { math.min(b, t) } else { t };
+            }
+            if t := best_th { return t; }
+        }
+    }
+
+    if wave <= 0 {
+        span := if t := tl { t.clear_span } else { clear_diag_span(*rd.cleared) };
+        return cell_clear_stagger_with_span(span, cell) + BEAM_IMPACT_BASE_S;
+    }
+
+    if depth < 8 and 0 <= cell < BOARD_CELLS {
+        col := cell % BOARD_COLS;
+        row := cell / BOARD_COLS;
+        best_er : ?f32 = null;
+        for *pe in rd.twist_events {
+            if pe.kind != .geode_erupt or pe.wave != wave - 1 continue;
+            if pe.cell < 0 or pe.cell >= BOARD_CELLS continue;
+            pc := pe.cell % BOARD_COLS;
+            pr := pe.cell / BOARD_COLS;
+            if math.abs(pc - col) + math.abs(pr - row) != 1 continue;
+            t := twist_cell_event_rel_time(rd, tl, pe.cell, pe.wave, .geode_erupt, 0, depth + 1) + BEAM_IMPACT_BASE_S;
+            best_er = if b := best_er { math.min(b, t) } else { t };
+        }
+        if t := best_er { return t; }
+    }
+
+    wave_t0 := if t := tl { timeline_wave_start_time(rd, t, wave) } else { round_wave_start_time(rd, wave) };
+    wave_t0 + BEAM_IMPACT_BASE_S
+}
+
+twist_event_rel_time_tl :: (rd: *AnimRound, tl: ?*RoundTimeline, te: *TwistEvent) -> f32 {
+    if te.kind == .objective_done {
+        best : ?f32 = null;
+        for *other in rd.twist_events {
+            if other.kind == .objective_done continue;
+            t := twist_event_rel_time_tl(rd, tl, other);
+            best = if b := best { math.max(b, t) } else { t };
+        }
+        if t := best { return t; }
+        wave_t0 := if t := tl { timeline_wave_start_time(rd, t, te.wave) } else { round_wave_start_time(rd, te.wave) };
+        return wave_t0 + BEAM_IMPACT_BASE_S;
+    }
+    if te.kind == .line_weld {
+        best_lit : ?f32 = null;
+        for *other in rd.twist_events {
+            if other.kind != .socket_lit or other.wave != te.wave continue;
+            if other.cell == te.cell or other.cell == te.partner {
+                t := twist_cell_event_rel_time(rd, tl, other.cell, other.wave, .socket_lit, 0, 0);
+                best_lit = if b := best_lit { math.max(b, t) } else { t };
+            }
+        }
+        if t := best_lit { return t; }
+        ta := twist_cell_event_rel_time(rd, tl, te.cell, te.wave, .socket_lit, 0, 0);
+        if pb := te.partner {
+            tb := twist_cell_event_rel_time(rd, tl, pb, te.wave, .socket_lit, 0, 0);
+            return math.max(ta, tb);
+        }
+        return ta;
+    }
+    twist_cell_event_rel_time(rd, tl, te.cell, te.wave, te.kind, te.bounce, 0)
+}
+
+twist_event_rel_time :: (rd: *AnimRound, te: *TwistEvent) -> f32 =>
+    twist_event_rel_time_tl(rd, null, te);
+
+TwistEvalTransition :: struct {
+    dew_fade:     [BOARD_CELLS]f32;
+    clover_bloom: [BOARD_CELLS]f32;
+    has_active:   bool = false;
+}
+
+eval_twist_at_time :: (
+    rd: *AnimRound,
+    local_t: f32,
+    tl: ?*RoundTimeline = null,
+    out_trans: ?*TwistEvalTransition = null,
+) -> TwistField {
+    tw := rd.twist_before;
+    if tr := out_trans {
+        tr.* = .{};
+        for i in 0..BOARD_CELLS {
+            if tw.cells[i] == .clover { tr.clover_bloom[i] = 1.0; }
+        }
+    }
+    if tw.kind == null return tw;
+
+    mirror_lit_scheduled : [BOARD_CELLS]bool;
+    for *te in rd.twist_events {
+        if te.kind == .mirror_lit and 0 <= te.cell < BOARD_CELLS {
+            mirror_lit_scheduled[te.cell] = true;
+        }
+        te_t := twist_event_rel_time_tl(rd, tl, te);
+        if te_t > local_t continue;
+        c := te.cell;
+        match te.kind {
+            case .dew_clear: {
+                if 0 <= c < BOARD_CELLS {
+                    tw.cells[c] = .none;
+                    if tr := out_trans {
+                        dt := local_t - te_t;
+                        if dt < TWIST_DEW_FADE_DUR {
+                            tr.dew_fade[c] = math.clamp(1.0 - dt / TWIST_DEW_FADE_DUR, 0.0, 1.0);
+                            tr.has_active = true;
+                        }
+                    }
+                }
+            }
+            case .clover_bloom: {
+                if 0 <= c < BOARD_CELLS {
+                    tw.cells[c] = .clover;
+                    if tr := out_trans {
+                        dt := local_t - te_t;
+                        prog := math.clamp(dt / TWIST_CLOVER_BLOOM_DUR, 0.0, 1.0);
+                        tr.clover_bloom[c] = prog;
+                        if prog < 1.0 { tr.has_active = true; }
+                    }
+                }
+            }
+            case .mirror_hit: {}
+            case .mirror_lit: {
+                if 0 <= c < BOARD_CELLS {
+                    match tw.cells[c] {
+                        case .mirror: |m| {
+                            next := m;
+                            next.lit = true;
+                            tw.cells[c] = .mirror(next);
+                        }
+                        else: {}
+                    }
+                }
+            }
+            case .geode_crack: {
+                if 0 <= c < BOARD_CELLS {
+                    if te.value >= 3 {
+                        tw.cells[c] = .none;
+                    } else {
+                        target_hp : u8 = 3 - te.value;
+                        match tw.cells[c] {
+                            case .geode: |cur_hp| {
+                                next_hp := if target_hp < cur_hp then target_hp else cur_hp;
+                                tw.cells[c] = if next_hp == 0 then .none else .geode(next_hp);
+                            }
+                            else: {}
+                        }
+                    }
+                }
+            }
+            case .geode_erupt: {
+                if 0 <= c < BOARD_CELLS {
+                    tw.cells[c] = .none;
+                }
+            }
+            case .socket_tick: {
+                if 0 <= c < BOARD_CELLS {
+                    match tw.cells[c] {
+                        case .socket: |s| {
+                            next := s;
+                            if te.value > next.ticks { next.ticks = te.value; }
+                            tw.cells[c] = .socket(next);
+                        }
+                        else: {}
+                    }
+                }
+            }
+            case .socket_lit: {
+                if 0 <= c < BOARD_CELLS {
+                    match tw.cells[c] {
+                        case .socket: |s| {
+                            next := s;
+                            next.ticks = SOCKET_LIT_TICKS as u8;
+                            tw.cells[c] = .socket(next);
+                        }
+                        else: {}
+                    }
+                }
+            }
+            case .line_weld: {
+                if partner := te.partner {
+                    cnt := math.min(tw.thread_count, THREAD_MAX);
+                    for k in 0..cnt {
+                        th : *StarThread = *tw.threads[k];
+                        if (th.a == c and th.b == partner) or (th.a == partner and th.b == c) {
+                            th.welded = true;
+                        }
+                    }
+                }
+            }
+            case .objective_done: {}
+        }
+    }
+
+    if tw.kind == .amethyst_mirror {
+        for i in 0..BOARD_CELLS {
+            if !rd.cleared[i] or mirror_lit_scheduled[i] continue;
+            match tw.cells[i] {
+                case .mirror: |m| {
+                    if !m.lit and m.match_hits == 0 {
+                        hit_t := twist_cell_event_rel_time(rd, tl, i, 0, .mirror_lit, 0, 0);
+                        if hit_t <= local_t {
+                            next := m;
+                            next.match_hits = 1;
+                            tw.cells[i] = .mirror(next);
+                        }
+                    }
+                }
+                else: {}
+            }
+        }
+    }
+
+    tw
 }
 
 round_fall_dur :: (rd: *AnimRound) -> f32 {

@@ -5,6 +5,8 @@
 @import "modules/ui/render.sx";
 @import "src/platform/gyro.sx";
 @import "src/game/globes.sx";
+@import "src/audio/audio_mixer.sx";
+@import "src/audio/audio.sx";
 
 g3dTest :: scope {
     H :f32: GLOBE_FIXED_DT;
@@ -347,4 +349,184 @@ g3dTest :: scope {
         if ds > peak_pop_scale { peak_pop_scale = ds; }
     }
     try test.expect(peak_pop_scale > 1.05);
+}
+
+private pcm_rms_mono_ch0 :: (buf: []i16, frames: i64, ch: i64) -> f32 {
+    if frames <= 0 return 0.0;
+    sum_sq : f64 = 0.0;
+    for i in 0..frames {
+        v := (buf[i * ch] as f64) / 32767.0;
+        sum_sq += v * v;
+    }
+    math.sqrt(sum_sq / (frames as f64)) as f32
+}
+
+private pcm_rising_zcr_hz :: (buf: []i16, frames: i64, ch: i64, rate: i64) -> f32 {
+    if frames < 2 or rate <= 0 return 0.0;
+    crossings : i64 = 0;
+    prev := buf[0];
+    for i in 1..frames {
+        cur := buf[i * ch];
+        if prev <= 0 and cur > 0 { crossings += 1; }
+        prev = cur;
+    }
+    ((crossings as f64) * (rate as f64) / (frames as f64)) as f32
+}
+
+@test("globes_pull_volume stays inactive at rest and on tap, rises monotonically with pull, and renders guides") {
+    vp := g3dTest.PORTRAIT_VP;
+    sim := GlobeSim{};
+    sim.reset(vp);
+
+    try test.expect(!globes_pull_volume(*sim).active);
+
+    p0 := sim.globes[GLOBE_SFX].pos;
+    try test.expect(sim.on_pointer_down(1, p0, 0.0, vp));
+    try test.expect(sim.on_pointer_move(1, Point{ x = p0.x, y = p0.y + 4.0 }, 0.03));
+    try test.expect(!globes_pull_volume(*sim).active);
+    tap_ev := sim.on_pointer_up(1, Point{ x = p0.x, y = p0.y + 4.0 }, 0.08);
+    try test.expectEqual(tap_ev, .toggle(GLOBE_SFX));
+
+    sim.reset(vp);
+    p0 = sim.globes[GLOBE_SFX].pos;
+    try test.expect(sim.on_pointer_down(2, p0, 0.0, vp));
+
+    offsets : [4]f32 = .[ 22.0, 56.0, 96.0, 145.0 ];
+    prev_t : f32 = -1.0;
+    prev_v : f32 = -1.0;
+    max_vel : f32 = 0.0;
+    clock : f32 = 0.0;
+    for off_y in offsets {
+        clock += 0.032;
+        pos := Point{ x = p0.x, y = p0.y + off_y };
+        try test.expect(sim.on_pointer_move(2, pos, clock));
+        _ = sim.step(0.032, vp, MotionSample{}, false);
+        pv := globes_pull_volume(*sim);
+        try test.expect(pv.active);
+        try test.expectEqual(pv.globe, GLOBE_SFX);
+        try test.expect(pv.tension > prev_t);
+        try test.expect(pv.volume > prev_v);
+        if pv.pull_vel > max_vel { max_vel = pv.pull_vel; }
+        prev_t = pv.tension;
+        prev_v = pv.volume;
+    }
+    try test.expectApproxEqual(prev_t, 1.0 as f32, 1e-4 as f32);
+    try test.expectApproxEqual(prev_v, 1.0 as f32, 1e-4 as f32);
+    try test.expect(max_vel > 0.1);
+
+    {
+        t_drag := RenderTree.init();
+        defer t_drag.deinit();
+        rc_drag := RenderContext.init(*t_drag);
+        draw_globes_overlay(*rc_drag, *sim, vp, true, true, 1.0, 0.65, 0.45);
+        try test.expect(t_drag.nodes.len > 0);
+    }
+
+    anc := sim.globes[GLOBE_SFX].anchor;
+    above_rest := Point{ x = anc.x, y = anc.y + sim.globes[GLOBE_SFX].rest_len - 18.0 };
+    clock += 0.032;
+    try test.expect(sim.on_pointer_move(2, above_rest, clock));
+    pv_zero := globes_pull_volume(*sim);
+    try test.expect(pv_zero.active);
+    try test.expectApproxEqual(pv_zero.tension, 0.0 as f32, 1e-5 as f32);
+    try test.expectApproxEqual(pv_zero.volume, 0.0 as f32, 1e-5 as f32);
+
+    rel := sim.on_pointer_up(2, above_rest, clock + 0.016);
+    try test.expectEqual(rel, .drag_release(GLOBE_SFX));
+    try test.expect(!globes_pull_volume(*sim).active);
+}
+
+@test("mixer cord stretch raises RMS loudness and pitch monotonically with tension and decays to silence") {
+    buf := context.allocator.alloc(i16, 4800 * 2);
+    defer context.allocator.free(buf);
+
+    mixer_unload_bank();
+    defer mixer_unload_bank();
+    mixer_set_output_rate(48000);
+    mixer_set_sfx_on(false);
+    mixer_set_music_on(false);
+
+    mixer_set_cord_stretch(0.2, 0.0, 1.0);
+    mix_into(buf[0..2048 * 2], 2048, 2);
+    mix_into(buf[0..4800 * 2], 4800, 2);
+    rms_lo := pcm_rms_mono_ch0(buf, 4800, 2);
+    hz_lo := pcm_rising_zcr_hz(buf, 4800, 2, 48000);
+
+    mixer_set_cord_stretch(0.8, 0.0, 1.0);
+    mix_into(buf[0..2400 * 2], 2400, 2);
+    mix_into(buf[0..4800 * 2], 4800, 2);
+    rms_hi := pcm_rms_mono_ch0(buf, 4800, 2);
+    hz_hi := pcm_rising_zcr_hz(buf, 4800, 2, 48000);
+
+    try test.expect(rms_lo > 0.01);
+    try test.expect(rms_hi > rms_lo * 2.0);
+    try test.expect(hz_lo > 210.0 and hz_lo < 310.0);
+    try test.expect(hz_hi > 520.0 and hz_hi < 670.0);
+    try test.expect(hz_hi > hz_lo * 1.8);
+
+    mixer_set_cord_stretch(0.0, 0.0, 0.0);
+    for _ in 0..8 {
+        mix_into(buf[0..4800 * 2], 4800, 2);
+    }
+    mix_into(buf[0..2048 * 2], 2048, 2);
+    peak : i64 = 0;
+    for i in 0..2048 * 2 {
+        a := math.abs(buf[i] as i64);
+        if a > peak { peak = a; }
+    }
+    try test.expectEqual(peak, 0);
+}
+
+@test("mixer_set_sfx_volume and mixer_set_music_volume scale rendered PCM amplitude") {
+    buf := context.allocator.alloc(i16, 4096 * 2);
+    defer context.allocator.free(buf);
+
+    try test.expect(mixer_load_bank());
+    defer mixer_unload_bank();
+    mixer_set_output_rate(48000);
+    mixer_set_music_on(false);
+    mixer_set_sfx_on(true);
+
+    audio_set_volumes(1.0, 1.0);
+    try test.expectApproxEqual(mixer_sfx_volume(), 1.0 as f32, 1e-4 as f32);
+    mixer_play_cue_scaled(.ui_tap, 1.0, 0.0);
+    mix_into(buf[0..4096 * 2], 4096, 2);
+    rms_sfx_full := pcm_rms_mono_ch0(buf, 4096, 2);
+
+    try test.expect(mixer_load_bank());
+    mixer_set_output_rate(48000);
+    mixer_set_music_on(false);
+    mixer_set_sfx_on(true);
+    audio_set_volumes(0.25, 1.0);
+    try test.expectApproxEqual(mixer_sfx_volume(), 0.25 as f32, 1e-4 as f32);
+    mixer_play_cue_scaled(.ui_tap, 1.0, 0.0);
+    mix_into(buf[0..4096 * 2], 4096, 2);
+    rms_sfx_qtr := pcm_rms_mono_ch0(buf, 4096, 2);
+
+    try test.expect(rms_sfx_full > 0.005);
+    try test.expectApproxEqual(rms_sfx_qtr / rms_sfx_full, 0.25 as f32, 0.05 as f32);
+
+    // Advance 24 blocks past the intro fade-in so RMS measures the track body.
+    try test.expect(mixer_load_bank());
+    mixer_set_output_rate(48000);
+    mixer_set_sfx_on(false);
+    mixer_set_music_on(true);
+    mixer_set_music_volume(1.0);
+    try test.expectApproxEqual(mixer_music_volume(), 1.0 as f32, 1e-4 as f32);
+    for _ in 0..24 { mix_into(buf[0..4096 * 2], 4096, 2); }
+    mix_into(buf[0..4096 * 2], 4096, 2);
+    rms_mus_full := pcm_rms_mono_ch0(buf, 4096, 2);
+
+    try test.expect(mixer_load_bank());
+    mixer_set_output_rate(48000);
+    mixer_set_sfx_on(false);
+    mixer_set_music_on(true);
+    mixer_set_music_volume(0.30);
+    try test.expectApproxEqual(mixer_music_volume(), 0.30 as f32, 1e-4 as f32);
+    for _ in 0..24 { mix_into(buf[0..4096 * 2], 4096, 2); }
+    mix_into(buf[0..4096 * 2], 4096, 2);
+    rms_mus_low := pcm_rms_mono_ch0(buf, 4096, 2);
+
+    try test.expect(rms_mus_full > 0.005);
+    try test.expectApproxEqual(rms_mus_low / rms_mus_full, 0.30 as f32, 0.04 as f32);
 }

@@ -72,10 +72,20 @@ AudioCue :: enum {
     summit_chord;
     finale_arp;
     seal_ignite;
+    shrine_beam;
 }
 
 impl Default for AudioCue {
     default :: (self: *AudioCue) { self.* = .swap; }
+}
+
+MusicTrack :: enum {
+    atmosphere;
+    upbeat;
+}
+
+impl Default for MusicTrack {
+    default :: (self: *MusicTrack) { self.* = .atmosphere; }
 }
 
 AUDIO_CUE_COUNT :: @typeInfo(AudioCue).enum.fields.len;
@@ -152,6 +162,7 @@ AUDIO_CUES : [AUDIO_CUE_COUNT]AudioCueMeta : .[
     .{ name = "[sx] audio: cue summit_chord",    asset_path = "assets/audio/summit_chord.wav" },
     .{ name = "[sx] audio: cue finale_arp",      asset_path = "assets/audio/finale_arp.wav" },
     .{ name = "[sx] audio: cue seal_ignite",     asset_path = "assets/audio/seal_ignite.wav" },
+    .{ name = "[sx] audio: cue shrine_beam",     asset_path = "assets/audio/shrine_beam.wav" },
 ];
 
 cue_max_voices :: (cue: AudioCue) -> i64 => match cue {
@@ -175,6 +186,7 @@ cue_max_voices :: (cue: AudioCue) -> i64 => match cue {
     case .ladder11:        2;
     case .ladder12:        2;
     case .disco:           2;
+    case .shrine_beam:     2;
     case .bomb:            3;
     case .rocket:          3;
     case .seeker:          3;
@@ -306,6 +318,22 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         fade_total: i64;
     }
 
+    private CordStretchVoice :: struct {
+        phase:       f32 = 0.0;
+        cur_tension: f32 = 0.0;
+        cur_vel:     f32 = 0.0;
+        cur_gain:    f32 = 0.0;
+        prev_noise:  f32 = 0.0;
+        rng_state:   u32 = 0x13579BDF;
+    }
+
+    private MUSIC_TRACK_COUNT :: 2;
+    private MUSIC_XFADE_SEC   :f64: 0.6;
+    private MUSIC_TRACK_PATHS : [MUSIC_TRACK_COUNT]string : .[
+        "assets/audio/map-g-major-atmosphere.qoa",
+        "assets/audio/map-upbeat-g-major-flow.qoa",
+    ];
+
     private MAX_VOICES            :: 24;
     private FADE_VOICES           :: 8;
     private CUE_RING              :: 128;
@@ -367,15 +395,29 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
     private g_breath_filter    : PageBreathFilter;
     private g_breath_scratch   : [BREATH_CHUNK_CAP]f32;
 
-    private g_music             : AudioClip;
-    private g_music_phase       : u64 = 0; // 16.16 fixed-point frame cursor
-    private g_music_gain        : f32 = 0.0;
-    private g_output_rate       : atomic.Atomic(i64) = .{ value = MIXER_BASE_RATE };
-    private g_music_source_rate : atomic.Atomic(i64) = .{ value = MIXER_BASE_RATE };
-    private g_music_duck_q16    : atomic.Atomic(i64) = .{ value = 65536 };
-    private g_music_on          : atomic.Atomic(i64) = .{ value = 0 };
-    private g_sfx_on            : atomic.Atomic(i64) = .{ value = 1 };
-    private g_clear_voices      : atomic.Atomic(i64) = .{ value = 0 };
+    private g_cord_tension_q16 : atomic.Atomic(i64) = .{ value = 0 };
+    private g_cord_vel_q16     : atomic.Atomic(i64) = .{ value = 0 };
+    private g_cord_gain_q16    : atomic.Atomic(i64) = .{ value = 65536 };
+    private g_cord_voice       : CordStretchVoice = .{};
+
+    private g_sfx_vol_q16      : atomic.Atomic(i64) = .{ value = 65536 };
+    private g_music_vol_q16    : atomic.Atomic(i64) = .{ value = 65536 };
+    private g_sfx_vol_cur      : f32 = 1.0;
+
+    private g_music_tracks       : [MUSIC_TRACK_COUNT]AudioClip;
+    private g_music_phases       : [MUSIC_TRACK_COUNT]u64; // 16.16 fixed-point frame cursors
+    private g_music_source_rates : [MUSIC_TRACK_COUNT]atomic.Atomic(i64) = .[
+        .{ value = MIXER_BASE_RATE },
+        .{ value = MIXER_BASE_RATE },
+    ];
+    private g_music_track_want   : atomic.Atomic(i64) = .{ value = 0 };
+    private g_music_track_w      : [MUSIC_TRACK_COUNT]f32 = .[ 1.0, 0.0 ];
+    private g_music_gain         : f32 = 0.0;
+    private g_output_rate        : atomic.Atomic(i64) = .{ value = MIXER_BASE_RATE };
+    private g_music_duck_q16     : atomic.Atomic(i64) = .{ value = 65536 };
+    private g_music_on           : atomic.Atomic(i64) = .{ value = 0 };
+    private g_sfx_on             : atomic.Atomic(i64) = .{ value = 1 };
+    private g_clear_voices       : atomic.Atomic(i64) = .{ value = 0 };
 
     private reset_limiter_for_rate :: (rate: i64) {
         mem.zero(g_lim_buf_l[..]);
@@ -410,6 +452,7 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         case .summit_chord:    3;
         case .finale_arp:      3;
         case .seal_ignite:     3;
+        case .shrine_beam:     3;
         case .ladder1:         2;
         case .ladder2:         2;
         case .ladder3:         2;
@@ -469,6 +512,7 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         case .ladder11:       (out_rate * 381) / 10000;
         case .ladder12:       (out_rate * 381) / 10000;
         case .disco:          (out_rate * 381) / 10000;
+        case .shrine_beam:    (out_rate * 100) / 1000;
         else:                 (out_rate * 20) / 1000;
     };
 
@@ -540,19 +584,25 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
     mixer_clip_rate :: (cue: AudioCue) -> ?i64 =>
         if g_clips[cue].pcm.len > 0 then g_clips[cue].rate else null;
 
-    private load_music :: () -> bool {
-        data := assets.read("assets/audio/pastel-puzzle-time.qoa") ?? return false;
+    private load_music_track :: (idx: i64) -> bool {
+        data := assets.read(MUSIC_TRACK_PATHS[idx]) ?? return false;
         defer context.allocator.free(data);
         decoded := qoa_decode(data) ?? return false;
         if decoded.samples.len <= 0 or decoded.channels != 1 {
             decoded.deinit();
             return false;
         }
-        g_music.pcm = decoded.samples;
-        g_music_phase = 0;
+        g_music_tracks[idx].pcm = decoded.samples;
+        g_music_phases[idx] = 0;
         src_rate := if decoded.sample_rate > 0 then (decoded.sample_rate as i64) else MIXER_BASE_RATE;
-        g_music_source_rate.store(src_rate, .release);
+        g_music_source_rates[idx].store(src_rate, .release);
         true
+    }
+
+    private load_music :: () -> bool {
+        ok0 := load_music_track(0);
+        ok1 := load_music_track(1);
+        ok0 or ok1
     }
 
     mixer_unload_bank :: () {
@@ -566,7 +616,6 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         clear_onset_history();
         g_density_gain = 1.0;
         g_output_rate.store(MIXER_BASE_RATE, .relaxed);
-        g_music_source_rate.store(MIXER_BASE_RATE, .relaxed);
         reset_limiter_for_rate(MIXER_BASE_RATE);
         g_cue_head.store(0, .relaxed);
         g_cue_tail.store(0, .relaxed);
@@ -575,6 +624,13 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         g_stop_pcm.store(0, .relaxed);
         g_clear_voices.store(0, .relaxed);
         g_music_duck_q16.store(65536, .relaxed);
+        g_sfx_vol_q16.store(65536, .relaxed);
+        g_music_vol_q16.store(65536, .relaxed);
+        g_sfx_vol_cur = 1.0;
+        g_cord_tension_q16.store(0, .relaxed);
+        g_cord_vel_q16.store(0, .relaxed);
+        g_cord_gain_q16.store(65536, .relaxed);
+        g_cord_voice = CordStretchVoice{};
         g_breath_theta_q16.store(0, .relaxed);
         g_breath_omega_q16.store(0, .relaxed);
         g_breath_filter = PageBreathFilter{};
@@ -594,12 +650,17 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
             c.pcm = .[];
             c.rate = MIXER_BASE_RATE;
         }
-        if g_music.pcm.len > 0 {
-            context.allocator.free(g_music.pcm);
-            g_music.pcm = .[];
+        for t in 0..MUSIC_TRACK_COUNT {
+            if g_music_tracks[t].pcm.len > 0 {
+                context.allocator.free(g_music_tracks[t].pcm);
+                g_music_tracks[t].pcm = .[];
+            }
+            g_music_tracks[t].raw = .[];
+            g_music_phases[t] = 0;
+            g_music_source_rates[t].store(MIXER_BASE_RATE, .relaxed);
         }
-        g_music.raw = .[];
-        g_music_phase = 0;
+        g_music_track_want.store(0, .relaxed);
+        g_music_track_w = .[ 1.0, 0.0 ];
         g_music_gain = 0.0;
     }
 
@@ -676,6 +737,37 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
     }
 
     mixer_music_duck :: () -> f32 => (g_music_duck_q16.load(.acquire) as f32) / 65536.0;
+
+    mixer_set_sfx_volume :: (vol: f32) {
+        clamped := math.clamp(vol, 0.0 as f32, 1.0 as f32);
+        g_sfx_vol_q16.store(math.round((clamped as f64) * 65536.0) as i64, .release);
+    }
+
+    mixer_set_music_volume :: (vol: f32) {
+        clamped := math.clamp(vol, 0.0 as f32, 1.0 as f32);
+        g_music_vol_q16.store(math.round((clamped as f64) * 65536.0) as i64, .release);
+    }
+
+    mixer_sfx_volume   :: () -> f32 => (g_sfx_vol_q16.load(.acquire) as f32) / 65536.0;
+    mixer_music_volume :: () -> f32 => (g_music_vol_q16.load(.acquire) as f32) / 65536.0;
+
+    mixer_set_music_track :: (track: MusicTrack) {
+        g_music_track_want.store(track as i64, .release);
+    }
+
+    mixer_music_track :: () -> MusicTrack {
+        raw := g_music_track_want.load(.acquire);
+        if raw == (MusicTrack.upbeat as i64) then .upbeat else .atmosphere
+    }
+
+    mixer_set_cord_stretch :: (tension: f32, pull_vel: f32, gain_scale: f32 = 1.0) {
+        t := math.clamp(tension, 0.0 as f32, 1.0 as f32);
+        v := math.clamp(math.abs(pull_vel), 0.0 as f32, 1.0 as f32);
+        g := math.clamp(gain_scale, 0.0 as f32, 1.0 as f32);
+        g_cord_tension_q16.store(math.round((t as f64) * 65536.0) as i64, .release);
+        g_cord_vel_q16.store(math.round((v as f64) * 65536.0) as i64, .release);
+        g_cord_gain_q16.store(math.round((g as f64) * 65536.0) as i64, .release);
+    }
 
     mixer_set_page_breath :: (theta: f32, omega_abs: f32) {
         t_q := math.round((math.clamp(theta, 0.0 as f32, math.PI as f32) as f64) * 65536.0) as i64;
@@ -1007,6 +1099,7 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         if clear_all {
             for *v in g_voices { retire_voice_to_fade(v, fade_frames); }
             clear_onset_history();
+            g_cord_voice.cur_gain = 0.0;
         }
         head := g_cue_head.load(.acquire);
         tail := g_cue_tail.load(.relaxed);
@@ -1043,19 +1136,65 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         if frames <= 0 or ch <= 0 return;
 
         out_rate_u := out_rate as u64;
+        out_rate_f := out_rate as f64;
+        inv_out_rate := (1.0 / out_rate_f) as f32;
         pcm_step_q16 := calc_step_q16(MIXER_BASE_RATE, out_rate);
         pcm_native := pcm_step_q16 == 65536;
 
-        music_pcm := g_music.pcm;
+        want_track := math.clamp(g_music_track_want.load(.acquire), 0, MUSIC_TRACK_COUNT - 1);
+        if g_music_tracks[want_track].pcm.len == 0 {
+            for t in 0..MUSIC_TRACK_COUNT {
+                if g_music_tracks[t].pcm.len > 0 {
+                    want_track = t;
+                    break;
+                }
+            }
+        }
+        has_music := g_music_tracks[0].pcm.len > 0 or g_music_tracks[1].pcm.len > 0;
         duck := (g_music_duck_q16.load(.acquire) as f32) / 65536.0;
-        target_music_gain : f32 = if g_music_on.load(.acquire) != 0 and music_pcm.len > 0 then MUSIC_GAIN * duck else 0.0;
-        music_phase := g_music_phase;
-        music_src_rate := g_music_source_rate.load(.acquire) as u64;
-        music_step := ((music_src_rate << 16) + (out_rate_u >> 1)) / out_rate_u;
-        if music_step == 0 { music_step = 1; }
-        music_limit := (music_pcm.len as u64) << 16;
+        music_vol := (g_music_vol_q16.load(.acquire) as f32) / 65536.0;
+        target_music_gain : f32 = if g_music_on.load(.acquire) != 0 and has_music
+            then MUSIC_GAIN * duck * music_vol
+            else 0.0;
+        music_phases : [MUSIC_TRACK_COUNT]u64;
+        music_steps  : [MUSIC_TRACK_COUNT]u64;
+        music_limits : [MUSIC_TRACK_COUNT]u64;
+        track_w      : [MUSIC_TRACK_COUNT]f32;
+        for t in 0..MUSIC_TRACK_COUNT {
+            music_phases[t] = g_music_phases[t];
+            sr_t := g_music_source_rates[t].load(.acquire) as u64;
+            st_t := ((sr_t << 16) + (out_rate_u >> 1)) / out_rate_u;
+            music_steps[t] = if st_t == 0 then 1 else st_t;
+            music_limits[t] = (g_music_tracks[t].pcm.len as u64) << 16;
+            track_w[t] = g_music_track_w[t];
+        }
         music_gain := g_music_gain;
+        if music_gain <= 0.0 {
+            for t in 0..MUSIC_TRACK_COUNT {
+                track_w[t] = if t == want_track then 1.0 else 0.0;
+            }
+        }
         music_ramp_step := MUSIC_GAIN / (fade_frames as f32);
+        music_xfade_step := (1.0 / (MUSIC_XFADE_SEC * out_rate_f)) as f32;
+
+        target_sfx_vol := (g_sfx_vol_q16.load(.acquire) as f32) / 65536.0;
+        sfx_vol := if g_mix_frame == 0 then target_sfx_vol else g_sfx_vol_cur;
+        sfx_vol_step := 1.0 / (fade_frames as f32);
+
+        cord_target_t := (g_cord_tension_q16.load(.acquire) as f32) / 65536.0;
+        cord_target_v := (g_cord_vel_q16.load(.acquire) as f32) / 65536.0;
+        cord_gain_sc  := (g_cord_gain_q16.load(.acquire) as f32) / 65536.0;
+        cord_phase      := g_cord_voice.phase;
+        cord_tension    := g_cord_voice.cur_tension;
+        cord_vel        := g_cord_voice.cur_vel;
+        cord_gain       := g_cord_voice.cur_gain;
+        cord_prev_noise := g_cord_voice.prev_noise;
+        cord_rng        := if g_cord_voice.rng_state != 0 then g_cord_voice.rng_state else 0x13579BDF as u32;
+        cord_active     := (cord_target_t > 0.005 and cord_gain_sc > 0.0001) or cord_gain > 0.00002;
+        cord_t_alpha    := (1.0 - math.exp(-1.0 / (0.010 * out_rate_f))) as f32;
+        cord_v_alpha    := (1.0 - math.exp(-1.0 / (0.015 * out_rate_f))) as f32;
+        cord_atk_alpha  := (1.0 - math.exp(-1.0 / (0.012 * out_rate_f))) as f32;
+        cord_rel_alpha  := (1.0 - math.exp(-1.0 / (0.035 * out_rate_f))) as f32;
 
         b_theta := (g_breath_theta_q16.load(.acquire) as f32) / 65536.0;
         b_omega : f32 = if sfx_on then (g_breath_omega_q16.load(.acquire) as f32) / 65536.0 else 0.0;
@@ -1063,7 +1202,6 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         breath_pos : i64 = 0;
         breath_len : i64 = 0;
 
-        out_rate_f := out_rate as f64;
         density_alpha := (1.0 - math.exp(-1.0 / (0.010 * out_rate_f))) as f32;
         lim_atk_alpha := (1.0 - math.exp(-1.0 / (0.0004 * out_rate_f))) as f32;
         lim_rel_alpha := (1.0 - math.exp(-1.0 / (0.080 * out_rate_f))) as f32;
@@ -1078,21 +1216,36 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
 
         for i in 0..frames {
             mus : f32 = 0.0;
-            if music_pcm.len > 0 and (music_gain > 0.0 or target_music_gain > 0.0) {
+            if has_music and (music_gain > 0.0 or target_music_gain > 0.0) {
                 if music_gain < target_music_gain {
                     music_gain = math.min(music_gain + music_ramp_step, target_music_gain);
                 } else if music_gain > target_music_gain {
                     music_gain = math.max(music_gain - music_ramp_step, target_music_gain);
                 }
-                idx0 := (music_phase >> 16) as i64;
-                idx1 := if idx0 + 1 >= music_pcm.len then 0 else idx0 + 1;
-                frac := (music_phase & 0xFFFF) as i64;
-                s0 := music_pcm[idx0] as i64;
-                s1 := music_pcm[idx1] as i64;
-                interp := s0 + (((s1 - s0) * frac) >> 16);
-                mus = (interp as f32) * music_gain;
-                music_phase += music_step;
-                if music_phase >= music_limit { music_phase -= music_limit; }
+                mus_mix : f32 = 0.0;
+                for t in 0..MUSIC_TRACK_COUNT {
+                    target_w : f32 = if t == want_track then 1.0 else 0.0;
+                    if track_w[t] < target_w {
+                        track_w[t] = math.min(track_w[t] + music_xfade_step, target_w);
+                    } else if track_w[t] > target_w {
+                        track_w[t] = math.max(track_w[t] - music_xfade_step, target_w);
+                    }
+                    if track_w[t] > 0.0 and g_music_tracks[t].pcm.len > 0 {
+                        tpcm := g_music_tracks[t].pcm;
+                        ph := music_phases[t];
+                        idx0 := (ph >> 16) as i64;
+                        idx1 := if idx0 + 1 >= tpcm.len then 0 else idx0 + 1;
+                        frac := (ph & 0xFFFF) as i64;
+                        s0 := tpcm[idx0] as i64;
+                        s1 := tpcm[idx1] as i64;
+                        interp := s0 + (((s1 - s0) * frac) >> 16);
+                        mus_mix += (interp as f32) * track_w[t];
+                        ph += music_steps[t];
+                        if ph >= music_limits[t] { ph -= music_limits[t]; }
+                        music_phases[t] = ph;
+                    }
+                }
+                mus = mus_mix * music_gain;
             }
 
             hinge_mono : f32 = 0.0;
@@ -1220,8 +1373,56 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
                 else 1.0;
             density_gain += (target_density - density_gain) * density_alpha;
 
-            bus_l := mus + hinge_mono + sfx_l * density_gain;
-            bus_r := if ch == 1 then bus_l else mus + hinge_mono + sfx_r * density_gain;
+            if sfx_vol < target_sfx_vol {
+                sfx_vol = math.min(sfx_vol + sfx_vol_step, target_sfx_vol);
+            } else if sfx_vol > target_sfx_vol {
+                sfx_vol = math.max(sfx_vol - sfx_vol_step, target_sfx_vol);
+            }
+
+            cord_mono : f32 = 0.0;
+            if cord_active {
+                if cord_gain <= 0.00005 and cord_target_t > 0.005 {
+                    cord_tension = cord_target_t;
+                } else {
+                    cord_tension += (cord_target_t - cord_tension) * cord_t_alpha;
+                }
+                cord_vel += (cord_target_v - cord_vel) * cord_v_alpha;
+
+                target_cg : f32 = if cord_target_t > 0.005 {
+                    (0.04 + 0.34 * math.pow(math.max(cord_tension, 0.0 as f32), 1.35 as f32) + 0.08 * cord_vel) * cord_gain_sc
+                } else {
+                    0.0
+                };
+                cg_alpha := if target_cg > cord_gain then cord_atk_alpha else cord_rel_alpha;
+                cord_gain += (target_cg - cord_gain) * cg_alpha;
+
+                if cord_gain > 0.00002 {
+                    freq := 196.0 * math.pow(2.0 as f32, 2.0 * cord_tension);
+                    cord_phase += freq * inv_out_rate;
+                    if cord_phase >= 1.0 { cord_phase -= math.floor(cord_phase); }
+
+                    ang := (math.TAU as f32) * cord_phase;
+                    h1 := math.sin(ang);
+                    h2 := 0.42 * math.sin(2.0 * ang);
+                    h3 := 0.20 * math.sin(3.0 * ang);
+                    h5 := 0.12 * cord_tension * math.sin(5.0 * ang);
+
+                    cord_rng ^= cord_rng << 13;
+                    cord_rng ^= cord_rng >> 17;
+                    cord_rng ^= cord_rng << 5;
+                    white := ((cord_rng >> 8) as f32) * (1.0 / 8388608.0) - 1.0;
+                    hp_n := 0.5 * (white - cord_prev_noise);
+                    cord_prev_noise = white * 0.72 + cord_prev_noise * 0.28;
+                    rosin := hp_n * (0.015 + 0.14 * cord_vel) * (0.25 + 0.75 * cord_tension);
+
+                    cord_mono = (h1 + h2 + h3 + h5 + rosin) * 0.65 * cord_gain * FULL_SCALE;
+                } else if cord_target_t <= 0.005 {
+                    cord_gain = 0.0;
+                }
+            }
+
+            bus_l := mus + (hinge_mono + sfx_l * density_gain) * sfx_vol + cord_mono;
+            bus_r := if ch == 1 then bus_l else mus + (hinge_mono + sfx_r * density_gain) * sfx_vol + cord_mono;
 
             in_peak := math.max(math.abs(bus_l), math.abs(bus_r));
             del_l := g_lim_buf_l[lim_pos];
@@ -1274,8 +1475,18 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         }
 
         g_mix_frame += frames;
-        g_music_phase = music_phase;
+        for t in 0..MUSIC_TRACK_COUNT {
+            g_music_phases[t] = music_phases[t];
+            g_music_track_w[t] = track_w[t];
+        }
         g_music_gain = music_gain;
+        g_sfx_vol_cur = sfx_vol;
+        g_cord_voice.phase = cord_phase;
+        g_cord_voice.cur_tension = cord_tension;
+        g_cord_voice.cur_vel = cord_vel;
+        g_cord_voice.cur_gain = cord_gain;
+        g_cord_voice.prev_noise = cord_prev_noise;
+        g_cord_voice.rng_state = cord_rng;
         g_density_gain = density_gain;
         g_lim_pos = lim_pos;
         g_lim_gain = lim_gain;

@@ -1,0 +1,577 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/gpu/types.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/path.sx";
+@import "modules/ui/render.sx";
+@import "swift3d.sx";
+@import "shrine3d.sx";
+@import "map_perspective.sx";
+
+GUARDIAN_SLOT           :: 4;
+GUARDIAN_BONE_BASE      :: GUARDIAN_SLOT * SWIFT_BONES_PER_BIRD;
+GUARDIAN_CYCLE_DUR      :f32: 14.0;
+GUARDIAN_WINGSPAN_U     :f32: 0.42;
+GUARDIAN_SCALE          :f32: GUARDIAN_WINGSPAN_U * 0.5;
+GUARDIAN_LAYER_Z_THRESH :f32: 0.62;
+GUARDIAN_SWOOP_PASS_T   :f32: 10.95;
+
+GUARDIAN_LAYER_BEHIND   :: 0;
+GUARDIAN_LAYER_ARCH     :: 1;
+GUARDIAN_LAYER_FRONT    :: 2;
+
+private ORB_LAP_DUR     :f32: 4.6;
+private ORB_END_T       :f32: 9.2;
+private CLIMB_END_T     :f32: 10.4;
+private SWOOP_END_T     :f32: 11.5;
+private FLARE_MID_T     :f32: 12.6;
+private ORB_RADIUS      :f32: 1.35;
+private DEG             :f32: math.DEG2RAD;
+private ORB_PHI0        :f32: 120.0 * math.DEG2RAD;
+private ORB_OMEGA       :f32: math.TAU / ORB_LAP_DUR;
+
+GuardianSample :: struct {
+    pos: math.Vec3 = .{ x = 0.0, y = 0.0, z = 0.0 };
+    vel: math.Vec3 = .{ x = 1.0, y = 0.0, z = 0.0 };
+    bank: f32 = 0.0;
+    pose: SwiftPose = .{};
+    layer: i64 = GUARDIAN_LAYER_FRONT;
+    swoop_pass_edge: bool = false;
+    wings_tucked: bool = false;
+}
+
+ShrineCameraRig :: struct {
+    visible: bool = false;
+    proj_params: SwiftProjParams = .{ ax = 0.0, ay = 0.0, sc = 66.0, slab_center = SHRINE_SLAB, view_w = 1.0, view_h = 1.0 };
+    root_rot: math.Mat4 = math.Mat4.identity();
+    pitch_deg: f32 = 12.0;
+    yaw_deg: f32 = 0.0;
+    cam_k: f32 = 1.0;
+}
+
+ShrineDrawConfig :: struct {
+    col_x: f32 = 0.0;
+    col_w: f32 = 402.0;
+    art_y: f32 = 0.0;
+    art_h: f32 = 2000.0;
+    scale_s: f32 = 1.0;
+    view_w: f32 = 402.0;
+    view_h: f32 = 874.0;
+    clock: f32 = 0.0;
+    dt: f32 = 0.0;
+    reduce_motion: bool = false;
+    landscape_t: f32 = 0.0;
+    sensor_roll: f32 = 0.0;
+    sensor_pitch: f32 = 0.0;
+    shrine_tints: [SHRINE_MAT_COUNT]Color = shrine_default_tints();
+    guardian_tints: [SWIFT_MAT_COUNT]Color = guardian_default_tints();
+    heart_glow_alpha: f32 = 0.35;
+    rim_glint_alpha: f32 = 0.0;
+    key_dir: math.Vec3 = .{ x = 0.42, y = 0.55, z = 0.72 };
+}
+
+private v3 :: (x: f32, y: f32, z: f32) -> math.Vec3 => math.Vec3{ x = x, y = y, z = z };
+
+private clamp_u8 :: (v: f32) -> u8 => math.clamp(v, 0.0, 255.0) as u8;
+
+private lerp_color :: (a: Color, b: Color, t: f32) -> Color {
+    tc := math.clamp(t, 0.0, 1.0);
+    Color{
+        r = clamp_u8(math.lerp(a.r as f32, b.r as f32, tc)),
+        g = clamp_u8(math.lerp(a.g as f32, b.g as f32, tc)),
+        b = clamp_u8(math.lerp(a.b as f32, b.b as f32, tc)),
+        a = clamp_u8(math.lerp(a.a as f32, b.a as f32, tc)),
+    }
+}
+
+private smoothstep :: (e0: f32, e1: f32, x: f32) -> f32 {
+    if e1 <= e0 return if x >= e1 then 1.0 else 0.0;
+    t := math.clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+private fmod_pos :: (x: f32, p: f32) -> f32 {
+    if p <= 0.0 return 0.0;
+    x - math.floor(x / p) * p
+}
+
+private bone_to_mat4 :: (b: BoneMatrix) -> math.Mat4 => math.Mat4.fromRows(
+    math.Vec4{ x = b.rows[0][0], y = b.rows[0][1], z = b.rows[0][2], w = b.rows[0][3] },
+    math.Vec4{ x = b.rows[1][0], y = b.rows[1][1], z = b.rows[1][2], w = b.rows[1][3] },
+    math.Vec4{ x = b.rows[2][0], y = b.rows[2][1], z = b.rows[2][2], w = b.rows[2][3] },
+    math.Vec4{ x = 0.0,          y = 0.0,          z = 0.0,          w = 1.0          },
+);
+
+private mat4_to_bone :: (m: math.Mat4) -> BoneMatrix {
+    BoneMatrix{
+        rows = .[
+            .[ m.data[0], m.data[4], m.data[8],  m.data[12] ],
+            .[ m.data[1], m.data[5], m.data[9],  m.data[13] ],
+            .[ m.data[2], m.data[6], m.data[10], m.data[14] ],
+        ],
+    }
+}
+
+guardian_default_tints :: () -> [SWIFT_MAT_COUNT]Color => .[
+    Color.rgb(0xFF, 0xF6, 0xE0),
+    Color.rgb(0xFF, 0xE2, 0xA6),
+    Color.rgb(0xFF, 0xD2, 0x7A),
+    Color.rgb(0xE8, 0xA5, 0x45),
+    Color.rgb(0xFF, 0xC7, 0x5C),
+];
+
+guardian_tints_for_sunset :: (golden: f32, dusk: f32 = 0.0) -> [SWIFT_MAT_COUNT]Color {
+    base := guardian_default_tints();
+    warm : [SWIFT_MAT_COUNT]Color = .[
+        Color.rgb(0xFF, 0xE6, 0xBE),
+        Color.rgb(0xFF, 0xD4, 0x8F),
+        Color.rgb(0xFF, 0xBE, 0x62),
+        Color.rgb(0xE0, 0x92, 0x38),
+        Color.rgb(0xFF, 0xB3, 0x47),
+    ];
+    dusk_c := Color.rgb(0xF6, 0xD2, 0xB8);
+    g := math.clamp(golden, 0.0, 1.0);
+    d := math.clamp(dusk, 0.0, 1.0);
+    out : [SWIFT_MAT_COUNT]Color = ---;
+    for m in 0..SWIFT_MAT_COUNT {
+        c := lerp_color(base[m], warm[m], 0.45 * g);
+        out[m] = lerp_color(c, dusk_c, 0.15 * d);
+    }
+    out
+}
+
+guardian_layer_for_z :: (z: f32) -> i64 {
+    if z < -GUARDIAN_LAYER_Z_THRESH return GUARDIAN_LAYER_BEHIND;
+    if z > GUARDIAN_LAYER_Z_THRESH return GUARDIAN_LAYER_FRONT;
+    GUARDIAN_LAYER_ARCH
+}
+
+private hermite_pos :: (p0: math.Vec3, v0: math.Vec3, p1: math.Vec3, v1: math.Vec3, dur: f32, s: f32) -> math.Vec3 {
+    u := math.clamp(s, 0.0, 1.0);
+    u2 := u * u;
+    u3 := u2 * u;
+    h00 :=  2.0 * u3 - 3.0 * u2 + 1.0;
+    h10 := (u3 - 2.0 * u2 + u) * dur;
+    h01 := -2.0 * u3 + 3.0 * u2;
+    h11 := (u3 - u2) * dur;
+    v3(
+        h00 * p0.x + h10 * v0.x + h01 * p1.x + h11 * v1.x,
+        h00 * p0.y + h10 * v0.y + h01 * p1.y + h11 * v1.y,
+        h00 * p0.z + h10 * v0.z + h01 * p1.z + h11 * v1.z,
+    )
+}
+
+private hermite_vel :: (p0: math.Vec3, v0: math.Vec3, p1: math.Vec3, v1: math.Vec3, dur: f32, s: f32) -> math.Vec3 {
+    u := math.clamp(s, 0.0, 1.0);
+    u2 := u * u;
+    inv_d := 1.0 / math.max(dur, 1e-4);
+    dh00 := ( 6.0 * u2 - 6.0 * u) * inv_d;
+    dh10 :=   3.0 * u2 - 4.0 * u + 1.0;
+    dh01 := (-6.0 * u2 + 6.0 * u) * inv_d;
+    dh11 :=   3.0 * u2 - 2.0 * u;
+    v3(
+        dh00 * p0.x + dh10 * v0.x + dh01 * p1.x + dh11 * v1.x,
+        dh00 * p0.y + dh10 * v0.y + dh01 * p1.y + dh11 * v1.y,
+        dh00 * p0.z + dh10 * v0.z + dh01 * p1.z + dh11 * v1.z,
+    )
+}
+
+private catmull_pos :: (p0: math.Vec3, p1: math.Vec3, p2: math.Vec3, p3: math.Vec3, u: f32) -> math.Vec3 {
+    u2 := u * u;
+    u3 := u2 * u;
+    v3(
+        0.5 * ((2.0 * p1.x) + (-p0.x + p2.x) * u + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * u2 + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * u3),
+        0.5 * ((2.0 * p1.y) + (-p0.y + p2.y) * u + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * u2 + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * u3),
+        0.5 * ((2.0 * p1.z) + (-p0.z + p2.z) * u + (2.0 * p0.z - 5.0 * p1.z + 4.0 * p2.z - p3.z) * u2 + (-p0.z + 3.0 * p1.z - 3.0 * p2.z + p3.z) * u3),
+    )
+}
+
+private catmull_vel :: (p0: math.Vec3, p1: math.Vec3, p2: math.Vec3, p3: math.Vec3, u: f32, seg_dur: f32) -> math.Vec3 {
+    u2 := u * u;
+    s := 0.5 / math.max(seg_dur, 1e-4);
+    v3(
+        s * ((-p0.x + p2.x) + 2.0 * (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * u + 3.0 * (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * u2),
+        s * ((-p0.y + p2.y) + 2.0 * (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * u + 3.0 * (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * u2),
+        s * ((-p0.z + p2.z) + 2.0 * (2.0 * p0.z - 5.0 * p1.z + 4.0 * p2.z - p3.z) * u + 3.0 * (-p0.z + 3.0 * p1.z - 3.0 * p2.z + p3.z) * u2),
+    )
+}
+
+private guardian_path_eval :: (t: f32, out_pos: *math.Vec3, out_vel: *math.Vec3) {
+    // 5 archway swoop waypoints lying along the 30 deg diagonal between the back-left and front-right bays.
+    w : [5]math.Vec3 = .[
+        v3(-1.30, 1.25, -0.75),
+        v3(-0.52, 0.70, -0.30),
+        v3( 0.00, 0.62,  0.00),
+        v3( 0.52, 0.70,  0.30),
+        v3( 1.30, 1.10,  0.75),
+    ];
+    swoop_seg_dur : f32 = (SWOOP_END_T - CLIMB_END_T) * 0.25;
+    v_a := w[1].sub(w[0]).scale(1.0 / swoop_seg_dur);
+    v_b := w[4].sub(w[3]).scale(1.0 / swoop_seg_dur);
+
+    p_orb0 := v3(ORB_RADIUS * math.cos(ORB_PHI0), 1.05, ORB_RADIUS * math.sin(ORB_PHI0));
+    v_orb0 := v3(-ORB_RADIUS * ORB_OMEGA * math.sin(ORB_PHI0), 0.22 * ORB_OMEGA, ORB_RADIUS * ORB_OMEGA * math.cos(ORB_PHI0));
+
+    if t < ORB_END_T {
+        phi := ORB_PHI0 + t * ORB_OMEGA;
+        out_pos.* = v3(
+            ORB_RADIUS * math.cos(phi),
+            1.05 + 0.22 * math.sin(t * ORB_OMEGA),
+            ORB_RADIUS * math.sin(phi),
+        );
+        out_vel.* = v3(
+            -ORB_RADIUS * ORB_OMEGA * math.sin(phi),
+             0.22 * ORB_OMEGA * math.cos(t * ORB_OMEGA),
+             ORB_RADIUS * ORB_OMEGA * math.cos(phi),
+        );
+        return;
+    }
+
+    if t < CLIMB_END_T {
+        dur := CLIMB_END_T - ORB_END_T;
+        s := (t - ORB_END_T) / dur;
+        out_pos.* = hermite_pos(p_orb0, v_orb0, w[0], v_a, dur, s);
+        out_vel.* = hermite_vel(p_orb0, v_orb0, w[0], v_a, dur, s);
+        return;
+    }
+
+    if t < SWOOP_END_T {
+        sf := ((t - CLIMB_END_T) / (SWOOP_END_T - CLIMB_END_T)) * 4.0;
+        seg := math.clamp(math.floor(sf) as i64, 0, 3);
+        u := math.clamp(sf - (seg as f32), 0.0, 1.0);
+        p0 := if seg == 0 then w[0].scale(2.0).sub(w[1]) else w[seg - 1];
+        p1 := w[seg];
+        p2 := w[seg + 1];
+        p3 := if seg == 3 then w[4].scale(2.0).sub(w[3]) else w[seg + 2];
+        out_pos.* = catmull_pos(p0, p1, p2, p3, u);
+        out_vel.* = catmull_vel(p0, p1, p2, p3, u, swoop_seg_dur);
+        return;
+    }
+
+    f_mid := v3(0.52, 1.28, 1.22);
+    v_mid := v3(-1.50, -0.04, 0.16);
+    if t < FLARE_MID_T {
+        dur := FLARE_MID_T - SWOOP_END_T;
+        s := (t - SWOOP_END_T) / dur;
+        out_pos.* = hermite_pos(w[4], v_b, f_mid, v_mid, dur, s);
+        out_vel.* = hermite_vel(w[4], v_b, f_mid, v_mid, dur, s);
+        return;
+    }
+
+    dur := GUARDIAN_CYCLE_DUR - FLARE_MID_T;
+    s := (t - FLARE_MID_T) / dur;
+    out_pos.* = hermite_pos(f_mid, v_mid, p_orb0, v_orb0, dur, s);
+    out_vel.* = hermite_vel(f_mid, v_mid, p_orb0, v_orb0, dur, s);
+}
+
+private crossed_cycle_mark :: (prev_t: f32, cur_t: f32, mark: f32) -> bool {
+    if cur_t >= prev_t {
+        return prev_t < mark and cur_t >= mark;
+    }
+    prev_t < mark or cur_t >= mark
+}
+
+guardian_sample :: (clock: f32, dt: f32 = 0.0, reduce_motion: bool = false) -> GuardianSample {
+    if reduce_motion {
+        perch_pos := v3(-0.55, 0.27, 0.50);
+        perch_dir := v3(0.62, 0.34, 0.70).normalize();
+        perch_pose := SwiftPose{
+            gx = perch_pos.x,
+            gy = perch_pos.y,
+            z  = perch_pos.z,
+            yaw = 0.0,
+            pitch = 0.0,
+            roll = 0.0,
+            body_scale_y = 1.0,
+            head_yaw = 14.0 * math.DEG2RAD,
+            head_pitch = -6.0 * math.DEG2RAD,
+            wing_in_flap = -22.0 * math.DEG2RAD,
+            wing_in_sweep = 26.0 * math.DEG2RAD,
+            wing_in_twist = 0.0,
+            wing_out_flap = -46.0 * math.DEG2RAD,
+            wing_out_sweep = 34.0 * math.DEG2RAD,
+            tail_spread = 8.0 * math.DEG2RAD,
+            tail_steer = 0.0,
+            tail_lift = -12.0 * math.DEG2RAD,
+            visible = true,
+        };
+        return GuardianSample{
+            pos = perch_pos,
+            vel = perch_dir,
+            bank = 0.0,
+            pose = perch_pose,
+            layer = guardian_layer_for_z(perch_pos.z),
+            swoop_pass_edge = false,
+            wings_tucked = false,
+        };
+    }
+
+    t := fmod_pos(clock, GUARDIAN_CYCLE_DUR);
+    pos := v3(0.0, 1.05, 0.0);
+    vel := v3(1.0, 0.0, 0.0);
+    guardian_path_eval(t, *pos, *vel);
+
+    // Middle 0.42 s of the 10.4..11.5 swoop (10.74..11.16) tucks wings cleanly through the 0.46 u archway.
+    tuck_in  := smoothstep(10.64, 10.74, t);
+    tuck_out := 1.0 - smoothstep(11.16, 11.26, t);
+    tuck := tuck_in * tuck_out;
+    wings_tucked := t >= 10.74 and t <= 11.16;
+
+    // 3.2 Hz wingbeats interleaved with 0.35 s level glides (4 beats = 1.25 s + 0.35 s glide = 1.60 s phrase).
+    phrase_t := fmod_pos(clock, 1.60);
+    glide_env := 1.0 - smoothstep(1.20, 1.28, phrase_t) * (1.0 - smoothstep(1.54, 1.60, phrase_t));
+    flap_env := glide_env * (1.0 - tuck);
+
+    ph := clock * 3.2;
+    f_in := swift_asym_flap(ph);
+    f_out := swift_asym_flap(ph - 0.14);
+
+    orbit_in_flap   : f32 = (6.0 + 30.0 * f_in) * flap_env * DEG;
+    orbit_out_flap  : f32 = (-2.0 + 24.0 * f_out) * flap_env * DEG;
+    orbit_in_sweep  : f32 = math.lerp(10.0, 6.0, glide_env) * DEG;
+    orbit_out_sweep : f32 = math.lerp(12.0, 6.0, glide_env) * DEG;
+
+    win_flap    : f32 = math.lerp(orbit_in_flap,  0.0, tuck);
+    wout_flap   : f32 = math.lerp(orbit_out_flap, 0.0, tuck);
+    win_sweep   : f32 = math.lerp(orbit_in_sweep,  38.0 * DEG, tuck);
+    wout_sweep  : f32 = math.lerp(orbit_out_sweep, 52.0 * DEG, tuck);
+    twist_deg   : f32 = if f_in >= 0.0 then -8.0 else 10.0;
+    win_twist   : f32 = twist_deg * flap_env * DEG;
+    tail_spread : f32 = math.lerp(11.0, 2.0, tuck) * DEG;
+
+    // Bank 28 deg inward during orbit/climb/flare and level out during the straight archway swoop.
+    swoop_level := smoothstep(10.10, 10.55, t) * (1.0 - smoothstep(11.35, 12.10, t));
+    bank : f32 = 28.0 * DEG * (1.0 - swoop_level);
+
+    pass_edge := false;
+    if dt > 0.0 and dt < GUARDIAN_CYCLE_DUR * 0.5 {
+        prev_t := fmod_pos(clock - dt, GUARDIAN_CYCLE_DUR);
+        pass_edge = crossed_cycle_mark(prev_t, t, GUARDIAN_SWOOP_PASS_T);
+    }
+
+    pose := SwiftPose{
+        gx = pos.x,
+        gy = pos.y,
+        z  = pos.z,
+        yaw = 0.0,
+        pitch = 0.0,
+        roll = bank,
+        body_scale_y = 1.0,
+        head_yaw = 0.0,
+        head_pitch = 0.0,
+        wing_in_flap = win_flap,
+        wing_in_sweep = win_sweep,
+        wing_in_twist = win_twist,
+        wing_out_flap = wout_flap,
+        wing_out_sweep = wout_sweep,
+        tail_spread = tail_spread,
+        tail_steer = 0.0,
+        tail_lift = 0.0,
+        visible = true,
+    };
+
+    GuardianSample{
+        pos = pos,
+        vel = vel,
+        bank = bank,
+        pose = pose,
+        layer = guardian_layer_for_z(pos.z),
+        swoop_pass_edge = pass_edge,
+        wings_tucked = wings_tucked,
+    }
+}
+
+guardian_orient_mat :: (vel: math.Vec3, bank: f32) -> math.Mat4 {
+    f := if vel.length() > 1e-4 then vel.normalize() else v3(1.0, 0.0, 0.0);
+    up_w := v3(0.0, 1.0, 0.0);
+    r0 := f.cross(up_w);
+    r0 = if r0.length() > 1e-4 then r0.normalize() else v3(1.0, 0.0, 0.0);
+    u0 := r0.cross(f).normalize();
+
+    cb := math.cos(bank);
+    sb := math.sin(bank);
+    r := r0.scale(cb).sub(u0.scale(sb));
+    u := r0.scale(sb).add(u0.scale(cb));
+
+    // Bird local axes: +X right wing, +Y beak forward, +Z dorsal up.
+    math.Mat4.fromRows(
+        math.Vec4{ x = r.x, y = f.x, z = u.x, w = 0.0 },
+        math.Vec4{ x = r.y, y = f.y, z = u.y, w = 0.0 },
+        math.Vec4{ x = r.z, y = f.z, z = u.z, w = 0.0 },
+        math.Vec4{ x = 0.0, y = 0.0, z = 0.0, w = 1.0 },
+    )
+}
+
+guardian_fill_bones_local :: (
+    sample: *GuardianSample,
+    root_rot: math.Mat4,
+    out: *[SWIFT_BONES_PER_BIRD]BoneMatrix,
+) {
+    // Articulation only in bird-local space; body orientation is applied by guardian_orient_mat in shrine space.
+    art := sample.pose;
+    art.yaw = 0.0;
+    art.pitch = 0.0;
+    art.roll = 0.0;
+    local : [SWIFT_BONES_PER_BIRD]BoneMatrix = ---;
+    swift_fill_bones_local(*art, *local, false);
+
+    m_bird := root_rot
+        .mul(math.Mat4.translate(sample.pos.x, sample.pos.y, sample.pos.z))
+        .mul(guardian_orient_mat(sample.vel, sample.bank))
+        .mul(math.Mat4.scale(GUARDIAN_SCALE, GUARDIAN_SCALE, GUARDIAN_SCALE));
+
+    for i in 0..SWIFT_BONES_PER_BIRD {
+        out.*[i] = mat4_to_bone(m_bird.mul(bone_to_mat4(local[i])));
+    }
+}
+
+guardian_fill_bones :: (
+    palette: *[GPU_MAX_BONES]BoneMatrix,
+    sample: *GuardianSample,
+    root_rot: math.Mat4,
+) {
+    local : [SWIFT_BONES_PER_BIRD]BoneMatrix = ---;
+    guardian_fill_bones_local(sample, root_rot, *local);
+    for i in 0..SWIFT_BONES_PER_BIRD {
+        palette.*[GUARDIAN_BONE_BASE + i] = local[i];
+    }
+}
+
+shrine_compute_camera :: (cfg: *ShrineDrawConfig, cam: ?*MapCamera) -> ShrineCameraRig {
+    s := math.max(0.1, cfg.scale_s);
+    flat_base := Point{
+        x = cfg.col_x + SHRINE_TRAIL_X * cfg.col_w,
+        y = cfg.art_y + SHRINE_MAP_V * cfg.art_h,
+    };
+    lt := math.clamp(cfg.landscape_t, 0.0, 1.0);
+
+    ax := flat_base.x;
+    ay := flat_base.y;
+    k : f32 = 1.0;
+    base_pitch_deg : f32 = 12.0;
+    land_scale := math.lerp(1.0, 1.08, lt);
+
+    if c := cam {
+        if c.active {
+            pr := c.project(flat_base, 0.0);
+            if !pr.visible or pr.k <= 0.0 {
+                return ShrineCameraRig{ visible = false };
+            }
+            k = c.scale_at_screen_y(pr.pos.y);
+            par_x : f32 = if cfg.reduce_motion then 0.0 else 1.25 * c.roll_parallax_px;
+            ax = pr.pos.x + par_x;
+            ay = pr.pos.y;
+            cam_pitch_deg := c.pitch_rad * math.RAD2DEG;
+            port_pitch := math.max(3.25, 12.0 - 0.5 * cam_pitch_deg);
+            land_pitch := math.max(3.25, 12.0 - 0.35 * cam_pitch_deg);
+            base_pitch_deg = math.lerp(port_pitch, land_pitch, lt);
+        }
+    }
+
+    pitch_deg := base_pitch_deg + (if cfg.reduce_motion then 0.0 else math.clamp(cfg.sensor_pitch, -1.0, 1.0) * 3.0);
+    yaw_deg   := if cfg.reduce_motion then 0.0 else math.clamp(cfg.sensor_roll, -1.0, 1.0) * 7.0;
+    root_rot  := math.Mat4.rotateX(pitch_deg * math.DEG2RAD).mul(math.Mat4.rotateY(yaw_deg * math.DEG2RAD));
+
+    sc := SHRINE_UNIT_PX * s * k * land_scale;
+    ShrineCameraRig{
+        visible = true,
+        proj_params = SwiftProjParams{
+            ax = ax,
+            ay = ay,
+            sc = sc,
+            slab_center = SHRINE_SLAB,
+            view_w = math.max(1.0, cfg.view_w),
+            view_h = math.max(1.0, cfg.view_h),
+        },
+        root_rot = root_rot,
+        pitch_deg = pitch_deg,
+        yaw_deg = yaw_deg,
+        cam_k = k,
+    }
+}
+
+private g_guardian_fallback_bank : SwiftMeshBank = .{};
+private g_shrine_fallback_mesh   : ShrineMeshData = .{};
+
+shrine_guardian_draw :: (
+    ctx: *RenderContext,
+    cfg: *ShrineDrawConfig,
+    cam: ?*MapCamera,
+    anim: ?*ShrineAnimState,
+    swift_bank: ?*SwiftMeshBank,
+    shrine_mesh: ?*ShrineMeshData,
+    palette: ?*[GPU_MAX_BONES]BoneMatrix,
+    gpu_ready: bool,
+    map_live_out: ?*bool = null,
+) {
+    rig := shrine_compute_camera(cfg, cam);
+    if !rig.visible return;
+
+    s := math.max(0.1, cfg.scale_s);
+    top_y := rig.proj_params.ay - 2.35 * rig.proj_params.sc;
+    bot_y := rig.proj_params.ay + 0.65 * rig.proj_params.sc;
+    if bot_y < -40.0 * s or top_y > cfg.view_h + 40.0 * s return;
+
+    gs := guardian_sample(cfg.clock, cfg.dt, cfg.reduce_motion);
+
+    local_anim := ShrineAnimState{};
+    st : *ShrineAnimState = anim ?? *local_anim;
+    st.tick(cfg.dt, cfg.sensor_roll, gs.swoop_pass_edge, cfg.reduce_motion);
+
+    shrine_bones : [SHRINE_BONES]BoneMatrix = ---;
+    shrine_fill_bones_local(st, cfg.clock, rig.root_rot, cfg.reduce_motion, *shrine_bones);
+
+    guard_bones : [SWIFT_BONES_PER_BIRD]BoneMatrix = ---;
+    guardian_fill_bones_local(*gs, rig.root_rot, *guard_bones);
+
+    has_pal := false;
+    if pal := palette {
+        for i in 0..SHRINE_BONES {
+            pal.*[SHRINE_BONE_BASE + i] = shrine_bones[i];
+        }
+        for i in 0..SWIFT_BONES_PER_BIRD {
+            pal.*[GUARDIAN_BONE_BASE + i] = guard_bones[i];
+        }
+        has_pal = true;
+        if ml := map_live_out { ml.* = true; }
+    }
+
+    bank : *SwiftMeshBank = swift_bank ?? *g_guardian_fallback_bank;
+    mesh : *ShrineMeshData = shrine_mesh ?? *g_shrine_fallback_mesh;
+    use_gpu := gpu_ready and has_pal and bank.uploaded and mesh.uploaded;
+
+    // One contiguous 3D pass: Guardian interleaved by z layer with Shrine BACK / CORE / FRONT.
+    if gs.layer == GUARDIAN_LAYER_BEHIND {
+        swift_draw_mesh_tinted(ctx, bank, guard_bones[0..SWIFT_BONES_PER_BIRD], rig.proj_params,
+            GUARDIAN_SLOT, cfg.guardian_tints, use_gpu, cfg.key_dir);
+    }
+    shrine_draw_layer(ctx, mesh, shrine_bones[0..SHRINE_BONES], rig.proj_params,
+        SHRINE_LAYER_BACK, cfg.shrine_tints, use_gpu, cfg.key_dir);
+    shrine_draw_layer(ctx, mesh, shrine_bones[0..SHRINE_BONES], rig.proj_params,
+        SHRINE_LAYER_CORE, cfg.shrine_tints, use_gpu, cfg.key_dir);
+    if gs.layer == GUARDIAN_LAYER_ARCH {
+        swift_draw_mesh_tinted(ctx, bank, guard_bones[0..SWIFT_BONES_PER_BIRD], rig.proj_params,
+            GUARDIAN_SLOT, cfg.guardian_tints, use_gpu, cfg.key_dir);
+    }
+    shrine_draw_layer(ctx, mesh, shrine_bones[0..SHRINE_BONES], rig.proj_params,
+        SHRINE_LAYER_FRONT, cfg.shrine_tints, use_gpu, cfg.key_dir);
+    if gs.layer == GUARDIAN_LAYER_FRONT {
+        swift_draw_mesh_tinted(ctx, bank, guard_bones[0..SWIFT_BONES_PER_BIRD], rig.proj_params,
+            GUARDIAN_SLOT, cfg.guardian_tints, use_gpu, cfg.key_dir);
+    }
+
+    hs := st.heart_scale(cfg.clock, cfg.reduce_motion);
+    shrine_draw_post_fx(ctx, shrine_bones[0..SHRINE_BONES], rig.proj_params, hs, cfg.heart_glow_alpha, cfg.rim_glint_alpha);
+
+    lm := swift_compute_landmarks(guard_bones[0..SWIFT_BONES_PER_BIRD], rig.proj_params);
+    u_px := rig.proj_params.sc / SHRINE_UNIT_PX;
+    if gs.layer != GUARDIAN_LAYER_BEHIND {
+        g_cs := 28.0 * u_px;
+        swift_draw_chrome(ctx, g_cs, *lm, .standard, 0.58, true);
+    }
+    if cfg.rim_glint_alpha > 0.005 {
+        glint_col := Color.rgba(0xFF, 0xE2, 0xA0, clamp_u8(math.clamp(cfg.rim_glint_alpha, 0.0, 1.0) * 255.0));
+        swift_draw_star_glint(ctx, lm.wingtip_r.x, lm.wingtip_r.y, 3.0 * u_px, glint_col, cfg.clock * 2.0);
+        swift_draw_star_glint(ctx, lm.wingtip_l.x, lm.wingtip_l.y, 2.4 * u_px, glint_col, -cfg.clock * 2.0);
+    }
+}

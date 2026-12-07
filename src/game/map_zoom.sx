@@ -1,0 +1,372 @@
+// Map-to-board texture-space zoom geometry, level panoramic UV mapping, and transition phase evaluation.
+
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/ui/types.sx";
+@import "levels.sx";
+
+MAP_PANO_MULT_ZOOM :f32: 2688.0 / 768.0;
+BOARD_ZOOM         :f32: 2.2;
+ZOOM_IN_DUR        :f32: 0.72;
+ZOOM_OUT_DUR       :f32: 0.64;
+ZOOM_REDUCE_DUR    :f32: 0.24;
+
+ZOOM_RING_COLOR :: Color{ r = 0xFF, g = 0xD4, b = 0x52, a = 255 };
+
+// Normalized (x, y) within the 768x3098 center trail corridor: 0.054 within-zone step, 0.074 across zones.
+MAP_NODE_NORMS : [LEVEL_COUNT]Point : .[
+    .{ x = 0.46, y = 0.938 },
+    .{ x = 0.69, y = 0.884 },
+    .{ x = 0.45, y = 0.830 },
+    .{ x = 0.30, y = 0.756 },
+    .{ x = 0.56, y = 0.702 },
+    .{ x = 0.35, y = 0.648 },
+    .{ x = 0.58, y = 0.574 },
+    .{ x = 0.40, y = 0.520 },
+    .{ x = 0.58, y = 0.466 },
+    .{ x = 0.42, y = 0.392 },
+    .{ x = 0.65, y = 0.338 },
+    .{ x = 0.39, y = 0.284 },
+    .{ x = 0.62, y = 0.210 },
+    .{ x = 0.37, y = 0.156 },
+    .{ x = 0.50, y = 0.102 },
+];
+
+PanoUV :: struct {
+    uv_min: Point = Point.zero();
+    uv_max: Point = Point{ x = 1.0, y = 1.0 };
+}
+
+ZoomFrame :: struct {
+    rect: Frame = Frame.zero();
+    clip: ?Frame = null;
+    level_uv: Point = Point.zero();
+    anchor: Point = Point.zero();
+    backdrop_alpha: f32 = 1.0;
+    blur_mix: f32 = 1.0;
+    tint_alpha: f32 = 1.0;
+    grid_alpha: f32 = 1.0;
+    grid_rise_y: f32 = 0.0;
+    hud_alpha: f32 = 1.0;
+    hud_shift: f32 = 0.0;
+    ring_alpha: f32 = 0.0;
+    ring_radius: f32 = 0.0;
+    ring_stroke: f32 = 0.0;
+    build_map: bool = false;
+}
+
+level_map_norm :: (lv: i64) -> Point =>
+    MAP_NODE_NORMS[math.clamp(lv, 1, LEVEL_COUNT) - 1];
+
+level_pano_uv :: (lv: i64) -> Point {
+    n := level_map_norm(lv);
+    Point{
+        x = 0.5 + (n.x - 0.5) / MAP_PANO_MULT_ZOOM,
+        y = n.y,
+    }
+}
+
+private zoom_ease :: (t: f32) -> f32 {
+    tc := math.clamp(t, 0.0, 1.0);
+    if tc < 0.5 return 4.0 * tc * tc * tc;
+    u := -2.0 * tc + 2.0;
+    1.0 - u * u * u * 0.5
+}
+
+private zoom_ease_out_cubic :: (t: f32) -> f32 {
+    u := math.clamp(t, 0.0, 1.0) - 1.0;
+    u * u * u + 1.0
+}
+
+private zoom_ramp :: (t: f32, t0: f32, t1: f32) -> f32 =>
+    math.clamp((t - t0) / (t1 - t0), 0.0, 1.0);
+
+private zoom_smoothstep :: (t: f32, t0: f32, t1: f32) -> f32 {
+    u := zoom_ramp(t, t0, t1);
+    u * u * (3.0 - 2.0 * u)
+}
+
+private zoom_rect_at :: (r: Frame, uv: Point) -> Point =>
+    Point{
+        x = r.origin.x + uv.x * r.size.width,
+        y = r.origin.y + uv.y * r.size.height,
+    };
+
+private zoom_lerp_frame :: (from: Frame, to: Frame, u: f32) -> Frame {
+    x0 := math.lerp(from.origin.x, to.origin.x, u);
+    y0 := math.lerp(from.origin.y, to.origin.y, u);
+    x1 := math.lerp(from.maxX(), to.maxX(), u);
+    y1 := math.lerp(from.maxY(), to.maxY(), u);
+    Frame.make(x0, y0, math.max(0.0, x1 - x0), math.max(0.0, y1 - y0))
+}
+
+private zoom_frames_match :: (a: Frame, b: Frame) -> bool =>
+    math.abs(a.origin.x - b.origin.x) <= 0.5
+    and math.abs(a.origin.y - b.origin.y) <= 0.5
+    and math.abs(a.size.width - b.size.width) <= 0.5
+    and math.abs(a.size.height - b.size.height) <= 0.5;
+
+private zoom_has_spread_clip :: (plate_rect: Frame, root_frame: Frame) -> bool =>
+    plate_rect.size.width > 0.0
+    and plate_rect.size.height > 0.0
+    and !zoom_frames_match(plate_rect, root_frame);
+
+map_pano_rect :: (
+    pano_x: f32,
+    pano_w: f32,
+    art_h: f32,
+    top_pad: f32,
+    frame_y: f32,
+    scroll_y: f32,
+) -> Frame => Frame.make(pano_x, frame_y + top_pad - scroll_y, pano_w, art_h);
+
+map_persp_pano_rect :: (
+    pano_w: f32,
+    art_h: f32,
+    level_uv: Point,
+    anchor: Point,
+    k: f32,
+) -> Frame {
+    w := k * pano_w;
+    h := k * art_h;
+    Frame.make(anchor.x - level_uv.x * w, anchor.y - level_uv.y * h, w, h)
+}
+
+board_pano_rect :: (
+    frame: Frame,
+    focus: Point,
+    lv: i64,
+    pano_w: f32,
+    art_h: f32,
+) -> Frame {
+    uv := level_pano_uv(lv);
+    base_w := BOARD_ZOOM * pano_w;
+    base_h := BOARD_ZOOM * art_h;
+    // Uniform cover scale preserves map anisotropy if the viewport exceeds BOARD_ZOOM * pano.
+    cover : f32 = 1.0;
+    if base_w > 0.0 and frame.size.width > base_w {
+        cover = math.max(cover, frame.size.width / base_w);
+    }
+    if base_h > 0.0 and frame.size.height > base_h {
+        cover = math.max(cover, frame.size.height / base_h);
+    }
+    w := base_w * cover;
+    h := base_h * cover;
+    x := math.clamp(focus.x - uv.x * w, frame.maxX() - w, frame.origin.x);
+    y := math.clamp(focus.y - uv.y * h, frame.maxY() - h, frame.origin.y);
+    Frame.make(x, y, w, h)
+}
+
+zoom_pano_rect :: (a: Frame, b: Frame, uv: Point, e: f32) -> Frame {
+    ec := math.clamp(e, 0.0, 1.0);
+    if ec <= 0.0 return a;
+    if ec >= 1.0 return b;
+
+    w := if a.size.width > 0.0 and b.size.width > 0.0
+        then a.size.width * math.pow(b.size.width / a.size.width, ec)
+        else math.lerp(a.size.width, b.size.width, ec);
+    h := if a.size.height > 0.0 and b.size.height > 0.0
+        then a.size.height * math.pow(b.size.height / a.size.height, ec)
+        else math.lerp(a.size.height, b.size.height, ec);
+    pa := zoom_rect_at(a, uv);
+    pb := zoom_rect_at(b, uv);
+    px := math.lerp(pa.x, pb.x, ec);
+    py := math.lerp(pa.y, pb.y, ec);
+    Frame.make(px - uv.x * w, py - uv.y * h, w, h)
+}
+
+// Returns unfiltered UVs across `frame` so top-pad overshoot preserves exact pixel alignment at the map join.
+rect_uv_for_frame :: (frame: Frame, pano_rect: Frame) -> PanoUV {
+    if pano_rect.size.width <= 0.0 or pano_rect.size.height <= 0.0 {
+        return PanoUV{ uv_min = Point.zero(), uv_max = Point{ x = 1.0, y = 1.0 } };
+    }
+    inv_w := 1.0 / pano_rect.size.width;
+    inv_h := 1.0 / pano_rect.size.height;
+    PanoUV{
+        uv_min = Point{
+            x = (frame.origin.x - pano_rect.origin.x) * inv_w,
+            y = (frame.origin.y - pano_rect.origin.y) * inv_h,
+        },
+        uv_max = Point{
+            x = (frame.maxX() - pano_rect.origin.x) * inv_w,
+            y = (frame.maxY() - pano_rect.origin.y) * inv_h,
+        },
+    }
+}
+
+eval_zoom_to_game :: (
+    t: f32,
+    a: Frame,
+    b: Frame,
+    plate_rect: Frame,
+    root_frame: Frame,
+    lv: i64,
+    node_r: f32,
+    s: f32,
+    reduce_motion: bool,
+) -> ZoomFrame {
+    tc := math.clamp(t, 0.0, 1.0);
+    uv := level_pano_uv(lv);
+
+    if reduce_motion {
+        return ZoomFrame{
+            rect = b,
+            clip = null,
+            level_uv = uv,
+            anchor = zoom_rect_at(b, uv),
+            backdrop_alpha = tc,
+            blur_mix = 1.0,
+            tint_alpha = tc,
+            grid_alpha = tc,
+            grid_rise_y = 0.0,
+            hud_alpha = tc,
+            hud_shift = 0.0,
+            ring_alpha = 0.0,
+            ring_radius = 0.0,
+            ring_stroke = 0.0,
+            build_map = tc < 1.0,
+        };
+    }
+
+    e := zoom_ease(tc);
+    rect := zoom_pano_rect(a, b, uv, e);
+
+    clip : ?Frame = null;
+    if zoom_has_spread_clip(plate_rect, root_frame) and tc < 0.40 {
+        clip_e := zoom_ease(zoom_ramp(tc, 0.0, 0.40));
+        clip = zoom_lerp_frame(plate_rect, root_frame, clip_e);
+    }
+
+    backdrop_alpha := zoom_ramp(tc, 0.0, 0.18);
+    blur_mix := zoom_smoothstep(tc, 0.20, 0.75);
+    tint_alpha := zoom_smoothstep(tc, 0.35, 0.85);
+
+    grid_u := zoom_ramp(tc, 0.50, 0.85);
+    grid_alpha := zoom_smoothstep(tc, 0.50, 0.85);
+    grid_rise_y := 14.0 * s * (1.0 - zoom_ease_out_cubic(grid_u));
+
+    hud_u := zoom_ramp(tc, 0.62, 1.00);
+    hud_alpha := zoom_smoothstep(tc, 0.62, 1.00);
+    hud_shift := 10.0 * s * (1.0 - zoom_ease_out_cubic(hud_u));
+
+    ring_alpha : f32 = 0.0;
+    ring_radius : f32 = 0.0;
+    ring_stroke : f32 = 0.0;
+    if tc < 0.40 {
+        ring_u := tc / 0.40;
+        ring_alpha = 0.8 * (1.0 - ring_u);
+        ring_radius = math.lerp(node_r, 3.2 * node_r, zoom_ease_out_cubic(ring_u));
+        ring_stroke = 2.5 * s * (1.0 - ring_u);
+    }
+
+    ZoomFrame{
+        rect = rect,
+        clip = clip,
+        level_uv = uv,
+        anchor = zoom_rect_at(rect, uv),
+        backdrop_alpha = backdrop_alpha,
+        blur_mix = blur_mix,
+        tint_alpha = tint_alpha,
+        grid_alpha = grid_alpha,
+        grid_rise_y = grid_rise_y,
+        hud_alpha = hud_alpha,
+        hud_shift = hud_shift,
+        ring_alpha = ring_alpha,
+        ring_radius = ring_radius,
+        ring_stroke = ring_stroke,
+        build_map = tc < 0.18 or clip != null,
+    }
+}
+
+eval_zoom_to_menu :: (
+    t: f32,
+    a: Frame,
+    b: Frame,
+    plate_rect: Frame,
+    root_frame: Frame,
+    lv: i64,
+    s: f32,
+    reduce_motion: bool,
+) -> ZoomFrame {
+    tc := math.clamp(t, 0.0, 1.0);
+    uv := level_pano_uv(lv);
+
+    if reduce_motion {
+        alpha := 1.0 - tc;
+        return ZoomFrame{
+            rect = b,
+            clip = null,
+            level_uv = uv,
+            anchor = zoom_rect_at(b, uv),
+            backdrop_alpha = alpha,
+            blur_mix = 1.0,
+            tint_alpha = alpha,
+            grid_alpha = alpha,
+            grid_rise_y = 0.0,
+            hud_alpha = alpha,
+            hud_shift = 0.0,
+            ring_alpha = 0.0,
+            ring_radius = 0.0,
+            ring_stroke = 0.0,
+            build_map = tc > 0.0,
+        };
+    }
+
+    e := 1.0 - zoom_ease(tc);
+    rect := zoom_pano_rect(a, b, uv, e);
+
+    clip : ?Frame = null;
+    if zoom_has_spread_clip(plate_rect, root_frame) and tc > 0.60 {
+        clip_e := zoom_ease(zoom_ramp(tc, 0.60, 1.00));
+        clip = zoom_lerp_frame(root_frame, plate_rect, clip_e);
+    }
+
+    content_out := zoom_smoothstep(tc, 0.0, 0.30);
+    content_alpha := 1.0 - content_out;
+
+    ZoomFrame{
+        rect = rect,
+        clip = clip,
+        level_uv = uv,
+        anchor = zoom_rect_at(rect, uv),
+        backdrop_alpha = 1.0 - zoom_ramp(tc, 0.82, 1.00),
+        blur_mix = 1.0 - zoom_smoothstep(tc, 0.25, 0.80),
+        tint_alpha = 1.0 - zoom_smoothstep(tc, 0.15, 0.65),
+        grid_alpha = content_alpha,
+        grid_rise_y = 14.0 * s * content_out,
+        hud_alpha = content_alpha,
+        hud_shift = 10.0 * s * content_out,
+        ring_alpha = 0.0,
+        ring_radius = 0.0,
+        ring_stroke = 0.0,
+        build_map = tc >= 0.80 or clip != null,
+    }
+}
+
+settled_board_zoom :: (
+    frame: Frame,
+    focus: Point,
+    lv: i64,
+    pano_w: f32,
+    art_h: f32,
+) -> ZoomFrame {
+    uv := level_pano_uv(lv);
+    r := board_pano_rect(frame, focus, lv, pano_w, art_h);
+    ZoomFrame{
+        rect = r,
+        clip = null,
+        level_uv = uv,
+        anchor = zoom_rect_at(r, uv),
+        backdrop_alpha = 1.0,
+        blur_mix = 1.0,
+        tint_alpha = 1.0,
+        grid_alpha = 1.0,
+        grid_rise_y = 0.0,
+        hud_alpha = 1.0,
+        hud_shift = 0.0,
+        ring_alpha = 0.0,
+        ring_radius = 0.0,
+        ring_stroke = 0.0,
+        build_map = false,
+    }
+}

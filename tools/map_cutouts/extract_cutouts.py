@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,7 +19,6 @@ OUT_GROUND = ROOT / "assets" / "map" / "world_map.jpg"
 OUT_BLUR = ROOT / "assets" / "map" / "world_map_blur.jpg"
 OUT_ATLAS = ROOT / "assets" / "map" / "world_map_cutouts.png"
 OUT_SX_DATA = ROOT / "src" / "game" / "map_cutouts_data.sx"
-SCRATCH = Path("/Users/agra/.gemini/antigravity-cli/brain/a9348be5-39d3-4b9e-99fb-e7c06038cbba/scratch")
 
 WING_W = 960
 PANO_W = 2688
@@ -61,9 +61,10 @@ class LandmarkDef:
 # Edge-straddling landmarks are extended cleanly across x=960/1728 so zero cutout shows a straight razor cut in landscape.
 LANDMARKS: list[LandmarkDef] = [
     # --- Zone 5: Star Summit ---
+    # Erased from clean ground and omitted from the cutout atlas; replaced at runtime by the 3D Star Summit Shrine.
     LandmarkDef(
-        "summit_temple", "star_summit", _sbox(256, 14, 512, 242), 232, 0.000, "C", "summit_temple",
-        50, 0.70, 1.08, fill_holes=True,
+        "summit_temple", "star_summit", (1216, 2, 1474, 256), 232, 0.000, "C", "summit_temple",
+        50, 1.20, 1.08, fill_holes=True,
     ),
     # Full unchopped left crystal bouquet spanning x=896..1102
     LandmarkDef(
@@ -576,19 +577,41 @@ def segment_landmark(rgb_full: np.ndarray, lm: LandmarkDef) -> np.ndarray:
     gc[-3:, :] = cv2.GC_BGD
 
     if lm.method == "summit_temple":
-        warm = (r - b) > 22.0
-        sky = (b > r - 8.0) & (val < 245.0)
-        yy, xx = np.mgrid[0:h, 0:w]
-        cx, cy = w * 0.5, h * 0.52
-        in_core = ((xx - cx) / (w * 0.44)) ** 2 + ((yy - cy) / (h * 0.48)) ** 2 < 1.0
-        gold_str = ((r - b) > 42.0) & in_core
-        gold_mid = (warm & (val < 238.0) & in_core) | ((r > 235) & (g > 215) & (b < 200) & in_core)
-        gc[sky] = cv2.GC_BGD
-        gc[~in_core & (yy > int(h * 0.55))] = cv2.GC_BGD
-        gc[gold_mid] = cv2.GC_PR_FGD
-        gc[gold_str] = cv2.GC_FGD
-        bin_m = _grabcut_refine(crop, gc, iters=6)
-        bin_m = _largest_components(bin_m, min_area=400, keep_top_k=1)
+        # Generous silhouette polygon spanning finial flare, 5 crown spikes, colonnade, flanking side crystals, and dais steps.
+        temple_poly = np.array([
+            [1344 - x0,   4 - y0],
+            [1362 - x0,  18 - y0],
+            [1368 - x0,  46 - y0],
+            [1394 - x0,  36 - y0],
+            [1414 - x0,  64 - y0],
+            [1444 - x0,  46 - y0],
+            [1448 - x0,  86 - y0],
+            [1438 - x0, 128 - y0],
+            [1442 - x0, 150 - y0],
+            [1456 - x0, 146 - y0],
+            [1468 - x0, 186 - y0],
+            [1468 - x0, 218 - y0],
+            [1440 - x0, 238 - y0],
+            [1386 - x0, 250 - y0],
+            [1344 - x0, 252 - y0],
+            [1302 - x0, 250 - y0],
+            [1248 - x0, 238 - y0],
+            [1220 - x0, 218 - y0],
+            [1220 - x0, 186 - y0],
+            [1232 - x0, 146 - y0],
+            [1246 - x0, 150 - y0],
+            [1250 - x0, 128 - y0],
+            [1240 - x0,  86 - y0],
+            [1244 - x0,  46 - y0],
+            [1274 - x0,  64 - y0],
+            [1294 - x0,  36 - y0],
+            [1320 - x0,  46 - y0],
+            [1326 - x0,  18 - y0],
+        ], dtype=np.int32)
+        bin_m = np.zeros((h, w), dtype=np.uint8)
+        cv2.fillPoly(bin_m, [temple_poly], 255)
+        k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        bin_m = cv2.dilate(bin_m, k5, iterations=1)
 
     elif lm.method == "summit_wing_crystal":
         # Golden-peach crystal spires rising out of lavender starry sky and soft cream clouds.
@@ -743,10 +766,75 @@ def inpaint_patch(img: np.ndarray, mask: np.ndarray, radius: int = 9) -> np.ndar
     return out
 
 
-def build_clean_ground(orig: np.ndarray, union_mask: np.ndarray) -> np.ndarray:
+def _reconstruct_summit_sky_cloud(orig: np.ndarray, temple_mask: np.ndarray) -> np.ndarray:
+    """Replace the erased 2D temple region with clean lavender sky above and golden clouds below."""
+    H, W = orig.shape[:2]
+    out = orig.astype(np.float32)
+
+    x0, y0, x1, y1 = 1208, 0, 1482, 268
+    rw, rh = x1 - x0, y1 - y0
+    yy, xx = np.mgrid[0:rh, 0:rw].astype(np.float32)
+    gx = xx + x0
+    gy = yy + y0
+
+    # Sample pure starry lavender sky rows (y=0..72 is 100% sky on both flanks) and extrapolate smoothly down behind the cloud horizon.
+    left_sky = np.median(orig[0:76, 1166:1204].astype(np.float32), axis=1)
+    right_sky = np.median(orig[0:76, 1484:1522].astype(np.float32), axis=1)
+    left_sky = cv2.GaussianBlur(left_sky[:, None, :], (1, 15), 0)[:, 0, :]
+    right_sky = cv2.GaussianBlur(right_sky[:, None, :], (1, 15), 0)[:, 0, :]
+    sky_top = 0.5 * (left_sky[4] + right_sky[4])
+    sky_bot = 0.5 * (left_sky[68] + right_sky[68])
+    ty = np.clip(gy / 180.0, 0.0, 1.0)[:, :, None]
+    sky_grad = sky_top[None, None, :] * (1.0 - ty) + sky_bot[None, None, :] * ty
+
+    # Gentle starry bokeh detail copied strictly from pure upper-sky patches (y=0..70).
+    patch_l = orig[0:70, 1148:1212].astype(np.float32)
+    patch_r = orig[0:70, 1476:1540].astype(np.float32)
+    sky_tile = np.concatenate([patch_l[:, ::-1, :], patch_r[:, ::-1, :], patch_l, patch_r], axis=1)
+    sky_tile = cv2.resize(sky_tile, (rw, 190), interpolation=cv2.INTER_CUBIC)
+    sky_detail = sky_tile - cv2.GaussianBlur(sky_tile, (0, 0), 14.0)
+    sky_full = sky_grad.copy()
+    sky_full[:190, :, :] = np.clip(sky_grad[:190, :, :] + sky_detail * 0.45, 0.0, 255.0)
+
+    # Pure golden cloud fill sampled strictly inside solid cloud shoulders (no sky bleed).
+    cloud_src_l = orig[205:335, 1020:1195].astype(np.float32)
+    cloud_src_r = orig[205:335, 1495:1670].astype(np.float32)
+    cloud_l_res = cv2.resize(cloud_src_l[:, ::-1, :], (rw, rh), interpolation=cv2.INTER_CUBIC)
+    cloud_r_res = cv2.resize(cloud_src_r[:, ::-1, :], (rw, rh), interpolation=cv2.INTER_CUBIC)
+    u_blend = np.clip(xx / max(1.0, float(rw - 1)), 0.0, 1.0)
+    u_smooth = u_blend * u_blend * (3.0 - 2.0 * u_blend)
+    cloud_full = cloud_l_res * (1.0 - u_smooth[:, :, None]) + cloud_r_res * u_smooth[:, :, None]
+
+    # Gentle natural cloud arch horizon connecting left and right cloud banks cleanly.
+    u_c = (gx - 1344.0) / 136.0
+    horizon_y = 182.0 - 20.0 * np.clip(u_c * u_c, 0.0, 1.0) + 4.0 * np.cos(u_c * math.pi * 2.0)
+    cloud_w = np.clip((gy - (horizon_y - 18.0)) / 36.0, 0.0, 1.0)
+    cloud_w = cloud_w * cloud_w * (3.0 - 2.0 * cloud_w)
+    rebuilt = sky_full * (1.0 - cloud_w[:, :, None]) + cloud_full * cloud_w[:, :, None]
+
+    m_roi = (temple_mask[y0:y1, x0:x1] > 16).astype(np.uint8) * 255
+    k9 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    m_dil = cv2.dilate(m_roi, k9, iterations=1)
+    m_f = cv2.GaussianBlur((m_dil > 0).astype(np.float32), (0, 0), 4.5)[:, :, None]
+    out[y0:y1, x0:x1] = out[y0:y1, x0:x1] * (1.0 - m_f) + rebuilt * m_f
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def build_clean_ground(
+    orig: np.ndarray,
+    union_mask: np.ndarray,
+    temple_mask: np.ndarray | None = None,
+) -> np.ndarray:
     """Reconstruct seamless watercolor ground in one union-mask pass so neighboring cutouts never smear."""
     H, W = orig.shape[:2]
-    m = (union_mask > 24).astype(np.uint8) * 255
+    src = orig
+    m_all = union_mask.copy()
+    if temple_mask is not None and np.any(temple_mask > 16):
+        src = _reconstruct_summit_sky_cloud(orig, temple_mask)
+        # Temple region is reconstructed cleanly above; keep remaining landmarks in union inpaint.
+        m_all = np.where(temple_mask > 16, 0, m_all).astype(np.uint8)
+
+    m = (m_all > 24).astype(np.uint8) * 255
     m[:12, :] = 0
     m[H - 16 :, :] = 0
 
@@ -755,7 +843,7 @@ def build_clean_ground(orig: np.ndarray, union_mask: np.ndarray) -> np.ndarray:
     m_dil[:12, :] = 0
     m_dil[H - 16 :, :] = 0
 
-    bgr = cv2.cvtColor(orig, cv2.COLOR_RGB2BGR)
+    bgr = cv2.cvtColor(src, cv2.COLOR_RGB2BGR)
     tel = cv2.inpaint(bgr, m_dil, 13, cv2.INPAINT_TELEA)
     ns = cv2.inpaint(bgr, m_dil, 11, cv2.INPAINT_NS)
     base = cv2.addWeighted(tel, 0.55, ns, 0.45, 0.0).astype(np.float32)
@@ -768,6 +856,76 @@ def build_clean_ground(orig: np.ndarray, union_mask: np.ndarray) -> np.ndarray:
     m_feather = cv2.GaussianBlur((m_dil > 0).astype(np.float32), (0, 0), 2.0)[:, :, None]
     final_bgr = np.clip(bgr.astype(np.float32) * (1.0 - m_feather) + out_f * m_feather, 0, 255).astype(np.uint8)
     return cv2.cvtColor(final_bgr, cv2.COLOR_BGR2RGB)
+
+
+def build_summit_shrine_cloud(
+    cloud_l_rgb: np.ndarray,
+    cloud_r_rgb: np.ndarray,
+) -> tuple[LandmarkDef, np.ndarray, np.ndarray, tuple[int, int, int, int]]:
+    """Compose a golden cloud cushion under the elevated 3D Star Summit Shrine from the summit cloud crests."""
+    gx0 = int(round(0.428 * PANO_W))
+    gx1 = int(round(0.572 * PANO_W))
+    gy0 = 104
+    gy1 = 212
+    base_y = int(round(0.058 * PANO_H))
+    w = gx1 - gx0
+    h = gy1 - gy0
+
+    # Sample luminous interior cloud puffs from summit_cloud_l and summit_cloud_r (strictly inside golden cloud fill).
+    hl, wl = cloud_l_rgb.shape[:2]
+    hr, wr = cloud_r_rgb.shape[:2]
+    crest_l = cloud_l_rgb[int(hl * 0.16):int(hl * 0.68), int(wl * 0.08):int(wl * 0.72)].astype(np.float32)
+    crest_r = cloud_r_rgb[int(hr * 0.16):int(hr * 0.68), int(wr * 0.28):int(wr * 0.92)].astype(np.float32)
+
+    left_patch = cv2.resize(crest_l, (w, h), interpolation=cv2.INTER_CUBIC)
+    right_patch = cv2.resize(crest_r, (w, h), interpolation=cv2.INTER_CUBIC)
+    mid_patch = cv2.resize(crest_l[:, ::-1, :], (w, h), interpolation=cv2.INTER_CUBIC)
+
+    xx = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+    yy = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+
+    # Smooth crossfade across left crest, center pillow, and right crest.
+    t_lr = xx * xx * (3.0 - 2.0 * xx)
+    base_rgb = left_patch * (1.0 - t_lr[:, :, None]) + right_patch * t_lr[:, :, None]
+    mid_w = np.exp(-((xx - 0.5) / 0.24) ** 2) * 0.35
+    rgb_f = base_rgb * (1.0 - mid_w[:, :, None]) + mid_patch * mid_w[:, :, None]
+
+    # Subtle sunlit top highlight and warm peach underside shading matching the Star Summit clouds.
+    top_lit = np.clip((0.55 - yy) / 0.55, 0.0, 1.0)[:, :, None]
+    bot_warm = np.clip((yy - 0.50) / 0.50, 0.0, 1.0)[:, :, None]
+    rgb_f = rgb_f + top_lit * np.array([[[10.0, 9.0, 4.0]]], dtype=np.float32)
+    rgb_f = rgb_f - bot_warm * np.array([[[2.0, 7.0, 10.0]]], dtype=np.float32)
+    rgb = np.clip(rgb_f, 0, 255).astype(np.uint8)
+
+    # Billowy multi-lobe cumulus pillow mask: zero hard box edges, fuller under the shrine base.
+    lobes = [
+        (0.50, 0.56, 0.30, 0.42),
+        (0.32, 0.60, 0.23, 0.36),
+        (0.68, 0.60, 0.23, 0.36),
+        (0.18, 0.66, 0.16, 0.28),
+        (0.82, 0.66, 0.16, 0.28),
+        (0.41, 0.46, 0.17, 0.30),
+        (0.59, 0.46, 0.17, 0.30),
+    ]
+    field = np.zeros((h, w), dtype=np.float32)
+    for cx, cy, rx, ry in lobes:
+        d2 = ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2
+        lobe = np.clip(1.0 - d2, 0.0, 1.0)
+        lobe = lobe * lobe * (3.0 - 2.0 * lobe)
+        field = np.maximum(field, lobe)
+
+    # Edge safety fade so alpha reaches 0 cleanly before every sprite border.
+    edge_x = np.clip(xx / 0.08, 0.0, 1.0) * np.clip((1.0 - xx) / 0.08, 0.0, 1.0)
+    edge_y = np.clip(yy / 0.10, 0.0, 1.0) * np.clip((1.0 - yy) / 0.14, 0.0, 1.0)
+    alpha_f = np.clip(field * 1.35, 0.0, 1.0) * edge_x * edge_y
+    alpha_f = cv2.GaussianBlur(alpha_f, (0, 0), 2.4)
+    alpha = np.clip(alpha_f * 238.0, 0, 255).astype(np.uint8)
+
+    lm = LandmarkDef(
+        "summit_shrine_cloud", "star_summit", (gx0, gy0, gx1, gy1), base_y, 0.008, "C", "summit_cloud",
+        15, 2.20, 0.72,
+    )
+    return (lm, rgb, alpha, (gx0, gy0, gx1, gy1))
 
 
 def make_shadow_sprite(alpha: np.ndarray, scale: float = 0.5) -> Image.Image:
@@ -910,14 +1068,16 @@ def write_sx_table(
     OUT_SX_DATA.write_text("\n".join(lines), encoding="utf-8")
 
 
-def main(write_assets: bool = False):
-    SCRATCH.mkdir(parents=True, exist_ok=True)
+def main(write_assets: bool = False, qa_dir: Path | None = None):
+    if qa_dir is not None:
+        qa_dir.mkdir(parents=True, exist_ok=True)
     orig = np.array(Image.open(SRC_MAP).convert("RGB"))
     H, W = orig.shape[:2]
     assert (W, H) == (PANO_W, PANO_H), f"Expected {PANO_W}x{PANO_H}, got {W}x{H}"
 
     working = orig.copy()
     union_mask = np.zeros((H, W), dtype=np.uint8)
+    temple_mask = np.zeros((H, W), dtype=np.uint8)
     extracted: dict[str, tuple[LandmarkDef, np.ndarray, np.ndarray, tuple[int, int, int, int]]] = {}
 
     front_to_back = sorted(LANDMARKS, key=lambda lm: (-lm.extract_order, -lm.base_y))
@@ -933,16 +1093,31 @@ def main(write_assets: bool = False):
         gx0, gy0, gx1, gy1 = bx0 + lx0, by0 + ly0, bx0 + lx1, by0 + ly1
         tight_rgb = working[gy0:gy1, gx0:gx1].copy()
         tight_a = mask[ly0:ly1, lx0:lx1].copy()
-        extracted[lm.name] = (lm, tight_rgb, tight_a, (gx0, gy0, gx1, gy1))
 
         full_m = np.zeros((H, W), dtype=np.uint8)
         full_m[gy0:gy1, gx0:gx1] = tight_a
+        if lm.name == "summit_temple":
+            # Erase the 2D painted temple from the ground, omitting it from the cutout atlas and data table.
+            temple_mask = np.maximum(temple_mask, full_m)
+            union_mask = np.maximum(union_mask, full_m)
+            working = inpaint_patch(working, (full_m > 28).astype(np.uint8) * 255, radius=7)
+            print(f"  Erased {lm.name:21s}: ({gx0:4d},{gy0:4d},{gx1:4d},{gy1:4d}) {gx1-gx0:3d}x{gy1-gy0:3d} area={area:6d}")
+            continue
+
+        extracted[lm.name] = (lm, tight_rgb, tight_a, (gx0, gy0, gx1, gy1))
         if lm.method != "summit_cloud":
             union_mask = np.maximum(union_mask, full_m)
             working = inpaint_patch(working, (full_m > 28).astype(np.uint8) * 255, radius=7)
         print(f"  Cut {lm.name:24s}: ({gx0:4d},{gy0:4d},{gx1:4d},{gy1:4d}) {gx1-gx0:3d}x{gy1-gy0:3d} area={area:6d}")
 
-    ground = build_clean_ground(orig, union_mask)
+    cloud_l_rgb = extracted["summit_cloud_l"][1]
+    cloud_r_rgb = extracted["summit_cloud_r"][1]
+    shrine_cloud = build_summit_shrine_cloud(cloud_l_rgb, cloud_r_rgb)
+    extracted["summit_shrine_cloud"] = shrine_cloud
+    sc_box = shrine_cloud[3]
+    print(f"  Synthesized summit_shrine_cloud: ({sc_box[0]:4d},{sc_box[1]:4d},{sc_box[2]:4d},{sc_box[3]:4d}) {sc_box[2]-sc_box[0]:3d}x{sc_box[3]-sc_box[1]:3d}")
+
+    ground = build_clean_ground(orig, union_mask, temple_mask)
 
     back_to_front = sorted(
         extracted.values(),
@@ -954,7 +1129,7 @@ def main(write_assets: bool = False):
         af = (alpha.astype(np.float32) / 255.0)[:, :, None]
         comp[gy0:gy1, gx0:gx1] = comp[gy0:gy1, gx0:gx1] * (1.0 - af) + rgb.astype(np.float32) * af
     diff_mae = float(np.mean(np.abs(comp - orig.astype(np.float32))))
-    print(f"0-degree flat panoramic composite MAE vs world_map_pano_source.jpg: {diff_mae:.3f} LSB")
+    print(f"0-degree temple-free panoramic composite MAE vs world_map_pano_source.jpg: {diff_mae:.3f} LSB")
 
     atlas_items: list[tuple[str, Image.Image]] = []
     for lm, rgb, alpha, _ in back_to_front:
@@ -965,45 +1140,44 @@ def main(write_assets: bool = False):
     atlas, placed = pack_shelf(atlas_items, atlas_w=2048, pad=4)
     print(f"Packed {len(back_to_front)} cutouts (x3 layers) into {atlas.size[0]}x{atlas.size[1]} atlas")
 
-    # Save QA contact sheet of all extracted cutouts
-    cols = 7
-    cell_w, cell_h = 200, 200
-    rows = math.ceil(len(back_to_front) / cols)
-    sheet = Image.new("RGB", (cols * cell_w, rows * cell_h), (28, 24, 42))
-    draw = ImageDraw.Draw(sheet)
-    for idx, (lm, rgb, alpha, _) in enumerate(back_to_front):
-        r_i, c_i = divmod(idx, cols)
-        cx, cy = c_i * cell_w, r_i * cell_h
-        for by in range(0, cell_h - 24, 16):
-            for bx in range(0, cell_w, 16):
-                col = (44, 40, 62) if ((bx // 16 + by // 16) % 2 == 0) else (66, 60, 88)
-                draw.rectangle([cx + bx, cy + by, cx + min(cell_w, bx + 16), cy + min(cell_h - 24, by + 16)], fill=col)
-        im = Image.fromarray(np.dstack([rgb, alpha]), mode="RGBA")
-        scale = min((cell_w - 16) / max(1, im.width), (cell_h - 36) / max(1, im.height))
-        nw, nh = max(1, int(im.width * scale)), max(1, int(im.height * scale))
-        im_r = im.resize((nw, nh), Image.Resampling.LANCZOS)
-        sheet.paste(im_r, (cx + (cell_w - nw) // 2, cy + (cell_h - 24 - nh) // 2), im_r)
-        draw.text((cx + 4, cy + cell_h - 20), f"{idx+1:02d} {lm.name[:22]}", fill=(245, 240, 255))
-    sheet.save(SCRATCH / "qa3_pano_cutouts_sheet.png")
-
-    # Save panoramic ground-vs-composite QA plates (top = clean ground, bottom = 0-deg flat composite)
     comp_u8 = np.clip(comp, 0, 255).astype(np.uint8)
-    for fname, sy0, sy1 in [
-        ("qa3_pano_z5_summit.jpg",   0,    900),
-        ("qa3_pano_z4_ruby.jpg",     860,  1480),
-        ("qa3_pano_z3_amethyst.jpg", 1440, 2020),
-        ("qa3_pano_z2_clover.jpg",   2000, 2430),
-        ("qa3_pano_z1_dewdrop.jpg",  2380, H),
-    ]:
-        pair = np.concatenate([ground[sy0:sy1], comp_u8[sy0:sy1]], axis=0)
-        Image.fromarray(pair).resize((1344, pair.shape[0] // 2), Image.Resampling.LANCZOS).save(
-            SCRATCH / fname, quality=92
-        )
+    if qa_dir is not None:
+        cols = 7
+        cell_w, cell_h = 200, 200
+        rows = math.ceil(len(back_to_front) / cols)
+        sheet = Image.new("RGB", (cols * cell_w, rows * cell_h), (28, 24, 42))
+        draw = ImageDraw.Draw(sheet)
+        for idx, (lm, rgb, alpha, _) in enumerate(back_to_front):
+            r_i, c_i = divmod(idx, cols)
+            cx, cy = c_i * cell_w, r_i * cell_h
+            for by in range(0, cell_h - 24, 16):
+                for bx in range(0, cell_w, 16):
+                    col = (44, 40, 62) if ((bx // 16 + by // 16) % 2 == 0) else (66, 60, 88)
+                    draw.rectangle([cx + bx, cy + by, cx + min(cell_w, bx + 16), cy + min(cell_h - 24, by + 16)], fill=col)
+            im = Image.fromarray(np.dstack([rgb, alpha]), mode="RGBA")
+            scale = min((cell_w - 16) / max(1, im.width), (cell_h - 36) / max(1, im.height))
+            nw, nh = max(1, int(im.width * scale)), max(1, int(im.height * scale))
+            im_r = im.resize((nw, nh), Image.Resampling.LANCZOS)
+            sheet.paste(im_r, (cx + (cell_w - nw) // 2, cy + (cell_h - 24 - nh) // 2), im_r)
+            draw.text((cx + 4, cy + cell_h - 20), f"{idx+1:02d} {lm.name[:22]}", fill=(245, 240, 255))
+        sheet.save(qa_dir / "qa3_pano_cutouts_sheet.png")
+
+        for fname, sy0, sy1 in [
+            ("qa3_pano_z5_summit.jpg",   0,    900),
+            ("qa3_pano_z4_ruby.jpg",     860,  1480),
+            ("qa3_pano_z3_amethyst.jpg", 1440, 2020),
+            ("qa3_pano_z2_clover.jpg",   2000, 2430),
+            ("qa3_pano_z1_dewdrop.jpg",  2380, H),
+        ]:
+            pair = np.concatenate([ground[sy0:sy1], comp_u8[sy0:sy1]], axis=0)
+            Image.fromarray(pair).resize((1344, pair.shape[0] // 2), Image.Resampling.LANCZOS).save(
+                qa_dir / fname, quality=92
+            )
 
     if write_assets:
         Image.fromarray(ground).save(OUT_GROUND, quality=90, optimize=True)
-        # Generate matching panoramic soft bokeh backdrop for BoardBackdrop (1/3 resolution = 896x1033).
-        blur_small = cv2.resize(orig, (896, 1033), interpolation=cv2.INTER_AREA)
+        # Panoramic soft bokeh backdrop (1/3 resolution = 896x1033) from the temple-free composite.
+        blur_small = cv2.resize(comp_u8, (896, 1033), interpolation=cv2.INTER_AREA)
         blur_small = cv2.GaussianBlur(blur_small, (0, 0), 11.0)
         Image.fromarray(blur_small).save(OUT_BLUR, quality=86, optimize=True)
         atlas.save(OUT_ATLAS, optimize=True)
@@ -1012,5 +1186,8 @@ def main(write_assets: bool = False):
 
 
 if __name__ == "__main__":
-    import sys
-    main(write_assets=("--write" in sys.argv))
+    parser = argparse.ArgumentParser(description="Extract panoramic watercolor map cutouts and clean ground.")
+    parser.add_argument("--write", action="store_true", help="Write regenerated map assets and map_cutouts_data.sx.")
+    parser.add_argument("--qa-dir", type=Path, default=None, help="Optional directory for QA contact sheet and zone plates.")
+    args = parser.parse_args()
+    main(write_assets=args.write, qa_dir=args.qa_dir)

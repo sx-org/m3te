@@ -12,6 +12,8 @@ SWIFT_MAP_SLOT       :: 8;
 SWIFT_BANK_SLOTS     :: 9;
 SWIFT_BONES_PER_BIRD :: 8;
 SWIFT_TOTAL_BONES    :: SWIFT_BANK_SLOTS * SWIFT_BONES_PER_BIRD;
+SWIFT_SHRINE_BONES   :: 8;
+private SWIFT_BONE_BUDGET_CHECK : [GPU_MAX_BONES - (SWIFT_TOTAL_BONES + SWIFT_SHRINE_BONES) + 1]u8 : .[ 0 ];
 
 SWIFT_BONE_BODY       :: 0;
 SWIFT_BONE_HEAD       :: 1;
@@ -658,16 +660,18 @@ swift_build_template :: (bank: *SwiftMeshBank) {
     bank.built = true;
 }
 
-swift_upload_mesh :: (bank: *SwiftMeshBank, renderer: *UIRenderer) -> bool {
+swift_upload_mesh :: (bank: *SwiftMeshBank, renderer: *UIRenderer, extra: []SwiftTemplateVert = .[]) -> bool {
+    _ = SWIFT_BONE_BUDGET_CHECK;
     swift_build_template(bank);
     if renderer.gpu == null {
         bank.uploaded = false;
         return false;
     }
 
-    verts := context.allocator.alloc(SkinnedVertex, SWIFT_BANK_VERTS);
+    total_verts := SWIFT_BANK_VERTS + extra.len;
+    verts := context.allocator.alloc(SkinnedVertex, total_verts);
     defer context.allocator.free(verts);
-    indices := context.allocator.alloc(u32, SWIFT_BANK_VERTS);
+    indices := context.allocator.alloc(u32, total_verts);
     defer context.allocator.free(indices);
 
     for slot in 0..SWIFT_BANK_SLOTS {
@@ -685,6 +689,18 @@ swift_upload_mesh :: (bank: *SwiftMeshBank, renderer: *UIRenderer) -> bool {
             };
             indices[idx] = idx as u32;
         }
+    }
+    for i in 0..extra.len {
+        tv := extra[i];
+        idx := SWIFT_BANK_VERTS + i;
+        verts[idx] = SkinnedVertex{
+            position = .[ tv.pos.x, tv.pos.y, tv.pos.z ],
+            normal   = .[ tv.normal.x, tv.normal.y, tv.normal.z ],
+            uv       = .[ 0.0, 0.0 ],
+            joints   = .[ tv.bone as f32, 0.0, 0.0, 0.0 ],
+            weights  = .[ 1.0, 0.0, 0.0, 0.0 ],
+        };
+        indices[idx] = idx as u32;
     }
 
     bank.uploaded = renderer.setSkinnedMesh(verts, indices);
@@ -1442,10 +1458,16 @@ private CpuTri :: struct {
     color: Color;
 }
 
-swift_draw_cpu_fallback :: (ctx: *RenderContext, bank: *SwiftMeshBank, bones: []BoneMatrix,
-                            proj_params: SwiftProjParams, variant: SwiftVariant) {
+swift_draw_cpu_fallback_tinted :: (
+    ctx: *RenderContext,
+    bank: *SwiftMeshBank,
+    bones: []BoneMatrix,
+    proj_params: SwiftProjParams,
+    tints: [SWIFT_MAT_COUNT]Color,
+    key_dir: math.Vec3 = .{ x = L_KEY_X, y = L_KEY_Y, z = L_KEY_Z },
+) {
     swift_build_template(bank);
-    l_key := light_key_dir();
+    l_key := if key_dir.length() > 1e-4 then key_dir.normalize() else light_key_dir();
     l_fill := light_fill_dir();
 
     tris : [SWIFT_TRIS]CpuTri = ---;
@@ -1466,7 +1488,7 @@ swift_draw_cpu_fallback :: (ctx: *RenderContext, bank: *SwiftMeshBank, bones: []
         fill := math.max(n.dot(l_fill), 0.0);
         lum := 0.30 + 0.60 * key + 0.20 * fill;
 
-        base := swift_material_tint(v0.mat, variant);
+        base := tints[v0.mat];
         col := Color{
             r = clamp_u8((base.r as f32) * lum),
             g = clamp_u8((base.g as f32) * lum),
@@ -1506,10 +1528,27 @@ swift_draw_cpu_fallback :: (ctx: *RenderContext, bank: *SwiftMeshBank, bones: []
     }
 }
 
-swift_draw_mesh :: (ctx: *RenderContext, bank: *SwiftMeshBank, bones: []BoneMatrix,
-                    proj_params: SwiftProjParams, slot_idx: i64, variant: SwiftVariant, use_gpu: bool) {
+swift_draw_cpu_fallback :: (ctx: *RenderContext, bank: *SwiftMeshBank, bones: []BoneMatrix,
+                            proj_params: SwiftProjParams, variant: SwiftVariant) {
+    tints : [SWIFT_MAT_COUNT]Color = ---;
+    for m in 0..SWIFT_MAT_COUNT {
+        tints[m] = swift_material_tint(m, variant);
+    }
+    swift_draw_cpu_fallback_tinted(ctx, bank, bones, proj_params, tints);
+}
+
+swift_draw_mesh_tinted :: (
+    ctx: *RenderContext,
+    bank: *SwiftMeshBank,
+    bones: []BoneMatrix,
+    proj_params: SwiftProjParams,
+    slot_idx: i64,
+    tints: [SWIFT_MAT_COUNT]Color,
+    use_gpu: bool,
+    key_dir: math.Vec3 = .{ x = L_KEY_X, y = L_KEY_Y, z = L_KEY_Z },
+) {
     if !use_gpu or !bank.uploaded {
-        swift_draw_cpu_fallback(ctx, bank, bones, proj_params, variant);
+        swift_draw_cpu_fallback_tinted(ctx, bank, bones, proj_params, tints, key_dir);
         return;
     }
     slot := math.clamp(slot_idx, 0, SWIFT_BANK_SLOTS - 1);
@@ -1517,8 +1556,17 @@ swift_draw_mesh :: (ctx: *RenderContext, bank: *SwiftMeshBank, bones: []BoneMatr
     proj := swift_build_proj(proj_params);
     for m in 0..SWIFT_MAT_COUNT {
         r := SWIFT_MAT_RANGES[m];
-        ctx.addSkinnedMesh(base_idx + r.first, r.count, proj, swift_material_tint(m, variant));
+        ctx.addSkinnedMesh(base_idx + r.first, r.count, proj, tints[m]);
     }
+}
+
+swift_draw_mesh :: (ctx: *RenderContext, bank: *SwiftMeshBank, bones: []BoneMatrix,
+                    proj_params: SwiftProjParams, slot_idx: i64, variant: SwiftVariant, use_gpu: bool) {
+    tints : [SWIFT_MAT_COUNT]Color = ---;
+    for m in 0..SWIFT_MAT_COUNT {
+        tints[m] = swift_material_tint(m, variant);
+    }
+    swift_draw_mesh_tinted(ctx, bank, bones, proj_params, slot_idx, tints, use_gpu);
 }
 
 swift_draw_shadow_from_bones :: (ctx: *RenderContext, board_origin: Point, cs: f32,

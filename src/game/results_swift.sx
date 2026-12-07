@@ -1,0 +1,1082 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/gpu/types.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/path.sx";
+@import "modules/ui/render.sx";
+@import "swift3d.sx";
+
+RESULTS_SWIFT_MAX       :: 4;
+RESULTS_SWIFT_BASE_SPAN :f32: 58.0;
+RESULTS_SWIFT_SCALES    : [RESULTS_SWIFT_MAX]f32 : .[ 1.00, 0.86, 0.74, 0.66 ];
+
+// Mirrors BANNER_STAR_DELAY / BANNER_STAR_STEP in board_view.sx to avoid a game -> views cycle.
+RESULTS_STAR_DELAY      :f32: 0.22;
+RESULTS_STAR_STEP       :f32: 0.25;
+RESULTS_STAR3_LAUNCH    :f32: RESULTS_STAR_DELAY + 2.0 * RESULTS_STAR_STEP;
+
+RESULTS_LOSS_ENTER      :f32: 0.35;
+RESULTS_LOSS_GLIDE_DUR  :f32: 0.90;
+
+private DEG             :f32: math.DEG2RAD;
+private SWIRL_LAP_DUR   :f32: 2.40;
+private SWIRL_TRANS_DUR :f32: 0.45;
+private SWIRL_REPEAT    :f32: 5.50;
+
+ResultsBirdFrame :: struct {
+    active: bool = false;
+    pose: SwiftPose = .{};
+    anchor: Point = .{};
+    sc: f32 = 1.0;
+    perched: bool = false;
+    slot: i64 = 0;
+}
+
+private clamp_u8 :: (v: f32) -> u8 => math.clamp(v, 0.0, 255.0) as u8;
+
+private wrap_pi :: (a: f32) -> f32 {
+    r := a;
+    while r > math.PI { r -= math.TAU; }
+    while r < -math.PI { r += math.TAU; }
+    r
+}
+
+private wrap01 :: (x: f32) -> f32 => x - math.floor(x);
+
+private fmod_pos :: (x: f32, p: f32) -> f32 {
+    if p <= 0.0 return 0.0;
+    x - math.floor(x / p) * p
+}
+
+private lerp_angle :: (a: f32, b: f32, t: f32) -> f32 => a + wrap_pi(b - a) * t;
+
+private smoothstep :: (e0: f32, e1: f32, x: f32) -> f32 {
+    if e1 <= e0 return if x >= e1 then 1.0 else 0.0;
+    t := math.clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+private ease_out_cubic :: (t: f32) -> f32 {
+    c := 1.0 - math.clamp(t, 0.0, 1.0);
+    1.0 - c * c * c
+}
+
+private ease_in_out_quad :: (t: f32) -> f32 {
+    c := math.clamp(t, 0.0, 1.0);
+    if c < 0.5 then 2.0 * c * c else 1.0 - 2.0 * (1.0 - c) * (1.0 - c)
+}
+
+private card_pt :: (card: Frame, u: f32, v: f32) -> Point =>
+    Point{
+        x = card.origin.x + u * card.size.width,
+        y = card.origin.y + v * card.size.height,
+    };
+
+private eval_cubic :: (p0: Point, c1: Point, c2: Point, p3: Point, t: f32) -> Point {
+    u := 1.0 - t;
+    uu := u * u;
+    tt := t * t;
+    Point{
+        x = uu * u * p0.x + 3.0 * uu * t * c1.x + 3.0 * u * tt * c2.x + tt * t * p3.x,
+        y = uu * u * p0.y + 3.0 * uu * t * c1.y + 3.0 * u * tt * c2.y + tt * t * p3.y,
+    }
+}
+
+private eval_cubic_tan :: (p0: Point, c1: Point, c2: Point, p3: Point, t: f32) -> Point {
+    u := 1.0 - t;
+    Point{
+        x = 3.0 * u * u * (c1.x - p0.x) + 6.0 * u * t * (c2.x - c1.x) + 3.0 * t * t * (p3.x - c2.x),
+        y = 3.0 * u * u * (c1.y - p0.y) + 6.0 * u * t * (c2.y - c1.y) + 3.0 * t * t * (p3.y - c2.y),
+    }
+}
+
+private heading_yaw :: (dx: f32, dy: f32, fallback: f32) -> f32 {
+    if math.hypot(dx, dy) < 1e-4 return fallback;
+    math.atan2(-dx, -dy)
+}
+
+private neutral_pose :: () -> SwiftPose =>
+    SwiftPose{
+        gx = 0.0, gy = 0.0, z = 0.0,
+        yaw = 0.0, pitch = 0.0, roll = 0.0,
+        body_scale_y = 1.0,
+        head_yaw = 0.0, head_pitch = 0.0,
+        wing_in_flap = 0.0, wing_in_sweep = 0.0, wing_in_twist = 0.0,
+        wing_out_flap = 0.0, wing_out_sweep = 0.0,
+        tail_spread = 0.0, tail_steer = 0.0, tail_lift = 0.0,
+        visible = true,
+    };
+
+private lerp_pose :: (a: SwiftPose, b: SwiftPose, t: f32) -> SwiftPose {
+    k := math.clamp(t, 0.0, 1.0);
+    SwiftPose{
+        gx = math.lerp(a.gx, b.gx, k),
+        gy = math.lerp(a.gy, b.gy, k),
+        z = math.lerp(a.z, b.z, k),
+        yaw = lerp_angle(a.yaw, b.yaw, k),
+        pitch = math.lerp(a.pitch, b.pitch, k),
+        roll = lerp_angle(a.roll, b.roll, k),
+        body_scale_y = math.lerp(a.body_scale_y, b.body_scale_y, k),
+        head_yaw = lerp_angle(a.head_yaw, b.head_yaw, k),
+        head_pitch = math.lerp(a.head_pitch, b.head_pitch, k),
+        wing_in_flap = math.lerp(a.wing_in_flap, b.wing_in_flap, k),
+        wing_in_sweep = math.lerp(a.wing_in_sweep, b.wing_in_sweep, k),
+        wing_in_twist = math.lerp(a.wing_in_twist, b.wing_in_twist, k),
+        wing_out_flap = math.lerp(a.wing_out_flap, b.wing_out_flap, k),
+        wing_out_sweep = math.lerp(a.wing_out_sweep, b.wing_out_sweep, k),
+        tail_spread = math.lerp(a.tail_spread, b.tail_spread, k),
+        tail_steer = math.lerp(a.tail_steer, b.tail_steer, k),
+        tail_lift = math.lerp(a.tail_lift, b.tail_lift, k),
+        visible = true,
+    }
+}
+
+private calibrated_sc :: (h_sc: f32, slot: i64) -> f32 {
+    ref := neutral_pose();
+    tips := swift_pose_tip_points(Point.zero(), 1.0, *ref, 1.0);
+    unit_span := math.max(0.0001, tips.wingtip_l.distance(tips.wingtip_r));
+    idx := math.clamp(slot, 0, RESULTS_SWIFT_MAX - 1);
+    target_span := RESULTS_SWIFT_BASE_SPAN * math.max(0.1, h_sc) * RESULTS_SWIFT_SCALES[idx];
+    SWIFT_BASE_SCALE * (target_span / unit_span)
+}
+
+results_swift_tints :: (stars: i64) -> [SWIFT_MAT_COUNT]Color {
+    if stars <= 0 {
+        return .[
+            Color.rgb(0xD9, 0xD6, 0xF2),
+            Color.rgb(0x8F, 0xA6, 0xE0),
+            Color.rgb(0x7F, 0xA8, 0xC8),
+            Color.rgb(0x4A, 0x5F, 0xB8),
+            Color.rgb(0xC9, 0xA4, 0x6A),
+        ];
+    }
+    .[
+        swift_material_tint(SWIFT_MAT_PEARL, .standard),
+        swift_material_tint(SWIFT_MAT_ICE, .standard),
+        swift_material_tint(SWIFT_MAT_AQUA, .standard),
+        swift_material_tint(SWIFT_MAT_SAPPHIRE, .standard),
+        swift_material_tint(SWIFT_MAT_GOLD, .standard),
+    ]
+}
+
+private loss_perch_pose :: () -> SwiftPose =>
+    SwiftPose{
+        gx = 0.0, gy = 0.0, z = 0.0,
+        yaw = -28.0 * DEG,
+        pitch = -14.0 * DEG,
+        roll = 4.0 * DEG,
+        body_scale_y = 1.0,
+        head_yaw = -18.0 * DEG,
+        head_pitch = -32.0 * DEG,
+        wing_in_flap = -22.0 * DEG,
+        wing_in_sweep = 26.0 * DEG,
+        wing_in_twist = 0.0,
+        wing_out_flap = -46.0 * DEG,
+        wing_out_sweep = 34.0 * DEG,
+        tail_spread = 6.0 * DEG,
+        tail_steer = 0.0,
+        tail_lift = -18.0 * DEG,
+        visible = true,
+    };
+
+private loss_frame :: (age: f32, card: Frame, h_sc: f32, reduce_motion: bool) -> ResultsBirdFrame {
+    sc := calibrated_sc(h_sc, 0);
+    perch := card_pt(card, 0.80, -0.035);
+    base := loss_perch_pose();
+
+    if reduce_motion {
+        p := base;
+        p.body_scale_y = 1.0 + 0.025 * math.sin(math.TAU * 0.28 * age);
+        return ResultsBirdFrame{
+            active = true,
+            pose = p,
+            anchor = perch,
+            sc = sc,
+            perched = true,
+            slot = 0,
+        };
+    }
+
+    if age < RESULTS_LOSS_ENTER return ResultsBirdFrame{ slot = 0 };
+
+    if age < RESULTS_LOSS_ENTER + RESULTS_LOSS_GLIDE_DUR {
+        u := math.clamp((age - RESULTS_LOSS_ENTER) / RESULTS_LOSS_GLIDE_DUR, 0.0, 1.0);
+        eu := ease_out_cubic(u);
+        p0 := card_pt(card, 1.24, -0.42);
+        c1 := card_pt(card, 1.04, -0.34);
+        c2 := card_pt(card, 0.88, -0.14);
+        anc := eval_cubic(p0, c1, c2, perch, eu);
+        tan := eval_cubic_tan(p0, c1, c2, perch, eu);
+
+        // Two settling beats across the descent before folding into the droopy perch pose.
+        beat_env := smoothstep(0.05, 0.20, u) * (1.0 - smoothstep(0.80, 1.0, u));
+        beat := math.sin(math.TAU * 2.0 * u);
+        beat_lag := math.sin(math.TAU * 2.0 * u - 0.40);
+        land_blend := smoothstep(0.55, 1.0, u);
+
+        fly_yaw := heading_yaw(tan.x, tan.y, base.yaw);
+        p := SwiftPose{
+            gx = 0.0, gy = 0.0, z = 0.0,
+            yaw = lerp_angle(fly_yaw, base.yaw, land_blend),
+            pitch = math.lerp(4.0 * DEG, base.pitch, land_blend) + 6.0 * DEG * beat_env * math.max(0.0, -beat),
+            roll = lerp_angle(-14.0 * DEG * (1.0 - land_blend), base.roll, land_blend),
+            body_scale_y = 1.0,
+            head_yaw = lerp_angle(0.0, base.head_yaw, land_blend),
+            head_pitch = math.lerp(-14.0 * DEG, base.head_pitch, land_blend),
+            wing_in_flap = math.lerp(4.0 * DEG + 26.0 * DEG * beat * beat_env, base.wing_in_flap, land_blend),
+            wing_in_sweep = math.lerp(12.0 * DEG, base.wing_in_sweep, land_blend),
+            wing_in_twist = -6.0 * DEG * beat * beat_env * (1.0 - land_blend),
+            wing_out_flap = math.lerp(-6.0 * DEG + 34.0 * DEG * beat_lag * beat_env, base.wing_out_flap, land_blend),
+            wing_out_sweep = math.lerp(16.0 * DEG, base.wing_out_sweep, land_blend),
+            tail_spread = math.lerp(14.0 * DEG, base.tail_spread, land_blend),
+            tail_steer = 0.0,
+            tail_lift = math.lerp(6.0 * DEG, base.tail_lift, land_blend),
+            visible = true,
+        };
+        return ResultsBirdFrame{
+            active = true,
+            pose = p,
+            anchor = anc,
+            sc = sc,
+            perched = false,
+            slot = 0,
+        };
+    }
+
+    t := age - (RESULTS_LOSS_ENTER + RESULTS_LOSS_GLIDE_DUR);
+    breath := math.sin(math.TAU * 0.28 * t);
+    bob01 := 0.5 * (1.0 - math.cos(math.TAU * 0.28 * t));
+
+    p := base;
+    p.body_scale_y = 1.0 + 0.025 * breath;
+
+    // Every 4.6 s lift head from -32 deg to -12 deg for 0.9 s with one +8 deg wing shrug.
+    cyc := fmod_pos(t, 4.6);
+    if cyc >= 2.2 and cyc < 3.1 {
+        ug := (cyc - 2.2) / 0.9;
+        g_env := smoothstep(0.0, 0.22, ug) * (1.0 - smoothstep(0.78, 1.0, ug));
+        shrug := math.sin(math.PI * ug);
+        p.head_pitch = math.lerp(-32.0 * DEG, -12.0 * DEG, g_env);
+        p.head_yaw = math.lerp(-18.0 * DEG, -4.0 * DEG, g_env);
+        p.wing_in_flap = (-22.0 + 8.0 * shrug) * DEG;
+        p.wing_out_flap = (-46.0 + 8.0 * shrug) * DEG;
+    }
+
+    ResultsBirdFrame{
+        active = true,
+        pose = p,
+        anchor = Point{ x = perch.x, y = perch.y - 3.0 * h_sc * bob01 },
+        sc = sc,
+        perched = true,
+        slot = 0,
+    }
+}
+
+private star1_settled_pose :: (roll_deg: f32) -> SwiftPose =>
+    SwiftPose{
+        gx = 0.0, gy = 0.0, z = 0.0,
+        yaw = 24.0 * DEG,
+        pitch = -4.0 * DEG,
+        roll = roll_deg * DEG,
+        body_scale_y = 1.0,
+        head_yaw = 22.0 * DEG,
+        head_pitch = -10.0 * DEG,
+        wing_in_flap = -8.0 * DEG,
+        wing_in_sweep = 16.0 * DEG,
+        wing_in_twist = 0.0,
+        wing_out_flap = -18.0 * DEG,
+        wing_out_sweep = 22.0 * DEG,
+        tail_spread = 10.0 * DEG,
+        tail_steer = 0.0,
+        tail_lift = 4.0 * DEG,
+        visible = true,
+    };
+
+private star1_frame :: (age: f32, card: Frame, h_sc: f32, reduce_motion: bool) -> ResultsBirdFrame {
+    sc := calibrated_sc(h_sc, 0);
+    perch := card_pt(card, 0.20, -0.06);
+
+    if reduce_motion {
+        p := star1_settled_pose(-9.0);
+        p.body_scale_y = 1.0 + 0.020 * math.sin(math.TAU * 0.28 * age);
+        return ResultsBirdFrame{
+            active = true,
+            pose = p,
+            anchor = perch,
+            sc = sc,
+            perched = true,
+            slot = 0,
+        };
+    }
+
+    t_land : f32 = RESULTS_STAR_DELAY;
+    if age < t_land {
+        u := math.clamp(age / t_land, 0.0, 1.0);
+        eu := ease_out_cubic(u);
+        p0 := card_pt(card, -0.14, -0.28);
+        c1 := card_pt(card, -0.02, -0.24);
+        c2 := card_pt(card, 0.12, -0.12);
+        anc := eval_cubic(p0, c1, c2, perch, eu);
+        tan := eval_cubic_tan(p0, c1, c2, perch, eu);
+
+        settled := star1_settled_pose(-9.0);
+        settled.body_scale_y = 1.06;
+        lb := smoothstep(0.40, 1.0, u);
+        fly_yaw := heading_yaw(tan.x, tan.y, settled.yaw);
+        flap := math.sin(math.TAU * 5.0 * age);
+
+        p := SwiftPose{
+            gx = 0.0, gy = 0.0, z = 0.0,
+            yaw = lerp_angle(fly_yaw, settled.yaw, lb),
+            pitch = math.lerp(6.0 * DEG, settled.pitch, lb),
+            roll = lerp_angle(14.0 * DEG * (1.0 - lb), settled.roll, lb),
+            body_scale_y = math.lerp(1.0, 1.06, smoothstep(0.55, 1.0, u)),
+            head_yaw = lerp_angle(0.0, settled.head_yaw, lb),
+            head_pitch = math.lerp(-4.0 * DEG, settled.head_pitch, lb),
+            wing_in_flap = math.lerp(8.0 * DEG + 24.0 * DEG * flap, settled.wing_in_flap, lb),
+            wing_in_sweep = math.lerp(10.0 * DEG, settled.wing_in_sweep, lb),
+            wing_in_twist = 0.0,
+            wing_out_flap = math.lerp(0.0 + 34.0 * DEG * flap, settled.wing_out_flap, lb),
+            wing_out_sweep = math.lerp(14.0 * DEG, settled.wing_out_sweep, lb),
+            tail_spread = math.lerp(14.0 * DEG, settled.tail_spread, lb),
+            tail_steer = 0.0,
+            tail_lift = math.lerp(8.0 * DEG, settled.tail_lift, lb),
+            visible = true,
+        };
+        return ResultsBirdFrame{
+            active = true,
+            pose = p,
+            anchor = anc,
+            sc = sc,
+            perched = false,
+            slot = 0,
+        };
+    }
+
+    t := age - t_land;
+
+    // Alternating head-tilt roll (-9 deg / +7 deg) every 1.6 s.
+    tilt_step := math.floor(t / 1.6) as i64;
+    tilt_local := t - (tilt_step as f32) * 1.6;
+    tilt_from : f32 = if (tilt_step % 2) == 0 then 7.0 else -9.0;
+    tilt_to : f32 = if (tilt_step % 2) == 0 then -9.0 else 7.0;
+    roll_deg := if tilt_step == 0 then -9.0 else math.lerp(tilt_from, tilt_to, smoothstep(0.0, 0.24, tilt_local));
+
+    p := star1_settled_pose(roll_deg);
+
+    // One relief exhale on landing (1.06 -> 0.97), then gentle settled breathing.
+    if t < 0.45 {
+        p.body_scale_y = math.lerp(1.06, 0.97, ease_in_out_quad(t / 0.45));
+    } else if t < 0.70 {
+        p.body_scale_y = math.lerp(0.97, 1.0, smoothstep(0.45, 0.70, t));
+    } else {
+        p.body_scale_y = 1.0 + 0.018 * math.sin(math.TAU * 0.40 * (t - 0.70));
+    }
+
+    // 0.5 s flutter bursts at 5.5 Hz (inner +-34 deg, outer +-52 deg) + 6*h_sc hop, then 0.7 s settled.
+    hop_y : f32 = 0.0;
+    if t >= 0.70 {
+        cyc := fmod_pos(t - 0.70, 1.2);
+        if cyc < 0.50 {
+            uf := cyc / 0.50;
+            env := math.sin(math.PI * uf);
+            wave := math.sin(math.TAU * 5.5 * cyc);
+            p.wing_in_flap = (0.0 + 34.0 * wave * env) * DEG + (-8.0 * (1.0 - env)) * DEG;
+            p.wing_out_flap = (0.0 + 52.0 * wave * env) * DEG + (-18.0 * (1.0 - env)) * DEG;
+            p.wing_in_sweep = math.lerp(16.0, 8.0, env) * DEG;
+            p.wing_out_sweep = math.lerp(22.0, 12.0, env) * DEG;
+            p.tail_lift = math.lerp(4.0, 12.0, env) * DEG;
+            hop_y = 6.0 * h_sc * env;
+        }
+    }
+
+    ResultsBirdFrame{
+        active = true,
+        pose = p,
+        anchor = Point{ x = perch.x, y = perch.y - hop_y },
+        sc = sc,
+        perched = true,
+        slot = 0,
+    }
+}
+
+private star2_perch_pose :: (on_left: bool) -> SwiftPose {
+    sgn : f32 = if on_left then 1.0 else -1.0;
+    SwiftPose{
+        gx = 0.0, gy = 0.0, z = 0.0,
+        yaw = -30.0 * sgn * DEG,
+        pitch = 2.0 * DEG,
+        roll = 16.0 * sgn * DEG,
+        body_scale_y = 1.0,
+        head_yaw = -16.0 * sgn * DEG,
+        head_pitch = -6.0 * DEG,
+        wing_in_flap = -6.0 * DEG,
+        wing_in_sweep = 14.0 * DEG,
+        wing_in_twist = 0.0,
+        wing_out_flap = -14.0 * DEG,
+        wing_out_sweep = 20.0 * DEG,
+        tail_spread = 12.0 * DEG,
+        tail_steer = 0.0,
+        tail_lift = 10.0 * DEG,
+        visible = true,
+    }
+}
+
+private star2_bird_frame :: (slot: i64, age: f32, card: Frame, h_sc: f32, reduce_motion: bool) -> ResultsBirdFrame {
+    sc := calibrated_sc(h_sc, slot);
+    p_left := card_pt(card, 0.18, -0.07);
+    p_right := card_pt(card, 0.82, -0.07);
+
+    if reduce_motion {
+        on_left := slot == 0;
+        p := star2_perch_pose(on_left);
+        p.body_scale_y = 1.0 + 0.020 * math.sin(math.TAU * 0.28 * age + (slot as f32) * 1.1);
+        return ResultsBirdFrame{
+            active = true,
+            pose = p,
+            anchor = if on_left then p_left else p_right,
+            sc = sc,
+            perched = true,
+            slot = slot,
+        };
+    }
+
+    // 3.2 s cycle: 2.4 s antiphase hops at 1.9 Hz, then 0.8 s aerial side swap (apex -0.30H, bank 34 deg).
+    swap_period : f32 = 3.2;
+    swap_dur : f32 = 0.8;
+    perch_dur : f32 = swap_period - swap_dur;
+    cyc_idx := math.floor(age / swap_period) as i64;
+    local_t := age - (cyc_idx as f32) * swap_period;
+
+    swapped := (cyc_idx % 2) == 1;
+    on_left := if slot == 0 then !swapped else swapped;
+    p_from := if on_left then p_left else p_right;
+    p_to := if on_left then p_right else p_left;
+
+    if local_t < perch_dur {
+        p := star2_perch_pose(on_left);
+        phase_off : f32 = if slot == 0 then 0.0 else 0.5;
+        ph := wrap01(local_t * 1.9 + phase_off);
+        edge_env := smoothstep(0.0, 0.12, local_t) * (1.0 - smoothstep(perch_dur - 0.12, perch_dur, local_t));
+        hop01 := math.sin(math.PI * ph) * edge_env;
+        hop_y := 10.0 * h_sc * hop01;
+
+        p.wing_in_flap = (-6.0 + 30.0 * hop01) * DEG;
+        p.wing_out_flap = (-14.0 + 40.0 * hop01) * DEG;
+        p.wing_in_sweep = math.lerp(14.0, 8.0, hop01) * DEG;
+        p.wing_out_sweep = math.lerp(20.0, 12.0, hop01) * DEG;
+        p.tail_lift = (10.0 + 6.0 * hop01) * DEG;
+        p.body_scale_y = 1.0 + 0.03 * hop01;
+
+        return ResultsBirdFrame{
+            active = true,
+            pose = p,
+            anchor = Point{ x = p_from.x, y = p_from.y - hop_y },
+            sc = sc,
+            perched = true,
+            slot = slot,
+        };
+    }
+
+    u := math.clamp((local_t - perch_dur) / swap_dur, 0.0, 1.0);
+    eu := ease_in_out_quad(u);
+    x := math.lerp(p_from.x, p_to.x, eu);
+    // Slight vertical offset between the crossing arcs keeps the pair visually distinct at the apex.
+    apex_v : f32 = if on_left then -0.30 else -0.318;
+    arc_h := (-0.07 - apex_v) * card.size.height;
+    y := p_from.y - arc_h * math.sin(math.PI * u);
+
+    deu := if u < 0.5 then 4.0 * u else 4.0 * (1.0 - u);
+    dx := (p_to.x - p_from.x) * deu;
+    dy := -arc_h * math.PI * math.cos(math.PI * u);
+
+    pose_from := star2_perch_pose(on_left);
+    pose_to := star2_perch_pose(!on_left);
+    fly_yaw := heading_yaw(dx, dy, if on_left then -90.0 * DEG else 90.0 * DEG);
+    bank_sgn : f32 = if on_left then 1.0 else -1.0;
+
+    in_b := smoothstep(0.0, 0.16, u);
+    out_b := smoothstep(0.84, 1.0, u);
+    air_env := in_b * (1.0 - out_b);
+
+    flap_t := (local_t - perch_dur) * 5.2 + (slot as f32) * 0.4;
+    f_in := math.sin(math.TAU * flap_t);
+    f_out := math.sin(math.TAU * flap_t - 0.35);
+
+    end_pose := lerp_pose(pose_from, pose_to, out_b);
+    fly_pose := SwiftPose{
+        gx = 0.0, gy = 0.0, z = 0.0,
+        yaw = fly_yaw,
+        pitch = math.clamp(-dy / math.max(1.0, card.size.height) * 18.0, -18.0, 18.0) * DEG,
+        roll = 34.0 * bank_sgn * DEG,
+        body_scale_y = 1.0,
+        head_yaw = -10.0 * bank_sgn * DEG,
+        head_pitch = -4.0 * DEG,
+        wing_in_flap = (10.0 + 34.0 * f_in) * DEG,
+        wing_in_sweep = 8.0 * DEG,
+        wing_in_twist = -8.0 * f_in * DEG,
+        wing_out_flap = (0.0 + 42.0 * f_out) * DEG,
+        wing_out_sweep = 14.0 * DEG,
+        tail_spread = 15.0 * DEG,
+        tail_steer = -6.0 * bank_sgn * DEG,
+        tail_lift = 6.0 * DEG,
+        visible = true,
+    };
+    p := lerp_pose(end_pose, fly_pose, air_env);
+
+    ResultsBirdFrame{
+        active = true,
+        pose = p,
+        anchor = Point{ x = x, y = y },
+        sc = sc,
+        perched = false,
+        slot = slot,
+    }
+}
+
+private star3_flare :: (age: f32) -> f32 {
+    best : f32 = 0.0;
+    for s in 0..3 {
+        t_pop := RESULTS_STAR_DELAY + (s as f32) * RESULTS_STAR_STEP;
+        dt := age - t_pop;
+        if dt >= 0.0 and dt < 0.20 {
+            f := math.sin(math.PI * (dt / 0.20));
+            if f > best { best = f; }
+        }
+    }
+    best
+}
+
+// 90 deg phase spacing arranged so slots 0/1 sit above the top rim and slots 2/3 sit on the left/right edges.
+private star3_base_phase :: (slot: i64) -> f32 => match slot {
+    case 0: math.PI * 0.5;
+    case 1: math.PI * 1.5;
+    case 2: math.PI;
+    else:   0.0;
+};
+
+private star3_ellipse_pt :: (card: Frame, theta: f32) -> Point =>
+    Point{
+        x = card.origin.x + (0.50 + 0.50 * math.cos(theta)) * card.size.width,
+        y = card.origin.y + (-0.20 + 0.085 * math.sin(theta)) * card.size.height,
+    };
+
+private star3_ellipse_tan :: (card: Frame, theta: f32) -> Point =>
+    Point{
+        x = -0.50 * math.sin(theta) * card.size.width,
+        y = 0.085 * math.cos(theta) * card.size.height,
+    };
+
+private star3_rest_anchor :: (slot: i64, card: Frame) -> Point => match slot {
+    case 0: card_pt(card, 0.14, -0.035);
+    case 1: card_pt(card, 0.86, -0.035);
+    case 2: card_pt(card, -0.06, 0.40);
+    else:   card_pt(card, 1.06, 0.40);
+};
+
+// Control points stay strictly outside [0.02W, 0.98W] x [0.10H, 0.95H] and C1-match ellipse tangents.
+private star3_settle_controls :: (slot: i64, card: Frame, out_c1: *Point, out_c2: *Point) {
+    match slot {
+        case 0: {
+            out_c1.* = card_pt(card, 0.32, -0.115);
+            out_c2.* = card_pt(card, 0.20, -0.080);
+        }
+        case 1: {
+            out_c1.* = card_pt(card, 0.72, -0.285);
+            out_c2.* = card_pt(card, 0.84, -0.140);
+        }
+        case 2: {
+            out_c1.* = card_pt(card, 0.00, -0.360);
+            out_c2.* = card_pt(card, -0.18, 0.100);
+        }
+        else: {
+            out_c1.* = card_pt(card, 1.00, -0.020);
+            out_c2.* = card_pt(card, 1.16, 0.180);
+        }
+    }
+}
+
+private star3_ascend_controls :: (slot: i64, card: Frame, out_c1: *Point, out_c2: *Point) {
+    match slot {
+        case 0: {
+            out_c1.* = card_pt(card, 0.45, -0.320);
+            out_c2.* = card_pt(card, 0.72, -0.115);
+        }
+        case 1: {
+            out_c1.* = card_pt(card, 0.55, -0.080);
+            out_c2.* = card_pt(card, 0.28, -0.285);
+        }
+        case 2: {
+            out_c1.* = card_pt(card, -0.16, 0.180);
+            out_c2.* = card_pt(card, 0.00, -0.020);
+        }
+        else: {
+            out_c1.* = card_pt(card, 1.18, 0.100);
+            out_c2.* = card_pt(card, 1.00, -0.360);
+        }
+    }
+}
+
+private star3_rest_pose :: (slot: i64, age: f32, reduce_motion: bool) -> SwiftPose {
+    if slot == 0 or slot == 1 {
+        sgn : f32 = if slot == 0 then 1.0 else -1.0;
+        breath_hz : f32 = if reduce_motion then 0.28 else 0.45;
+        breath := math.sin(math.TAU * breath_hz * age + (slot as f32) * 1.2);
+        return SwiftPose{
+            gx = 0.0, gy = 0.0, z = 0.0,
+            yaw = -24.0 * sgn * DEG,
+            pitch = 4.0 * DEG,
+            roll = 6.0 * sgn * DEG,
+            body_scale_y = 1.0 + 0.020 * breath,
+            head_yaw = -16.0 * sgn * DEG,
+            head_pitch = -8.0 * DEG,
+            wing_in_flap = -6.0 * DEG,
+            wing_in_sweep = 16.0 * DEG,
+            wing_in_twist = 0.0,
+            wing_out_flap = -16.0 * DEG,
+            wing_out_sweep = 22.0 * DEG,
+            tail_spread = 14.0 * DEG,
+            tail_steer = 0.0,
+            tail_lift = 10.0 * DEG,
+            visible = true,
+        };
+    }
+
+    // Flank hovers outside left/right card edges, facing inward toward the crown.
+    sgn : f32 = if slot == 2 then 1.0 else -1.0;
+    if reduce_motion {
+        breath := math.sin(math.TAU * 0.28 * age + (slot as f32) * 0.9);
+        return SwiftPose{
+            gx = 0.0, gy = 0.0, z = 0.0,
+            yaw = -82.0 * sgn * DEG,
+            pitch = 8.0 * DEG,
+            roll = 14.0 * sgn * DEG,
+            body_scale_y = 1.0 + 0.020 * breath,
+            head_yaw = -12.0 * sgn * DEG,
+            head_pitch = -4.0 * DEG,
+            wing_in_flap = 12.0 * DEG,
+            wing_in_sweep = 10.0 * DEG,
+            wing_in_twist = 0.0,
+            wing_out_flap = 6.0 * DEG,
+            wing_out_sweep = 14.0 * DEG,
+            tail_spread = 14.0 * DEG,
+            tail_steer = 0.0,
+            tail_lift = 8.0 * DEG,
+            visible = true,
+        };
+    }
+
+    ph := age * 4.5 + (slot as f32) * 0.35;
+    w_in := math.sin(math.TAU * ph);
+    w_out := math.sin(math.TAU * ph - 0.35);
+    SwiftPose{
+        gx = 0.0, gy = 0.0, z = 0.0,
+        yaw = -82.0 * sgn * DEG,
+        pitch = 8.0 * DEG + 3.0 * DEG * w_in,
+        roll = 14.0 * sgn * DEG,
+        body_scale_y = 1.0,
+        head_yaw = -12.0 * sgn * DEG,
+        head_pitch = -4.0 * DEG,
+        wing_in_flap = (8.0 + 30.0 * w_in) * DEG,
+        wing_in_sweep = 9.0 * DEG,
+        wing_in_twist = -6.0 * w_in * DEG,
+        wing_out_flap = (-2.0 + 40.0 * w_out) * DEG,
+        wing_out_sweep = 14.0 * DEG,
+        tail_spread = 15.0 * DEG,
+        tail_steer = 0.0,
+        tail_lift = 8.0 * DEG,
+        visible = true,
+    }
+}
+
+private star3_swirl_pose :: (slot: i64, age: f32, t_swirl: f32, theta: f32, card: Frame) -> SwiftPose {
+    tan := star3_ellipse_tan(card, theta);
+    flare := star3_flare(age);
+    ph := t_swirl * 4.0 + (slot as f32) * 0.25;
+    w_in := math.sin(math.TAU * ph);
+    w_out := math.sin(math.TAU * ph - 0.35);
+    SwiftPose{
+        gx = 0.0, gy = 0.0, z = 0.0,
+        yaw = heading_yaw(tan.x, tan.y, 0.0),
+        pitch = 4.0 * DEG + 5.0 * DEG * math.sin(theta),
+        roll = (30.0 + 14.0 * flare) * DEG,
+        body_scale_y = 1.0,
+        head_yaw = -8.0 * DEG,
+        head_pitch = -4.0 * DEG,
+        wing_in_flap = (10.0 + 32.0 * w_in + 20.0 * flare) * DEG,
+        wing_in_sweep = 8.0 * DEG,
+        wing_in_twist = -8.0 * w_in * DEG,
+        wing_out_flap = (0.0 + 42.0 * w_out + 20.0 * flare) * DEG,
+        wing_out_sweep = 14.0 * DEG,
+        tail_spread = 15.0 * DEG,
+        tail_steer = -6.0 * DEG,
+        tail_lift = 6.0 * DEG,
+        visible = true,
+    }
+}
+
+private star3_bird_frame :: (slot: i64, age: f32, card: Frame, h_sc: f32, reduce_motion: bool) -> ResultsBirdFrame {
+    sc := calibrated_sc(h_sc, slot);
+    rest_anc := star3_rest_anchor(slot, card);
+    is_rim_perch := slot == 0 or slot == 1;
+
+    if reduce_motion {
+        return ResultsBirdFrame{
+            active = true,
+            pose = star3_rest_pose(slot, age, true),
+            anchor = rest_anc,
+            sc = sc,
+            perched = is_rim_perch,
+            slot = slot,
+        };
+    }
+
+    if age < RESULTS_STAR3_LAUNCH return ResultsBirdFrame{ slot = slot };
+
+    t := age - RESULTS_STAR3_LAUNCH;
+    two_laps := 2.0 * SWIRL_LAP_DUR;
+    base_ph := star3_base_phase(slot);
+
+    if t < two_laps {
+        theta := base_ph + math.TAU * (t / SWIRL_LAP_DUR);
+        return ResultsBirdFrame{
+            active = true,
+            pose = star3_swirl_pose(slot, age, t, theta, card),
+            anchor = star3_ellipse_pt(card, theta),
+            sc = sc,
+            perched = false,
+            slot = slot,
+        };
+    }
+
+    // Repeating 5.5 s cycle: settle -> hold -> ascend -> 1 swirl lap.
+    t_rep := fmod_pos(t - two_laps, SWIRL_REPEAT);
+    hold_end := SWIRL_REPEAT - SWIRL_LAP_DUR - SWIRL_TRANS_DUR;
+    ascend_end := SWIRL_REPEAT - SWIRL_LAP_DUR;
+
+    p_ell := star3_ellipse_pt(card, base_ph);
+
+    if t_rep < SWIRL_TRANS_DUR {
+        c1 : Point;
+        c2 : Point;
+        star3_settle_controls(slot, card, *c1, *c2);
+        u := math.clamp(t_rep / SWIRL_TRANS_DUR, 0.0, 1.0);
+        eu := ease_in_out_quad(u);
+        anc := eval_cubic(p_ell, c1, c2, rest_anc, eu);
+        tan := eval_cubic_tan(p_ell, c1, c2, rest_anc, eu);
+        swirl_p := star3_swirl_pose(slot, age, t, base_ph, card);
+        swirl_p.yaw = heading_yaw(tan.x, tan.y, swirl_p.yaw);
+        rest_p := star3_rest_pose(slot, age, false);
+        return ResultsBirdFrame{
+            active = true,
+            pose = lerp_pose(swirl_p, rest_p, smoothstep(0.20, 1.0, u)),
+            anchor = anc,
+            sc = sc,
+            perched = false,
+            slot = slot,
+        };
+    }
+
+    if t_rep < hold_end {
+        ht := t_rep - SWIRL_TRANS_DUR;
+        hdur := hold_end - SWIRL_TRANS_DUR;
+        env := smoothstep(0.0, 0.18, ht) * (1.0 - smoothstep(hdur - 0.18, hdur, ht));
+        p := star3_rest_pose(slot, age, false);
+        anc := rest_anc;
+        if is_rim_perch {
+            bob := -2.5 * h_sc * 0.5 * (1.0 - math.cos(math.TAU * 0.45 * ht)) * env;
+            anc.y += bob;
+        } else {
+            anc.y += 4.0 * h_sc * math.sin(math.TAU * 0.85 * ht + (slot as f32) * 1.5) * env;
+        }
+        return ResultsBirdFrame{
+            active = true,
+            pose = p,
+            anchor = anc,
+            sc = sc,
+            perched = is_rim_perch,
+            slot = slot,
+        };
+    }
+
+    if t_rep < ascend_end {
+        c1 : Point;
+        c2 : Point;
+        star3_ascend_controls(slot, card, *c1, *c2);
+        u := math.clamp((t_rep - hold_end) / SWIRL_TRANS_DUR, 0.0, 1.0);
+        eu := ease_in_out_quad(u);
+        anc := eval_cubic(rest_anc, c1, c2, p_ell, eu);
+        tan := eval_cubic_tan(rest_anc, c1, c2, p_ell, eu);
+        rest_p := star3_rest_pose(slot, age, false);
+        swirl_p := star3_swirl_pose(slot, age, t, base_ph, card);
+        swirl_p.yaw = heading_yaw(tan.x, tan.y, swirl_p.yaw);
+        return ResultsBirdFrame{
+            active = true,
+            pose = lerp_pose(rest_p, swirl_p, smoothstep(0.0, 0.80, u)),
+            anchor = anc,
+            sc = sc,
+            perched = false,
+            slot = slot,
+        };
+    }
+
+    lap_t := t_rep - ascend_end;
+    theta := base_ph + math.TAU * (lap_t / SWIRL_LAP_DUR);
+    ResultsBirdFrame{
+        active = true,
+        pose = star3_swirl_pose(slot, age, t, theta, card),
+        anchor = star3_ellipse_pt(card, theta),
+        sc = sc,
+        perched = false,
+        slot = slot,
+    }
+}
+
+results_flock_frames :: (
+    stars: i64,
+    age: f32,
+    card: Frame,
+    h_sc: f32,
+    reduce_motion: bool,
+) -> [RESULTS_SWIFT_MAX]ResultsBirdFrame {
+    t_age := math.max(0.0, age);
+    h := math.max(0.1, h_sc);
+    out : [RESULTS_SWIFT_MAX]ResultsBirdFrame = .[
+        .{ slot = 0 },
+        .{ slot = 1 },
+        .{ slot = 2 },
+        .{ slot = 3 },
+    ];
+
+    if stars <= 0 {
+        out[0] = loss_frame(t_age, card, h, reduce_motion);
+        return out;
+    }
+    if stars == 1 {
+        out[0] = star1_frame(t_age, card, h, reduce_motion);
+        return out;
+    }
+    if stars == 2 {
+        out[0] = star2_bird_frame(0, t_age, card, h, reduce_motion);
+        out[1] = star2_bird_frame(1, t_age, card, h, reduce_motion);
+        return out;
+    }
+    for i in 0..RESULTS_SWIFT_MAX {
+        out[i] = star3_bird_frame(i, t_age, card, h, reduce_motion);
+    }
+    out
+}
+
+private ResultsCpuTri :: struct {
+    p0: Point;
+    p1: Point;
+    p2: Point;
+    depth: f32;
+    color: Color;
+}
+
+private bone_dir :: (b: BoneMatrix, d: math.Vec3) -> math.Vec3 =>
+    math.Vec3{
+        x = b.rows[0][0] * d.x + b.rows[0][1] * d.y + b.rows[0][2] * d.z,
+        y = b.rows[1][0] * d.x + b.rows[1][1] * d.y + b.rows[1][2] * d.z,
+        z = b.rows[2][0] * d.x + b.rows[2][1] * d.y + b.rows[2][2] * d.z,
+    };
+
+private draw_twilight_cpu_fallback :: (
+    rc: *RenderContext,
+    bank: *SwiftMeshBank,
+    bones: []BoneMatrix,
+    pp: SwiftProjParams,
+    tints: [SWIFT_MAT_COUNT]Color,
+) {
+    swift_build_template(bank);
+    l_key := math.Vec3{ x = 0.42, y = 0.55, z = 0.72 }.normalize();
+    l_fill := math.Vec3{ x = -0.65, y = 0.25, z = 0.45 }.normalize();
+
+    tris : [SWIFT_TRIS]ResultsCpuTri = ---;
+    for t in 0..SWIFT_TRIS {
+        v0 := bank.template[t * 3 + 0];
+        v1 := bank.template[t * 3 + 1];
+        v2 := bank.template[t * 3 + 2];
+
+        w0 := swift_bone_transform_pos(bones[v0.bone], v0.pos);
+        w1 := swift_bone_transform_pos(bones[v1.bone], v1.pos);
+        w2 := swift_bone_transform_pos(bones[v2.bone], v2.pos);
+
+        n := bone_dir(bones[v0.bone], v0.normal)
+            .add(bone_dir(bones[v1.bone], v1.normal))
+            .add(bone_dir(bones[v2.bone], v2.normal))
+            .normalize();
+        key := math.max(n.dot(l_key), 0.0);
+        fill := math.max(n.dot(l_fill), 0.0);
+        lum := 0.30 + 0.60 * key + 0.20 * fill;
+
+        base := tints[v0.mat];
+        col := Color{
+            r = clamp_u8((base.r as f32) * lum),
+            g = clamp_u8((base.g as f32) * lum),
+            b = clamp_u8((base.b as f32) * lum),
+            a = base.a,
+        };
+        tris[t] = ResultsCpuTri{
+            p0 = swift_project_point(pp, w0),
+            p1 = swift_project_point(pp, w1),
+            p2 = swift_project_point(pp, w2),
+            depth = (w0.z + w1.z + w2.z) / 3.0,
+            color = col,
+        };
+    }
+
+    for i in 1..SWIFT_TRIS {
+        cur := tris[i];
+        j := i;
+        while j > 0 and tris[j - 1].depth > cur.depth {
+            tris[j] = tris[j - 1];
+            j -= 1;
+        }
+        tris[j] = cur;
+    }
+
+    path := Path.init();
+    defer path.deinit();
+    for t in 0..SWIFT_TRIS {
+        tr := tris[t];
+        path.reset();
+        path.moveTo(tr.p0.x, tr.p0.y);
+        path.lineTo(tr.p1.x, tr.p1.y);
+        path.lineTo(tr.p2.x, tr.p2.y);
+        path.close();
+        rc.addFill(*path, tr.color);
+    }
+}
+
+private crest_glint_strength :: (stars: i64, age: f32, slot: i64, reduce_motion: bool) -> f32 {
+    t_age := math.max(0.0, age);
+    if stars <= 0 {
+        if reduce_motion return 0.0;
+        if t_age < RESULTS_LOSS_ENTER + RESULTS_LOSS_GLIDE_DUR return 0.0;
+        cyc := fmod_pos(t_age - (RESULTS_LOSS_ENTER + RESULTS_LOSS_GLIDE_DUR), 4.6);
+        if cyc < 2.2 or cyc >= 3.1 return 0.0;
+        return 0.55 * math.sin(math.PI * ((cyc - 2.2) / 0.9));
+    }
+    if reduce_motion return if stars >= 3 then 0.65 else 0.45;
+    if stars == 1 {
+        t := t_age - RESULTS_STAR_DELAY;
+        if t < 0.70 return 0.35;
+        cyc := fmod_pos(t - 0.70, 1.2);
+        return if cyc < 0.50 then 0.35 + 0.55 * math.sin(math.PI * (cyc / 0.50)) else 0.25;
+    }
+    if stars == 2 {
+        return 0.45 + 0.45 * math.max(0.0, math.sin(math.TAU * 0.95 * t_age + (slot as f32) * math.PI));
+    }
+    flare := star3_flare(t_age);
+    pulse := 0.50 + 0.35 * math.sin(math.TAU * 1.25 * t_age + (slot as f32) * 1.57);
+    math.clamp(pulse + 0.35 * flare, 0.0, 1.0)
+}
+
+results_swift_draw :: (
+    rc: *RenderContext,
+    bank: *SwiftMeshBank,
+    palette: *[GPU_MAX_BONES]BoneMatrix,
+    card: Frame,
+    h_sc: f32,
+    stars: i64,
+    age: f32,
+    view_w: f32,
+    view_h: f32,
+    gpu_ready: bool,
+    reduce_motion: bool,
+) -> i64 {
+    h := math.max(0.1, h_sc);
+    frames := results_flock_frames(stars, age, card, h, reduce_motion);
+    tints := results_swift_tints(stars);
+
+    pps : [RESULTS_SWIFT_MAX]SwiftProjParams = ---;
+    lms : [RESULTS_SWIFT_MAX]SwiftLandmarks = ---;
+    slots : [RESULTS_SWIFT_MAX]i64 = .[ 0, 1, 2, 3 ];
+    vis : [RESULTS_SWIFT_MAX]bool = .[ false, false, false, false ];
+    active_count : i64 = 0;
+
+    vw := math.max(1.0, view_w);
+    vh := math.max(1.0, view_h);
+
+    for i in 0..RESULTS_SWIFT_MAX {
+        fr := frames[i];
+        if !fr.active or !fr.pose.visible continue;
+
+        slot := math.clamp(fr.slot, 0, RESULTS_SWIFT_MAX - 1);
+        swift_fill_bones(*fr.pose, slot, palette, true);
+        base := slot * SWIFT_BONES_PER_BIRD;
+
+        slab := math.clamp(0.89 - (slot as f32) * 0.0975, 0.11, 0.89);
+        pp := SwiftProjParams{
+            ax = fr.anchor.x,
+            ay = fr.anchor.y,
+            sc = fr.sc,
+            slab_center = slab,
+            view_w = vw,
+            view_h = vh,
+        };
+        pps[i] = pp;
+        slots[i] = slot;
+        lms[i] = swift_compute_landmarks(palette.*[base..base + SWIFT_BONES_PER_BIRD], pp);
+        vis[i] = true;
+        active_count += 1;
+    }
+
+    if active_count == 0 return 0;
+
+    // Perched contact shadows only; flying and hovering birds cast none.
+    perch_shadow := SwiftShadowStyle{
+        ink = SWIFT_SHADOW_BOARD.ink,
+        alpha = 0.30,
+        caustic = SWIFT_SHADOW_BOARD.caustic,
+    };
+    sh_shift := Point{ x = 2.5 * h, y = 4.5 * h };
+    for i in 0..RESULTS_SWIFT_MAX {
+        if !vis[i] or !frames[i].perched continue;
+        base := slots[i] * SWIFT_BONES_PER_BIRD;
+        cs_eq := frames[i].sc / SWIFT_BASE_SCALE;
+        swift_draw_shadow_from_bones(rc, frames[i].anchor, cs_eq, *frames[i].pose,
+            palette.*[base..base + SWIFT_BONES_PER_BIRD], 1.0, null, perch_shadow, sh_shift);
+    }
+
+    // One contiguous 3D pass across active slots 0..3 so the renderer coalesces a single depth-buffered pass.
+    use_gpu := gpu_ready and bank.uploaded;
+    for i in 0..RESULTS_SWIFT_MAX {
+        if !vis[i] continue;
+        slot := slots[i];
+        base := slot * SWIFT_BONES_PER_BIRD;
+        if use_gpu {
+            base_idx : i32 = (slot * SWIFT_VERTS) as i32;
+            proj := swift_build_proj(pps[i]);
+            for m in 0..SWIFT_MAT_COUNT {
+                r := SWIFT_MAT_RANGES[m];
+                rc.addSkinnedMesh(base_idx + r.first, r.count, proj, tints[m]);
+            }
+        } else if stars <= 0 {
+            draw_twilight_cpu_fallback(rc, bank, palette.*[base..base + SWIFT_BONES_PER_BIRD], pps[i], tints);
+        } else {
+            swift_draw_cpu_fallback(rc, bank, palette.*[base..base + SWIFT_BONES_PER_BIRD], pps[i], .standard);
+        }
+    }
+
+    rim_alpha : f32 = if stars <= 0 then 0.50 else 0.72;
+    glint_col := if stars <= 0 then Color.rgb(0xE6, 0xE2, 0xFF) else Color.rgb(0xFF, 0xFB, 0xE6);
+    for i in 0..RESULTS_SWIFT_MAX {
+        if !vis[i] continue;
+        cs_eq := frames[i].sc / SWIFT_BASE_SCALE;
+        swift_draw_chrome(rc, cs_eq, *lms[i], .standard, rim_alpha, false);
+        gl := crest_glint_strength(stars, age, slots[i], reduce_motion);
+        if gl > 0.02 {
+            sc_mul := RESULTS_SWIFT_SCALES[slots[i]];
+            base_r : f32 = if stars <= 0 then 3.2 else if stars >= 3 then 5.4 else 4.5;
+            glint_r := base_r * h * sc_mul * gl;
+            rot : f32 = if reduce_motion then 0.0 else math.max(0.0, age) * 2.4 + (slots[i] as f32) * 0.9;
+            swift_draw_star_glint(rc, lms[i].crest_tip.x, lms[i].crest_tip.y, glint_r,
+                Color.rgba(glint_col.r, glint_col.g, glint_col.b, clamp_u8(245.0 * gl)), rot);
+        }
+    }
+
+    active_count
+}

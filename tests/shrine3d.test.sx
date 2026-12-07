@@ -1,0 +1,381 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/test.sx";
+@import "modules/gpu/types.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "src/platform/gyro.sx";
+@import "src/game/levels.sx";
+@import "src/game/swift3d.sx";
+@import "src/game/shrine3d.sx";
+@import "src/game/shrine_guardian.sx";
+@import "src/game/map_perspective.sx";
+@import "src/game/map_cutouts_data.sx";
+
+private bones_equal :: (a: BoneMatrix, b: BoneMatrix) -> bool {
+    for r in 0..3 {
+        for c in 0..4 {
+            if a.rows[r][c] != b.rows[r][c] return false;
+        }
+    }
+    true
+}
+
+private make_sentinel_bone :: () -> BoneMatrix => BoneMatrix{
+    rows = .[
+        .[ 9.0, 0.0, 0.0, 1.25 ],
+        .[ 0.0, 9.0, 0.0, 2.50 ],
+        .[ 0.0, 0.0, 9.0, 3.75 ],
+    ],
+};
+
+@test("shrine 366-triangle template has outward unit CCW normals, bones 72..79, and BACK/CORE/FRONT ranges") {
+    try test.expectEqual(SHRINE_BONE_BASE, 72);
+    try test.expectEqual(SHRINE_BONES, 8);
+    try test.expectEqual(SWIFT_TOTAL_BONES + SHRINE_BONES, GPU_MAX_BONES);
+    try test.expectEqual(SHRINE_TRIS, 366);
+    try test.expectEqual(SHRINE_VERTS, 1098);
+    try test.expectEqual(SHRINE_VERTS_OFFSET, 5184);
+    try test.expectEqual(SHRINE_COMBINED_VERTS, 6282);
+
+    mesh := ShrineMeshData{};
+    shrine_build_template(*mesh);
+    try test.expect(mesh.built);
+
+    cursor : i32 = 0;
+    back_tris : i64 = 0;
+    core_tris : i64 = 0;
+    front_tris : i64 = 0;
+    for r_i in 0..SHRINE_RANGE_COUNT {
+        rg := mesh.ranges[r_i];
+        try test.expectEqual(rg.first, cursor);
+        try test.expect(rg.count > 0 and (rg.count % 3) == 0);
+        for i in (rg.first as i64)..((rg.first + rg.count) as i64) {
+            try test.expectEqual(mesh.verts[i].mat, rg.mat);
+        }
+        if rg.layer == SHRINE_LAYER_BACK  { back_tris  += (rg.count as i64) / 3; }
+        if rg.layer == SHRINE_LAYER_CORE  { core_tris  += (rg.count as i64) / 3; }
+        if rg.layer == SHRINE_LAYER_FRONT { front_tris += (rg.count as i64) / 3; }
+        cursor += rg.count;
+    }
+    try test.expectEqual(cursor as i64, SHRINE_VERTS);
+    try test.expectEqual(back_tris + core_tris + front_tris, SHRINE_TRIS);
+    try test.expect(back_tris == 147 and core_tris == 52 and front_tris == 167);
+
+    bone_seen : [SHRINE_BONES]bool = .[ false, false, false, false, false, false, false, false ];
+    for t in 0..SHRINE_TRIS {
+        v0 := mesh.verts[t * 3 + 0];
+        v1 := mesh.verts[t * 3 + 1];
+        v2 := mesh.verts[t * 3 + 2];
+
+        for v in .[ v0, v1, v2 ] {
+            try test.expect(math.isFinite(v.pos.x) and math.isFinite(v.pos.y) and math.isFinite(v.pos.z));
+            try test.expect(math.isFinite(v.normal.x) and math.isFinite(v.normal.y) and math.isFinite(v.normal.z));
+            try test.expect(SHRINE_BONE_BASE <= v.bone and v.bone < GPU_MAX_BONES);
+            try test.expect(0 <= v.mat and v.mat < SHRINE_MAT_COUNT);
+            try test.expectApproxEqual(v.normal.length(), 1.0 as f32, 0.0005 as f32);
+            bone_seen[v.bone - SHRINE_BONE_BASE] = true;
+        }
+        try test.expectEqual(v0.mat, v1.mat);
+        try test.expectEqual(v1.mat, v2.mat);
+        try test.expectEqual(v0.bone, v1.bone);
+        try test.expectEqual(v1.bone, v2.bone);
+
+        ccw := v1.pos.sub(v0.pos).cross(v2.pos.sub(v0.pos));
+        try test.expect(ccw.length() > 1e-6);
+        try test.expect(ccw.normalize().dot(v0.normal) > 0.999);
+    }
+    for b in 0..SHRINE_BONES {
+        try test.expect(bone_seen[b]);
+    }
+}
+
+@test("shrine slab 0.94 stays disjoint from map family slots 5..8 and keeps guardian NDC depth bounded") {
+    try test.expect(0.05 < SHRINE_SLAB and SHRINE_SLAB < 0.95);
+
+    cfg := ShrineDrawConfig{ col_x = -24.0, col_w = 450.0, art_y = 128.0, art_h = 2183.0, scale_s = 1.0, view_w = 402.0, view_h = 874.0 };
+    rig := shrine_compute_camera(*cfg, null);
+    try test.expect(rig.visible);
+    try test.expectEqual(rig.proj_params.slab_center, SHRINE_SLAB);
+    proj := swift_build_proj(rig.proj_params);
+
+    // Highest family depth (slot 5 slab 0.4025) must stay strictly closer than shrine + guardian minimum NDC z.
+    p_fam := SwiftPose{ gx = 2.0, gy = 3.0, z = 0.85, visible = true };
+    fam5_pp := swift_proj_params(Point.zero(), 30.0, 402.0, 874.0, *p_fam, 1.0, 5);
+    fam5_far := swift_build_proj(fam5_pp).mulVec4(math.Vec4{ x = 0.0, y = 0.0, z = -1.0, w = 1.0 });
+    fam5_max_ndc := fam5_far.z / fam5_far.w;
+
+    mesh := ShrineMeshData{};
+    shrine_build_template(*mesh);
+    anim := ShrineAnimState{};
+    palette : [GPU_MAX_BONES]BoneMatrix;
+    shrine_fill_bones(*palette, *anim, 1.5, rig.root_rot, false);
+
+    min_shrine_ndc : f32 = 1.0;
+    max_shrine_ndc : f32 = 0.0;
+    for i in 0..SHRINE_VERTS {
+        tv := mesh.verts[i];
+        wp := swift_bone_transform_pos(palette[tv.bone], tv.pos);
+        cl := proj.mulVec4(math.Vec4{ x = wp.x, y = wp.y, z = wp.z, w = 1.0 });
+        try test.expect(cl.w > 0.1);
+        z_ndc := cl.z / cl.w;
+        if z_ndc < min_shrine_ndc { min_shrine_ndc = z_ndc; }
+        if z_ndc > max_shrine_ndc { max_shrine_ndc = z_ndc; }
+    }
+    try test.expect(min_shrine_ndc > fam5_max_ndc + 0.35);
+    try test.expect(max_shrine_ndc < 0.99);
+
+    // Full 14.0 s guardian cycle keeps |z| <= 1.5 u and NDC z inside [0.88, 0.98].
+    max_abs_z : f32 = 0.0;
+    min_g_ndc : f32 = 1.0;
+    max_g_ndc : f32 = 0.0;
+    for step in 0..700 {
+        t := (step as f32) * 0.02;
+        gs := guardian_sample(t, 0.02, false);
+        if math.abs(gs.pos.z) > max_abs_z { max_abs_z = math.abs(gs.pos.z); }
+        wp := swift_bone_transform_pos(palette[SHRINE_BONE_BASE], gs.pos);
+        cl := proj.mulVec4(math.Vec4{ x = wp.x, y = wp.y, z = wp.z, w = 1.0 });
+        z_ndc := cl.z / cl.w;
+        if z_ndc < min_g_ndc { min_g_ndc = z_ndc; }
+        if z_ndc > max_g_ndc { max_g_ndc = z_ndc; }
+    }
+    try test.expect(max_abs_z <= 1.50);
+    try test.expect(min_g_ndc > fam5_max_ndc + 0.35 and min_g_ndc >= 0.88);
+    try test.expect(max_g_ndc <= 0.98);
+}
+
+@test("bone palette isolation: birds never write >= 72, shrine writes 72..79, shrine+guardian writes only 32..39 and 72..79") {
+    sentinel := make_sentinel_bone();
+    palette : [GPU_MAX_BONES]BoneMatrix;
+
+    for i in 0..GPU_MAX_BONES { palette[i] = sentinel; }
+    for slot in 0..SWIFT_BANK_SLOTS {
+        swift_fill_bind_bones(0.2, 0.1, -0.1, slot, *palette);
+    }
+    for i in SHRINE_BONE_BASE..GPU_MAX_BONES {
+        try test.expect(bones_equal(palette[i], sentinel));
+    }
+
+    for i in 0..GPU_MAX_BONES { palette[i] = sentinel; }
+    anim := ShrineAnimState{};
+    shrine_fill_bones(*palette, *anim, 2.0, math.Mat4.rotateX(12.0 * math.DEG2RAD), false);
+    for i in 0..SHRINE_BONE_BASE {
+        try test.expect(bones_equal(palette[i], sentinel));
+    }
+    for i in SHRINE_BONE_BASE..GPU_MAX_BONES {
+        try test.expect(!bones_equal(palette[i], sentinel));
+    }
+
+    for i in 0..GPU_MAX_BONES { palette[i] = sentinel; }
+    bank := SwiftMeshBank{};
+    mesh := ShrineMeshData{};
+    cfg := ShrineDrawConfig{
+        col_x = -24.0, col_w = 450.0, art_y = 128.0, art_h = 2183.0,
+        scale_s = 1.0, view_w = 402.0, view_h = 874.0,
+        clock = 10.95, dt = 0.016,
+    };
+    map_live := false;
+    tree := RenderTree.init();
+    defer tree.deinit();
+    rc := RenderContext.init(*tree);
+    shrine_guardian_draw(*rc, *cfg, null, *anim, *bank, *mesh, *palette, false, *map_live);
+
+    try test.expect(map_live);
+    for i in 0..32 {
+        try test.expect(bones_equal(palette[i], sentinel));
+    }
+    for i in 32..40 {
+        try test.expect(!bones_equal(palette[i], sentinel));
+    }
+    for i in 40..72 {
+        try test.expect(bones_equal(palette[i], sentinel));
+    }
+    for i in 72..80 {
+        try test.expect(!bones_equal(palette[i], sentinel));
+    }
+    try test.expect(tree.nodes.len > 300);
+}
+
+@test("guardian layer split, C1 archway swoop with tucked wings, chime kick, heart pulse, and reduce_motion perch") {
+    try test.expectEqual(guardian_layer_for_z(-0.7), GUARDIAN_LAYER_BEHIND);
+    try test.expectEqual(guardian_layer_for_z( 0.0), GUARDIAN_LAYER_ARCH);
+    try test.expectEqual(guardian_layer_for_z( 0.7), GUARDIAN_LAYER_FRONT);
+
+    // Mid-swoop at t = 10.95 passes through (0, 0.62, 0) in layer 1 with wings tucked and zero flap.
+    mid := guardian_sample(10.95, 0.016, false);
+    try test.expectApproxEqual(mid.pos.x, 0.0 as f32, 0.005 as f32);
+    try test.expectApproxEqual(mid.pos.y, 0.62 as f32, 0.005 as f32);
+    try test.expectApproxEqual(mid.pos.z, 0.0 as f32, 0.005 as f32);
+    try test.expectEqual(mid.layer, GUARDIAN_LAYER_ARCH);
+    try test.expect(mid.wings_tucked);
+    try test.expectApproxEqual(mid.pose.wing_in_sweep,  38.0 * math.DEG2RAD, 0.002 as f32);
+    try test.expectApproxEqual(mid.pose.wing_out_sweep, 52.0 * math.DEG2RAD, 0.002 as f32);
+    try test.expectApproxEqual(mid.pose.wing_in_flap,   0.0 as f32, 0.002 as f32);
+    try test.expectApproxEqual(mid.pose.wing_out_flap,  0.0 as f32, 0.002 as f32);
+
+    g_a := guardian_sample(10.40, 0.0, false);
+    try test.expectApproxEqual(g_a.pos.x, -1.30 as f32, 0.01 as f32);
+    try test.expectApproxEqual(g_a.pos.y,  1.25 as f32, 0.01 as f32);
+    try test.expectApproxEqual(g_a.pos.z, -0.75 as f32, 0.01 as f32);
+    try test.expectEqual(g_a.layer, GUARDIAN_LAYER_BEHIND);
+
+    g_b := guardian_sample(11.50, 0.0, false);
+    try test.expectApproxEqual(g_b.pos.x, 1.30 as f32, 0.01 as f32);
+    try test.expectApproxEqual(g_b.pos.y, 1.10 as f32, 0.01 as f32);
+    try test.expectApproxEqual(g_b.pos.z, 0.75 as f32, 0.01 as f32);
+    try test.expectEqual(g_b.layer, GUARDIAN_LAYER_FRONT);
+
+    // C1 continuity across the 14.0 s wrap-around and phase joins (9.2, 10.4, 11.5).
+    joins : [4]f32 = .[ 0.0, 9.2, 10.4, 11.5 ];
+    eps : f32 = 0.0005;
+    for tj in joins {
+        lo := guardian_sample(tj - eps, 0.0, false);
+        hi := guardian_sample(tj + eps, 0.0, false);
+        try test.expect(lo.pos.sub(hi.pos).length() < 0.01);
+        try test.expect(lo.vel.sub(hi.vel).length() < 0.08);
+    }
+
+    // Swoop pass edge fires once per 14.0 s cycle, kicking chimes to ~9 deg and pulsing heart to 1.18.
+    anim := ShrineAnimState{};
+    pass_count : i64 = 0;
+    peak_chime_deg : f32 = 0.0;
+    peak_heart_sc : f32 = 1.0;
+    dt : f32 = 0.01;
+    for step in 1..=1400 {
+        t := (step as f32) * dt;
+        gs := guardian_sample(t, dt, false);
+        if gs.swoop_pass_edge { pass_count += 1; }
+        anim.tick(dt, 0.0, gs.swoop_pass_edge, false);
+        ang_deg := math.abs(anim.chime_ang[0]) * math.RAD2DEG;
+        if ang_deg > peak_chime_deg { peak_chime_deg = ang_deg; }
+        hs := anim.heart_scale(t, false);
+        if hs > peak_heart_sc { peak_heart_sc = hs; }
+    }
+    try test.expectEqual(pass_count, 1);
+    try test.expectApproxEqual(peak_chime_deg, 9.0 as f32, 0.35 as f32);
+    try test.expectApproxEqual(peak_heart_sc, 1.18 as f32, 0.02 as f32);
+
+    // Reduce motion perches on front-left step (-0.55, 0.27, 0.50) and keeps bones 74..79 static over time.
+    rm := guardian_sample(10.95, 0.016, true);
+    try test.expectApproxEqual(rm.pos.x, -0.55 as f32, 0.001 as f32);
+    try test.expectApproxEqual(rm.pos.y,  0.27 as f32, 0.001 as f32);
+    try test.expectApproxEqual(rm.pos.z,  0.50 as f32, 0.001 as f32);
+    try test.expect(!rm.swoop_pass_edge);
+
+    b_t0 : [SHRINE_BONES]BoneMatrix;
+    b_t1 : [SHRINE_BONES]BoneMatrix;
+    root := math.Mat4.rotateX(12.0 * math.DEG2RAD);
+    anim.tick(0.016, 0.8, true, true);
+    try test.expectEqual(anim.chime_ang[0], 0.0 as f32);
+    try test.expectEqual(anim.heart_pulse_t, 0.0 as f32);
+    shrine_fill_bones_local(*anim, 0.0, root, true, *b_t0);
+    shrine_fill_bones_local(*anim, 5.7, root, true, *b_t1);
+    for i in 0..SHRINE_BONES {
+        try test.expect(bones_equal(b_t0[i], b_t1[i]));
+    }
+}
+
+@test("shrine camera modes and GPU draw interleaving order match layer 0, 1, and 2") {
+    cfg := ShrineDrawConfig{
+        col_x = -24.0, col_w = 450.0, art_y = 128.0, art_h = 2183.0,
+        scale_s = 1.0, view_w = 402.0, view_h = 874.0,
+        sensor_roll = 1.0, sensor_pitch = 1.0,
+    };
+    rig_flat := shrine_compute_camera(*cfg, null);
+    try test.expectApproxEqual(rig_flat.pitch_deg, 15.0 as f32, 0.01 as f32);
+    try test.expectApproxEqual(rig_flat.yaw_deg, 7.0 as f32, 0.01 as f32);
+
+    cfg_rm := cfg;
+    cfg_rm.reduce_motion = true;
+    rig_rm := shrine_compute_camera(*cfg_rm, null);
+    try test.expectApproxEqual(rig_rm.pitch_deg, 12.0 as f32, 0.01 as f32);
+    try test.expectApproxEqual(rig_rm.yaw_deg, 0.0 as f32, 0.01 as f32);
+
+    // Forward-tilted portrait clamps pitch_view >= 3.25 deg and landscape scales by 1.08.
+    st_land := MapPerspectiveState{};
+    st_land.tick(1.0 / 60.0, 891.0, 411.0, MotionSample{}, false);
+    cam_land := st_land.camera(0.0, 891.0, 411.0);
+    try test.expect(cam_land.active);
+    cfg_land := ShrineDrawConfig{
+        col_x = 220.0, col_w = 450.0, art_y = 128.0, art_h = 2183.0,
+        scale_s = 1.0, view_w = 891.0, view_h = 411.0,
+        landscape_t = 1.0,
+    };
+    rig_land := shrine_compute_camera(*cfg_land, *cam_land);
+    try test.expect(rig_land.visible);
+    try test.expect(rig_land.pitch_deg >= 3.25);
+    try test.expectApproxEqual(rig_land.proj_params.sc, SHRINE_UNIT_PX * rig_land.cam_k * 1.08, 0.05 as f32);
+
+    bank := SwiftMeshBank{};
+    swift_build_template(*bank);
+    bank.uploaded = true;
+    mesh := ShrineMeshData{};
+    shrine_build_template(*mesh);
+    mesh.uploaded = true;
+    palette : [GPU_MAX_BONES]BoneMatrix;
+    anim := ShrineAnimState{};
+
+    times : [3]f32 = .[ 10.40, 10.95, 11.50 ];
+    want_guard_pos : [3]i64 = .[ 0, SHRINE_BACK_RANGE_COUNT + SHRINE_CORE_RANGE_COUNT, SHRINE_RANGE_COUNT ];
+    guard_base : i32 = (GUARDIAN_SLOT * SWIFT_VERTS) as i32;
+    guard_pearl := guardian_default_tints()[SWIFT_MAT_PEARL];
+
+    for idx in 0..3 {
+        c := cfg_rm;
+        c.reduce_motion = false;
+        c.clock = times[idx];
+        c.rim_glint_alpha = 0.55;
+        tree := RenderTree.init();
+        defer tree.deinit();
+        rc := RenderContext.init(*tree);
+        shrine_guardian_draw(*rc, *c, null, *anim, *bank, *mesh, *palette, true, null);
+
+        first_guard_node : ?i64 = null;
+        skinned_n : i64 = 0;
+        shrine_n : i64 = 0;
+        mesh_runs : i64 = 0;
+        in_mesh := false;
+        for n in tree.nodes {
+            if n.type == .skinnedMesh {
+                if !in_mesh {
+                    mesh_runs += 1;
+                    in_mesh = true;
+                }
+                if first_guard_node == null and n.meshIndexFirst == guard_base {
+                    try test.expectEqual(n.meshTint, guard_pearl);
+                    first_guard_node = skinned_n;
+                }
+                if n.meshIndexFirst >= (SHRINE_VERTS_OFFSET as i32) {
+                    try test.expect(n.meshIndexFirst + n.meshIndexCount <= (SHRINE_COMBINED_VERTS as i32));
+                    shrine_n += 1;
+                }
+                skinned_n += 1;
+            } else {
+                in_mesh = false;
+            }
+        }
+        try test.expectEqual(mesh_runs, 1);
+        try test.expectEqual(shrine_n, SHRINE_RANGE_COUNT);
+        try test.expectEqual(skinned_n, SHRINE_RANGE_COUNT + SWIFT_MAT_COUNT);
+        try test.expectEqual(try test.expectNonNull(first_guard_node), want_guard_pos[idx]);
+    }
+}
+
+@test("map cutout table keeps 59 sprites with summit_shrine_cloud replacing summit_temple") {
+    try test.expectEqual(MAP_CUTOUT_COUNT, 59);
+
+    // First entry is summit_shrine_cloud: u ~ 0.428..0.572, v_base ~ 0.058, cast_shadow = false.
+    c0 := MAP_CUTOUTS[0];
+    try test.expectEqual(c0.zone, .star_summit);
+    try test.expectApproxEqual(c0.u0, 0.428 as f32, 0.005 as f32);
+    try test.expectApproxEqual(c0.u1, 0.572 as f32, 0.005 as f32);
+    try test.expectApproxEqual(c0.v_base, 0.058 as f32, 0.003 as f32);
+    try test.expect(!c0.cast_shadow);
+
+    for i in 0..MAP_CUTOUT_COUNT {
+        c := MAP_CUTOUTS[i];
+        if c.zone == .star_summit and c.v_base < 0.15 {
+            try test.expect(!c.cast_shadow);
+        }
+    }
+}

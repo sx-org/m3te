@@ -1,0 +1,790 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/gpu/types.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/path.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/renderer.sx";
+@import "swift3d.sx";
+
+SHRINE_BONE_BASE      :: 72;
+SHRINE_BONES          :: 8;
+private SHRINE_BONE_BUDGET_CHECK : [GPU_MAX_BONES - (SWIFT_TOTAL_BONES + SHRINE_BONES) + 1]u8 : .[ 0 ];
+private SHRINE_BONE_BASE_CHECK   : [SHRINE_BONE_BASE - SWIFT_TOTAL_BONES + 1]u8 : .[ 0 ];
+SHRINE_TRIS           :: 366;
+SHRINE_VERTS          :: SHRINE_TRIS * 3;
+SHRINE_VERTS_OFFSET   :: SWIFT_BANK_VERTS;
+SHRINE_COMBINED_VERTS :: SWIFT_BANK_VERTS + SHRINE_VERTS;
+SHRINE_SLAB           :f32: 0.94;
+
+SHRINE_BONE_DAIS      :: 0;
+SHRINE_BONE_COLONNADE :: 1;
+SHRINE_BONE_VAULT     :: 2;
+SHRINE_BONE_FINIAL    :: 3;
+SHRINE_BONE_HEART     :: 4;
+SHRINE_BONE_HALO      :: 5;
+SHRINE_BONE_CHIME_L   :: 6;
+SHRINE_BONE_CHIME_R   :: 7;
+
+SHRINE_MAT_PEARL      :: 0;
+SHRINE_MAT_GOLD       :: 1;
+SHRINE_MAT_BURNISHED  :: 2;
+SHRINE_MAT_GLASS      :: 3;
+SHRINE_MAT_HEART      :: 4;
+SHRINE_MAT_COUNT      :: 5;
+
+SHRINE_LAYER_BACK     :: 0;
+SHRINE_LAYER_CORE     :: 1;
+SHRINE_LAYER_FRONT    :: 2;
+
+SHRINE_RANGE_COUNT       :: 11;
+SHRINE_BACK_RANGE_START  :: 0;
+SHRINE_BACK_RANGE_COUNT  :: 4;
+SHRINE_CORE_RANGE_START  :: 4;
+SHRINE_CORE_RANGE_COUNT  :: 3;
+SHRINE_FRONT_RANGE_START :: 7;
+SHRINE_FRONT_RANGE_COUNT :: 4;
+
+SHRINE_TRAIL_X        :f32: 0.50;
+SHRINE_MAP_V          :f32: 0.046;
+SHRINE_UNIT_PX        :f32: 66.0;
+
+private SHRINE_VAULT_PIVOT_Y  :f32: 1.30;
+private SHRINE_FINIAL_CENTER_Y :f32: 1.925;
+private SHRINE_HEART_CENTER_Y :f32: 0.98;
+private SHRINE_CHIME_X        :f32: 0.45;
+private SHRINE_CHIME_PIVOT_Y  :f32: 1.22;
+private SHRINE_HEART_POP_DUR  :f32: 0.25;
+private SHRINE_CHIME_OMEGA    :f32: 6.0;
+private SHRINE_CHIME_ZETA     :f32: 0.25;
+private SHRINE_CHIME_KICK_VEL :f32: (9.0 * math.DEG2RAD) * 6.0 / 0.7115;
+
+private SHRINE_KEY_X  :f32: 0.42;
+private SHRINE_KEY_Y  :f32: 0.55;
+private SHRINE_KEY_Z  :f32: 0.72;
+private SHRINE_FILL_X :f32: -0.65;
+private SHRINE_FILL_Y :f32: 0.25;
+private SHRINE_FILL_Z :f32: 0.45;
+
+ShrineDrawRange :: struct {
+    first: i32;
+    count: i32;
+    mat: i64;
+    layer: i64;
+}
+
+ShrineMeshData :: struct {
+    verts: [SHRINE_VERTS]SwiftTemplateVert = ---;
+    ranges: [SHRINE_RANGE_COUNT]ShrineDrawRange = ---;
+    built: bool = false;
+    uploaded: bool = false;
+}
+
+ShrineAnimState :: struct {
+    chime_ang: [2]f32 = .[ 0.0, 0.0 ];
+    chime_vel: [2]f32 = .[ 0.0, 0.0 ];
+    heart_pulse_t: f32 = 0.0;
+
+    reset :: (self: *ShrineAnimState) {
+        self.* = .{};
+    }
+
+    tick :: (self: *ShrineAnimState, dt: f32, roll: f32, guardian_pass_kick: bool, reduce_motion: bool) {
+        if reduce_motion {
+            self.chime_ang = .[ 0.0, 0.0 ];
+            self.chime_vel = .[ 0.0, 0.0 ];
+            self.heart_pulse_t = 0.0;
+            return;
+        }
+        if guardian_pass_kick {
+            self.chime_vel[0] -= SHRINE_CHIME_KICK_VEL;
+            self.chime_vel[1] += SHRINE_CHIME_KICK_VEL;
+            self.heart_pulse_t = SHRINE_HEART_POP_DUR;
+        }
+        step := math.clamp(dt, 0.0, 0.1);
+        if step <= 0.0 return;
+
+        if self.heart_pulse_t > 0.0 {
+            self.heart_pulse_t = math.max(0.0, self.heart_pulse_t - step);
+        }
+
+        target := -math.clamp(roll, -1.0, 1.0) * 12.0 * math.DEG2RAD;
+        wd := SHRINE_CHIME_OMEGA * math.sqrt(1.0 - SHRINE_CHIME_ZETA * SHRINE_CHIME_ZETA);
+        decay := math.exp(-SHRINE_CHIME_ZETA * SHRINE_CHIME_OMEGA * step);
+        c := math.cos(wd * step);
+        s := math.sin(wd * step);
+        zw := SHRINE_CHIME_ZETA * SHRINE_CHIME_OMEGA;
+        for i in 0..2 {
+            dx := self.chime_ang[i] - target;
+            v := self.chime_vel[i];
+            b := (v + zw * dx) / wd;
+            self.chime_ang[i] = target + decay * (dx * c + b * s);
+            self.chime_vel[i] = decay * ((wd * b - zw * dx) * c - (wd * dx + zw * b) * s);
+        }
+    }
+
+    heart_scale :: (self: *ShrineAnimState, clock: f32, reduce_motion: bool) -> f32 {
+        if reduce_motion return 1.0;
+        base := 1.0 + 0.05 * math.sin(clock * math.TAU / 3.1);
+        if self.heart_pulse_t <= 0.0 return base;
+        u := 1.0 - math.clamp(self.heart_pulse_t / SHRINE_HEART_POP_DUR, 0.0, 1.0);
+        math.lerp(base, 1.18, math.sin(math.PI * u))
+    }
+}
+
+private v3 :: (x: f32, y: f32, z: f32) -> math.Vec3 => math.Vec3{ x = x, y = y, z = z };
+
+private clamp_u8 :: (v: f32) -> u8 => math.clamp(v, 0.0, 255.0) as u8;
+
+private mat4_to_bone :: (m: math.Mat4) -> BoneMatrix {
+    BoneMatrix{
+        rows = .[
+            .[ m.data[0], m.data[4], m.data[8],  m.data[12] ],
+            .[ m.data[1], m.data[5], m.data[9],  m.data[13] ],
+            .[ m.data[2], m.data[6], m.data[10], m.data[14] ],
+        ],
+    }
+}
+
+private bone_transform_dir :: (b: BoneMatrix, d: math.Vec3) -> math.Vec3 {
+    math.Vec3{
+        x = b.rows[0][0] * d.x + b.rows[0][1] * d.y + b.rows[0][2] * d.z,
+        y = b.rows[1][0] * d.x + b.rows[1][1] * d.y + b.rows[1][2] * d.z,
+        z = b.rows[2][0] * d.x + b.rows[2][1] * d.y + b.rows[2][2] * d.z,
+    }
+}
+
+private hex_pt :: (r: f32, deg: f32, y: f32) -> math.Vec3 {
+    rad := deg * math.DEG2RAD;
+    v3(r * math.cos(rad), y, r * math.sin(rad))
+}
+
+private ShrineBuilder :: struct {
+    out: *[SHRINE_VERTS]SwiftTemplateVert;
+    cursor: i64 = 0;
+
+    tri :: (self: *ShrineBuilder, p0: math.Vec3, p1: math.Vec3, p2: math.Vec3,
+            bone: i64, mat: i64, outward: math.Vec3) {
+        a := p0;
+        b := p1;
+        c := p2;
+        n := b.sub(a).cross(c.sub(a)).normalize();
+        if n.dot(outward) < 0.0 {
+            tmp := b;
+            b = c;
+            c = tmp;
+            n = n.negate();
+        }
+        self.out[self.cursor + 0] = .{ pos = a, normal = n, bone = bone, mat = mat };
+        self.out[self.cursor + 1] = .{ pos = b, normal = n, bone = bone, mat = mat };
+        self.out[self.cursor + 2] = .{ pos = c, normal = n, bone = bone, mat = mat };
+        self.cursor += 3;
+    }
+
+    quad :: (self: *ShrineBuilder, p00: math.Vec3, p10: math.Vec3, p11: math.Vec3, p01: math.Vec3,
+             bone: i64, mat: i64, outward: math.Vec3) {
+        self.tri(p00, p10, p11, bone, mat, outward);
+        self.tri(p00, p11, p01, bone, mat, outward);
+    }
+}
+
+private emit_dais_treads :: (mb: *ShrineBuilder, sectors: [3]i64) {
+    bone :: SHRINE_BONE_BASE + SHRINE_BONE_DAIS;
+    up := v3(0.0, 1.0, 0.0);
+    radii : [3]f32 = .[ 1.00, 0.84, 0.68 ];
+    ys    : [3]f32 = .[ 0.09, 0.18, 0.27 ];
+    for s in sectors {
+        a0 := (s as f32) * 60.0;
+        a1 := ((s + 1) as f32) * 60.0;
+        for step in 0..2 {
+            r_out := radii[step];
+            r_in  := radii[step + 1];
+            y     := ys[step];
+            mb.quad(
+                hex_pt(r_out, a0, y), hex_pt(r_out, a1, y),
+                hex_pt(r_in,  a1, y), hex_pt(r_in,  a0, y),
+                bone, SHRINE_MAT_PEARL, up,
+            );
+        }
+        mb.tri(
+            v3(0.0, ys[2], 0.0),
+            hex_pt(radii[2], a0, ys[2]),
+            hex_pt(radii[2], a1, ys[2]),
+            bone, SHRINE_MAT_PEARL, up,
+        );
+    }
+}
+
+private emit_dais_risers :: (mb: *ShrineBuilder, sectors: [3]i64) {
+    bone :: SHRINE_BONE_BASE + SHRINE_BONE_DAIS;
+    radii : [3]f32 = .[ 1.00, 0.84, 0.68 ];
+    y_bot : [3]f32 = .[ 0.00, 0.09, 0.18 ];
+    y_top : [3]f32 = .[ 0.09, 0.18, 0.27 ];
+    for s in sectors {
+        a0 := (s as f32) * 60.0;
+        a1 := ((s + 1) as f32) * 60.0;
+        am := (a0 + 30.0) * math.DEG2RAD;
+        out_r := v3(math.cos(am), 0.0, math.sin(am));
+        for step in 0..3 {
+            r := radii[step];
+            mb.quad(
+                hex_pt(r, a0, y_bot[step]), hex_pt(r, a1, y_bot[step]),
+                hex_pt(r, a1, y_top[step]), hex_pt(r, a0, y_top[step]),
+                bone, SHRINE_MAT_BURNISHED, out_r,
+            );
+        }
+    }
+}
+
+private emit_col_frustum :: (
+    mb: *ShrineBuilder,
+    col_idx: i64,
+    y0: f32,
+    y1: f32,
+    hw0: f32,
+    hw1: f32,
+    mat: i64,
+) {
+    bone :: SHRINE_BONE_BASE + SHRINE_BONE_COLONNADE;
+    rad := ((col_idx as f32) * 60.0) * math.DEG2RAD;
+    ca := math.cos(rad);
+    sa := math.sin(rad);
+    cx := 0.60 * ca;
+    cz := 0.60 * sa;
+    u := v3(ca, 0.0, sa);
+    v := v3(-sa, 0.0, ca);
+
+    signs : [4][2]f32 = .[
+        .[  1.0,  1.0 ],
+        .[ -1.0,  1.0 ],
+        .[ -1.0, -1.0 ],
+        .[  1.0, -1.0 ],
+    ];
+    b_pts : [4]math.Vec3 = ---;
+    t_pts : [4]math.Vec3 = ---;
+    for i in 0..4 {
+        su := signs[i][0];
+        sv := signs[i][1];
+        b_pts[i] = v3(cx + (u.x * su + v.x * sv) * hw0, y0, cz + (u.z * su + v.z * sv) * hw0);
+        t_pts[i] = v3(cx + (u.x * su + v.x * sv) * hw1, y1, cz + (u.z * su + v.z * sv) * hw1);
+    }
+    axis_mid := v3(cx, 0.5 * (y0 + y1), cz);
+    for i in 0..4 {
+        j := (i + 1) % 4;
+        fc := b_pts[i].add(b_pts[j]).add(t_pts[j]).add(t_pts[i]).scale(0.25);
+        mb.quad(b_pts[i], b_pts[j], t_pts[j], t_pts[i], bone, mat, fc.sub(axis_mid));
+    }
+}
+
+private emit_architrave :: (mb: *ShrineBuilder, sectors: [3]i64) {
+    bone :: SHRINE_BONE_BASE + SHRINE_BONE_COLONNADE;
+    r_out : f32 = 0.66;
+    r_in  : f32 = 0.45;
+    y_bot : f32 = 1.20;
+    y_mid : f32 = 1.25;
+    y_top : f32 = 1.30;
+    for s in sectors {
+        a0 := (s as f32) * 60.0;
+        a1 := ((s + 1) as f32) * 60.0;
+        am := (a0 + 30.0) * math.DEG2RAD;
+        out_r := v3(math.cos(am), 0.0, math.sin(am));
+
+        top0 := hex_pt(r_out, a0, y_top);
+        top1 := hex_pt(r_out, a1, y_top);
+        bot0 := hex_pt(r_out, a0, y_bot);
+        bot1 := hex_pt(r_out, a1, y_bot);
+        in0  := hex_pt(r_in,  a0, y_mid);
+        in1  := hex_pt(r_in,  a1, y_mid);
+
+        mb.quad(bot0, bot1, top1, top0, bone, SHRINE_MAT_GOLD, out_r);
+        mb.quad(top0, top1, in1, in0, bone, SHRINE_MAT_GOLD, v3(-0.25 * out_r.x, 1.0, -0.25 * out_r.z));
+        mb.quad(in0, in1, bot1, bot0, bone, SHRINE_MAT_GOLD, v3(-0.25 * out_r.x, -1.0, -0.25 * out_r.z));
+    }
+}
+
+private emit_crown_spikes :: (mb: *ShrineBuilder, cols: [3]i64) {
+    bone :: SHRINE_BONE_BASE + SHRINE_BONE_VAULT;
+    for k in cols {
+        deg := (k as f32) * 60.0;
+        rad := deg * math.DEG2RAD;
+        v := v3(-math.sin(rad), 0.0, math.cos(rad));
+        c_base := hex_pt(0.65, deg, 1.30);
+        b_out := hex_pt(0.695, deg, 1.30);
+        b_in  := hex_pt(0.575, deg, 1.30);
+        b_l   := c_base.add(v.scale(-0.068));
+        b_r   := c_base.add(v.scale(0.068));
+        tip   := hex_pt(0.700, deg, 1.52);
+        mid   := hex_pt(0.645, deg, 1.35);
+
+        ring : [4]math.Vec3 = .[ b_out, b_r, b_in, b_l ];
+        for i in 0..4 {
+            j := (i + 1) % 4;
+            fc := ring[i].add(ring[j]).add(tip).scale(1.0 / 3.0);
+            mb.tri(ring[i], ring[j], tip, bone, SHRINE_MAT_GOLD, fc.sub(mid));
+        }
+    }
+}
+
+private emit_vault_petals :: (mb: *ShrineBuilder, sectors: [3]i64) {
+    bone :: SHRINE_BONE_BASE + SHRINE_BONE_VAULT;
+    for s in sectors {
+        a0 := (s as f32) * 60.0;
+        a1 := ((s + 1) as f32) * 60.0;
+        am := (a0 + 30.0) * math.DEG2RAD;
+        out_n := v3(math.cos(am), 1.15, math.sin(am));
+
+        mb.quad(
+            hex_pt(0.62, a0, 1.30), hex_pt(0.62, a1, 1.30),
+            hex_pt(0.16, a1, 1.70), hex_pt(0.16, a0, 1.70),
+            bone, SHRINE_MAT_GLASS, out_n,
+        );
+        // Inner petal offset inward to prevent depth fighting with the outer face.
+        mb.quad(
+            hex_pt(0.608, a0, 1.296), hex_pt(0.150, a0, 1.694),
+            hex_pt(0.150, a1, 1.694), hex_pt(0.608, a1, 1.296),
+            bone, SHRINE_MAT_GLASS, out_n.negate(),
+        );
+    }
+}
+
+private emit_finial_star :: (mb: *ShrineBuilder) {
+    bone :: SHRINE_BONE_BASE + SHRINE_BONE_FINIAL;
+    cy := SHRINE_FINIAL_CENTER_Y;
+    center := v3(0.0, cy, 0.0);
+    front := v3(0.0, cy,  0.055);
+    back  := v3(0.0, cy, -0.055);
+    rim : [10]math.Vec3 = ---;
+    for i in 0..10 {
+        ang := (90.0 + (i as f32) * 36.0) * math.DEG2RAD;
+        r : f32 = if (i % 2) == 0 then 0.175 else 0.072;
+        rim[i] = v3(math.cos(ang) * r, cy + math.sin(ang) * r, 0.0);
+    }
+    for i in 0..10 {
+        j := (i + 1) % 10;
+        fc_f := rim[i].add(rim[j]).add(front).scale(1.0 / 3.0);
+        mb.tri(rim[i], rim[j], front, bone, SHRINE_MAT_GOLD, fc_f.sub(center));
+        fc_b := rim[i].add(rim[j]).add(back).scale(1.0 / 3.0);
+        mb.tri(rim[j], rim[i], back, bone, SHRINE_MAT_GOLD, fc_b.sub(center));
+    }
+}
+
+private emit_crystal_heart :: (mb: *ShrineBuilder) {
+    bone :: SHRINE_BONE_BASE + SHRINE_BONE_HEART;
+    cy := SHRINE_HEART_CENTER_Y;
+    center := v3(0.0, cy, 0.0);
+    top := v3(0.0, cy + 0.17, 0.0);
+    bot := v3(0.0, cy - 0.17, 0.0);
+    for k in 0..6 {
+        a0 := (k as f32) * 60.0;
+        a1 := ((k + 1) as f32) * 60.0;
+        p0 := hex_pt(0.10, a0, cy);
+        p1 := hex_pt(0.10, a1, cy);
+        mb.tri(p0, p1, top, bone, SHRINE_MAT_HEART, p0.add(p1).add(top).scale(1.0 / 3.0).sub(center));
+        mb.tri(p1, p0, bot, bone, SHRINE_MAT_HEART, p0.add(p1).add(bot).scale(1.0 / 3.0).sub(center));
+    }
+}
+
+private emit_halo_ring :: (mb: *ShrineBuilder) {
+    bone :: SHRINE_BONE_BASE + SHRINE_BONE_HALO;
+    cy := SHRINE_HEART_CENTER_Y;
+    up := v3(0.0, 1.0, 0.0);
+    segs :: 12;
+    for k in 0..segs {
+        a0 := (k as f32) * (360.0 / (segs as f32));
+        a1 := ((k + 1) as f32) * (360.0 / (segs as f32));
+        mb.quad(
+            hex_pt(0.245, a0, cy), hex_pt(0.245, a1, cy),
+            hex_pt(0.195, a1, cy), hex_pt(0.195, a0, cy),
+            bone, SHRINE_MAT_GOLD, up,
+        );
+    }
+}
+
+private emit_chimes :: (mb: *ShrineBuilder) {
+    xs    : [2]f32 = .[ -SHRINE_CHIME_X, SHRINE_CHIME_X ];
+    bones : [2]i64 = .[ SHRINE_BONE_BASE + SHRINE_BONE_CHIME_L, SHRINE_BONE_BASE + SHRINE_BONE_CHIME_R ];
+    for c in 0..2 {
+        cx := xs[c];
+        bone := bones[c];
+        top := v3(cx, SHRINE_CHIME_PIVOT_Y, 0.0);
+        bot := v3(cx, 0.88, 0.0);
+        wy : f32 = 1.06;
+        wr : f32 = 0.040;
+        mid := v3(cx, wy, 0.0);
+        waist : [4]math.Vec3 = .[
+            v3(cx + wr, wy, 0.0),
+            v3(cx, wy,  wr),
+            v3(cx - wr, wy, 0.0),
+            v3(cx, wy, -wr),
+        ];
+        for i in 0..4 {
+            j := (i + 1) % 4;
+            mb.tri(waist[i], waist[j], top, bone, SHRINE_MAT_GOLD, waist[i].add(waist[j]).add(top).scale(1.0 / 3.0).sub(mid));
+            mb.tri(waist[j], waist[i], bot, bone, SHRINE_MAT_GOLD, waist[i].add(waist[j]).add(bot).scale(1.0 / 3.0).sub(mid));
+        }
+    }
+}
+
+shrine_default_tints :: () -> [SHRINE_MAT_COUNT]Color => .[
+    Color.rgb(0xF7, 0xF3, 0xFF),
+    Color.rgb(0xFF, 0xC7, 0x5C),
+    Color.rgb(0xC9, 0x89, 0x2E),
+    Color.rgb(0xB7, 0x8C, 0xFF),
+    Color.rgb(0xFF, 0xF2, 0xB8),
+];
+
+shrine_build_template :: (mesh: *ShrineMeshData) {
+    _ = SHRINE_BONE_BUDGET_CHECK;
+    if mesh.built return;
+
+    back_sectors  : [3]i64 = .[ 3, 4, 5 ];
+    front_sectors : [3]i64 = .[ 0, 1, 2 ];
+    back_cols     : [3]i64 = .[ 4, 5, 0 ];
+    front_cols    : [3]i64 = .[ 1, 2, 3 ];
+
+    mb := ShrineBuilder{ out = *mesh.verts, cursor = 0 };
+    r_idx : i64 = 0;
+
+    // BACK: pearl, gold, burnished, glass (columns 240, 300, 0 deg and back sectors).
+    r0 := mb.cursor;
+    emit_dais_treads(*mb, back_sectors);
+    for k in back_cols { emit_col_frustum(*mb, k, 0.35, 1.12, 0.055, 0.045, SHRINE_MAT_PEARL); }
+    mesh.ranges[r_idx] = .{ first = r0 as i32, count = (mb.cursor - r0) as i32, mat = SHRINE_MAT_PEARL, layer = SHRINE_LAYER_BACK };
+    process.assert(mesh.ranges[r_idx].count == 117, "back pearl range mismatch");
+    r_idx += 1;
+
+    r0 = mb.cursor;
+    for k in back_cols { emit_col_frustum(*mb, k, 1.12, 1.20, 0.045, 0.078, SHRINE_MAT_GOLD); }
+    emit_architrave(*mb, back_sectors);
+    emit_crown_spikes(*mb, back_cols);
+    mesh.ranges[r_idx] = .{ first = r0 as i32, count = (mb.cursor - r0) as i32, mat = SHRINE_MAT_GOLD, layer = SHRINE_LAYER_BACK };
+    process.assert(mesh.ranges[r_idx].count == 162, "back gold range mismatch");
+    r_idx += 1;
+
+    r0 = mb.cursor;
+    emit_dais_risers(*mb, back_sectors);
+    for k in back_cols { emit_col_frustum(*mb, k, 0.27, 0.35, 0.080, 0.055, SHRINE_MAT_BURNISHED); }
+    mesh.ranges[r_idx] = .{ first = r0 as i32, count = (mb.cursor - r0) as i32, mat = SHRINE_MAT_BURNISHED, layer = SHRINE_LAYER_BACK };
+    process.assert(mesh.ranges[r_idx].count == 126, "back burnished range mismatch");
+    r_idx += 1;
+
+    r0 = mb.cursor;
+    emit_vault_petals(*mb, back_sectors);
+    mesh.ranges[r_idx] = .{ first = r0 as i32, count = (mb.cursor - r0) as i32, mat = SHRINE_MAT_GLASS, layer = SHRINE_LAYER_BACK };
+    process.assert(mesh.ranges[r_idx].count == 36, "back glass range mismatch");
+    r_idx += 1;
+
+    // CORE: crystal heart, halo ring, chimes.
+    r0 = mb.cursor;
+    emit_crystal_heart(*mb);
+    mesh.ranges[r_idx] = .{ first = r0 as i32, count = (mb.cursor - r0) as i32, mat = SHRINE_MAT_HEART, layer = SHRINE_LAYER_CORE };
+    process.assert(mesh.ranges[r_idx].count == 36, "core heart range mismatch");
+    r_idx += 1;
+
+    r0 = mb.cursor;
+    emit_halo_ring(*mb);
+    mesh.ranges[r_idx] = .{ first = r0 as i32, count = (mb.cursor - r0) as i32, mat = SHRINE_MAT_GOLD, layer = SHRINE_LAYER_CORE };
+    process.assert(mesh.ranges[r_idx].count == 72, "core halo range mismatch");
+    r_idx += 1;
+
+    r0 = mb.cursor;
+    emit_chimes(*mb);
+    mesh.ranges[r_idx] = .{ first = r0 as i32, count = (mb.cursor - r0) as i32, mat = SHRINE_MAT_GOLD, layer = SHRINE_LAYER_CORE };
+    process.assert(mesh.ranges[r_idx].count == 48, "core chimes range mismatch");
+    r_idx += 1;
+
+    // FRONT: pearl, gold, burnished, glass (columns 60, 120, 180 deg, front sectors, and finial star).
+    r0 = mb.cursor;
+    emit_dais_treads(*mb, front_sectors);
+    for k in front_cols { emit_col_frustum(*mb, k, 0.35, 1.12, 0.055, 0.045, SHRINE_MAT_PEARL); }
+    mesh.ranges[r_idx] = .{ first = r0 as i32, count = (mb.cursor - r0) as i32, mat = SHRINE_MAT_PEARL, layer = SHRINE_LAYER_FRONT };
+    process.assert(mesh.ranges[r_idx].count == 117, "front pearl range mismatch");
+    r_idx += 1;
+
+    r0 = mb.cursor;
+    for k in front_cols { emit_col_frustum(*mb, k, 1.12, 1.20, 0.045, 0.078, SHRINE_MAT_GOLD); }
+    emit_architrave(*mb, front_sectors);
+    emit_crown_spikes(*mb, front_cols);
+    emit_finial_star(*mb);
+    mesh.ranges[r_idx] = .{ first = r0 as i32, count = (mb.cursor - r0) as i32, mat = SHRINE_MAT_GOLD, layer = SHRINE_LAYER_FRONT };
+    process.assert(mesh.ranges[r_idx].count == 222, "front gold range mismatch");
+    r_idx += 1;
+
+    r0 = mb.cursor;
+    emit_dais_risers(*mb, front_sectors);
+    for k in front_cols { emit_col_frustum(*mb, k, 0.27, 0.35, 0.080, 0.055, SHRINE_MAT_BURNISHED); }
+    mesh.ranges[r_idx] = .{ first = r0 as i32, count = (mb.cursor - r0) as i32, mat = SHRINE_MAT_BURNISHED, layer = SHRINE_LAYER_FRONT };
+    process.assert(mesh.ranges[r_idx].count == 126, "front burnished range mismatch");
+    r_idx += 1;
+
+    r0 = mb.cursor;
+    emit_vault_petals(*mb, front_sectors);
+    mesh.ranges[r_idx] = .{ first = r0 as i32, count = (mb.cursor - r0) as i32, mat = SHRINE_MAT_GLASS, layer = SHRINE_LAYER_FRONT };
+    process.assert(mesh.ranges[r_idx].count == 36, "front glass range mismatch");
+    r_idx += 1;
+
+    process.assert(r_idx == SHRINE_RANGE_COUNT, "shrine range count mismatch");
+    process.assert(mb.cursor == SHRINE_VERTS, "shrine vertex count mismatch");
+    mesh.built = true;
+}
+
+shrine_upload_combined_mesh :: (bank: *SwiftMeshBank, shrine: *ShrineMeshData, renderer: *UIRenderer) -> bool {
+    shrine_build_template(shrine);
+    ok := swift_upload_mesh(bank, renderer, shrine.verts[0..SHRINE_VERTS]);
+    shrine.uploaded = ok;
+    ok
+}
+
+private pivot_mat :: (root: math.Mat4, pivot: math.Vec3, local: math.Mat4) -> math.Mat4 =>
+    root.mul(math.Mat4.translate(pivot.x, pivot.y, pivot.z))
+        .mul(local)
+        .mul(math.Mat4.translate(-pivot.x, -pivot.y, -pivot.z));
+
+shrine_fill_bones_local :: (
+    state: *ShrineAnimState,
+    clock: f32,
+    root_rot: math.Mat4,
+    reduce_motion: bool,
+    out: *[SHRINE_BONES]BoneMatrix,
+) {
+    static_b := mat4_to_bone(root_rot);
+    out.*[SHRINE_BONE_DAIS]      = static_b;
+    out.*[SHRINE_BONE_COLONNADE] = static_b;
+
+    if reduce_motion {
+        out.*[SHRINE_BONE_VAULT]   = static_b;
+        out.*[SHRINE_BONE_FINIAL]  = static_b;
+        out.*[SHRINE_BONE_HEART]   = static_b;
+        m_halo := pivot_mat(root_rot, v3(0.0, SHRINE_HEART_CENTER_Y, 0.0), math.Mat4.rotateX(18.0 * math.DEG2RAD));
+        out.*[SHRINE_BONE_HALO]    = mat4_to_bone(m_halo);
+        out.*[SHRINE_BONE_CHIME_L] = static_b;
+        out.*[SHRINE_BONE_CHIME_R] = static_b;
+        return;
+    }
+
+    vault_sy := 1.0 + 0.012 * math.sin(clock * math.TAU / 5.2);
+    m_vault := pivot_mat(root_rot, v3(0.0, SHRINE_VAULT_PIVOT_Y, 0.0), math.Mat4.scale(1.0, vault_sy, 1.0));
+
+    finial_yaw := clock * 24.0 * math.DEG2RAD;
+    finial_bob := 0.02 * math.sin(clock * math.TAU / 3.8);
+    m_finial := root_rot
+        .mul(math.Mat4.translate(0.0, SHRINE_FINIAL_CENTER_Y + finial_bob, 0.0))
+        .mul(math.Mat4.rotateY(finial_yaw))
+        .mul(math.Mat4.translate(0.0, -SHRINE_FINIAL_CENTER_Y, 0.0));
+
+    heart_yaw := clock * 40.0 * math.DEG2RAD;
+    heart_bob := 0.035 * math.sin(clock * math.TAU / 3.1);
+    hs := state.heart_scale(clock, false);
+    m_heart := root_rot
+        .mul(math.Mat4.translate(0.0, SHRINE_HEART_CENTER_Y + heart_bob, 0.0))
+        .mul(math.Mat4.rotateY(heart_yaw))
+        .mul(math.Mat4.scale(hs, hs, hs))
+        .mul(math.Mat4.translate(0.0, -SHRINE_HEART_CENTER_Y, 0.0));
+
+    halo_precess := clock * 0.21 * math.TAU;
+    m_halo := pivot_mat(root_rot, v3(0.0, SHRINE_HEART_CENTER_Y, 0.0),
+        math.Mat4.rotateY(halo_precess).mul(math.Mat4.rotateX(18.0 * math.DEG2RAD)));
+
+    m_chime_l := pivot_mat(root_rot, v3(-SHRINE_CHIME_X, SHRINE_CHIME_PIVOT_Y, 0.0), math.Mat4.rotateZ(state.chime_ang[0]));
+    m_chime_r := pivot_mat(root_rot, v3( SHRINE_CHIME_X, SHRINE_CHIME_PIVOT_Y, 0.0), math.Mat4.rotateZ(state.chime_ang[1]));
+
+    out.*[SHRINE_BONE_VAULT]   = mat4_to_bone(m_vault);
+    out.*[SHRINE_BONE_FINIAL]  = mat4_to_bone(m_finial);
+    out.*[SHRINE_BONE_HEART]   = mat4_to_bone(m_heart);
+    out.*[SHRINE_BONE_HALO]    = mat4_to_bone(m_halo);
+    out.*[SHRINE_BONE_CHIME_L] = mat4_to_bone(m_chime_l);
+    out.*[SHRINE_BONE_CHIME_R] = mat4_to_bone(m_chime_r);
+}
+
+shrine_fill_bones :: (
+    palette: *[GPU_MAX_BONES]BoneMatrix,
+    state: *ShrineAnimState,
+    clock: f32,
+    root_rot: math.Mat4,
+    reduce_motion: bool,
+) {
+    local : [SHRINE_BONES]BoneMatrix = ---;
+    shrine_fill_bones_local(state, clock, root_rot, reduce_motion, *local);
+    for i in 0..SHRINE_BONES {
+        palette.*[SHRINE_BONE_BASE + i] = local[i];
+    }
+}
+
+private ShrineCpuTri :: struct {
+    p0: Point;
+    p1: Point;
+    p2: Point;
+    depth: f32;
+    color: Color;
+}
+
+private shrine_draw_layer_cpu :: (
+    ctx: *RenderContext,
+    mesh: *ShrineMeshData,
+    shrine_bones: []BoneMatrix,
+    proj_params: SwiftProjParams,
+    layer: i64,
+    tints: [SHRINE_MAT_COUNT]Color,
+    key_dir: math.Vec3,
+) {
+    shrine_build_template(mesh);
+    l_key := if key_dir.length() > 1e-4 then key_dir.normalize() else v3(SHRINE_KEY_X, SHRINE_KEY_Y, SHRINE_KEY_Z).normalize();
+    l_fill := v3(SHRINE_FILL_X, SHRINE_FILL_Y, SHRINE_FILL_Z).normalize();
+
+    tris : [SHRINE_TRIS]ShrineCpuTri = ---;
+    tri_n : i64 = 0;
+    for r_i in 0..SHRINE_RANGE_COUNT {
+        rg := mesh.ranges[r_i];
+        if rg.layer != layer continue;
+        t_start := (rg.first as i64) / 3;
+        t_count := (rg.count as i64) / 3;
+        base := tints[rg.mat];
+        for t in 0..t_count {
+            idx := (t_start + t) * 3;
+            v0 := mesh.verts[idx + 0];
+            v1 := mesh.verts[idx + 1];
+            v2 := mesh.verts[idx + 2];
+            b_idx := v0.bone - SHRINE_BONE_BASE;
+            bm := shrine_bones[b_idx];
+
+            w0 := swift_bone_transform_pos(bm, v0.pos);
+            w1 := swift_bone_transform_pos(bm, v1.pos);
+            w2 := swift_bone_transform_pos(bm, v2.pos);
+
+            n := bone_transform_dir(bm, v0.normal).normalize();
+            key := math.max(n.dot(l_key), 0.0);
+            fill := math.max(n.dot(l_fill), 0.0);
+            lum := if rg.mat == SHRINE_MAT_HEART
+                then 0.72 + 0.28 * key + 0.12 * fill
+                else 0.30 + 0.60 * key + 0.20 * fill;
+            col := Color{
+                r = clamp_u8((base.r as f32) * lum),
+                g = clamp_u8((base.g as f32) * lum),
+                b = clamp_u8((base.b as f32) * lum),
+                a = base.a,
+            };
+            tris[tri_n] = ShrineCpuTri{
+                p0 = swift_project_point(proj_params, w0),
+                p1 = swift_project_point(proj_params, w1),
+                p2 = swift_project_point(proj_params, w2),
+                depth = (w0.z + w1.z + w2.z) / 3.0,
+                color = col,
+            };
+            tri_n += 1;
+        }
+    }
+
+    for i in 1..tri_n {
+        cur := tris[i];
+        j := i;
+        while j > 0 and tris[j - 1].depth > cur.depth {
+            tris[j] = tris[j - 1];
+            j -= 1;
+        }
+        tris[j] = cur;
+    }
+
+    path := Path.init();
+    defer path.deinit();
+    for i in 0..tri_n {
+        tr := tris[i];
+        path.reset();
+        path.moveTo(tr.p0.x, tr.p0.y);
+        path.lineTo(tr.p1.x, tr.p1.y);
+        path.lineTo(tr.p2.x, tr.p2.y);
+        path.close();
+        ctx.addFill(*path, tr.color);
+    }
+}
+
+shrine_draw_layer :: (
+    ctx: *RenderContext,
+    mesh: *ShrineMeshData,
+    shrine_bones: []BoneMatrix,
+    proj_params: SwiftProjParams,
+    layer: i64,
+    tints: [SHRINE_MAT_COUNT]Color,
+    use_gpu: bool,
+    key_dir: math.Vec3 = .{ x = SHRINE_KEY_X, y = SHRINE_KEY_Y, z = SHRINE_KEY_Z },
+) {
+    shrine_build_template(mesh);
+    if !use_gpu or !mesh.uploaded {
+        shrine_draw_layer_cpu(ctx, mesh, shrine_bones, proj_params, layer, tints, key_dir);
+        return;
+    }
+    proj := swift_build_proj(proj_params);
+    base_idx : i32 = SHRINE_VERTS_OFFSET as i32;
+    for r_i in 0..SHRINE_RANGE_COUNT {
+        rg := mesh.ranges[r_i];
+        if rg.layer != layer continue;
+        ctx.addSkinnedMesh(base_idx + rg.first, rg.count, proj, tints[rg.mat]);
+    }
+}
+
+shrine_draw_post_fx :: (
+    ctx: *RenderContext,
+    shrine_bones: []BoneMatrix,
+    proj_params: SwiftProjParams,
+    heart_scale: f32,
+    heart_glow_alpha: f32 = 0.35,
+    rim_glint_alpha: f32 = 0.0,
+) {
+    u_px := proj_params.sc / SHRINE_UNIT_PX;
+
+    // Soft cream-lilac cloud mist veil nests the stepped dais organically into summit_shrine_cloud.
+    mist_w := 2.25 * proj_params.sc;
+    mist_h := 0.44 * proj_params.sc;
+    if mist_w > 2.0 and mist_h > 1.0 {
+        mist := RadialGradient{
+            center = Point{ x = 0.5, y = 0.55 },
+            radius = Size{ width = 0.5, height = 0.5 },
+            stops = .[
+                GradientStop{ at = 0.0,  color = Color{ r = 0xFD, g = 0xEC, b = 0xD8, a = 115 } },
+                GradientStop{ at = 0.55, color = Color{ r = 0xF5, g = 0xDF, b = 0xD2, a = 64  } },
+                GradientStop{ at = 1.0,  color = Color{ r = 0xF5, g = 0xDF, b = 0xD2, a = 0   } },
+            ],
+        };
+        ctx.addRoundedRect(
+            Frame.make(proj_params.ax - mist_w * 0.5, proj_params.ay - mist_h * 0.42, mist_w, mist_h),
+            mist, mist_h * 0.5);
+    }
+
+    if heart_glow_alpha > 0.004 {
+        hc_world := swift_bone_transform_pos(shrine_bones[SHRINE_BONE_HEART], v3(0.0, SHRINE_HEART_CENTER_Y, 0.0));
+        hc := swift_project_point(proj_params, hc_world);
+        r := 16.0 * u_px * math.clamp(heart_scale, 0.85, 1.35);
+        if r > 1.0 {
+            a_core := clamp_u8(math.clamp(heart_glow_alpha, 0.0, 1.0) * 255.0);
+            a_mid  := clamp_u8(math.clamp(heart_glow_alpha * 0.42, 0.0, 1.0) * 255.0);
+            glow := RadialGradient{
+                center = Point{ x = 0.5, y = 0.5 },
+                radius = Size{ width = 0.5, height = 0.5 },
+                stops = .[
+                    GradientStop{ at = 0.0,  color = Color{ r = 0xFF, g = 0xE9, b = 0xA8, a = a_core } },
+                    GradientStop{ at = 0.45, color = Color{ r = 0xFF, g = 0xE9, b = 0xA8, a = a_mid  } },
+                    GradientStop{ at = 1.0,  color = Color{ r = 0xFF, g = 0xE9, b = 0xA8, a = 0      } },
+                ],
+            };
+            ctx.addRoundedRect(Frame.make(hc.x - r, hc.y - r, r * 2.0, r * 2.0), glow, r);
+        }
+    }
+
+    if rim_glint_alpha > 0.005 {
+        glint_col := Color.rgba(0xFF, 0xE2, 0xA0, clamp_u8(math.clamp(rim_glint_alpha, 0.0, 1.0) * 255.0));
+        stroke := StrokeStyle{ width = math.max(0.8, 1.2 * u_px), cap = .round };
+        path := Path.init();
+        defer path.deinit();
+        bm := shrine_bones[SHRINE_BONE_COLONNADE];
+        for k in 0..6 {
+            rad := ((k as f32) * 60.0) * math.DEG2RAD;
+            cx := 0.60 * math.cos(rad);
+            cz := 0.60 * math.sin(rad);
+            p_bot := swift_project_point(proj_params, swift_bone_transform_pos(bm, v3(cx + 0.055, 0.35, cz)));
+            p_top := swift_project_point(proj_params, swift_bone_transform_pos(bm, v3(cx + 0.045, 1.12, cz)));
+            path.reset();
+            path.moveTo(p_bot.x, p_bot.y);
+            path.lineTo(p_top.x, p_top.y);
+            ctx.addStroke(*path, glint_col, stroke);
+        }
+    }
+}

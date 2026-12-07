@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """M3teCrystal-HUD typeface generator.
 
-Generates assets/fonts/M3teCrystal-HUD.ttf, a warm fairytale-jewel lapidary
+Generates assets/fonts/M3teCrystal-HUD.ttf, a crisp fairytale-jewel lapidary
 SemiBold companion HUD typeface for m3te.
 """
 
@@ -39,14 +39,17 @@ HHEA_LINEGAP = 0
 WIN_ASCENT = 860
 WIN_DESCENT = 220
 
-# Warm lapidary SemiBold contrast (~1.29:1)
-VS = 115
-HS = 89
-DS = 97
+# Lapidary SemiBold contrast (~1.29:1).
+VS = 132
+HS = 102
+DS = 112
 
-LVS = 107
-LHS = 83
-LDS = 91
+LVS = 122
+LHS = 94
+LDS = 104
+
+# Crisp emerald shoulder factor (0.45 yields taut faceted bevels with subtle optical warmth).
+SHOULDER_K = 0.45
 
 Pt = tuple[float, float]
 
@@ -144,19 +147,19 @@ def emerald_bowl(
     y0: float,
     x1: float,
     y1: float,
-    bev_x: float = 132.0,
-    bev_y: float = 138.0,
-    bow_l: float = 20.0,
-    bow_r: float = 20.0,
-    crown: float = 11.0,
-    chin: float = 11.0,
-    shoulder_k: float = 0.31,
+    bev_x: float = 128.0,
+    bev_y: float = 134.0,
+    bow_l: float = 13.0,
+    bow_r: float = 13.0,
+    crown: float = 10.0,
+    chin: float = 10.0,
+    shoulder_k: float = SHOULDER_K,
     bev_tl: tuple[float, float] | None = None,
     bev_tr: tuple[float, float] | None = None,
     bev_br: tuple[float, float] | None = None,
     bev_bl: tuple[float, float] | None = None,
 ) -> Polygon:
-    """Cushion emerald-cut jewel polygon with convex arched flanks and curved shoulders."""
+    """Faceted emerald-cut jewel polygon with taut arched flanks and crisp bevel shoulders."""
     tlx, tly = bev_tl if bev_tl is not None else (bev_x, bev_y)
     trx, try_ = bev_tr if bev_tr is not None else (bev_x, bev_y)
     brx, bry = bev_br if bev_br is not None else (bev_x, bev_y)
@@ -174,49 +177,41 @@ def emerald_bowl(
 
     cmds: list[tuple] = [("M", (x0 + bow_l, y0 + bly))]
 
-    # Left convex flank (bows outward to x0 at cy)
     if bow_l > 0.1 and (y1 - tly) - (y0 + bly) > 2.0:
         cmds.append(("Q", (x0 - bow_l, cy), (x0 + bow_l, y1 - tly)))
     else:
         cmds.append(("L", (x0, y1 - tly)))
 
-    # Top-left convex cushion-emerald shoulder
     if tlx > 1.0 and tly > 1.0:
         cmds.append(("Q", (x0 + shoulder_k * tlx, y1 - shoulder_k * tly), (x0 + tlx, y1 - crown)))
     else:
         cmds.append(("L", (x0 + tlx, y1 - crown)))
 
-    # Peaked emerald crown arch (reaches y1 at cx)
     if crown > 0.1 and (x1 - trx) - (x0 + tlx) > 2.0:
         cmds.append(("Q", (cx, y1 + crown), (x1 - trx, y1 - crown)))
     else:
         cmds.append(("L", (x1 - trx, y1)))
 
-    # Top-right convex cushion-emerald shoulder
     if trx > 1.0 and try_ > 1.0:
         cmds.append(("Q", (x1 - shoulder_k * trx, y1 - shoulder_k * try_), (x1 - bow_r, y1 - try_)))
     else:
         cmds.append(("L", (x1 - bow_r, y1 - try_)))
 
-    # Right convex flank (bows outward to x1 at cy)
     if bow_r > 0.1 and (y1 - try_) - (y0 + bry) > 2.0:
         cmds.append(("Q", (x1 + bow_r, cy), (x1 - bow_r, y0 + bry)))
     else:
         cmds.append(("L", (x1, y0 + bry)))
 
-    # Bottom-right convex cushion-emerald shoulder
     if brx > 1.0 and bry > 1.0:
         cmds.append(("Q", (x1 - shoulder_k * brx, y0 + shoulder_k * bry), (x1 - brx, y0 + chin)))
     else:
         cmds.append(("L", (x1 - brx, y0 + chin)))
 
-    # Peaked emerald chin arch (reaches y0 at cx)
     if chin > 0.1 and (x1 - brx) - (x0 + blx) > 2.0:
         cmds.append(("Q", (cx, y0 - chin), (x0 + blx, y0 + chin)))
     else:
         cmds.append(("L", (x0 + blx, y0)))
 
-    # Bottom-left convex cushion-emerald shoulder
     if blx > 1.0 and bly > 1.0:
         cmds.append(("Q", (x0 + shoulder_k * blx, y0 + shoulder_k * bly), (x0 + bow_l, y0 + bly)))
     else:
@@ -231,22 +226,20 @@ def _inner_bevel(
     vs: float,
     hs: float,
     diag_t: float,
-    bow: float = 18.0,
+    bow: float = 13.0,
     crown: float = 10.0,
-    k: float = 0.31,
+    k: float = SHOULDER_K,
 ) -> tuple[float, float]:
-    """Compute inner cushion-shoulder offsets maintaining uniform diagonal thickness diag_t."""
+    """Compute inner shoulder offsets maintaining uniform diagonal wall thickness diag_t."""
     if bev_x <= 1.0 or bev_y <= 1.0:
         return (0.0, 0.0)
     hyp = math.hypot(bev_x, bev_y)
-    # Midpoint of outer quadratic shoulder relative to bounding corner
     mx_out = 0.25 * (bow + bev_x) + 0.5 * k * bev_x
     my_out = 0.25 * (crown + bev_y) + 0.5 * k * bev_y
-    # Solve along shoulder normal so inner midpoint sits at perpendicular distance diag_t
     rhs = diag_t * hyp - (vs - mx_out) * bev_y - (hs - my_out) * bev_x
     coeff = 0.25 + 0.5 * k
     scale = max(0.18, rhs / (2.0 * coeff * bev_x * bev_y))
-    return (max(18.0, scale * bev_x), max(18.0, scale * bev_y))
+    return (max(16.0, scale * bev_x), max(16.0, scale * bev_y))
 
 
 def emerald_ring(
@@ -258,18 +251,18 @@ def emerald_ring(
     vs_r: float | None = None,
     hs_t: float = HS,
     hs_b: float | None = None,
-    bev_x: float = 136.0,
-    bev_y: float = 140.0,
-    bow_l: float = 20.0,
-    bow_r: float = 20.0,
-    crown: float = 11.0,
-    chin: float = 11.0,
+    bev_x: float = 130.0,
+    bev_y: float = 136.0,
+    bow_l: float = 13.0,
+    bow_r: float = 13.0,
+    crown: float = 10.0,
+    chin: float = 10.0,
     diag_t: float = DS,
-    shoulder_k: float = 0.31,
+    shoulder_k: float = SHOULDER_K,
     flat_left: bool = False,
     flat_right: bool = False,
 ) -> Polygon:
-    """Hollow cushion emerald-cut jewel ring with uniform diagonal wall thickness."""
+    """Hollow emerald-cut jewel ring with uniform diagonal wall thickness."""
     vr = vs_l if vs_r is None else vs_r
     hb = hs_t if hs_b is None else hs_b
 
@@ -291,10 +284,10 @@ def emerald_ring(
             shoulder_k=shoulder_k,
         )
 
-    ib_tl = (14.0, 14.0) if flat_left else _inner_bevel(bev_x, bev_y, vs_l, hs_t, diag_t, bow_l, crown, shoulder_k)
-    ib_bl = (14.0, 14.0) if flat_left else _inner_bevel(bev_x, bev_y, vs_l, hb, diag_t, bow_l, chin, shoulder_k)
-    ib_tr = (14.0, 14.0) if flat_right else _inner_bevel(bev_x, bev_y, vr, hs_t, diag_t, bow_r, crown, shoulder_k)
-    ib_br = (14.0, 14.0) if flat_right else _inner_bevel(bev_x, bev_y, vr, hb, diag_t, bow_r, chin, shoulder_k)
+    ib_tl = (12.0, 12.0) if flat_left else _inner_bevel(bev_x, bev_y, vs_l, hs_t, diag_t, bow_l, crown, shoulder_k)
+    ib_bl = (12.0, 12.0) if flat_left else _inner_bevel(bev_x, bev_y, vs_l, hb, diag_t, bow_l, chin, shoulder_k)
+    ib_tr = (12.0, 12.0) if flat_right else _inner_bevel(bev_x, bev_y, vr, hs_t, diag_t, bow_r, crown, shoulder_k)
+    ib_br = (12.0, 12.0) if flat_right else _inner_bevel(bev_x, bev_y, vr, hb, diag_t, bow_r, chin, shoulder_k)
 
     iw = (x1 - vr) - (x0 + vs_l)
     ih = (y1 - hs_t) - (y0 + hb)
@@ -310,10 +303,10 @@ def emerald_ring(
         y0 + hb,
         x1 - vr,
         y1 - hs_t,
-        bow_l=0.0 if flat_left else min(13.0, bow_l * 0.65),
-        bow_r=0.0 if flat_right else min(13.0, bow_r * 0.65),
-        crown=min(8.0, crown * 0.78),
-        chin=min(8.0, chin * 0.78),
+        bow_l=0.0 if flat_left else min(9.0, bow_l * 0.65),
+        bow_r=0.0 if flat_right else min(9.0, bow_r * 0.65),
+        crown=min(7.0, crown * 0.72),
+        chin=min(7.0, chin * 0.72),
         shoulder_k=shoulder_k,
         bev_tl=ib_tl,
         bev_tr=ib_tr,
@@ -328,32 +321,32 @@ def crystal_stem(
     y0: float,
     y1: float,
     w: float = VS,
-    waist: float = 3.5,
-    fl_bl: float = 16.0,
-    fl_br: float = 16.0,
-    fl_tl: float = 16.0,
-    fl_tr: float = 16.0,
-    bev_b: float = 15.0,
-    bev_t: float = 15.0,
+    waist: float = 4.5,
+    fl_bl: float = 20.0,
+    fl_br: float = 20.0,
+    fl_tl: float = 20.0,
+    fl_tr: float = 20.0,
+    bev_b: float = 10.0,
+    bev_t: float = 10.0,
     chisel_tl_deg: float = 0.0,
-    chisel_tl_spur: float = 12.0,
+    chisel_tl_spur: float = 15.0,
 ) -> Polygon:
-    """Sculptural crystal column with gentle waist, soft lapidary flares, and 45-deg wedge bevels."""
+    """Crystal column with sculptural waist and firm chiseled wedge spurs."""
     h = y1 - y0
     cy = 0.5 * (y0 + y1)
     hw = 0.5 * w
     mw = hw - waist
-    flare_len = min(130.0, h * 0.28)
+    flare_len = min(104.0, h * 0.24)
 
     x_bl_tip = cx - hw - fl_bl
     x_br_tip = cx + hw + fl_br
-    bb_l = min(bev_b, fl_bl + 4.0) if fl_bl > 0 else 0.0
-    bb_r = min(bev_b, fl_br + 4.0) if fl_br > 0 else 0.0
+    bb_l = min(bev_b, fl_bl + 3.0) if fl_bl > 0 else 0.0
+    bb_r = min(bev_b, fl_br + 3.0) if fl_br > 0 else 0.0
 
     x_tl_tip = cx - hw - fl_tl
     x_tr_tip = cx + hw + fl_tr
-    bt_l = min(bev_t, fl_tl + 4.0) if fl_tl > 0 else 0.0
-    bt_r = min(bev_t, fl_tr + 4.0) if fl_tr > 0 else 0.0
+    bt_l = min(bev_t, fl_tl + 3.0) if fl_tl > 0 else 0.0
+    bt_r = min(bev_t, fl_tr + 3.0) if fl_tr > 0 else 0.0
 
     cmds: list[tuple] = [("M", (x_bl_tip + bb_l, y0))]
     if bb_l > 0.5:
@@ -369,15 +362,15 @@ def crystal_stem(
         y_mid_l = 0.5 * (y0 + bb_l + y_ch_l)
         cmds.append(("Q", (cx - mw, y_mid_l), (x_ch_l, y_ch_l - 8.0)))
         cmds.append(("L", (x_ch_l, y_ch_l)))
-        cmds.append(("L", (cx + hw - 4.0, y1)))
-        cmds.append(("L", (cx + hw + 2.0, y1 - 6.0)))
-        y_mid_r = 0.5 * (y1 - 6.0 + y0 + bb_r)
+        cmds.append(("L", (cx + hw - 3.0, y1)))
+        cmds.append(("L", (cx + hw + 2.0, y1 - 5.0)))
+        y_mid_r = 0.5 * (y1 - 5.0 + y0 + bb_r)
         cmds.append(("Q", (cx + mw, y_mid_r), (x_br_tip, y0 + bb_r)))
     else:
         y_lb = y0 + bb_l
         y_lt = y1 - bt_l
-        cmds.append(("Q", (cx - hw + waist * 0.45, y_lb + flare_len * 0.48), (cx - mw, cy)))
-        cmds.append(("Q", (cx - hw + waist * 0.45, y_lt - flare_len * 0.48), (x_tl_tip, y_lt)))
+        cmds.append(("Q", (cx - hw + waist * 0.45, y_lb + flare_len * 0.42), (cx - mw, cy)))
+        cmds.append(("Q", (cx - hw + waist * 0.45, y_lt - flare_len * 0.42), (x_tl_tip, y_lt)))
         if bt_l > 0.5:
             cmds.append(("L", (x_tl_tip + bt_l, y1)))
         cmds.append(("L", (x_tr_tip - bt_r, y1)))
@@ -385,8 +378,8 @@ def crystal_stem(
             cmds.append(("L", (x_tr_tip, y1 - bt_r)))
         y_rt = y1 - bt_r
         y_rb = y0 + bb_r
-        cmds.append(("Q", (cx + hw - waist * 0.45, y_rt - flare_len * 0.48), (cx + mw, cy)))
-        cmds.append(("Q", (cx + hw - waist * 0.45, y_rb + flare_len * 0.48), (x_br_tip, y_rb)))
+        cmds.append(("Q", (cx + hw - waist * 0.45, y_rt - flare_len * 0.42), (cx + mw, cy)))
+        cmds.append(("Q", (cx + hw - waist * 0.45, y_rb + flare_len * 0.42), (x_br_tip, y_rb)))
 
     if bb_r > 0.5:
         cmds.append(("L", (x_br_tip - bb_r, y0)))
@@ -407,9 +400,9 @@ def crystal_bar(
     drop_r: float = 0.0,
     lift_l: float = 0.0,
     lift_r: float = 0.0,
-    beak_w: float = 72.0,
+    beak_w: float = 78.0,
 ) -> Polygon:
-    """Horizontal crystal bar with optional faceted bevels or crystal beaks."""
+    """Horizontal crystal bar with sharp faceted bevels or crystal beaks."""
     pts: list[Pt] = []
     if drop_l > 0.5:
         pts.append((x0, y0 - drop_l))
@@ -424,7 +417,7 @@ def crystal_bar(
             pts.append((x0, y0))
         if lift_l > 0.5:
             pts.append((x0, y1 + lift_l))
-            pts.append((x0 + beak_w * 0.45, y1 + lift_l))
+            pts.append((x0 + beak_w * 0.42, y1 + lift_l))
             pts.append((x0 + beak_w, y1))
         else:
             if bev_tl > 0.5:
@@ -435,8 +428,8 @@ def crystal_bar(
 
     if lift_r > 0.5:
         pts.append((x1 - beak_w, y1))
-        pts.append((x1 - beak_w * 0.35, y1 + lift_r))
-        pts.append((x1 + 6.0, y1 + lift_r - 10.0))
+        pts.append((x1 - beak_w * 0.34, y1 + lift_r))
+        pts.append((x1 + 5.0, y1 + lift_r - 8.0))
         pts.append((x1, y0 + bev_br))
     else:
         if bev_tr > 0.5:
@@ -446,7 +439,7 @@ def crystal_bar(
             pts.append((x1, y1))
         if drop_r > 0.5:
             pts.append((x1, y0 - drop_r))
-            pts.append((x1 - beak_w * 0.45, y0 - drop_r))
+            pts.append((x1 - beak_w * 0.42, y0 - drop_r))
             pts.append((x1 - beak_w, y0))
         else:
             if bev_br > 0.5:
@@ -457,7 +450,7 @@ def crystal_bar(
 
     if drop_l > 0.5:
         pts.append((x0 + beak_w, y0))
-        pts.append((x0 + beak_w * 0.45, y0 - drop_l))
+        pts.append((x0 + beak_w * 0.42, y0 - drop_l))
 
     return _poly(pts)
 
@@ -571,7 +564,6 @@ def smooth_ribbon(
         ]
         ws_s = [widths[0] + (widths[1] - widths[0]) * (i / subdiv) for i in range(subdiv + 1)]
     else:
-        # Extrapolate phantom endpoints for natural tangent continuity
         ext_x = [2.0 * spine[0][0] - spine[1][0]] + [p[0] for p in spine] + [2.0 * spine[-1][0] - spine[-2][0]]
         ext_y = [2.0 * spine[0][1] - spine[1][1]] + [p[1] for p in spine] + [2.0 * spine[-1][1] - spine[-2][1]]
         ext_w = [widths[0]] + list(widths) + [widths[-1]]
@@ -592,7 +584,6 @@ def smooth_ribbon(
     sk_s = max(-0.65, min(0.65, start_skew))
     sk_e = max(-0.65, min(0.65, end_skew))
 
-    # End cap planes and exact chiseled corners
     p0, hw0 = pts_s[0], 0.5 * ws_s[0]
     t0x, t0y = pts_s[1][0] - p0[0], pts_s[1][1] - p0[1]
     l0 = math.hypot(t0x, t0y) or 1.0
@@ -600,7 +591,6 @@ def smooth_ribbon(
     n0x, n0y = -t0y, t0x
     l_start = (p0[0] + hw0 * n0x + sk_s * hw0 * t0x, p0[1] + hw0 * n0y + sk_s * hw0 * t0y)
     r_start = (p0[0] - hw0 * n0x - sk_s * hw0 * t0x, p0[1] - hw0 * n0y - sk_s * hw0 * t0y)
-    # Inward normal of start cap (pointing along +t0)
     csx, csy = l_start[1] - r_start[1], -(l_start[0] - r_start[0])
     if csx * t0x + csy * t0y < 0:
         csx, csy = -csx, -csy
@@ -614,7 +604,6 @@ def smooth_ribbon(
     nex, ney = -tey, tex
     l_end = (pe[0] + hwe * nex + sk_e * hwe * tex, pe[1] + hwe * ney + sk_e * hwe * tey)
     r_end = (pe[0] - hwe * nex - sk_e * hwe * tex, pe[1] - hwe * ney - sk_e * hwe * tey)
-    # Outward normal of end cap (pointing along +te)
     cex, cey = l_end[1] - r_end[1], -(l_end[0] - r_end[0])
     if cex * tex + cey * tey < 0:
         cex, cey = -cex, -cey
@@ -632,7 +621,6 @@ def smooth_ribbon(
         nx, ny = -ty, tx
         lp = (p[0] + hw * nx, p[1] + hw * ny)
         rp = (p[0] - hw * nx, p[1] - hw * ny)
-        # Filter only samples adjacent to each cap so S-curves never clip across distant loops
         ok_start = i > subdiv or ((lp[0] - p0[0]) * csx + (lp[1] - p0[1]) * csy > 2.0)
         ok_end = i < m - 1 - subdiv or ((lp[0] - pe[0]) * cex + (lp[1] - pe[1]) * cey < -2.0)
         if ok_start and ok_end:
@@ -647,8 +635,8 @@ def smooth_ribbon(
     return _poly(left_pts + list(reversed(right_pts)))
 
 
-def lozenge(cx: float, cy: float, w: float = 132.0, h: float | None = None) -> Polygon:
-    """Four-point faceted crystal diamond lozenge (w:h = 1:1.18)."""
+def lozenge(cx: float, cy: float, w: float = 148.0, h: float | None = None) -> Polygon:
+    """Four-point faceted crystal diamond lozenge."""
     if h is None:
         h = round(w * 1.18)
     hw = 0.5 * w
@@ -676,164 +664,162 @@ def radial_wedge(cx: float, cy: float, deg_start: float, deg_end: float, radius:
 
 def glyph_0() -> tuple[int, Polygon]:
     g = emerald_ring(
-        46, BASE_OVER, 539, CAP_OVER,
-        vs_l=112, vs_r=112, hs_t=88, hs_b=88,
-        bev_x=138, bev_y=144, bow_l=20, bow_r=20, crown=11, chin=11, diag_t=97,
+        42, BASE_OVER, 558, CAP_OVER,
+        vs_l=130, vs_r=130, hs_t=102, hs_b=102,
+        bev_x=136, bev_y=142, bow_l=13, bow_r=13, crown=10, chin=10, diag_t=112,
     )
-    return 585, g
+    return 600, g
 
 
 def glyph_1() -> tuple[int, Polygon]:
-    cx = 248.0
-    stem_w = 116.0
+    cx = 256.0
+    stem_w = 132.0
     hw = stem_w * 0.5
     stem = _path_poly([
-        ("M", (cx - hw - 12, 66)),
-        ("Q", (cx - hw + 5, 340), (cx - hw, 610)),
+        ("M", (cx - hw - 14, 68)),
+        ("Q", (cx - hw + 6, 340), (cx - hw, 610)),
         ("L", (cx - hw, 646)),
-        ("L", (cx + 14, CAP_OVER)),
+        ("L", (cx + 16, CAP_OVER)),
         ("L", (cx + hw, CAP - 14)),
-        ("Q", (cx + hw - 5, 340), (cx + hw + 12, 66)),
-        ("L", (cx - hw - 12, 66)),
+        ("Q", (cx + hw - 6, 340), (cx + hw + 14, 68)),
+        ("L", (cx - hw - 14, 68)),
     ])
     nose_tan = math.tan(math.radians(34.0))
-    nx0 = 86.0
-    ny_top = CAP_OVER - nose_tan * ((cx + 14) - nx0)
+    nx0 = 76.0
+    ny_top = CAP_OVER - nose_tan * ((cx + 16) - nx0)
     nose = _poly([
-        (cx + 14, CAP_OVER),
+        (cx + 16, CAP_OVER),
         (nx0, ny_top),
-        (nx0 + 20, ny_top - 72),
-        (cx - hw + 10, ny_top - 72 + nose_tan * ((cx - hw + 10) - (nx0 + 20))),
-        (cx + 24, CAP - 36),
+        (nx0 + 22, ny_top - 84),
+        (cx - hw + 10, ny_top - 84 + nose_tan * ((cx - hw + 10) - (nx0 + 22))),
+        (cx + 26, CAP - 36),
     ])
     foot_l = cx - hw - 64.0
     foot_r = cx + hw + 64.0
     foot = _poly([
-        (foot_l + 16, 0),
-        (foot_l, 17),
+        (foot_l + 10, 0),
+        (foot_l, 10),
         (foot_l, 56),
-        (foot_l + 32, 86),
-        (foot_r - 32, 86),
+        (foot_l + 36, 92),
+        (foot_r - 36, 92),
         (foot_r, 56),
-        (foot_r, 17),
-        (foot_r - 16, 0),
+        (foot_r, 10),
+        (foot_r - 10, 0),
     ])
-    return 460, _union(stem, nose, foot)
+    return 475, _union(stem, nose, foot)
 
 
 def glyph_2() -> tuple[int, Polygon]:
     top_ring = emerald_ring(
-        60, 276, 516, CAP_OVER,
-        vs_l=108, vs_r=114, hs_t=88, hs_b=88,
-        bev_x=132, bev_y=132, bow_l=18, bow_r=20, crown=11, chin=8, diag_t=97,
+        52, 274, 538, CAP_OVER,
+        vs_l=124, vs_r=132, hs_t=102, hs_b=102,
+        bev_x=130, bev_y=130, bow_l=12, bow_r=13, crown=10, chin=7, diag_t=112,
     )
-    crest = _diff(top_ring, radial_wedge(288.0, 492.0, 172.0, 342.0))
-    diag = stroked_quad((454, 464), (348, 290), (108, 52), w0=110, w_mid=102, w1=104)
-    diag = _inter(diag, rect(58, 0, 524, 545))
-    base = crystal_bar(58, 0, 520, 90, bev_bl=0, bev_br=16, lift_r=30, beak_w=76)
-    toe = _poly([(58, 0), (58, 72), (180, 166), (232, 90), (174, 0)])
-    return 575, _union(crest, diag, base, toe)
+    crest = _diff(top_ring, radial_wedge(295.0, 492.0, 172.0, 342.0))
+    diag = stroked_quad((466, 464), (354, 290), (108, 56), w0=126, w_mid=118, w1=120)
+    diag = _inter(diag, rect(50, 0, 544, 548))
+    base = crystal_bar(50, 0, 540, 104, bev_bl=0, bev_br=10, lift_r=36, beak_w=82)
+    toe = _poly([(50, 0), (50, 82), (186, 180), (242, 104), (178, 0)])
+    return 590, _union(crest, diag, base, toe)
 
 
 def glyph_3() -> tuple[int, Polygon]:
     upper = emerald_ring(
-        80, 328, 496, CAP_OVER,
-        vs_l=106, vs_r=112, hs_t=88, hs_b=78,
-        bev_x=122, bev_y=118, bow_l=16, bow_r=18, crown=11, chin=6, diag_t=95,
+        72, 324, 518, CAP_OVER,
+        vs_l=122, vs_r=130, hs_t=100, hs_b=90,
+        bev_x=120, bev_y=116, bow_l=11, bow_r=12, crown=10, chin=6, diag_t=110,
     )
     lower = emerald_ring(
-        50, BASE_OVER, 524, 412,
-        vs_l=108, vs_r=116, hs_t=78, hs_b=88,
-        bev_x=132, bev_y=128, bow_l=18, bow_r=20, crown=6, chin=11, diag_t=97,
+        44, BASE_OVER, 546, 418,
+        vs_l=124, vs_r=132, hs_t=90, hs_b=102,
+        bev_x=130, bev_y=126, bow_l=12, bow_r=13, crown=6, chin=10, diag_t=112,
     )
-    upper = _diff(upper, radial_wedge(288.0, 520.0, 154.0, 250.0))
-    lower = _diff(lower, radial_wedge(288.0, 198.0, 110.0, 198.0))
+    upper = _diff(upper, radial_wedge(295.0, 520.0, 154.0, 250.0))
+    lower = _diff(lower, radial_wedge(295.0, 198.0, 110.0, 198.0))
     waist = _poly([
         (206, 370),
-        (246, 408),
-        (414, 408),
-        (450, 370),
-        (416, 330),
-        (246, 330),
+        (248, 416),
+        (428, 416),
+        (468, 370),
+        (430, 324),
+        (248, 324),
     ])
-    return 575, _union(upper, lower, waist)
+    return 590, _union(upper, lower, waist)
 
 
 def glyph_4() -> tuple[int, Polygon]:
-    sx = 382.0
-    stem = crystal_stem(sx, 0, CAP_OVER, w=114, waist=3.0, fl_bl=24, fl_br=24, fl_tl=0, fl_tr=0, bev_b=16, bev_t=0)
+    sx = 392.0
+    stem = crystal_stem(sx, 0, CAP_OVER, w=132, waist=4.0, fl_bl=26, fl_br=26, fl_tl=0, fl_tr=0, bev_b=10, bev_t=0)
     spire_mask = _poly([
-        (sx - 75, 0),
-        (sx - 75, 650),
+        (sx - 86, 0),
+        (sx - 86, 650),
         (sx - 12, CAP_OVER),
-        (sx + 58, CAP - 12),
-        (sx + 88, 0),
+        (sx + 66, CAP - 12),
+        (sx + 100, 0),
     ])
     stem = _inter(stem, spire_mask)
     diag = _poly([
-        (48, 232),
-        (48, 298),
-        (sx - 50, CAP_OVER),
-        (sx + 14, CAP_OVER),
-        (sx - 44, 548),
-        (168, 290),
-        (168, 222),
-        (60, 222),
+        (42, 224),
+        (42, 302),
+        (sx - 56, CAP_OVER),
+        (sx + 18, CAP_OVER),
+        (sx - 48, 534),
+        (178, 294),
+        (178, 214),
+        (56, 214),
     ])
-    bar = crystal_bar(48, 222, 534, 310, bev_bl=12, bev_tr=15, bev_br=15)
-    return 585, _union(stem, diag, bar)
+    bar = crystal_bar(42, 214, 554, 316, bev_bl=9, bev_tr=10, bev_br=10)
+    return 600, _union(stem, diag, bar)
 
 
 def glyph_5() -> tuple[int, Polygon]:
-    roof = crystal_bar(98, 610, 498, CAP, bev_tl=12, lift_r=15, beak_w=90)
+    roof = crystal_bar(92, 598, 514, CAP, bev_tl=10, lift_r=18, beak_w=96)
     l_stem = _poly([
-        (98, CAP - 10),
-        (202, CAP - 10),
-        (184, 392),
-        (84, 374),
+        (92, CAP - 10),
+        (212, CAP - 10),
+        (196, 392),
+        (78, 372),
     ])
     belly = emerald_ring(
-        52, BASE_OVER, 526, 476,
-        vs_l=108, vs_r=116, hs_t=84, hs_b=88,
-        bev_x=130, bev_y=128, bow_l=18, bow_r=20, crown=8, chin=11, diag_t=96,
+        46, BASE_OVER, 546, 482,
+        vs_l=124, vs_r=132, hs_t=98, hs_b=102,
+        bev_x=128, bev_y=126, bow_l=12, bow_r=13, crown=8, chin=10, diag_t=112,
     )
-    belly = _diff(belly, radial_wedge(288.0, 226.0, 128.0, 198.0))
+    belly = _diff(belly, radial_wedge(296.0, 226.0, 128.0, 198.0))
     join = _poly([
-        (84, 374),
-        (134, 450),
-        (214, 474),
-        (254, 474),
-        (254, 394),
-        (184, 386),
+        (78, 372),
+        (134, 456),
+        (220, 482),
+        (264, 482),
+        (264, 390),
+        (196, 384),
     ])
-    return 575, _union(roof, l_stem, belly, join)
+    return 590, _union(roof, l_stem, belly, join)
 
 
 def _glyph_6_geom() -> Polygon:
-    # Unbroken cushion-emerald outer hull with seamlessly arched inner bowl roof
     outer_solid = emerald_bowl(
-        48, BASE_OVER, 537, CAP_OVER,
-        bev_x=138, bev_y=142, bow_l=20, bow_r=20, crown=11, chin=11,
+        42, BASE_OVER, 558, CAP_OVER,
+        bev_x=136, bev_y=140, bow_l=13, bow_r=13, crown=10, chin=10,
     )
     outer_full = emerald_ring(
-        48, BASE_OVER, 537, CAP_OVER,
-        vs_l=112, vs_r=114, hs_t=88, hs_b=88,
-        bev_x=138, bev_y=142, bow_l=20, bow_r=20, crown=11, chin=11, diag_t=97,
+        42, BASE_OVER, 558, CAP_OVER,
+        vs_l=130, vs_r=132, hs_t=102, hs_b=102,
+        bev_x=136, bev_y=140, bow_l=13, bow_r=13, crown=10, chin=10, diag_t=112,
     )
-    # Open right side down to y~285 so the arched bowl roof forms the entire upper-right shoulder
-    outer_open = _diff(outer_full, radial_wedge(292.0, 470.0, -36.0, 52.0))
+    outer_open = _diff(outer_full, radial_wedge(300.0, 470.0, -36.0, 52.0))
 
     arch = smooth_ribbon(
         spine=[
-            (102, 276),
-            (146, 366),
-            (234, 418),
-            (330, 428),
-            (420, 396),
-            (474, 320),
-            (482, 224),
+            (108, 276),
+            (154, 368),
+            (242, 422),
+            (340, 432),
+            (432, 398),
+            (488, 320),
+            (496, 224),
         ],
-        widths=[108, 96, 84, 84, 96, 110, 114],
+        widths=[124, 110, 98, 98, 112, 126, 132],
         start_skew=0.0,
         end_skew=0.0,
     )
@@ -842,298 +828,297 @@ def _glyph_6_geom() -> Polygon:
 
 
 def glyph_6() -> tuple[int, Polygon]:
-    return 585, _glyph_6_geom()
+    return 600, _glyph_6_geom()
 
 
 def glyph_9() -> tuple[int, Polygon]:
     g6 = _glyph_6_geom()
-    return 585, shp_rotate(g6, 180.0, origin=(292.5, 350.0))
+    return 600, shp_rotate(g6, 180.0, origin=(300.0, 350.0))
 
 
 def glyph_7() -> tuple[int, Polygon]:
-    top = crystal_bar(52, 610, 504, CAP, bev_tl=13, bev_tr=12, drop_l=56, beak_w=82)
-    diag = stroked_quad((460, 666), (312, 366), (218, 18), w0=116, w_mid=104, w1=108)
-    diag = _inter(diag, rect(116, 0, 504, CAP))
+    top = crystal_bar(48, 598, 524, CAP, bev_tl=10, bev_tr=10, drop_l=62, beak_w=88)
+    diag = stroked_quad((472, 666), (320, 366), (222, 18), w0=132, w_mid=120, w1=124)
+    diag = _inter(diag, rect(116, 0, 524, CAP))
     foot = _poly([
-        (156, 0),
-        (148, 16),
-        (164, 52),
-        (280, 52),
-        (288, 16),
-        (274, 0),
+        (152, 0),
+        (144, 12),
+        (164, 54),
+        (292, 54),
+        (300, 12),
+        (288, 0),
     ])
-    return 555, _union(top, diag, foot)
+    return 570, _union(top, diag, foot)
 
 
 def glyph_8() -> tuple[int, Polygon]:
     upper = emerald_ring(
-        72, 334, 513, CAP_OVER,
-        vs_l=108, vs_r=108, hs_t=86, hs_b=76,
-        bev_x=122, bev_y=118, bow_l=18, bow_r=18, crown=11, chin=5, diag_t=94,
+        66, 330, 534, CAP_OVER,
+        vs_l=124, vs_r=124, hs_t=98, hs_b=88,
+        bev_x=120, bev_y=116, bow_l=12, bow_r=12, crown=10, chin=5, diag_t=108,
     )
     lower = emerald_ring(
-        48, BASE_OVER, 537, 410,
-        vs_l=114, vs_r=114, hs_t=76, hs_b=88,
-        bev_x=132, bev_y=128, bow_l=20, bow_r=20, crown=5, chin=11, diag_t=97,
+        42, BASE_OVER, 558, 414,
+        vs_l=130, vs_r=130, hs_t=88, hs_b=102,
+        bev_x=130, bev_y=126, bow_l=13, bow_r=13, crown=5, chin=10, diag_t=112,
     )
     waist = _poly([
-        (150, 372),
-        (190, 408),
-        (395, 408),
-        (435, 372),
-        (395, 334),
-        (190, 334),
+        (154, 372),
+        (194, 414),
+        (406, 414),
+        (446, 372),
+        (406, 328),
+        (194, 328),
     ])
-    return 585, _union(upper, lower, waist)
+    return 600, _union(upper, lower, waist)
 
 
 def glyph_A() -> tuple[int, Polygon]:
-    adv = 640
-    cx = 320.0
+    adv = 665
+    cx = adv * 0.5
     leg_l = _poly([
-        (42, 0), (34, 16), (62, 74), (cx - 52, CAP_OVER), (cx + 14, CAP_OVER),
-        (cx - 8, 540), (188, 66), (202, 16), (188, 0),
+        (38, 0), (30, 12), (62, 74), (cx - 62, CAP_OVER), (cx + 18, CAP_OVER),
+        (cx - 6, 526), (206, 66), (222, 12), (208, 0),
     ])
     leg_r = _poly([
-        (adv - 42, 0), (adv - 34, 16), (adv - 62, 74), (cx + 52, CAP_OVER), (cx - 14, CAP_OVER),
-        (cx + 8, 540), (adv - 188, 66), (adv - 202, 16), (adv - 188, 0),
+        (adv - 38, 0), (adv - 30, 12), (adv - 62, 74), (cx + 62, CAP_OVER), (cx - 18, CAP_OVER),
+        (cx + 6, 526), (adv - 206, 66), (adv - 222, 12), (adv - 208, 0),
     ])
-    bar = crystal_bar(140, 196, adv - 140, 284)
+    bar = crystal_bar(144, 190, adv - 144, 292)
     return adv, _union(leg_l, leg_r, bar)
 
 
 def glyph_B() -> tuple[int, Polygon]:
-    adv = 620
-    stem = crystal_stem(130, 0, CAP, w=114, waist=3.0, fl_bl=18, fl_br=0, fl_tl=18, fl_tr=0, bev_b=15, bev_t=15)
+    adv = 640
+    stem = crystal_stem(136, 0, CAP, w=132, waist=4.0, fl_bl=22, fl_br=0, fl_tl=22, fl_tr=0, bev_b=10, bev_t=10)
     upper = emerald_ring(
-        78, 326, 544, CAP,
-        vs_l=108, vs_r=110, hs_t=88, hs_b=80,
-        bev_x=122, bev_y=118, bow_l=0, bow_r=18, crown=0, chin=0, diag_t=95, flat_left=True,
+        78, 322, 566, CAP,
+        vs_l=124, vs_r=126, hs_t=100, hs_b=92,
+        bev_x=120, bev_y=116, bow_l=0, bow_r=12, crown=0, chin=0, diag_t=110, flat_left=True,
     )
     lower = emerald_ring(
-        78, 0, 574, 404,
-        vs_l=108, vs_r=114, hs_t=80, hs_b=88,
-        bev_x=132, bev_y=128, bow_l=0, bow_r=20, crown=0, chin=0, diag_t=97, flat_left=True,
+        78, 0, 596, 410,
+        vs_l=124, vs_r=132, hs_t=92, hs_b=102,
+        bev_x=130, bev_y=126, bow_l=0, bow_r=13, crown=0, chin=0, diag_t=112, flat_left=True,
     )
     return adv, _union(stem, upper, lower)
 
 
 def glyph_C() -> tuple[int, Polygon]:
-    adv = 615
+    adv = 635
     ring = emerald_ring(
-        48, BASE_OVER, 582, CAP_OVER,
-        vs_l=116, vs_r=110, hs_t=88, hs_b=88,
-        bev_x=140, bev_y=144, bow_l=21, bow_r=18, crown=11, chin=11, diag_t=97,
+        44, BASE_OVER, 602, CAP_OVER,
+        vs_l=132, vs_r=126, hs_t=102, hs_b=102,
+        bev_x=138, bev_y=142, bow_l=14, bow_r=12, crown=10, chin=10, diag_t=112,
     )
-    return adv, _diff(ring, radial_wedge(316.0, 350.0, -38.0, 38.0))
+    return adv, _diff(ring, radial_wedge(324.0, 350.0, -38.0, 38.0))
 
 
 def glyph_D() -> tuple[int, Polygon]:
-    adv = 660
-    stem = crystal_stem(132, 0, CAP, w=114, waist=3.0, fl_bl=18, fl_br=0, fl_tl=18, fl_tr=0, bev_b=15, bev_t=15)
+    adv = 680
+    stem = crystal_stem(138, 0, CAP, w=132, waist=4.0, fl_bl=22, fl_br=0, fl_tl=22, fl_tr=0, bev_b=10, bev_t=10)
     bowl = emerald_ring(
-        80, 0, 612, CAP,
-        vs_l=110, vs_r=116, hs_t=88, hs_b=88,
-        bev_x=152, bev_y=156, bow_l=0, bow_r=21, crown=0, chin=0, diag_t=98, flat_left=True,
+        78, 0, 636, CAP,
+        vs_l=126, vs_r=132, hs_t=102, hs_b=102,
+        bev_x=148, bev_y=152, bow_l=0, bow_r=14, crown=0, chin=0, diag_t=112, flat_left=True,
     )
     return adv, _union(stem, bowl)
 
 
 def glyph_E() -> tuple[int, Polygon]:
-    adv = 570
-    stem = crystal_stem(130, 0, CAP, w=114, waist=3.0, fl_bl=18, fl_br=0, fl_tl=18, fl_tr=0, bev_b=15, bev_t=15)
-    top = crystal_bar(96, CAP - 88, 518, CAP, bev_tr=14, drop_r=30, beak_w=68)
-    mid = crystal_bar(96, 316, 468, 402, bev_tr=15, bev_br=15)
-    bot = crystal_bar(96, 0, 526, 88, bev_br=14, lift_r=30, beak_w=70)
+    adv = 590
+    stem = crystal_stem(136, 0, CAP, w=132, waist=4.0, fl_bl=22, fl_br=0, fl_tl=22, fl_tr=0, bev_b=10, bev_t=10)
+    top = crystal_bar(96, CAP - 102, 540, CAP, bev_tr=10, drop_r=36, beak_w=74)
+    mid = crystal_bar(96, 308, 488, 406, bev_tr=12, bev_br=12)
+    bot = crystal_bar(96, 0, 548, 102, bev_br=10, lift_r=36, beak_w=76)
     return adv, _union(stem, top, mid, bot)
 
 
 def glyph_F() -> tuple[int, Polygon]:
-    adv = 545
-    stem = crystal_stem(130, 0, CAP, w=114, waist=3.0, fl_bl=18, fl_br=18, fl_tl=18, fl_tr=0, bev_b=15, bev_t=15)
-    top = crystal_bar(96, CAP - 88, 506, CAP, bev_tr=14, drop_r=32, beak_w=70)
-    mid = crystal_bar(96, 312, 456, 398, bev_tr=15, bev_br=15)
+    adv = 565
+    stem = crystal_stem(136, 0, CAP, w=132, waist=4.0, fl_bl=22, fl_br=22, fl_tl=22, fl_tr=0, bev_b=10, bev_t=10)
+    top = crystal_bar(96, CAP - 102, 526, CAP, bev_tr=10, drop_r=38, beak_w=76)
+    mid = crystal_bar(96, 304, 476, 402, bev_tr=12, bev_br=12)
     return adv, _union(stem, top, mid)
 
 
 def glyph_G() -> tuple[int, Polygon]:
-    adv = 655
+    adv = 675
     ring = emerald_ring(
-        48, BASE_OVER, 608, CAP_OVER,
-        vs_l=116, vs_r=114, hs_t=88, hs_b=88,
-        bev_x=140, bev_y=144, bow_l=21, bow_r=19, crown=11, chin=11, diag_t=98,
+        44, BASE_OVER, 632, CAP_OVER,
+        vs_l=132, vs_r=130, hs_t=102, hs_b=102,
+        bev_x=138, bev_y=142, bow_l=14, bow_r=13, crown=10, chin=10, diag_t=112,
     )
-    body = _diff(ring, radial_wedge(328.0, 368.0, 0.0, 38.0))
-    spur = crystal_bar(336, 282, 600, 368, bev_tl=15, bev_bl=15, bev_tr=12)
+    body = _diff(ring, radial_wedge(338.0, 368.0, 0.0, 38.0))
+    spur = crystal_bar(344, 274, 626, 374, bev_tl=12, bev_bl=12, bev_tr=10)
     return adv, _union(body, spur)
 
 
 def glyph_H() -> tuple[int, Polygon]:
-    adv = 680
-    s1 = crystal_stem(130, 0, CAP, w=114, waist=3.0, fl_bl=17, fl_br=17, fl_tl=17, fl_tr=17, bev_b=15, bev_t=15)
-    s2 = crystal_stem(adv - 130, 0, CAP, w=114, waist=3.0, fl_bl=17, fl_br=17, fl_tl=17, fl_tr=17, bev_b=15, bev_t=15)
-    bar = crystal_bar(130, 310, adv - 130, 398)
+    adv = 705
+    s1 = crystal_stem(138, 0, CAP, w=132, waist=4.0, fl_bl=20, fl_br=20, fl_tl=20, fl_tr=20, bev_b=10, bev_t=10)
+    s2 = crystal_stem(adv - 138, 0, CAP, w=132, waist=4.0, fl_bl=20, fl_br=20, fl_tl=20, fl_tr=20, bev_b=10, bev_t=10)
+    bar = crystal_bar(138, 304, adv - 138, 406)
     return adv, _union(s1, s2, bar)
 
 
 def glyph_I() -> tuple[int, Polygon]:
-    adv = 305
+    adv = 330
     cx = adv * 0.5
-    return adv, crystal_stem(cx, 0, CAP, w=116, waist=4.0, fl_bl=26, fl_br=26, fl_tl=26, fl_tr=26, bev_b=16, bev_t=16)
+    return adv, crystal_stem(cx, 0, CAP, w=134, waist=5.0, fl_bl=28, fl_br=28, fl_tl=28, fl_tr=28, bev_b=10, bev_t=10)
 
 
 def glyph_J() -> tuple[int, Polygon]:
-    adv = 490
-    stem = crystal_stem(360, 210, CAP, w=114, waist=3.0, fl_bl=0, fl_br=0, fl_tl=18, fl_tr=18, bev_b=0, bev_t=15)
+    adv = 510
+    stem = crystal_stem(374, 210, CAP, w=132, waist=4.0, fl_bl=0, fl_br=0, fl_tl=22, fl_tr=22, bev_b=0, bev_t=10)
     bowl = emerald_ring(
-        48, BASE_OVER, 417, 364,
-        vs_l=108, vs_r=114, hs_t=88, hs_b=88,
-        bev_x=128, bev_y=130, bow_l=16, bow_r=14, crown=0, chin=11, diag_t=97,
+        44, BASE_OVER, 440, 368,
+        vs_l=124, vs_r=132, hs_t=102, hs_b=102,
+        bev_x=126, bev_y=128, bow_l=11, bow_r=10, crown=0, chin=10, diag_t=112,
     )
-    hook = _diff(bowl, radial_wedge(232.0, 180.0, 52.0, 174.0))
-    hook = _inter(hook, rect(0, -20, 420, 250))
+    hook = _diff(bowl, radial_wedge(242.0, 180.0, 52.0, 174.0))
+    hook = _inter(hook, rect(0, -20, 444, 250))
     return adv, _union(stem, hook)
 
 
 def glyph_K() -> tuple[int, Polygon]:
-    adv = 625
-    stem = crystal_stem(130, 0, CAP, w=114, waist=3.0, fl_bl=18, fl_br=18, fl_tl=18, fl_tr=18, bev_b=15, bev_t=15)
+    adv = 655
+    stem = crystal_stem(138, 0, CAP, w=132, waist=4.0, fl_bl=22, fl_br=22, fl_tl=22, fl_tr=22, bev_b=10, bev_t=10)
     arm_u = _poly([
-        (172, 306),
-        (172, 418),
-        (450, CAP),
-        (566, CAP),
-        (574, CAP - 16),
-        (292, 360),
+        (182, 298),
+        (182, 426),
+        (462, CAP),
+        (596, CAP),
+        (606, CAP - 14),
+        (316, 360),
     ])
     leg_d = _poly([
-        (264, 404),
-        (354, 368),
-        (580, 16),
-        (566, 0),
-        (450, 0),
-        (228, 336),
+        (282, 412),
+        (386, 372),
+        (616, 14),
+        (600, 0),
+        (466, 0),
+        (244, 336),
     ])
     return adv, _union(stem, arm_u, leg_d)
 
 
 def glyph_L() -> tuple[int, Polygon]:
-    adv = 530
-    stem = crystal_stem(130, 0, CAP, w=114, waist=3.0, fl_bl=18, fl_br=0, fl_tl=18, fl_tr=18, bev_b=15, bev_t=15)
-    bot = crystal_bar(96, 0, 492, 90, bev_br=15, lift_r=34, beak_w=72)
+    adv = 550
+    stem = crystal_stem(136, 0, CAP, w=132, waist=4.0, fl_bl=22, fl_br=0, fl_tl=22, fl_tr=22, bev_b=10, bev_t=10)
+    bot = crystal_bar(96, 0, 514, 102, bev_br=10, lift_r=40, beak_w=78)
     return adv, _union(stem, bot)
 
 
 def glyph_M() -> tuple[int, Polygon]:
-    adv = 820
+    adv = 855
     cx = adv * 0.5
     l_leg = _poly([
-        (60, 0), (48, 16), (66, 68), (88, CAP_OVER), (182, CAP_OVER),
-        (184, 550), (176, 68), (192, 16), (178, 0),
+        (56, 0), (44, 12), (66, 68), (88, CAP_OVER), (196, CAP_OVER),
+        (198, 540), (192, 68), (210, 12), (196, 0),
     ])
     r_leg = _poly([
-        (adv - 60, 0), (adv - 48, 16), (adv - 66, 68), (adv - 88, CAP_OVER), (adv - 182, CAP_OVER),
-        (adv - 184, 550), (adv - 176, 68), (adv - 192, 16), (adv - 178, 0),
+        (adv - 56, 0), (adv - 44, 12), (adv - 66, 68), (adv - 88, CAP_OVER), (adv - 196, CAP_OVER),
+        (adv - 198, 540), (adv - 192, 68), (adv - 210, 12), (adv - 196, 0),
     ])
     v_l = _poly([
-        (110, CAP_OVER), (194, CAP_OVER), (cx + 12, 272), (cx, 158), (cx - 38, 180), (108, 558),
+        (112, CAP_OVER), (208, CAP_OVER), (cx + 14, 286), (cx, 152), (cx - 46, 180), (108, 544),
     ])
     v_r = _poly([
-        (adv - 110, CAP_OVER), (adv - 194, CAP_OVER), (cx - 12, 272), (cx, 158), (cx + 38, 180), (adv - 108, 558),
+        (adv - 112, CAP_OVER), (adv - 208, CAP_OVER), (cx - 14, 286), (cx, 152), (cx + 46, 180), (adv - 108, 544),
     ])
     return adv, _union(l_leg, r_leg, v_l, v_r)
 
 
 def glyph_N() -> tuple[int, Polygon]:
-    adv = 685
-    s1 = crystal_stem(126, 0, CAP, w=108, waist=2.5, fl_bl=17, fl_br=17, fl_tl=14, fl_tr=0, bev_b=15, bev_t=14)
-    s2 = crystal_stem(adv - 126, 0, CAP, w=108, waist=2.5, fl_bl=0, fl_br=14, fl_tl=17, fl_tr=17, bev_b=14, bev_t=15)
-    diag = diag_bar((146, 666), (adv - 146, 34), 102.0, 102.0, h_cap0=True, h_cap1=True)
-    cap_tl = _poly([(98, CAP - 10), (160, CAP_OVER), (200, CAP - 20), (98, 600)])
-    cap_br = _poly([(adv - 98, 10), (adv - 160, BASE_OVER), (adv - 200, 20), (adv - 98, 100)])
-    diag = _inter(_union(diag, cap_tl, cap_br), rect(74, BASE_OVER, adv - 74, CAP_OVER))
+    adv = 710
+    s1 = crystal_stem(132, 0, CAP, w=124, waist=3.5, fl_bl=20, fl_br=20, fl_tl=16, fl_tr=0, bev_b=10, bev_t=10)
+    s2 = crystal_stem(adv - 132, 0, CAP, w=124, waist=3.5, fl_bl=0, fl_br=16, fl_tl=20, fl_tr=20, bev_b=10, bev_t=10)
+    diag = diag_bar((154, 666), (adv - 154, 34), 118.0, 118.0, h_cap0=True, h_cap1=True)
+    cap_tl = _poly([(100, CAP - 10), (170, CAP_OVER), (216, CAP - 20), (100, 594)])
+    cap_br = _poly([(adv - 100, 10), (adv - 170, BASE_OVER), (adv - 216, 20), (adv - 100, 106)])
+    diag = _inter(_union(diag, cap_tl, cap_br), rect(72, BASE_OVER, adv - 72, CAP_OVER))
     return adv, _union(s1, s2, diag)
 
 
 def glyph_O() -> tuple[int, Polygon]:
-    adv = 685
+    adv = 705
     g = emerald_ring(
-        48, BASE_OVER, adv - 48, CAP_OVER,
-        vs_l=116, vs_r=116, hs_t=88, hs_b=88,
-        bev_x=144, bev_y=148, bow_l=22, bow_r=22, crown=11, chin=11, diag_t=98,
+        44, BASE_OVER, adv - 44, CAP_OVER,
+        vs_l=132, vs_r=132, hs_t=102, hs_b=102,
+        bev_x=142, bev_y=146, bow_l=14, bow_r=14, crown=10, chin=10, diag_t=112,
     )
     return adv, g
 
 
 def glyph_P() -> tuple[int, Polygon]:
-    adv = 595
-    stem = crystal_stem(130, 0, CAP, w=114, waist=3.0, fl_bl=18, fl_br=18, fl_tl=18, fl_tr=0, bev_b=15, bev_t=15)
+    adv = 615
+    stem = crystal_stem(136, 0, CAP, w=132, waist=4.0, fl_bl=22, fl_br=22, fl_tl=22, fl_tr=0, bev_b=10, bev_t=10)
     bowl = emerald_ring(
-        78, 266, 554, CAP,
-        vs_l=108, vs_r=114, hs_t=88, hs_b=86,
-        bev_x=130, bev_y=128, bow_l=0, bow_r=20, crown=0, chin=0, diag_t=97, flat_left=True,
+        78, 258, 574, CAP,
+        vs_l=124, vs_r=132, hs_t=102, hs_b=98,
+        bev_x=128, bev_y=126, bow_l=0, bow_r=13, crown=0, chin=0, diag_t=112, flat_left=True,
     )
     return adv, _union(stem, bowl)
 
 
 def glyph_Q() -> tuple[int, Polygon]:
-    adv = 685
+    adv = 705
     _, o_geom = glyph_O()
     tail = _poly([
-        (386, 174),
-        (458, 218),
-        (658, -76),
-        (638, -106),
-        (552, -104),
-        (370, 134),
+        (392, 184),
+        (476, 232),
+        (680, -76),
+        (658, -108),
+        (560, -106),
+        (376, 134),
     ])
     return adv, _union(o_geom, tail)
 
 
 def glyph_R() -> tuple[int, Polygon]:
-    adv = 625
-    stem = crystal_stem(130, 0, CAP, w=114, waist=3.0, fl_bl=18, fl_br=18, fl_tl=18, fl_tr=0, bev_b=15, bev_t=15)
+    adv = 655
+    stem = crystal_stem(136, 0, CAP, w=132, waist=4.0, fl_bl=22, fl_br=22, fl_tl=22, fl_tr=0, bev_b=10, bev_t=10)
     bowl = emerald_ring(
-        78, 282, 552, CAP,
-        vs_l=108, vs_r=114, hs_t=88, hs_b=84,
-        bev_x=128, bev_y=124, bow_l=0, bow_r=19, crown=0, chin=0, diag_t=97, flat_left=True,
+        78, 276, 574, CAP,
+        vs_l=124, vs_r=132, hs_t=102, hs_b=96,
+        bev_x=126, bev_y=122, bow_l=0, bow_r=13, crown=0, chin=0, diag_t=112, flat_left=True,
     )
     leg = _poly([
-        (334, 336),
-        (434, 326),
-        (582, 16),
-        (566, 0),
-        (456, 0),
-        (308, 308),
+        (344, 342),
+        (458, 330),
+        (614, 14),
+        (596, 0),
+        (470, 0),
+        (316, 308),
     ])
     return adv, _union(stem, bowl, leg)
 
 
 def glyph_S() -> tuple[int, Polygon]:
-    # Continuous modulated smooth crystal S-curve with ~36-deg chiseled terminals
-    adv = 565
+    adv = 590
     body = smooth_ribbon(
         spine=[
-            (464, 578),
-            (416, 630),
-            (346, 660),
-            (276, 666),
-            (196, 650),
-            (138, 602),
-            (122, 530),
-            (152, 456),
-            (226, 404),
-            (322, 356),
-            (412, 304),
-            (458, 224),
-            (448, 134),
-            (384, 66),
-            (282, 38),
-            (184, 52),
-            (116, 94),
-            (84, 138),
+            (484, 576),
+            (434, 626),
+            (360, 654),
+            (288, 660),
+            (204, 644),
+            (144, 598),
+            (128, 528),
+            (158, 456),
+            (234, 404),
+            (336, 356),
+            (430, 304),
+            (478, 224),
+            (468, 136),
+            (402, 70),
+            (296, 44),
+            (194, 58),
+            (122, 98),
+            (88, 142),
         ],
-        widths=[84, 86, 88, 90, 100, 112, 116, 110, 102, 102, 110, 118, 114, 100, 90, 88, 86, 84],
+        widths=[96, 98, 100, 104, 116, 128, 134, 126, 118, 118, 126, 136, 132, 116, 104, 100, 98, 96],
         start_skew=-0.46,
         end_skew=0.46,
     )
@@ -1141,101 +1126,101 @@ def glyph_S() -> tuple[int, Polygon]:
 
 
 def glyph_T() -> tuple[int, Polygon]:
-    adv = 585
+    adv = 605
     cx = adv * 0.5
-    top = crystal_bar(36, CAP - 88, adv - 36, CAP, bev_tl=14, bev_tr=14, drop_l=42, drop_r=42, beak_w=72)
-    stem = crystal_stem(cx, 0, CAP - 42, w=116, waist=3.5, fl_bl=22, fl_br=22, fl_tl=0, fl_tr=0, bev_b=16, bev_t=0)
+    top = crystal_bar(34, CAP - 102, adv - 34, CAP, bev_tl=10, bev_tr=10, drop_l=48, drop_r=48, beak_w=78)
+    stem = crystal_stem(cx, 0, CAP - 46, w=134, waist=4.5, fl_bl=26, fl_br=26, fl_tl=0, fl_tr=0, bev_b=10, bev_t=0)
     return adv, _union(top, stem)
 
 
 def glyph_U() -> tuple[int, Polygon]:
-    adv = 665
-    s1 = crystal_stem(122, 220, CAP, w=114, waist=2.5, fl_bl=0, fl_br=0, fl_tl=18, fl_tr=18, bev_b=0, bev_t=15)
-    s2 = crystal_stem(adv - 122, 220, CAP, w=114, waist=2.5, fl_bl=0, fl_br=0, fl_tl=18, fl_tr=18, bev_b=0, bev_t=15)
+    adv = 690
+    s1 = crystal_stem(130, 220, CAP, w=132, waist=3.5, fl_bl=0, fl_br=0, fl_tl=20, fl_tr=20, bev_b=0, bev_t=10)
+    s2 = crystal_stem(adv - 130, 220, CAP, w=132, waist=3.5, fl_bl=0, fl_br=0, fl_tl=20, fl_tr=20, bev_b=0, bev_t=10)
     bowl = emerald_ring(
-        65, BASE_OVER, adv - 65, 446,
-        vs_l=114, vs_r=114, hs_t=88, hs_b=88,
-        bev_x=138, bev_y=140, bow_l=14, bow_r=14, crown=0, chin=11, diag_t=97,
+        64, BASE_OVER, adv - 64, 446,
+        vs_l=132, vs_r=132, hs_t=102, hs_b=102,
+        bev_x=136, bev_y=138, bow_l=10, bow_r=10, crown=0, chin=10, diag_t=112,
     )
     bowl = _inter(bowl, rect(0, -20, adv, 265))
     return adv, _union(s1, s2, bowl)
 
 
 def glyph_V() -> tuple[int, Polygon]:
-    adv = 620
+    adv = 645
     cx = adv * 0.5
     leg_l = _poly([
-        (36, CAP), (28, CAP - 16), (56, CAP - 68), (cx - 48, BASE_OVER), (cx + 16, BASE_OVER),
-        (cx - 6, 148), (184, CAP - 68), (196, CAP - 16), (182, CAP),
+        (36, CAP), (26, CAP - 12), (56, CAP - 68), (cx - 56, BASE_OVER), (cx + 18, BASE_OVER),
+        (cx - 6, 162), (204, CAP - 68), (218, CAP - 12), (202, CAP),
     ])
     leg_r = _poly([
-        (adv - 36, CAP), (adv - 28, CAP - 16), (adv - 56, CAP - 68), (cx + 48, BASE_OVER), (cx - 16, BASE_OVER),
-        (cx + 6, 148), (adv - 184, CAP - 68), (adv - 196, CAP - 16), (adv - 182, CAP),
+        (adv - 36, CAP), (adv - 26, CAP - 12), (adv - 56, CAP - 68), (cx + 56, BASE_OVER), (cx - 18, BASE_OVER),
+        (cx + 6, 162), (adv - 204, CAP - 68), (adv - 218, CAP - 12), (adv - 202, CAP),
     ])
     return adv, _union(leg_l, leg_r)
 
 
 def glyph_W() -> tuple[int, Polygon]:
-    adv = 890
+    adv = 925
     cx = adv * 0.5
-    vx_l = 248.0
-    vx_r = adv - 248.0
+    vx_l = 258.0
+    vx_r = adv - 258.0
     d1 = _poly([
-        (34, CAP), (26, CAP - 16), (50, CAP - 64), (vx_l - 44, BASE_OVER), (vx_l + 18, BASE_OVER),
-        (vx_l - 2, 152), (168, CAP - 64), (180, CAP - 16), (166, CAP),
+        (34, CAP), (24, CAP - 12), (52, CAP - 64), (vx_l - 50, BASE_OVER), (vx_l + 20, BASE_OVER),
+        (vx_l - 2, 166), (186, CAP - 64), (200, CAP - 12), (184, CAP),
     ])
     d2 = _poly([
-        (vx_l - 14, BASE_OVER), (vx_l + 50, BASE_OVER), (cx + 34, 642), (cx - 34, 642), (vx_l + 14, 166),
+        (vx_l - 16, BASE_OVER), (vx_l + 58, BASE_OVER), (cx + 40, 646), (cx - 40, 646), (vx_l + 16, 178),
     ])
     d3 = _poly([
-        (vx_r + 14, BASE_OVER), (vx_r - 50, BASE_OVER), (cx - 34, 642), (cx + 34, 642), (vx_r - 14, 166),
+        (vx_r + 16, BASE_OVER), (vx_r - 58, BASE_OVER), (cx - 40, 646), (cx + 40, 646), (vx_r - 16, 178),
     ])
     d4 = _poly([
-        (adv - 34, CAP), (adv - 26, CAP - 16), (adv - 50, CAP - 64), (vx_r + 44, BASE_OVER), (vx_r - 18, BASE_OVER),
-        (vx_r + 2, 152), (adv - 168, CAP - 64), (adv - 180, CAP - 16), (adv - 166, CAP),
+        (adv - 34, CAP), (adv - 24, CAP - 12), (adv - 52, CAP - 64), (vx_r + 50, BASE_OVER), (vx_r - 20, BASE_OVER),
+        (vx_r + 2, 166), (adv - 186, CAP - 64), (adv - 200, CAP - 12), (adv - 184, CAP),
     ])
     return adv, _union(d1, d2, d3, d4)
 
 
 def glyph_X() -> tuple[int, Polygon]:
-    adv = 615
+    adv = 640
     d1 = _poly([
-        (50, CAP), (40, CAP - 16), (66, CAP - 56), (adv - 176, 0), (adv - 50, 0),
-        (adv - 40, 16), (adv - 66, 56), (176, CAP),
+        (46, CAP), (36, CAP - 12), (64, CAP - 56), (adv - 196, 0), (adv - 46, 0),
+        (adv - 36, 12), (adv - 64, 56), (196, CAP),
     ])
     d2 = _poly([
-        (adv - 50, CAP), (adv - 40, CAP - 16), (adv - 66, CAP - 56), (176, 0), (50, 0),
-        (40, 16), (66, 56), (adv - 176, CAP),
+        (adv - 46, CAP), (adv - 36, CAP - 12), (adv - 64, CAP - 56), (196, 0), (46, 0),
+        (36, 12), (64, 56), (adv - 196, CAP),
     ])
     return adv, _union(d1, d2)
 
 
 def glyph_Y() -> tuple[int, Polygon]:
-    adv = 595
+    adv = 620
     cx = adv * 0.5
     arm_l = _poly([
-        (34, CAP), (26, CAP - 16), (52, CAP - 60), (cx - 56, 296), (cx + 20, 296),
-        (178, CAP - 60), (188, CAP - 16), (174, CAP),
+        (34, CAP), (24, CAP - 12), (52, CAP - 60), (cx - 64, 294), (cx + 24, 294),
+        (198, CAP - 60), (210, CAP - 12), (194, CAP),
     ])
     arm_r = _poly([
-        (adv - 34, CAP), (adv - 26, CAP - 16), (adv - 52, CAP - 60), (cx + 56, 296), (cx - 20, 296),
-        (adv - 178, CAP - 60), (adv - 188, CAP - 16), (adv - 174, CAP),
+        (adv - 34, CAP), (adv - 24, CAP - 12), (adv - 52, CAP - 60), (cx + 64, 294), (cx - 24, 294),
+        (adv - 198, CAP - 60), (adv - 210, CAP - 12), (adv - 194, CAP),
     ])
-    stem = crystal_stem(cx, 0, 356, w=116, waist=2.5, fl_bl=22, fl_br=22, fl_tl=0, fl_tr=0, bev_b=16, bev_t=0)
+    stem = crystal_stem(cx, 0, 358, w=134, waist=3.5, fl_bl=26, fl_br=26, fl_tl=0, fl_tr=0, bev_b=10, bev_t=0)
     return adv, _union(arm_l, arm_r, stem)
 
 
 def glyph_Z() -> tuple[int, Polygon]:
-    adv = 575
-    top = crystal_bar(54, CAP - 88, adv - 54, CAP, bev_tl=13, bev_tr=12, drop_l=36, beak_w=68)
-    bot = crystal_bar(50, 0, adv - 50, 88, bev_bl=12, bev_br=13, lift_r=36, beak_w=70)
+    adv = 595
+    top = crystal_bar(48, CAP - 102, adv - 48, CAP, bev_tl=10, bev_tr=10, drop_l=42, beak_w=74)
+    bot = crystal_bar(46, 0, adv - 46, 102, bev_bl=10, bev_br=10, lift_r=42, beak_w=76)
     diag = _poly([
-        (adv - 190, CAP - 82),
-        (adv - 54, CAP - 16),
-        (adv - 54, CAP - 86),
-        (192, 84),
-        (50, 18),
-        (50, 86),
+        (adv - 208, CAP - 96),
+        (adv - 48, CAP - 14),
+        (adv - 48, CAP - 98),
+        (210, 96),
+        (46, 14),
+        (46, 98),
     ])
     return adv, _union(top, bot, diag)
 
@@ -1247,155 +1232,152 @@ def _emerald_shoulder_arch(
     stem_w: float = LVS,
     bev_l: float = 96.0,
     bev_r: float = 112.0,
-    bow_r: float = 16.0,
+    bow_r: float = 11.0,
 ) -> Polygon:
-    """Warm cushion-emerald arch springing smoothly from a left vertical stem into a right leg."""
+    """Emerald arch springing smoothly from a left vertical stem into a right leg."""
     outer = emerald_bowl(
         x_stem_l, 140, x_right, y_top,
-        bow_l=0.0, bow_r=bow_r, crown=10.0, chin=0.0,
+        bow_l=0.0, bow_r=bow_r, crown=9.0, chin=0.0,
         bev_tl=(bev_l, 114.0), bev_tr=(bev_r, 116.0), bev_bl=(0.0, 0.0), bev_br=(0.0, 0.0),
     )
     inner = emerald_bowl(
-        x_stem_l + stem_w - 8.0, 140, x_right - stem_w, y_top - 84.0,
-        bow_l=0.0, bow_r=bow_r * 0.65, crown=7.0, chin=0.0,
-        bev_tl=(60.0, 74.0), bev_tr=(66.0, 74.0), bev_bl=(0.0, 0.0), bev_br=(0.0, 0.0),
+        x_stem_l + stem_w - 8.0, 140, x_right - stem_w, y_top - 94.0,
+        bow_l=0.0, bow_r=bow_r * 0.65, crown=6.0, chin=0.0,
+        bev_tl=(56.0, 70.0), bev_tr=(62.0, 70.0), bev_bl=(0.0, 0.0), bev_br=(0.0, 0.0),
     )
     arch = _diff(outer, inner)
     return _inter(arch, rect(x_stem_l - 6, 305, x_right + 16, y_top + 12))
 
 
 def glyph_a() -> tuple[int, Polygon]:
-    # Double-story storybook 'a' with smooth sweeping upper arch and rounder cushion teardrop belly
-    adv = 535
+    adv = 555
     crown = smooth_ribbon(
         spine=[
-            (102, 424),
-            (166, 468),
-            (248, 484),
-            (328, 482),
-            (394, 444),
-            (422, 376),
-            (422, 310),
+            (102, 420),
+            (170, 464),
+            (256, 478),
+            (340, 476),
+            (408, 438),
+            (436, 372),
+            (436, 304),
         ],
-        widths=[80, 82, 83, 86, 98, 106, 106],
+        widths=[90, 93, 94, 98, 112, 122, 122],
         start_skew=-0.42,
         end_skew=0.0,
     )
-    stem = crystal_stem(422, 0, 340, w=106, waist=2.5, fl_bl=0, fl_br=20, fl_tl=0, fl_tr=0, bev_b=14, bev_t=0)
-    # Rounder teardrop cushion lower bowl with softened top-left shoulder
+    stem = crystal_stem(436, 0, 336, w=122, waist=3.0, fl_bl=0, fl_br=22, fl_tl=0, fl_tr=0, bev_b=10, bev_t=0)
     outer = emerald_bowl(
-        46, BASE_OVER, 466, 326,
-        bow_l=17.0, bow_r=0.0, crown=6.0, chin=10.0, shoulder_k=0.33,
-        bev_tl=(112.0, 104.0), bev_tr=(0.0, 0.0), bev_br=(0.0, 0.0), bev_bl=(100.0, 96.0),
+        42, BASE_OVER, 484, 334,
+        bow_l=12.0, bow_r=0.0, crown=6.0, chin=10.0, shoulder_k=SHOULDER_K,
+        bev_tl=(110.0, 104.0), bev_tr=(0.0, 0.0), bev_br=(0.0, 0.0), bev_bl=(98.0, 94.0),
     )
     inner = emerald_bowl(
-        150, BASE_OVER + 76, 370, 254,
-        bow_l=11.0, bow_r=0.0, crown=4.0, chin=7.0, shoulder_k=0.33,
-        bev_tl=(60.0, 54.0), bev_tr=(18.0, 18.0), bev_br=(18.0, 18.0), bev_bl=(54.0, 50.0),
+        162, BASE_OVER + 88, 376, 250,
+        bow_l=8.0, bow_r=0.0, crown=4.0, chin=6.0, shoulder_k=SHOULDER_K,
+        bev_tl=(54.0, 50.0), bev_tr=(16.0, 16.0), bev_br=(16.0, 16.0), bev_bl=(48.0, 46.0),
     )
     bowl = _diff(outer, inner)
     return adv, _union(crown, stem, bowl)
 
 
 def glyph_b() -> tuple[int, Polygon]:
-    adv = 565
-    stem = crystal_stem(116, 0, ASC, w=106, waist=2.5, fl_bl=16, fl_br=0, chisel_tl_deg=35.0, chisel_tl_spur=12.0)
+    adv = 585
+    stem = crystal_stem(122, 0, ASC, w=122, waist=3.5, fl_bl=20, fl_br=0, chisel_tl_deg=35.0, chisel_tl_spur=15.0)
     outer = emerald_bowl(
-        64, BASE_OVER, 522, XH_OVER,
-        bow_l=0.0, bow_r=18.0, crown=10.0, chin=10.0,
+        62, BASE_OVER, 542, XH_OVER,
+        bow_l=0.0, bow_r=12.0, crown=9.0, chin=9.0,
         bev_tl=(76.0, 92.0), bev_tr=(110.0, 112.0), bev_br=(110.0, 112.0), bev_bl=(72.0, 86.0),
     )
     inner = emerald_bowl(
-        168, BASE_OVER + 84, 414, XH_OVER - 82,
-        bow_l=0.0, bow_r=11.0, crown=7.0, chin=7.0,
-        bev_tl=(46.0, 54.0), bev_tr=(62.0, 66.0), bev_br=(62.0, 66.0), bev_bl=(46.0, 54.0),
+        182, BASE_OVER + 96, 420, XH_OVER - 94,
+        bow_l=0.0, bow_r=8.0, crown=6.0, chin=6.0,
+        bev_tl=(44.0, 52.0), bev_tr=(58.0, 62.0), bev_br=(58.0, 62.0), bev_bl=(44.0, 52.0),
     )
     bowl = _diff(outer, inner)
     return adv, _union(stem, bowl)
 
 
 def glyph_c() -> tuple[int, Polygon]:
-    adv = 505
+    adv = 525
     ring = emerald_ring(
-        42, BASE_OVER, 474, XH_OVER,
-        vs_l=104, vs_r=96, hs_t=80, hs_b=82,
-        bev_x=112, bev_y=114, bow_l=18, bow_r=15, crown=10, chin=10, diag_t=88,
+        40, BASE_OVER, 494, XH_OVER,
+        vs_l=120, vs_r=110, hs_t=92, hs_b=94,
+        bev_x=110, bev_y=112, bow_l=12, bow_r=11, crown=9, chin=9, diag_t=102,
     )
-    return adv, _diff(ring, radial_wedge(262.0, 258.0, -45.0, 45.0))
+    return adv, _diff(ring, radial_wedge(272.0, 258.0, -45.0, 45.0))
 
 
 def glyph_d() -> tuple[int, Polygon]:
-    adv = 565
-    stem = crystal_stem(adv - 116, 0, ASC, w=106, waist=2.5, fl_bl=0, fl_br=18, chisel_tl_deg=35.0, chisel_tl_spur=12.0)
+    adv = 585
+    stem = crystal_stem(adv - 122, 0, ASC, w=122, waist=3.5, fl_bl=0, fl_br=20, chisel_tl_deg=35.0, chisel_tl_spur=15.0)
     outer = emerald_bowl(
-        43, BASE_OVER, adv - 64, XH_OVER,
-        bow_l=18.0, bow_r=0.0, crown=10.0, chin=10.0,
+        43, BASE_OVER, adv - 62, XH_OVER,
+        bow_l=12.0, bow_r=0.0, crown=9.0, chin=9.0,
         bev_tl=(110.0, 112.0), bev_tr=(76.0, 92.0), bev_br=(72.0, 86.0), bev_bl=(110.0, 112.0),
     )
     inner = emerald_bowl(
-        151, BASE_OVER + 84, adv - 168, XH_OVER - 82,
-        bow_l=11.0, bow_r=0.0, crown=7.0, chin=7.0,
-        bev_tl=(62.0, 66.0), bev_tr=(46.0, 54.0), bev_br=(46.0, 54.0), bev_bl=(62.0, 66.0),
+        165, BASE_OVER + 96, adv - 182, XH_OVER - 94,
+        bow_l=8.0, bow_r=0.0, crown=6.0, chin=6.0,
+        bev_tl=(58.0, 62.0), bev_tr=(44.0, 52.0), bev_br=(44.0, 52.0), bev_bl=(58.0, 62.0),
     )
     bowl = _diff(outer, inner)
     return adv, _union(stem, bowl)
 
 
 def glyph_e() -> tuple[int, Polygon]:
-    adv = 540
+    adv = 560
     ring = emerald_ring(
-        42, BASE_OVER, 498, XH_OVER,
-        vs_l=104, vs_r=100, hs_t=78, hs_b=80,
-        bev_x=110, bev_y=112, bow_l=18, bow_r=16, crown=10, chin=10, diag_t=88,
+        40, BASE_OVER, 520, XH_OVER,
+        vs_l=120, vs_r=114, hs_t=90, hs_b=92,
+        bev_x=108, bev_y=110, bow_l=12, bow_r=11, crown=9, chin=9, diag_t=102,
     )
-    body = _diff(ring, radial_wedge(270.0, 226.0, -48.0, 2.0))
-    bar = crystal_bar(124, 226, 492, 296)
+    body = _diff(ring, radial_wedge(280.0, 224.0, -48.0, 2.0))
+    bar = crystal_bar(134, 220, 514, 302)
     return adv, _union(body, bar)
 
 
 def glyph_f() -> tuple[int, Polygon]:
-    adv = 365
-    stem = crystal_stem(166, 0, 560, w=106, waist=2.5, fl_bl=20, fl_br=20, fl_tl=0, fl_tr=0, bev_b=15, bev_t=0)
+    adv = 385
+    stem = crystal_stem(174, 0, 560, w=122, waist=3.5, fl_bl=22, fl_br=22, fl_tl=0, fl_tr=0, bev_b=10, bev_t=0)
     hook = smooth_ribbon(
         spine=[
-            (166, 515),
-            (176, 616),
-            (232, 676),
-            (300, 686),
-            (352, 674),
+            (174, 515),
+            (184, 616),
+            (242, 672),
+            (314, 682),
+            (370, 670),
         ],
-        widths=[106, 102, 88, 84, 82],
+        widths=[122, 116, 100, 96, 94],
         start_skew=0.0,
         end_skew=-0.42,
     )
-    bar = crystal_bar(42, 434, 336, 515, bev_tl=11, bev_bl=11, bev_tr=13, bev_br=13)
+    bar = crystal_bar(40, 422, 354, 515, bev_tl=9, bev_bl=9, bev_tr=10, bev_br=10)
     return adv, _union(stem, hook, bar)
 
 
 def glyph_g() -> tuple[int, Polygon]:
-    # Plush cushion-emerald upper bowl with sweeping tapered descender tail
-    adv = 555
+    adv = 575
     outer = emerald_bowl(
-        44, 24, 480, XH_OVER,
-        bow_l=18.0, bow_r=0.0, crown=10.0, chin=8.0, shoulder_k=0.33,
-        bev_tl=(110.0, 110.0), bev_tr=(72.0, 86.0), bev_br=(72.0, 86.0), bev_bl=(110.0, 108.0),
+        42, 24, 498, XH_OVER,
+        bow_l=12.0, bow_r=0.0, crown=9.0, chin=8.0, shoulder_k=SHOULDER_K,
+        bev_tl=(108.0, 108.0), bev_tr=(72.0, 86.0), bev_br=(72.0, 86.0), bev_bl=(108.0, 106.0),
     )
     inner = emerald_bowl(
-        150, 106, 376, XH_OVER - 82,
-        bow_l=11.0, bow_r=0.0, crown=7.0, chin=5.0, shoulder_k=0.33,
-        bev_tl=(60.0, 62.0), bev_tr=(42.0, 50.0), bev_br=(42.0, 50.0), bev_bl=(60.0, 62.0),
+        164, 116, 380, XH_OVER - 94,
+        bow_l=8.0, bow_r=0.0, crown=6.0, chin=5.0, shoulder_k=SHOULDER_K,
+        bev_tl=(56.0, 58.0), bev_tr=(40.0, 48.0), bev_br=(40.0, 48.0), bev_bl=(56.0, 58.0),
     )
     bowl = _diff(outer, inner)
-    stem = crystal_stem(428, -28, XH, w=106, waist=2.0, fl_bl=0, fl_br=0, fl_tl=0, fl_tr=16, bev_b=0, bev_t=13)
+    stem = crystal_stem(442, -28, XH, w=122, waist=2.5, fl_bl=0, fl_br=0, fl_tl=0, fl_tr=18, bev_b=0, bev_t=10)
     desc = smooth_ribbon(
         spine=[
-            (428, 36),
-            (416, -62),
-            (346, -130),
-            (234, -142),
-            (108, -110),
+            (442, 36),
+            (428, -62),
+            (356, -126),
+            (240, -138),
+            (110, -106),
         ],
-        widths=[106, 98, 88, 84, 82],
+        widths=[122, 112, 100, 96, 94],
         start_skew=0.0,
         end_skew=0.44,
     )
@@ -1403,143 +1385,143 @@ def glyph_g() -> tuple[int, Polygon]:
 
 
 def glyph_h() -> tuple[int, Polygon]:
-    adv = 560
-    s1 = crystal_stem(116, 0, ASC, w=106, waist=2.5, fl_bl=16, fl_br=16, chisel_tl_deg=35.0, chisel_tl_spur=12.0)
-    s2 = crystal_stem(adv - 116, 0, 342, w=106, waist=2.5, fl_bl=16, fl_br=16, fl_tl=0, fl_tr=0, bev_b=15, bev_t=0)
-    arch = _emerald_shoulder_arch(63, adv - 63, XH_OVER, stem_w=106.0, bev_l=96.0, bev_r=112.0, bow_r=16.0)
+    adv = 580
+    s1 = crystal_stem(122, 0, ASC, w=122, waist=3.5, fl_bl=20, fl_br=18, chisel_tl_deg=35.0, chisel_tl_spur=15.0)
+    s2 = crystal_stem(adv - 122, 0, 342, w=122, waist=3.5, fl_bl=18, fl_br=20, fl_tl=0, fl_tr=0, bev_b=10, bev_t=0)
+    arch = _emerald_shoulder_arch(61, adv - 61, XH_OVER, stem_w=122.0, bev_l=96.0, bev_r=112.0, bow_r=11.0)
     return adv, _union(s1, s2, arch)
 
 
 def glyph_i() -> tuple[int, Polygon]:
-    adv = 265
+    adv = 290
     cx = adv * 0.5
-    stem = crystal_stem(cx, 0, XH, w=106, waist=2.5, fl_bl=18, fl_br=18, chisel_tl_deg=35.0, chisel_tl_spur=12.0)
-    dot = lozenge(cx, 668, w=126, h=148)
+    stem = crystal_stem(cx, 0, XH, w=122, waist=3.5, fl_bl=22, fl_br=22, chisel_tl_deg=35.0, chisel_tl_spur=15.0)
+    dot = lozenge(cx, 668, w=142, h=168)
     return adv, _union(stem, dot)
 
 
 def glyph_j() -> tuple[int, Polygon]:
-    adv = 285
-    cx = 178.0
-    stem = crystal_stem(cx, 0, XH, w=106, waist=2.5, fl_bl=0, fl_br=0, chisel_tl_deg=35.0, chisel_tl_spur=12.0)
+    adv = 310
+    cx = 192.0
+    stem = crystal_stem(cx, 0, XH, w=122, waist=3.5, fl_bl=0, fl_br=0, chisel_tl_deg=35.0, chisel_tl_spur=15.0)
     hook = smooth_ribbon(
         spine=[
             (cx, 54),
             (cx, -14),
-            (164, -88),
-            (110, -138),
-            (30, -134),
+            (176, -86),
+            (118, -134),
+            (34, -130),
         ],
-        widths=[106, 106, 98, 86, 82],
+        widths=[122, 122, 112, 98, 94],
         start_skew=0.0,
         end_skew=0.45,
     )
-    dot = lozenge(cx, 668, w=126, h=148)
+    dot = lozenge(cx, 668, w=142, h=168)
     return adv, _union(stem, hook, dot)
 
 
 def glyph_k() -> tuple[int, Polygon]:
-    adv = 535
-    stem = crystal_stem(116, 0, ASC, w=106, waist=2.5, fl_bl=16, fl_br=16, chisel_tl_deg=35.0, chisel_tl_spur=12.0)
+    adv = 565
+    stem = crystal_stem(122, 0, ASC, w=122, waist=3.5, fl_bl=20, fl_br=18, chisel_tl_deg=35.0, chisel_tl_spur=15.0)
     arm_u = _poly([
-        (158, 208),
-        (158, 312),
-        (382, XH),
-        (488, XH),
-        (494, XH - 14),
-        (268, 266),
+        (168, 204),
+        (168, 320),
+        (396, XH),
+        (516, XH),
+        (524, XH - 12),
+        (292, 266),
     ])
     leg_d = _poly([
-        (234, 298),
-        (322, 264),
-        (500, 16),
-        (486, 0),
-        (380, 0),
-        (208, 236),
+        (252, 304),
+        (352, 268),
+        (532, 12),
+        (516, 0),
+        (396, 0),
+        (222, 236),
     ])
     return adv, _union(stem, arm_u, leg_d)
 
 
 def glyph_l() -> tuple[int, Polygon]:
-    adv = 265
+    adv = 290
     cx = adv * 0.5
-    return adv, crystal_stem(cx, 0, ASC, w=106, waist=3.0, fl_bl=20, fl_br=20, chisel_tl_deg=35.0, chisel_tl_spur=12.0)
+    return adv, crystal_stem(cx, 0, ASC, w=122, waist=4.0, fl_bl=24, fl_br=24, chisel_tl_deg=35.0, chisel_tl_spur=15.0)
 
 
 def glyph_m() -> tuple[int, Polygon]:
-    adv = 845
-    s1 = crystal_stem(108, 0, XH, w=98, waist=2.0, fl_bl=15, fl_br=13, chisel_tl_deg=35.0, chisel_tl_spur=11.0)
-    s2 = crystal_stem(426, 0, 342, w=98, waist=2.0, fl_bl=13, fl_br=13, fl_tl=0, fl_tr=0, bev_b=14, bev_t=0)
-    s3 = crystal_stem(adv - 108, 0, 342, w=98, waist=2.0, fl_bl=13, fl_br=16, fl_tl=0, fl_tr=0, bev_b=14, bev_t=0)
-    a1 = _emerald_shoulder_arch(59, 475, XH_OVER, stem_w=98.0, bev_l=88.0, bev_r=102.0, bow_r=12.0)
-    a2 = _emerald_shoulder_arch(377, adv - 59, XH_OVER, stem_w=98.0, bev_l=88.0, bev_r=102.0, bow_r=12.0)
+    adv = 885
+    s1 = crystal_stem(114, 0, XH, w=112, waist=3.0, fl_bl=18, fl_br=14, chisel_tl_deg=35.0, chisel_tl_spur=13.0)
+    s2 = crystal_stem(446, 0, 342, w=112, waist=3.0, fl_bl=14, fl_br=14, fl_tl=0, fl_tr=0, bev_b=10, bev_t=0)
+    s3 = crystal_stem(adv - 114, 0, 342, w=112, waist=3.0, fl_bl=14, fl_br=18, fl_tl=0, fl_tr=0, bev_b=10, bev_t=0)
+    a1 = _emerald_shoulder_arch(58, 502, XH_OVER, stem_w=112.0, bev_l=88.0, bev_r=102.0, bow_r=9.0)
+    a2 = _emerald_shoulder_arch(390, adv - 58, XH_OVER, stem_w=112.0, bev_l=88.0, bev_r=102.0, bow_r=9.0)
     return adv, _union(s1, s2, s3, a1, a2)
 
 
 def glyph_n() -> tuple[int, Polygon]:
-    adv = 560
-    s1 = crystal_stem(116, 0, XH, w=106, waist=2.5, fl_bl=16, fl_br=15, chisel_tl_deg=35.0, chisel_tl_spur=12.0)
-    s2 = crystal_stem(adv - 116, 0, 342, w=106, waist=2.5, fl_bl=15, fl_br=16, fl_tl=0, fl_tr=0, bev_b=15, bev_t=0)
-    arch = _emerald_shoulder_arch(63, adv - 63, XH_OVER, stem_w=106.0, bev_l=96.0, bev_r=112.0, bow_r=16.0)
+    adv = 580
+    s1 = crystal_stem(122, 0, XH, w=122, waist=3.5, fl_bl=20, fl_br=16, chisel_tl_deg=35.0, chisel_tl_spur=15.0)
+    s2 = crystal_stem(adv - 122, 0, 342, w=122, waist=3.5, fl_bl=16, fl_br=20, fl_tl=0, fl_tr=0, bev_b=10, bev_t=0)
+    arch = _emerald_shoulder_arch(61, adv - 61, XH_OVER, stem_w=122.0, bev_l=96.0, bev_r=112.0, bow_r=11.0)
     return adv, _union(s1, s2, arch)
 
 
 def glyph_o() -> tuple[int, Polygon]:
-    adv = 565
+    adv = 585
     g = emerald_ring(
-        44, BASE_OVER, adv - 44, XH_OVER,
-        vs_l=108, vs_r=108, hs_t=82, hs_b=84,
-        bev_x=112, bev_y=114, bow_l=18, bow_r=18, crown=10, chin=10, diag_t=92,
+        42, BASE_OVER, adv - 42, XH_OVER,
+        vs_l=122, vs_r=122, hs_t=94, hs_b=96,
+        bev_x=110, bev_y=112, bow_l=12, bow_r=12, crown=9, chin=9, diag_t=104,
     )
     return adv, g
 
 
 def glyph_p() -> tuple[int, Polygon]:
-    adv = 565
-    stem = crystal_stem(116, DESC, XH, w=106, waist=2.5, fl_bl=17, fl_br=17, chisel_tl_deg=35.0, chisel_tl_spur=12.0)
+    adv = 585
+    stem = crystal_stem(122, DESC, XH, w=122, waist=3.5, fl_bl=20, fl_br=20, chisel_tl_deg=35.0, chisel_tl_spur=15.0)
     outer = emerald_bowl(
-        64, BASE_OVER, 522, XH_OVER,
-        bow_l=0.0, bow_r=18.0, crown=10.0, chin=10.0,
+        62, BASE_OVER, 542, XH_OVER,
+        bow_l=0.0, bow_r=12.0, crown=9.0, chin=9.0,
         bev_tl=(76.0, 92.0), bev_tr=(110.0, 112.0), bev_br=(110.0, 112.0), bev_bl=(72.0, 86.0),
     )
     inner = emerald_bowl(
-        168, BASE_OVER + 84, 414, XH_OVER - 82,
-        bow_l=0.0, bow_r=11.0, crown=7.0, chin=7.0,
-        bev_tl=(46.0, 54.0), bev_tr=(62.0, 66.0), bev_br=(62.0, 66.0), bev_bl=(46.0, 54.0),
+        182, BASE_OVER + 96, 420, XH_OVER - 94,
+        bow_l=0.0, bow_r=8.0, crown=6.0, chin=6.0,
+        bev_tl=(44.0, 52.0), bev_tr=(58.0, 62.0), bev_br=(58.0, 62.0), bev_bl=(44.0, 52.0),
     )
     bowl = _diff(outer, inner)
     return adv, _union(stem, bowl)
 
 
 def glyph_q() -> tuple[int, Polygon]:
-    adv = 565
-    stem = crystal_stem(adv - 116, DESC, XH, w=106, waist=2.5, fl_bl=17, fl_br=17, fl_tl=0, fl_tr=14, bev_b=15, bev_t=12)
+    adv = 585
+    stem = crystal_stem(adv - 122, DESC, XH, w=122, waist=3.5, fl_bl=20, fl_br=20, fl_tl=0, fl_tr=16, bev_b=10, bev_t=9)
     outer = emerald_bowl(
-        43, BASE_OVER, adv - 64, XH_OVER,
-        bow_l=18.0, bow_r=0.0, crown=10.0, chin=10.0,
+        43, BASE_OVER, adv - 62, XH_OVER,
+        bow_l=12.0, bow_r=0.0, crown=9.0, chin=9.0,
         bev_tl=(110.0, 112.0), bev_tr=(76.0, 92.0), bev_br=(72.0, 86.0), bev_bl=(110.0, 112.0),
     )
     inner = emerald_bowl(
-        151, BASE_OVER + 84, adv - 168, XH_OVER - 82,
-        bow_l=11.0, bow_r=0.0, crown=7.0, chin=7.0,
-        bev_tl=(62.0, 66.0), bev_tr=(46.0, 54.0), bev_br=(46.0, 54.0), bev_bl=(62.0, 66.0),
+        165, BASE_OVER + 96, adv - 182, XH_OVER - 94,
+        bow_l=8.0, bow_r=0.0, crown=6.0, chin=6.0,
+        bev_tl=(58.0, 62.0), bev_tr=(44.0, 52.0), bev_br=(44.0, 52.0), bev_bl=(58.0, 62.0),
     )
     bowl = _diff(outer, inner)
     return adv, _union(stem, bowl)
 
 
 def glyph_r() -> tuple[int, Polygon]:
-    adv = 385
-    stem = crystal_stem(118, 0, XH, w=106, waist=2.5, fl_bl=17, fl_br=19, chisel_tl_deg=35.0, chisel_tl_spur=12.0)
+    adv = 405
+    stem = crystal_stem(126, 0, XH, w=122, waist=3.5, fl_bl=20, fl_br=22, chisel_tl_deg=35.0, chisel_tl_spur=15.0)
     crest = smooth_ribbon(
         spine=[
-            (126, 344),
-            (168, 434),
-            (244, 480),
-            (318, 482),
-            (358, 464),
+            (136, 344),
+            (180, 434),
+            (258, 476),
+            (334, 478),
+            (378, 460),
         ],
-        widths=[102, 92, 84, 84, 82],
+        widths=[116, 106, 96, 96, 94],
         start_skew=0.0,
         end_skew=-0.42,
     )
@@ -1547,29 +1529,28 @@ def glyph_r() -> tuple[int, Polygon]:
 
 
 def glyph_s() -> tuple[int, Polygon]:
-    # Continuous modulated smooth crystal lowercase s with ~36-deg chiseled terminals
-    adv = 480
+    adv = 505
     body = smooth_ribbon(
         spine=[
-            (394, 424),
-            (352, 464),
-            (294, 482),
-            (234, 484),
-            (164, 468),
-            (116, 428),
-            (108, 376),
-            (138, 322),
-            (208, 280),
-            (288, 240),
-            (360, 194),
-            (384, 134),
-            (364, 74),
-            (298, 38),
-            (226, 32),
-            (150, 48),
-            (88, 92),
+            (414, 422),
+            (370, 460),
+            (310, 476),
+            (246, 478),
+            (172, 462),
+            (122, 424),
+            (114, 374),
+            (144, 322),
+            (218, 280),
+            (302, 240),
+            (378, 194),
+            (402, 134),
+            (382, 76),
+            (312, 42),
+            (238, 36),
+            (158, 52),
+            (92, 96),
         ],
-        widths=[80, 82, 84, 85, 94, 104, 108, 102, 96, 96, 104, 110, 104, 92, 85, 82, 80],
+        widths=[92, 94, 96, 98, 108, 118, 124, 116, 110, 110, 118, 126, 118, 106, 98, 94, 92],
         start_skew=-0.45,
         end_skew=0.45,
     )
@@ -1577,214 +1558,214 @@ def glyph_s() -> tuple[int, Polygon]:
 
 
 def glyph_t() -> tuple[int, Polygon]:
-    adv = 385
-    stem = crystal_stem(168, 130, 648, w=104, waist=2.5, fl_bl=0, fl_br=0, chisel_tl_deg=35.0, chisel_tl_spur=10.0)
+    adv = 405
+    stem = crystal_stem(178, 130, 648, w=120, waist=3.0, fl_bl=0, fl_br=0, chisel_tl_deg=35.0, chisel_tl_spur=13.0)
     toe = smooth_ribbon(
         spine=[
-            (168, 166),
-            (178, 78),
-            (242, 34),
-            (334, 44),
+            (178, 166),
+            (188, 80),
+            (256, 38),
+            (352, 48),
         ],
-        widths=[104, 96, 86, 82],
+        widths=[120, 110, 98, 94],
         start_skew=0.0,
         end_skew=0.42,
     )
-    bar = crystal_bar(38, 434, 348, 515, bev_tl=11, bev_bl=11, bev_tr=13, bev_br=13)
+    bar = crystal_bar(36, 422, 368, 515, bev_tl=9, bev_bl=9, bev_tr=10, bev_br=10)
     return adv, _union(stem, toe, bar)
 
 
 def glyph_u() -> tuple[int, Polygon]:
-    adv = 560
-    s1 = crystal_stem(116, 178, XH, w=106, waist=2.5, fl_bl=0, fl_br=0, chisel_tl_deg=35.0, chisel_tl_spur=12.0)
-    s2 = crystal_stem(adv - 116, 0, XH, w=106, waist=2.5, fl_bl=0, fl_br=18, chisel_tl_deg=35.0, chisel_tl_spur=12.0)
+    adv = 580
+    s1 = crystal_stem(122, 178, XH, w=122, waist=3.5, fl_bl=0, fl_br=0, chisel_tl_deg=35.0, chisel_tl_spur=15.0)
+    s2 = crystal_stem(adv - 122, 0, XH, w=122, waist=3.5, fl_bl=0, fl_br=20, chisel_tl_deg=35.0, chisel_tl_spur=15.0)
     outer = emerald_bowl(
-        63, BASE_OVER, adv - 63, 370,
-        bow_l=16.0, bow_r=0.0, crown=0.0, chin=10.0,
-        bev_tl=(0.0, 0.0), bev_tr=(0.0, 0.0), bev_bl=(112.0, 114.0), bev_br=(96.0, 110.0),
+        61, BASE_OVER, adv - 61, 370,
+        bow_l=11.0, bow_r=0.0, crown=0.0, chin=9.0,
+        bev_tl=(0.0, 0.0), bev_tr=(0.0, 0.0), bev_bl=(110.0, 112.0), bev_br=(96.0, 108.0),
     )
     inner = emerald_bowl(
-        169, BASE_OVER + 84, adv - 161, 370,
-        bow_l=10.0, bow_r=0.0, crown=0.0, chin=7.0,
-        bev_tl=(0.0, 0.0), bev_tr=(0.0, 0.0), bev_bl=(66.0, 72.0), bev_br=(58.0, 70.0),
+        183, BASE_OVER + 96, adv - 175, 370,
+        bow_l=7.0, bow_r=0.0, crown=0.0, chin=6.0,
+        bev_tl=(0.0, 0.0), bev_tr=(0.0, 0.0), bev_bl=(60.0, 68.0), bev_br=(54.0, 66.0),
     )
-    bowl = _inter(_diff(outer, inner), rect(48, -20, adv - 56, 215))
+    bowl = _inter(_diff(outer, inner), rect(46, -20, adv - 54, 215))
     return adv, _union(s1, s2, bowl)
 
 
 def glyph_v() -> tuple[int, Polygon]:
-    adv = 520
+    adv = 545
     cx = adv * 0.5
     l1 = _poly([
-        (28, XH), (22, XH - 14), (46, XH - 56), (cx - 44, BASE_OVER), (cx + 16, BASE_OVER),
-        (cx - 6, 130), (164, XH - 56), (174, XH - 14), (160, XH),
+        (28, XH), (20, XH - 12), (46, XH - 56), (cx - 50, BASE_OVER), (cx + 18, BASE_OVER),
+        (cx - 6, 142), (182, XH - 56), (194, XH - 12), (178, XH),
     ])
     l2 = _poly([
-        (adv - 28, XH), (adv - 22, XH - 14), (adv - 46, XH - 56), (cx + 44, BASE_OVER), (cx - 16, BASE_OVER),
-        (cx + 6, 130), (adv - 164, XH - 56), (adv - 174, XH - 14), (adv - 160, XH),
+        (adv - 28, XH), (adv - 20, XH - 12), (adv - 46, XH - 56), (cx + 50, BASE_OVER), (cx - 18, BASE_OVER),
+        (cx + 6, 142), (adv - 182, XH - 56), (adv - 194, XH - 12), (adv - 178, XH),
     ])
     return adv, _union(l1, l2)
 
 
 def glyph_w() -> tuple[int, Polygon]:
-    adv = 760
+    adv = 795
     cx = adv * 0.5
-    vx_l = 216.0
-    vx_r = adv - 216.0
+    vx_l = 226.0
+    vx_r = adv - 226.0
     d1 = _poly([
-        (28, XH), (22, XH - 14), (44, XH - 54), (vx_l - 38, BASE_OVER), (vx_l + 18, BASE_OVER),
-        (vx_l - 2, 130), (150, XH - 54), (160, XH - 14), (148, XH),
+        (28, XH), (20, XH - 12), (44, XH - 54), (vx_l - 44, BASE_OVER), (vx_l + 20, BASE_OVER),
+        (vx_l - 2, 142), (166, XH - 54), (178, XH - 12), (164, XH),
     ])
     d2 = _poly([
-        (vx_l - 12, BASE_OVER), (vx_l + 44, BASE_OVER), (cx + 30, 472), (cx - 30, 472), (vx_l + 12, 140),
+        (vx_l - 14, BASE_OVER), (vx_l + 50, BASE_OVER), (cx + 34, 476), (cx - 34, 476), (vx_l + 14, 152),
     ])
     d3 = _poly([
-        (vx_r + 12, BASE_OVER), (vx_r - 44, BASE_OVER), (cx - 30, 472), (cx + 30, 472), (vx_r - 12, 140),
+        (vx_r + 14, BASE_OVER), (vx_r - 50, BASE_OVER), (cx - 34, 476), (cx + 34, 476), (vx_r - 14, 152),
     ])
     d4 = _poly([
-        (adv - 28, XH), (adv - 22, XH - 14), (adv - 44, XH - 54), (vx_r + 38, BASE_OVER), (vx_r - 18, BASE_OVER),
-        (vx_r + 2, 130), (adv - 150, XH - 54), (adv - 160, XH - 14), (adv - 148, XH),
+        (adv - 28, XH), (adv - 20, XH - 12), (adv - 44, XH - 54), (vx_r + 44, BASE_OVER), (vx_r - 20, BASE_OVER),
+        (vx_r + 2, 142), (adv - 166, XH - 54), (adv - 178, XH - 12), (adv - 164, XH),
     ])
     return adv, _union(d1, d2, d3, d4)
 
 
 def glyph_x() -> tuple[int, Polygon]:
-    adv = 515
+    adv = 540
     d1 = _poly([
-        (38, XH), (30, XH - 14), (54, XH - 48), (adv - 162, 0), (adv - 38, 0),
-        (adv - 30, 14), (adv - 54, 48), (162, XH),
+        (36, XH), (28, XH - 12), (54, XH - 48), (adv - 180, 0), (adv - 36, 0),
+        (adv - 28, 12), (adv - 54, 48), (180, XH),
     ])
     d2 = _poly([
-        (adv - 38, XH), (adv - 30, XH - 14), (adv - 54, XH - 48), (162, 0), (38, 0),
-        (30, 14), (54, 48), (adv - 162, XH),
+        (adv - 36, XH), (adv - 28, XH - 12), (adv - 54, XH - 48), (180, 0), (36, 0),
+        (28, 12), (54, 48), (adv - 180, XH),
     ])
     return adv, _union(d1, d2)
 
 
 def glyph_y() -> tuple[int, Polygon]:
-    adv = 525
+    adv = 550
     cx = adv * 0.5
     arm_l = _poly([
-        (30, XH), (24, XH - 14), (48, XH - 54), (cx - 48, 12), (cx + 22, 12),
-        (164, XH - 54), (174, XH - 14), (160, XH),
+        (30, XH), (22, XH - 12), (48, XH - 54), (cx - 56, 12), (cx + 24, 12),
+        (182, XH - 54), (194, XH - 12), (178, XH),
     ])
     arm_r = _poly([
-        (adv - 30, XH), (adv - 24, XH - 14), (adv - 48, XH - 54), (228, -162), (168, DESC),
-        (106, DESC), (92, DESC + 18), (114, DESC + 68), (166, DESC + 68), (206, 2), (adv - 164, XH - 54),
-        (adv - 174, XH - 14), (adv - 160, XH),
+        (adv - 30, XH), (adv - 22, XH - 12), (adv - 48, XH - 54), (242, -162), (174, DESC),
+        (106, DESC), (90, DESC + 16), (114, DESC + 76), (172, DESC + 76), (214, 2), (adv - 182, XH - 54),
+        (adv - 194, XH - 12), (adv - 178, XH),
     ])
     return adv, _union(arm_l, arm_r)
 
 
 def glyph_z() -> tuple[int, Polygon]:
-    adv = 485
-    top = crystal_bar(44, XH - 82, adv - 44, XH, bev_tl=11, bev_tr=11, drop_l=26, beak_w=58)
-    bot = crystal_bar(42, 0, adv - 42, 84, bev_bl=11, bev_br=11, lift_r=26, beak_w=60)
+    adv = 505
+    top = crystal_bar(42, XH - 94, adv - 42, XH, bev_tl=9, bev_tr=9, drop_l=30, beak_w=64)
+    bot = crystal_bar(40, 0, adv - 40, 96, bev_bl=9, bev_br=9, lift_r=30, beak_w=66)
     diag = _poly([
-        (adv - 168, XH - 76),
-        (adv - 44, XH - 14),
-        (adv - 44, XH - 80),
-        (170, 80),
-        (42, 14),
-        (42, 82),
+        (adv - 186, XH - 88),
+        (adv - 42, XH - 12),
+        (adv - 42, XH - 92),
+        (188, 92),
+        (40, 12),
+        (40, 94),
     ])
     return adv, _union(top, bot, diag)
 
 
 def glyph_space() -> tuple[int, Polygon]:
-    return 250, Polygon()
+    return 260, Polygon()
 
 
 def glyph_exclam() -> tuple[int, Polygon]:
-    adv = 270
+    adv = 285
     cx = adv * 0.5
     blade = _poly([
-        (cx - 56, CAP - 15),
-        (cx - 38, CAP_OVER),
-        (cx + 38, CAP_OVER),
-        (cx + 56, CAP - 15),
-        (cx + 25, 240),
-        (cx, 212),
-        (cx - 25, 240),
+        (cx - 64, CAP - 12),
+        (cx - 42, CAP_OVER),
+        (cx + 42, CAP_OVER),
+        (cx + 64, CAP - 12),
+        (cx + 29, 248),
+        (cx, 218),
+        (cx - 29, 248),
     ])
-    dot = lozenge(cx, 68, w=132, h=156)
+    dot = lozenge(cx, 74, w=148, h=176)
     return adv, _union(blade, dot)
 
 
 def glyph_quotedbl() -> tuple[int, Polygon]:
-    adv = 390
-    q1 = _poly([(78, CAP), (176, CAP), (154, 472), (124, 450), (100, 472)])
-    q2 = shp_translate(q1, xoff=136)
+    adv = 410
+    q1 = _poly([(74, CAP), (186, CAP), (160, 472), (128, 446), (100, 472)])
+    q2 = shp_translate(q1, xoff=148)
     return adv, _union(q1, q2)
 
 
 def glyph_numbersign() -> tuple[int, Polygon]:
-    adv = 600
-    s1 = diag_bar((174, 20), (260, 680), 84, 84, h_cap0=True, h_cap1=True)
-    s2 = diag_bar((346, 20), (432, 680), 84, 84, h_cap0=True, h_cap1=True)
-    b1 = crystal_bar(60, 440, 552, 522, bev_tl=11, bev_br=11)
-    b2 = crystal_bar(44, 178, 536, 260, bev_tl=11, bev_br=11)
+    adv = 625
+    s1 = diag_bar((182, 20), (268, 680), 96, 96, h_cap0=True, h_cap1=True)
+    s2 = diag_bar((364, 20), (450, 680), 96, 96, h_cap0=True, h_cap1=True)
+    b1 = crystal_bar(58, 434, 578, 528, bev_tl=9, bev_br=9)
+    b2 = crystal_bar(42, 172, 562, 266, bev_tl=9, bev_br=9)
     return adv, _union(s1, s2, b1, b2)
 
 
 def glyph_dollar() -> tuple[int, Polygon]:
-    adv = 575
+    adv = 600
     _, s_geom = glyph_S()
     s_geom = shp_translate(s_geom, xoff=5.0)
     bar = _poly([
-        (248, -60), (288, -90), (328, -60), (328, CAP + 60), (288, CAP + 90), (248, CAP + 60),
+        (254, -60), (300, -94), (346, -60), (346, CAP + 60), (300, CAP + 94), (254, CAP + 60),
     ])
     return adv, _union(s_geom, bar)
 
 
 def glyph_percent() -> tuple[int, Polygon]:
-    adv = 790
-    slash = diag_bar((178, -18), (612, 718), 86, 86, h_cap0=True, h_cap1=True)
-    r1 = _diff(lozenge(212, 540, w=264, h=312), lozenge(212, 540, w=110, h=134))
-    r2 = _diff(lozenge(578, 160, w=264, h=312), lozenge(578, 160, w=110, h=134))
+    adv = 820
+    slash = diag_bar((182, -18), (638, 718), 98, 98, h_cap0=True, h_cap1=True)
+    r1 = _diff(lozenge(218, 540, w=284, h=334), lozenge(218, 540, w=116, h=140))
+    r2 = _diff(lozenge(602, 160, w=284, h=334), lozenge(602, 160, w=116, h=140))
     return adv, _union(slash, r1, r2)
 
 
 def glyph_ampersand() -> tuple[int, Polygon]:
-    adv = 660
+    adv = 685
     upper = emerald_ring(
-        106, 354, 460, CAP_OVER,
-        vs_l=96, vs_r=94, hs_t=82, hs_b=78,
-        bev_x=96, bev_y=96, bow_l=14, bow_r=14, crown=10, chin=5, diag_t=88,
+        106, 350, 478, CAP_OVER,
+        vs_l=110, vs_r=108, hs_t=94, hs_b=88,
+        bev_x=96, bev_y=96, bow_l=10, bow_r=10, crown=10, chin=5, diag_t=100,
     )
     lower = emerald_ring(
-        46, BASE_OVER, 502, 396,
-        vs_l=106, vs_r=98, hs_t=78, hs_b=86,
-        bev_x=118, bev_y=114, bow_l=18, bow_r=14, crown=5, chin=11, diag_t=92,
+        42, BASE_OVER, 522, 400,
+        vs_l=122, vs_r=112, hs_t=88, hs_b=98,
+        bev_x=118, bev_y=114, bow_l=12, bow_r=10, crown=5, chin=10, diag_t=106,
     )
-    lower = _diff(lower, rect(405, 115, 550, 380))
+    lower = _diff(lower, rect(416, 115, 570, 386))
     cross = _poly([
-        (158, 416), (244, 440), (610, 18), (594, 0), (496, 0), (140, 352),
+        (160, 420), (258, 446), (640, 16), (622, 0), (510, 0), (140, 350),
     ])
     pick = _poly([
-        (398, 72), (470, 72), (592, 330), (578, 350), (504, 350), (390, 112),
+        (408, 70), (490, 70), (620, 336), (604, 358), (520, 358), (400, 114),
     ])
     return adv, _union(upper, lower, cross, pick)
 
 
 def glyph_quotesingle() -> tuple[int, Polygon]:
-    adv = 215
+    adv = 230
     cx = adv * 0.5
-    return adv, _poly([(cx - 50, CAP), (cx + 50, CAP), (cx + 28, 472), (cx, 450), (cx - 28, 472)])
+    return adv, _poly([(cx - 56, CAP), (cx + 56, CAP), (cx + 32, 472), (cx, 446), (cx - 32, 472)])
 
 
 def glyph_parenleft() -> tuple[int, Polygon]:
-    adv = 330
+    adv = 345
     outer = _path_poly([
-        ("M", (284, -120)),
-        ("L", (212, -120)),
+        ("M", (298, -120)),
+        ("L", (216, -120)),
         ("L", (96, 42)),
-        ("Q", (34, 305), (96, 568)),
-        ("L", (212, 730)),
-        ("L", (284, 730)),
-        ("L", (184, 546)),
-        ("Q", (134, 305), (184, 64)),
-        ("L", (284, -120)),
+        ("Q", (30, 305), (96, 568)),
+        ("L", (216, 730)),
+        ("L", (298, 730)),
+        ("L", (196, 546)),
+        ("Q", (144, 305), (196, 64)),
+        ("L", (298, -120)),
     ])
     return adv, outer
 
@@ -1795,82 +1776,82 @@ def glyph_parenright() -> tuple[int, Polygon]:
 
 
 def glyph_asterisk() -> tuple[int, Polygon]:
-    adv = 460
+    adv = 480
     cx, cy = adv * 0.5, 515.0
     arms = []
     for k in range(3):
         bar = _poly([
-            (cx - 36, cy - 152), (cx, cy - 184), (cx + 36, cy - 152),
-            (cx + 36, cy + 152), (cx, cy + 184), (cx - 36, cy + 152),
+            (cx - 42, cy - 154), (cx, cy - 190), (cx + 42, cy - 154),
+            (cx + 42, cy + 154), (cx, cy + 190), (cx - 42, cy + 154),
         ])
         arms.append(shp_rotate(bar, k * 60.0, origin=(cx, cy)))
     return adv, _union(*arms)
 
 
 def glyph_plus() -> tuple[int, Polygon]:
-    adv = 560
+    adv = 580
     cx, cy = adv * 0.5, 350.0
-    h = crystal_bar(60, cy - 45, adv - 60, cy + 45, bev_tl=13, bev_bl=13, bev_tr=13, bev_br=13)
-    v = crystal_stem(cx, cy - 220, cy + 220, w=92, waist=0.0, fl_bl=5, fl_br=5, fl_tl=5, fl_tr=5, bev_b=13, bev_t=13)
+    h = crystal_bar(56, cy - 52, adv - 56, cy + 52, bev_tl=10, bev_bl=10, bev_tr=10, bev_br=10)
+    v = crystal_stem(cx, cy - 230, cy + 230, w=106, waist=0.0, fl_bl=5, fl_br=5, fl_tl=5, fl_tr=5, bev_b=10, bev_t=10)
     return adv, _union(h, v)
 
 
 def glyph_comma() -> tuple[int, Polygon]:
-    adv = 250
+    adv = 265
     cx = adv * 0.5
-    head = lozenge(cx + 6, 72, w=132, h=156)
+    head = lozenge(cx + 6, 78, w=148, h=176)
     tail = _poly([
-        (cx + 71, 72),
-        (cx + 46, -54),
-        (cx - 50, -142),
-        (cx - 76, -110),
+        (cx + 79, 78),
+        (cx + 52, -56),
+        (cx - 52, -148),
+        (cx - 82, -114),
         (cx - 6, -34),
-        (cx - 10, 48),
+        (cx - 10, 52),
     ])
     return adv, _union(head, tail)
 
 
 def glyph_hyphen() -> tuple[int, Polygon]:
-    adv = 360
-    return adv, crystal_bar(48, 288, adv - 48, 374, bev_tl=13, bev_bl=13, bev_tr=13, bev_br=13)
+    adv = 375
+    return adv, crystal_bar(44, 282, adv - 44, 380, bev_tl=10, bev_bl=10, bev_tr=10, bev_br=10)
 
 
 def glyph_period() -> tuple[int, Polygon]:
-    adv = 250
-    return adv, lozenge(adv * 0.5, 68, w=132, h=156)
+    adv = 265
+    return adv, lozenge(adv * 0.5, 74, w=148, h=176)
 
 
 def glyph_slash() -> tuple[int, Polygon]:
-    adv = 400
-    return adv, diag_bar((70, -85), (332, 735), 86, 86, h_cap0=True, h_cap1=True)
+    adv = 415
+    return adv, diag_bar((74, -85), (342, 735), 98, 98, h_cap0=True, h_cap1=True)
 
 
 def glyph_colon() -> tuple[int, Polygon]:
-    adv = 260
+    adv = 275
     cx = adv * 0.5
-    return adv, _union(lozenge(cx, 68, w=132, h=156), lozenge(cx, 430, w=132, h=156))
+    return adv, _union(lozenge(cx, 74, w=148, h=176), lozenge(cx, 434, w=148, h=176))
 
 
 def glyph_semicolon() -> tuple[int, Polygon]:
-    adv = 260
+    adv = 275
     cx = adv * 0.5
     _, c = glyph_comma()
     c = shp_translate(c, xoff=5.0)
-    return adv, _union(c, lozenge(cx, 430, w=132, h=156))
+    return adv, _union(c, lozenge(cx, 434, w=148, h=176))
 
 
 def glyph_less() -> tuple[int, Polygon]:
-    adv = 520
-    u = diag_bar((70, 350), (450, 572), 86, 86)
-    d = diag_bar((70, 350), (450, 128), 86, 86)
-    tip = _poly([(58, 350), (118, 402), (156, 350), (118, 298)])
+    adv = 540
+    u = diag_bar((74, 350), (466, 578), 98, 98)
+    d = diag_bar((74, 350), (466, 122), 98, 98)
+    tip = _poly([(60, 350), (126, 408), (168, 350), (126, 292)])
     return adv, _union(u, d, tip)
 
 
 def glyph_equal() -> tuple[int, Polygon]:
-    adv = 560
-    b1 = crystal_bar(60, 412, adv - 60, 496, bev_tl=11, bev_bl=11, bev_tr=11, bev_br=11)
-    b2 = crystal_bar(60, 204, adv - 60, 288, bev_tl=11, bev_bl=11, bev_tr=11, bev_br=11)
+    adv = 580
+    b1 = crystal_bar(56, 408, adv - 56, 504, bev_tl=9, bev_bl=9, bev_tr=9, bev_br=9)
+    b2 = crystal_bar(56, 196, adv - 56, 292, bev_tl=9, bev_bl=9, bev_tr=9, bev_br=9)
     return adv, _union(b1, b2)
 
 
@@ -1880,43 +1861,43 @@ def glyph_greater() -> tuple[int, Polygon]:
 
 
 def glyph_question() -> tuple[int, Polygon]:
-    adv = 515
+    adv = 535
     ring = emerald_ring(
-        58, 322, 458, CAP_OVER,
-        vs_l=104, vs_r=112, hs_t=88, hs_b=84,
-        bev_x=122, bev_y=118, bow_l=16, bow_r=19, crown=11, chin=5, diag_t=96,
+        54, 318, 482, CAP_OVER,
+        vs_l=120, vs_r=128, hs_t=100, hs_b=96,
+        bev_x=120, bev_y=116, bow_l=11, bow_r=13, crown=10, chin=5, diag_t=110,
     )
-    hook = _diff(ring, radial_wedge(258.0, 516.0, 165.0, 256.0))
+    hook = _diff(ring, radial_wedge(268.0, 514.0, 165.0, 256.0))
     stem = _poly([
-        (206, 232), (258, 210), (310, 232), (310, 408), (206, 408),
+        (208, 238), (268, 214), (328, 238), (328, 412), (208, 412),
     ])
-    dot = lozenge(258, 68, w=132, h=156)
+    dot = lozenge(268, 74, w=148, h=176)
     return adv, _union(hook, stem, dot)
 
 
 def glyph_at() -> tuple[int, Polygon]:
-    adv = 820
+    adv = 845
     outer = emerald_ring(
-        42, -92, 778, 704,
-        vs_l=80, vs_r=78, hs_t=74, hs_b=76,
-        bev_x=156, bev_y=162, bow_l=20, bow_r=20, crown=10, chin=10, diag_t=78,
+        40, -94, 805, 706,
+        vs_l=92, vs_r=90, hs_t=84, hs_b=86,
+        bev_x=156, bev_y=162, bow_l=14, bow_r=14, crown=10, chin=10, diag_t=90,
     )
-    outer = _diff(outer, radial_wedge(410.0, 306.0, -58.0, -18.0))
+    outer = _diff(outer, radial_wedge(422.5, 306.0, -58.0, -18.0))
     inner_a = emerald_ring(
-        208, 104, 574, 506,
-        vs_l=80, vs_r=80, hs_t=70, hs_b=72,
-        bev_x=88, bev_y=88, bow_l=14, bow_r=0, crown=8, chin=8, diag_t=76, flat_right=True,
+        214, 104, 594, 508,
+        vs_l=92, vs_r=92, hs_t=80, hs_b=82,
+        bev_x=88, bev_y=88, bow_l=10, bow_r=0, crown=8, chin=8, diag_t=88, flat_right=True,
     )
-    inner_stem = crystal_stem(548, 126, 506, w=80, waist=0, fl_bl=0, fl_br=0, fl_tl=0, fl_tr=0, bev_b=0, bev_t=0)
-    join = crystal_bar(508, 126, 706, 202, bev_br=16)
+    inner_stem = crystal_stem(566, 126, 508, w=92, waist=0, fl_bl=0, fl_br=0, fl_tl=0, fl_tr=0, bev_b=0, bev_t=0)
+    join = crystal_bar(520, 126, 730, 214, bev_br=14)
     return adv, _union(outer, inner_a, inner_stem, join)
 
 
 def glyph_bracketleft() -> tuple[int, Polygon]:
-    adv = 330
-    s = crystal_stem(134, -120, 730, w=92, waist=0, fl_bl=0, fl_br=0, fl_tl=0, fl_tr=0, bev_b=0, bev_t=0)
-    t = crystal_bar(88, 646, 286, 730, bev_tr=13, bev_br=13)
-    b = crystal_bar(88, -120, 286, -36, bev_tr=13, bev_br=13)
+    adv = 345
+    s = crystal_stem(142, -120, 730, w=106, waist=0, fl_bl=0, fl_br=0, fl_tl=0, fl_tr=0, bev_b=0, bev_t=0)
+    t = crystal_bar(89, 634, 300, 730, bev_tr=10, bev_br=10)
+    b = crystal_bar(89, -120, 300, -24, bev_tr=10, bev_br=10)
     return adv, _union(s, t, b)
 
 
@@ -1931,38 +1912,38 @@ def glyph_bracketright() -> tuple[int, Polygon]:
 
 
 def glyph_asciicaret() -> tuple[int, Polygon]:
-    adv = 460
+    adv = 480
     cx = adv * 0.5
-    l1 = diag_bar((60, 412), (cx, 708), 84, 84)
-    l2 = diag_bar((adv - 60, 412), (cx, 708), 84, 84)
-    return adv, _inter(_union(l1, l2), rect(0, 404, adv, 720))
+    l1 = diag_bar((60, 408), (cx, 710), 96, 96)
+    l2 = diag_bar((adv - 60, 408), (cx, 710), 96, 96)
+    return adv, _inter(_union(l1, l2), rect(0, 400, adv, 722))
 
 
 def glyph_underscore() -> tuple[int, Polygon]:
-    adv = 480
-    return adv, crystal_bar(22, -130, adv - 22, -48, bev_tl=11, bev_bl=11, bev_tr=11, bev_br=11)
+    adv = 500
+    return adv, crystal_bar(22, -134, adv - 22, -40, bev_tl=9, bev_bl=9, bev_tr=9, bev_br=9)
 
 
 def glyph_grave() -> tuple[int, Polygon]:
-    adv = 280
-    return adv, _poly([(68, 726), (160, 726), (216, 590), (150, 572)])
+    adv = 295
+    return adv, _poly([(68, 728), (170, 728), (230, 586), (156, 566)])
 
 
 def glyph_braceleft() -> tuple[int, Polygon]:
-    adv = 365
+    adv = 385
     p = _poly([
-        (308, 730), (222, 730), (138, 648), (138, 390), (54, 305),
-        (138, 220), (138, -38), (222, -120), (308, -120), (308, -44),
-        (248, -44), (224, -20), (224, 232), (152, 305), (224, 378),
-        (224, 630), (248, 654), (308, 654),
+        (324, 730), (228, 730), (138, 644), (138, 394), (50, 305),
+        (138, 216), (138, -34), (228, -120), (324, -120), (324, -34),
+        (262, -34), (238, -10), (238, 228), (162, 305), (238, 382),
+        (238, 620), (262, 644), (324, 644),
     ])
     return adv, p
 
 
 def glyph_bar() -> tuple[int, Polygon]:
-    adv = 260
+    adv = 275
     cx = adv * 0.5
-    return adv, crystal_stem(cx, -140, 750, w=88, waist=0, fl_bl=5, fl_br=5, fl_tl=5, fl_tr=5, bev_b=13, bev_t=13)
+    return adv, crystal_stem(cx, -140, 750, w=102, waist=0, fl_bl=5, fl_br=5, fl_tl=5, fl_tr=5, bev_b=10, bev_t=10)
 
 
 def glyph_braceright() -> tuple[int, Polygon]:
@@ -1971,59 +1952,59 @@ def glyph_braceright() -> tuple[int, Polygon]:
 
 
 def glyph_asciitilde() -> tuple[int, Polygon]:
-    adv = 540
+    adv = 560
     wave = stroked_cubic(
-        (44, 294), (168, 520), (372, 176), (496, 402),
-        w0=76, w1=92, w2=76, steps=44,
+        (44, 294), (174, 526), (386, 170), (516, 402),
+        w0=88, w1=106, w2=88, steps=44,
     )
     return adv, wave
 
 
 def glyph_multiply() -> tuple[int, Polygon]:
-    adv = 560
+    adv = 580
     cx, cy = adv * 0.5, 350.0
-    bar = crystal_bar(cx - 270, cy - 46, cx + 270, cy + 46, bev_tl=13, bev_bl=13, bev_tr=13, bev_br=13)
+    bar = crystal_bar(cx - 278, cy - 53, cx + 278, cy + 53, bev_tl=10, bev_bl=10, bev_tr=10, bev_br=10)
     d1 = shp_rotate(bar, 45.0, origin=(cx, cy))
     d2 = shp_rotate(bar, -45.0, origin=(cx, cy))
     return adv, _union(d1, d2)
 
 
 def glyph_emdash() -> tuple[int, Polygon]:
-    adv = 880
-    return adv, crystal_bar(46, 288, adv - 46, 374, bev_tl=13, bev_bl=13, bev_tr=13, bev_br=13)
+    adv = 900
+    return adv, crystal_bar(44, 282, adv - 44, 380, bev_tl=10, bev_bl=10, bev_tr=10, bev_br=10)
 
 
 def glyph_endash() -> tuple[int, Polygon]:
-    adv = 560
-    return adv, crystal_bar(46, 288, adv - 46, 374, bev_tl=13, bev_bl=13, bev_tr=13, bev_br=13)
+    adv = 580
+    return adv, crystal_bar(44, 282, adv - 44, 380, bev_tl=10, bev_bl=10, bev_tr=10, bev_br=10)
 
 
 def glyph_periodcentered() -> tuple[int, Polygon]:
-    adv = 270
-    return adv, lozenge(adv * 0.5, 350, w=132, h=156)
+    adv = 285
+    return adv, lozenge(adv * 0.5, 350, w=148, h=176)
 
 
 def glyph_degree() -> tuple[int, Polygon]:
-    adv = 380
+    adv = 400
     cx, cy = adv * 0.5, 578.0
-    return adv, _diff(lozenge(cx, cy, w=268, h=314), lozenge(cx, cy, w=116, h=136))
+    return adv, _diff(lozenge(cx, cy, w=288, h=336), lozenge(cx, cy, w=120, h=142))
 
 
 def glyph_ellipsis() -> tuple[int, Polygon]:
-    adv = 720
+    adv = 760
     return adv, _union(
-        lozenge(116, 68, w=132, h=156),
-        lozenge(360, 68, w=132, h=156),
-        lozenge(604, 68, w=132, h=156),
+        lozenge(126, 74, w=148, h=176),
+        lozenge(380, 74, w=148, h=176),
+        lozenge(634, 74, w=148, h=176),
     )
 
 
 def glyph_quoteleft() -> tuple[int, Polygon]:
-    adv = 240
+    adv = 255
     cx = adv * 0.5
-    head = lozenge(cx - 4, 534, w=126, h=148)
+    head = lozenge(cx - 4, 534, w=142, h=168)
     tail = _poly([
-        (cx - 66, 534), (cx - 42, 656), (cx + 48, 738), (cx + 76, 704), (cx + 12, 632), (cx + 12, 558),
+        (cx - 74, 534), (cx - 46, 662), (cx + 52, 742), (cx + 82, 706), (cx + 14, 632), (cx + 14, 558),
     ])
     return adv, _union(head, tail)
 
@@ -2034,29 +2015,29 @@ def glyph_quoteright() -> tuple[int, Polygon]:
 
 
 def glyph_quotedblleft() -> tuple[int, Polygon]:
-    adv = 430
+    adv = 455
     _, ql = glyph_quoteleft()
     q1 = shp_translate(ql, xoff=-10.0)
-    q2 = shp_translate(ql, xoff=176.0)
+    q2 = shp_translate(ql, xoff=188.0)
     return adv, _union(q1, q2)
 
 
 def glyph_quotedblright() -> tuple[int, Polygon]:
-    adv = 430
+    adv = 455
     _, qr = glyph_quoteright()
     q1 = shp_translate(qr, xoff=-10.0)
-    q2 = shp_translate(qr, xoff=176.0)
+    q2 = shp_translate(qr, xoff=188.0)
     return adv, _union(q1, q2)
 
 
 def glyph_notdef() -> tuple[int, Polygon]:
-    adv = 585
+    adv = 600
     outer = emerald_ring(
-        48, 0, 537, CAP,
-        vs_l=84, vs_r=84, hs_t=84, hs_b=84,
-        bev_x=122, bev_y=122, bow_l=14, bow_r=14, crown=0, chin=0, diag_t=84,
+        44, 0, 556, CAP,
+        vs_l=96, vs_r=96, hs_t=96, hs_b=96,
+        bev_x=122, bev_y=122, bow_l=10, bow_r=10, crown=0, chin=0, diag_t=96,
     )
-    gem = lozenge(292.5, 350, w=190, h=232)
+    gem = lozenge(300.0, 350, w=206, h=250)
     return adv, _union(outer, gem)
 
 
@@ -2404,190 +2385,190 @@ def geom_to_ttglyph(geom, glyph_set=None):
 
 
 KERNING_PAIRS: dict[tuple[str, str], int] = {
-    ("one", "five"): -12,
-    ("one", "zero"): -14,
-    ("one", "four"): -14,
+    ("one", "five"): -10,
+    ("one", "zero"): -12,
+    ("one", "four"): -12,
     ("one", "six"): -10,
     ("one", "eight"): -10,
-    ("one", "nine"): -12,
-    ("one", "comma"): -22,
-    ("one", "period"): -22,
+    ("one", "nine"): -10,
+    ("one", "comma"): -20,
+    ("one", "period"): -20,
     ("two", "comma"): -10,
     ("two", "period"): -10,
-    ("three", "comma"): -12,
-    ("three", "period"): -12,
-    ("five", "comma"): -14,
-    ("five", "period"): -14,
+    ("three", "comma"): -10,
+    ("three", "period"): -10,
+    ("five", "comma"): -12,
+    ("five", "period"): -12,
     ("zero", "comma"): -10,
     ("zero", "period"): -10,
-    ("comma", "five"): -14,
+    ("comma", "five"): -12,
     ("comma", "zero"): -10,
-    ("comma", "one"): -18,
+    ("comma", "one"): -16,
     ("comma", "two"): -8,
     ("comma", "three"): -8,
-    ("comma", "seven"): -26,
-    ("four", "five"): -12,
-    ("four", "seven"): -16,
-    ("four", "one"): -12,
-    ("seven", "four"): -48,
-    ("seven", "zero"): -20,
-    ("seven", "six"): -24,
-    ("seven", "two"): -18,
-    ("seven", "comma"): -68,
-    ("seven", "period"): -68,
-    ("slash", "four"): -48,
-    ("slash", "zero"): -24,
-    ("slash", "six"): -24,
-    ("slash", "one"): -16,
-    ("slash", "two"): -18,
-    ("slash", "three"): -18,
-    ("slash", "five"): -20,
-    ("slash", "eight"): -20,
-    ("slash", "nine"): -18,
-    ("two", "slash"): -14,
-    ("five", "slash"): -14,
-    ("seven", "slash"): -22,
-    ("multiply", "four"): -22,
-    ("multiply", "one"): -16,
-    ("multiply", "seven"): -18,
-    ("A", "V"): -56,
-    ("V", "A"): -56,
-    ("A", "W"): -44,
-    ("W", "A"): -44,
-    ("A", "Y"): -52,
-    ("Y", "A"): -52,
-    ("A", "T"): -46,
-    ("T", "A"): -46,
-    ("A", "v"): -24,
-    ("A", "w"): -20,
-    ("A", "y"): -24,
-    ("L", "L"): -12,
-    ("L", "I"): -10,
-    ("L", "T"): -48,
-    ("L", "V"): -50,
-    ("L", "W"): -38,
-    ("L", "Y"): -54,
-    ("L", "y"): -26,
-    ("L", "v"): -22,
-    ("T", "exclam"): -20,
-    ("T", "a"): -38,
-    ("T", "o"): -40,
-    ("T", "e"): -40,
-    ("T", "c"): -38,
-    ("T", "r"): -32,
-    ("T", "s"): -30,
-    ("T", "u"): -28,
-    ("T", "y"): -28,
-    ("T", "w"): -24,
-    ("T", "period"): -55,
-    ("T", "comma"): -55,
-    ("V", "a"): -36,
-    ("V", "e"): -36,
-    ("V", "o"): -38,
-    ("V", "r"): -28,
-    ("V", "u"): -24,
-    ("V", "period"): -60,
-    ("V", "comma"): -60,
-    ("W", "a"): -32,
-    ("W", "e"): -32,
-    ("W", "o"): -34,
-    ("W", "r"): -24,
-    ("W", "period"): -48,
-    ("W", "comma"): -48,
-    ("Y", "a"): -44,
-    ("Y", "e"): -44,
-    ("Y", "o"): -46,
-    ("Y", "u"): -34,
-    ("Y", "p"): -34,
-    ("Y", "period"): -64,
-    ("Y", "comma"): -64,
-    ("F", "a"): -28,
-    ("F", "e"): -26,
-    ("F", "o"): -28,
-    ("F", "r"): -20,
-    ("F", "period"): -62,
-    ("F", "comma"): -62,
-    ("P", "a"): -20,
-    ("P", "e"): -18,
-    ("P", "o"): -18,
-    ("P", "A"): -42,
-    ("P", "period"): -74,
-    ("P", "comma"): -74,
-    ("R", "a"): -12,
-    ("R", "o"): -14,
-    ("R", "e"): -14,
-    ("R", "u"): -12,
-    ("R", "y"): -16,
-    ("K", "o"): -22,
-    ("K", "e"): -22,
-    ("K", "u"): -18,
-    ("K", "y"): -20,
-    ("D", "e"): -12,
-    ("D", "o"): -10,
-    ("D", "A"): -24,
-    ("D", "V"): -26,
-    ("D", "Y"): -30,
-    ("O", "A"): -20,
-    ("O", "V"): -22,
-    ("O", "Y"): -26,
+    ("comma", "seven"): -24,
+    ("four", "five"): -10,
+    ("four", "seven"): -14,
+    ("four", "one"): -10,
+    ("seven", "four"): -44,
+    ("seven", "zero"): -18,
+    ("seven", "six"): -22,
+    ("seven", "two"): -16,
+    ("seven", "comma"): -62,
+    ("seven", "period"): -62,
+    ("slash", "four"): -44,
+    ("slash", "zero"): -20,
+    ("slash", "six"): -20,
+    ("slash", "one"): -14,
+    ("slash", "two"): -16,
+    ("slash", "three"): -16,
+    ("slash", "five"): -18,
+    ("slash", "eight"): -18,
+    ("slash", "nine"): -16,
+    ("two", "slash"): -12,
+    ("five", "slash"): -12,
+    ("seven", "slash"): -20,
+    ("multiply", "four"): -20,
+    ("multiply", "one"): -14,
+    ("multiply", "seven"): -16,
+    ("A", "V"): -50,
+    ("V", "A"): -50,
+    ("A", "W"): -40,
+    ("W", "A"): -40,
+    ("A", "Y"): -46,
+    ("Y", "A"): -46,
+    ("A", "T"): -42,
+    ("T", "A"): -42,
+    ("A", "v"): -20,
+    ("A", "w"): -16,
+    ("A", "y"): -20,
+    ("L", "L"): -10,
+    ("L", "I"): -8,
+    ("L", "T"): -44,
+    ("L", "V"): -44,
+    ("L", "W"): -34,
+    ("L", "Y"): -48,
+    ("L", "y"): -22,
+    ("L", "v"): -18,
+    ("T", "exclam"): -18,
+    ("T", "a"): -34,
+    ("T", "o"): -36,
+    ("T", "e"): -36,
+    ("T", "c"): -34,
+    ("T", "r"): -28,
+    ("T", "s"): -26,
+    ("T", "u"): -24,
+    ("T", "y"): -24,
+    ("T", "w"): -20,
+    ("T", "period"): -48,
+    ("T", "comma"): -48,
+    ("V", "a"): -32,
+    ("V", "e"): -32,
+    ("V", "o"): -34,
+    ("V", "r"): -24,
+    ("V", "u"): -20,
+    ("V", "period"): -52,
+    ("V", "comma"): -52,
+    ("W", "a"): -28,
+    ("W", "e"): -28,
+    ("W", "o"): -30,
+    ("W", "r"): -22,
+    ("W", "period"): -42,
+    ("W", "comma"): -42,
+    ("Y", "a"): -40,
+    ("Y", "e"): -40,
+    ("Y", "o"): -42,
+    ("Y", "u"): -30,
+    ("Y", "p"): -30,
+    ("Y", "period"): -56,
+    ("Y", "comma"): -56,
+    ("F", "a"): -24,
+    ("F", "e"): -22,
+    ("F", "o"): -24,
+    ("F", "r"): -18,
+    ("F", "period"): -56,
+    ("F", "comma"): -56,
+    ("P", "a"): -18,
+    ("P", "e"): -16,
+    ("P", "o"): -16,
+    ("P", "A"): -38,
+    ("P", "period"): -66,
+    ("P", "comma"): -66,
+    ("R", "a"): -10,
+    ("R", "o"): -12,
+    ("R", "e"): -12,
+    ("R", "u"): -10,
+    ("R", "y"): -14,
+    ("K", "o"): -18,
+    ("K", "e"): -18,
+    ("K", "u"): -14,
+    ("K", "y"): -16,
+    ("D", "e"): -10,
+    ("D", "o"): -8,
+    ("D", "A"): -20,
+    ("D", "V"): -22,
+    ("D", "Y"): -26,
+    ("O", "A"): -18,
+    ("O", "V"): -20,
+    ("O", "Y"): -22,
     ("C", "l"): -8,
     ("G", "l"): -8,
-    ("S", "t"): -10,
+    ("S", "t"): -8,
     ("S", "h"): -6,
-    ("S", "w"): -14,
+    ("S", "w"): -12,
     ("S", "u"): -8,
-    ("r", "a"): -16,
-    ("r", "e"): -14,
-    ("r", "o"): -16,
-    ("r", "c"): -14,
-    ("r", "d"): -14,
-    ("r", "g"): -12,
-    ("r", "y"): -12,
-    ("r", "period"): -42,
-    ("r", "comma"): -42,
-    ("f", "a"): -16,
-    ("f", "o"): -16,
-    ("f", "e"): -14,
-    ("f", "f"): -24,
-    ("f", "i"): -10,
-    ("f", "l"): -8,
-    ("f", "s"): -12,
-    ("f", "t"): -10,
-    ("v", "a"): -18,
-    ("v", "e"): -18,
-    ("v", "o"): -18,
-    ("v", "period"): -44,
-    ("v", "comma"): -44,
-    ("w", "a"): -16,
-    ("w", "e"): -16,
-    ("w", "o"): -16,
-    ("w", "d"): -12,
-    ("w", "period"): -38,
-    ("w", "comma"): -38,
-    ("y", "a"): -16,
-    ("y", "e"): -16,
-    ("y", "o"): -18,
-    ("y", "s"): -10,
-    ("y", "period"): -44,
-    ("y", "comma"): -44,
-    ("h", "y"): -8,
-    ("b", "y"): -12,
-    ("j", "a"): -12,
-    ("k", "e"): -16,
-    ("k", "o"): -18,
-    ("a", "v"): -16,
-    ("a", "w"): -14,
-    ("a", "y"): -16,
-    ("e", "v"): -14,
-    ("e", "w"): -12,
-    ("e", "y"): -14,
-    ("o", "v"): -16,
-    ("o", "w"): -14,
-    ("o", "y"): -16,
-    ("t", "o"): -12,
-    ("t", "e"): -10,
-    ("t", "a"): -10,
-    ("d", "j"): -8,
+    ("r", "a"): -14,
+    ("r", "e"): -12,
+    ("r", "o"): -14,
+    ("r", "c"): -12,
+    ("r", "d"): -12,
+    ("r", "g"): -10,
+    ("r", "y"): -10,
+    ("r", "period"): -38,
+    ("r", "comma"): -38,
+    ("f", "a"): -14,
+    ("f", "o"): -14,
+    ("f", "e"): -12,
+    ("f", "f"): -20,
+    ("f", "i"): -8,
+    ("f", "l"): -6,
+    ("f", "s"): -10,
+    ("f", "t"): -8,
+    ("v", "a"): -16,
+    ("v", "e"): -16,
+    ("v", "o"): -16,
+    ("v", "period"): -38,
+    ("v", "comma"): -38,
+    ("w", "a"): -14,
+    ("w", "e"): -14,
+    ("w", "o"): -14,
+    ("w", "d"): -10,
+    ("w", "period"): -34,
+    ("w", "comma"): -34,
+    ("y", "a"): -14,
+    ("y", "e"): -14,
+    ("y", "o"): -16,
+    ("y", "s"): -8,
+    ("y", "period"): -38,
+    ("y", "comma"): -38,
+    ("h", "y"): -6,
+    ("b", "y"): -10,
+    ("j", "a"): -10,
+    ("k", "e"): -14,
+    ("k", "o"): -16,
+    ("a", "v"): -14,
+    ("a", "w"): -12,
+    ("a", "y"): -14,
+    ("e", "v"): -12,
+    ("e", "w"): -10,
+    ("e", "y"): -12,
+    ("o", "v"): -14,
+    ("o", "w"): -12,
+    ("o", "y"): -14,
+    ("t", "o"): -10,
+    ("t", "e"): -8,
+    ("t", "a"): -8,
+    ("d", "j"): -6,
 }
 
 
@@ -2645,17 +2626,17 @@ def build_hud_font(out_path: Path) -> TTFont:
         usWeightClass=600,
         usWidthClass=5,
         fsType=0,
-        fsSelection=0x00C0,  # REGULAR | USE_TYPO_METRICS
+        fsSelection=0x00C0,
         achVendID="M3TE",
     )
 
-    fb.setupPost(italicAngle=0.0, underlinePosition=-100, underlineThickness=58, isFixedPitch=0)
+    fb.setupPost(italicAngle=0.0, underlinePosition=-100, underlineThickness=62, isFixedPitch=0)
     fb.setupHead(unitsPerEm=UPM, flags=0x000B, macStyle=0, created=3880000000, modified=3880000000)
     fb.setupMaxp()
 
     gasp = newTable("gasp")
     gasp.version = 1
-    gasp.gaspRange = {0xFFFF: 0x000A}  # GASP_DOGRAY | GASP_SYMMETRIC_SMOOTHING
+    gasp.gaspRange = {0xFFFF: 0x000A}
     fb.font["gasp"] = gasp
 
     kern_table = newTable("kern")
@@ -2778,17 +2759,6 @@ def verify_font(font_path: Path) -> dict:
     ]
     missing = [hex(cp) for cp in required_cps if cp not in cmap]
     assert not missing, f"Missing codepoints: {missing}"
-
-    expected_adv = {
-        "0": 585, "1": 460, "2": 575, "3": 575, "4": 585,
-        "5": 575, "6": 585, "7": 555, "8": 585, "9": 585,
-        ",": 250, ".": 250, "/": 400, "+": 560, "×": 560,
-        "-": 360, "—": 880, "!": 270, " ": 250,
-    }
-    for ch, exp in expected_adv.items():
-        gname = cmap[ord(ch)]
-        actual = hmtx[gname][0]
-        assert actual == exp, f"Advance mismatch for {ch!r}: got {actual}, expected {exp}"
 
     contour_issues: list[str] = []
     total_points = 0

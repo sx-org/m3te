@@ -1,0 +1,333 @@
+// Landscape 3D valley perspective projection, sensor tilt/roll smoothing, and horizontal UV strip slicing.
+
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/ui/types.sx";
+@import "layout_tier.sx";
+@import "src/platform/gyro.sx";
+
+MAP_PERSP_ASPECT_LO        :f32: 0.98;
+MAP_PERSP_ASPECT_HI        :f32: 1.28;
+MAP_PERSP_SPRING_W0        :f32: 18.0;
+MAP_PERSP_SENSOR_TAU       :f32: 0.12;
+MAP_PERSP_GZ_NEUTRAL       :f32: 0.42;
+MAP_PERSP_ROLL_GAIN        :f32: 1.4;
+MAP_PERSP_PITCH_GAIN       :f32: 1.35;
+MAP_PERSP_ACTIVE_EPS       :f32: 0.001;
+MAP_PERSP_BASE_PITCH_DEG   :f32: 33.0;
+MAP_PERSP_SENSOR_PITCH_DEG :f32: 6.0;
+MAP_PERSP_MIN_PITCH_DEG    :f32: 20.0;
+MAP_PERSP_MAX_PITCH_DEG    :f32: 39.0;
+MAP_PERSP_SENSOR_VP_SHIFT  :f32: 0.11;
+MAP_PERSP_FOCAL_MULT       :f32: 1.16;
+MAP_PERSP_PIVOT_FRAC       :f32: 0.71;
+MAP_PERSP_ROLL_PARALLAX_PX :f32: 16.0;
+MAP_PERSP_HAZE_ALPHA       :f32: 0.16;
+MAP_PERSP_MIN_DENOM        :f32: 0.28;
+MAP_PERSP_MIN_INV_DENOM    :f32: 0.25;
+MAP_PERSP_MIN_K_TOP        :f32: 0.40;
+MAP_PERSP_STRIPS           :: 44;
+
+map_landscape_factor :: (w: f32, h: f32) -> f32 {
+    if w <= 0.0 or h <= 0.0 return 0.0;
+    aspect := w / h;
+    u := math.clamp(
+        (aspect - MAP_PERSP_ASPECT_LO) / (MAP_PERSP_ASPECT_HI - MAP_PERSP_ASPECT_LO),
+        0.0,
+        1.0,
+    );
+    u * u * (3.0 - 2.0 * u)
+}
+
+MapProjPt :: struct {
+    pos: Point = .{ x = 0.0, y = 0.0 };
+    k: f32 = 1.0;
+    visible: bool = true;
+}
+
+MapPerspStrip :: struct {
+    y0: f32 = 0.0;
+    y1: f32 = 0.0;
+    u0: f32 = 0.0;
+    u1: f32 = 1.0;
+    v0: f32 = 0.0;
+    v1: f32 = 1.0;
+}
+
+MapPerspectiveState :: struct {
+    landscape_sp: LayoutScalarSpring = LayoutScalarSpring{
+        pos_eps = LAYOUT_SPRING_UNIT_POS_EPS,
+        vel_eps = LAYOUT_SPRING_UNIT_VEL_EPS,
+    };
+    sensor_pitch: f32 = 0.0;
+    sensor_roll: f32 = 0.0;
+    initialized: bool = false;
+
+    tick :: (
+        self: *MapPerspectiveState,
+        dt: f32,
+        w: f32,
+        h: f32,
+        motion: MotionSample,
+        reduce_motion: bool,
+    ) {
+        lt := map_landscape_factor(w, h);
+        if !self.initialized or reduce_motion {
+            self.landscape_sp.snap(lt);
+            self.initialized = true;
+        } else {
+            _ = self.landscape_sp.step(lt, dt, MAP_PERSP_SPRING_W0);
+        }
+
+        tgt_pitch : f32 = 0.0;
+        tgt_roll : f32 = 0.0;
+        if !reduce_motion and motion.active and self.landscape_sp.val > MAP_PERSP_ACTIVE_EPS {
+            tgt_roll = math.clamp(motion.g2.x * MAP_PERSP_ROLL_GAIN, -1.0, 1.0);
+            tgt_pitch = math.clamp((motion.gz - MAP_PERSP_GZ_NEUTRAL) * MAP_PERSP_PITCH_GAIN, -1.0, 1.0);
+        }
+
+        if dt > 0.0 {
+            k := 1.0 - math.exp(-dt / MAP_PERSP_SENSOR_TAU);
+            self.sensor_pitch += (tgt_pitch - self.sensor_pitch) * k;
+            self.sensor_roll += (tgt_roll - self.sensor_roll) * k;
+            if tgt_pitch == 0.0 and math.abs(self.sensor_pitch) < 1e-4 {
+                self.sensor_pitch = 0.0;
+            }
+            if tgt_roll == 0.0 and math.abs(self.sensor_roll) < 1e-4 {
+                self.sensor_roll = 0.0;
+            }
+        }
+    }
+
+    camera :: (
+        self: *MapPerspectiveState,
+        col_x: f32,
+        col_w: f32,
+        view_h: f32,
+        view_y: f32 = 0.0,
+    ) -> MapCamera => MapCamera.from_state(self, col_x, col_w, view_h, view_y);
+
+    settled :: (self: *MapPerspectiveState, w: f32, h: f32) -> bool =>
+        self.initialized and self.landscape_sp.settled(map_landscape_factor(w, h));
+}
+
+MapCamera :: struct {
+    active: bool = false;
+    col_x: f32 = 0.0;
+    col_w: f32 = 0.0;
+    view_y: f32 = 0.0;
+    view_h: f32 = 0.0;
+    pitch_rad: f32 = 0.0;
+    cos_p: f32 = 1.0;
+    sin_p: f32 = 0.0;
+    focal_d: f32 = 1.0;
+    pivot_y: f32 = 0.0;
+    vp_x: f32 = 0.0;
+    overscan: f32 = 1.0;
+    roll_parallax_px: f32 = 0.0;
+    haze_alpha: f32 = 0.0;
+
+    from_state :: (
+        st: *MapPerspectiveState,
+        col_x: f32,
+        col_w: f32,
+        view_h: f32,
+        view_y: f32 = 0.0,
+    ) -> MapCamera {
+        lt := math.clamp(st.landscape_sp.val, 0.0, 1.0);
+        cx := col_x + col_w * 0.5;
+        pivot_y := view_y + view_h * MAP_PERSP_PIVOT_FRAC;
+        focal_d := math.max(1.0, view_h * MAP_PERSP_FOCAL_MULT);
+        flat_cam := MapCamera{
+            active = false,
+            col_x = col_x,
+            col_w = col_w,
+            view_y = view_y,
+            view_h = view_h,
+            pitch_rad = 0.0,
+            cos_p = 1.0,
+            sin_p = 0.0,
+            focal_d = focal_d,
+            pivot_y = pivot_y,
+            vp_x = cx,
+            overscan = 1.0,
+            roll_parallax_px = 0.0,
+            haze_alpha = 0.0,
+        };
+        if lt <= MAP_PERSP_ACTIVE_EPS or col_w <= 0.0 or view_h <= 0.0 {
+            return flat_cam;
+        }
+
+        pitch_deg := math.clamp(
+            MAP_PERSP_BASE_PITCH_DEG + st.sensor_pitch * MAP_PERSP_SENSOR_PITCH_DEG,
+            MAP_PERSP_MIN_PITCH_DEG,
+            MAP_PERSP_MAX_PITCH_DEG,
+        ) * lt;
+        pitch_rad := pitch_deg * math.DEG2RAD;
+        if pitch_rad <= MAP_PERSP_ACTIVE_EPS {
+            return flat_cam;
+        }
+
+        roll := math.clamp(st.sensor_roll, -1.0, 1.0);
+        vp_shift_frac := roll * MAP_PERSP_SENSOR_VP_SHIFT * lt;
+        cam := MapCamera{
+            active = true,
+            col_x = col_x,
+            col_w = col_w,
+            view_y = view_y,
+            view_h = view_h,
+            pitch_rad = pitch_rad,
+            cos_p = math.cos(pitch_rad),
+            sin_p = math.sin(pitch_rad),
+            focal_d = focal_d,
+            pivot_y = pivot_y,
+            vp_x = cx + vp_shift_frac * col_w,
+            overscan = 1.0,
+            roll_parallax_px = roll * MAP_PERSP_ROLL_PARALLAX_PX * lt,
+            haze_alpha = MAP_PERSP_HAZE_ALPHA * lt,
+        };
+        // Reserve full horizontal roll travel in overscan so rolling never pumps background scale or clips corners.
+        k_top := cam.scale_at_screen_y(view_y);
+        max_vp_shift := MAP_PERSP_SENSOR_VP_SHIFT * lt;
+        cam.overscan = math.max(1.0, (1.0 + 2.0 * max_vp_shift) / math.max(MAP_PERSP_MIN_K_TOP, k_top));
+        cam
+    }
+
+    scale_at_screen_y :: (self: *MapCamera, sy: f32) -> f32 {
+        if !self.active return 1.0;
+        sy_rel := sy - self.pivot_y;
+        d_inv := math.max(MAP_PERSP_MIN_INV_DENOM, self.cos_p + (sy_rel * self.sin_p) / self.focal_d);
+        dy := sy_rel / d_inv;
+        1.0 / math.max(MAP_PERSP_MIN_DENOM, 1.0 - (dy * self.sin_p) / self.focal_d)
+    }
+
+    unproject_y :: (self: *MapCamera, sy: f32) -> f32 {
+        if !self.active return sy;
+        sy_rel := sy - self.pivot_y;
+        d_inv := math.max(MAP_PERSP_MIN_INV_DENOM, self.cos_p + (sy_rel * self.sin_p) / self.focal_d);
+        self.pivot_y + sy_rel / d_inv
+    }
+
+    project :: (self: *MapCamera, flat: Point, elev_frac: f32 = 0.0) -> MapProjPt {
+        if !self.active {
+            return MapProjPt{ pos = flat, k = 1.0, visible = true };
+        }
+        dy := flat.y - self.pivot_y;
+        denom := 1.0 - (dy * self.sin_p) / self.focal_d;
+        if denom <= MAP_PERSP_MIN_DENOM {
+            return MapProjPt{ pos = flat, k = 0.0, visible = false };
+        }
+        k := 1.0 / denom;
+        sx := self.vp_x + (flat.x - self.vp_x) * k + self.roll_parallax_px * elev_frac * k;
+        sy := self.pivot_y + (dy * self.cos_p) * k;
+        MapProjPt{ pos = .{ x = sx, y = sy }, k = k, visible = true }
+    }
+
+    unproject :: (self: *MapCamera, screen: Point) -> Point {
+        if !self.active return screen;
+        sy_rel := screen.y - self.pivot_y;
+        d_inv := math.max(MAP_PERSP_MIN_INV_DENOM, self.cos_p + (sy_rel * self.sin_p) / self.focal_d);
+        dy := sy_rel / d_inv;
+        k := 1.0 / math.max(MAP_PERSP_MIN_DENOM, 1.0 - (dy * self.sin_p) / self.focal_d);
+        Point{
+            x = self.vp_x + (screen.x - self.vp_x) / k,
+            y = self.pivot_y + dy,
+        }
+    }
+
+    socket_scale_y :: (self: *MapCamera) -> f32 =>
+        if !self.active then 1.0 else math.lerp(1.0, self.cos_p, 0.55);
+
+    project_scroll_span :: (self: *MapCamera, view_h: f32) -> f32 {
+        top_y := self.unproject(Point{ x = self.vp_x, y = self.view_y }).y;
+        bot_y := self.unproject(Point{ x = self.vp_x, y = self.view_y + view_h }).y;
+        bot_y - top_y
+    }
+
+    slice_image_band :: (
+        self: *MapCamera,
+        img_y0: f32,
+        img_y1: f32,
+        v_start: f32,
+        v_end: f32,
+        view_y0: f32,
+        view_y1: f32,
+        out: *[MAP_PERSP_STRIPS]MapPerspStrip,
+    ) -> i64 {
+        img_h := img_y1 - img_y0;
+        if img_h <= 1e-4 or view_y1 <= view_y0 + 1e-4 return 0;
+        inv_img_h := 1.0 / img_h;
+
+        if !self.active {
+            sy_lo := math.max(view_y0, img_y0);
+            sy_hi := math.min(view_y1, img_y1);
+            if sy_hi <= sy_lo + 1e-4 return 0;
+            frac0 := math.clamp((sy_lo - img_y0) * inv_img_h, 0.0, 1.0);
+            frac1 := math.clamp((sy_hi - img_y0) * inv_img_h, 0.0, 1.0);
+            out.*[0] = MapPerspStrip{
+                y0 = sy_lo,
+                y1 = sy_hi,
+                u0 = 0.0,
+                u1 = 1.0,
+                v0 = math.lerp(v_start, v_end, frac0),
+                v1 = math.lerp(v_start, v_end, frac1),
+            };
+            return 1;
+        }
+
+        if self.col_w <= 0.0 return 0;
+
+        flat_vis_top := self.unproject_y(view_y0);
+        flat_vis_bot := self.unproject_y(view_y1);
+        if img_y1 <= flat_vis_top or img_y0 >= flat_vis_bot return 0;
+
+        sy_lo := if img_y0 <= flat_vis_top then view_y0 else {
+            p := self.project(Point{ x = self.vp_x, y = img_y0 });
+            if p.visible then math.clamp(p.pos.y, view_y0, view_y1) else view_y0
+        };
+        sy_hi := if img_y1 >= flat_vis_bot then view_y1 else {
+            p := self.project(Point{ x = self.vp_x, y = img_y1 });
+            if p.visible then math.clamp(p.pos.y, view_y0, view_y1) else view_y1
+        };
+        band_h := sy_hi - sy_lo;
+        if band_h <= 1e-4 return 0;
+
+        ref_h := math.max(1.0, self.view_h);
+        n_est := math.ceil((band_h / ref_h) * (MAP_PERSP_STRIPS as f32)) as i64;
+        n := math.clamp(n_est, 1, MAP_PERSP_STRIPS);
+        n_f := n as f32;
+
+        tex_w := self.col_w * self.overscan;
+        tex_x0 := self.col_x + 0.5 * (self.col_w - tex_w);
+        inv_tex_w := 1.0 / tex_w;
+
+        prev_sy := sy_lo;
+        prev_frac := math.clamp((self.unproject_y(prev_sy) - img_y0) * inv_img_h, 0.0, 1.0);
+        prev_v := math.lerp(v_start, v_end, prev_frac);
+
+        for i in 0..n {
+            next_sy := if i + 1 == n then sy_hi else math.lerp(sy_lo, sy_hi, ((i + 1) as f32) / n_f);
+            next_frac := math.clamp((self.unproject_y(next_sy) - img_y0) * inv_img_h, 0.0, 1.0);
+            next_v := math.lerp(v_start, v_end, next_frac);
+
+            sy_mid := 0.5 * (prev_sy + next_sy);
+            k_mid := self.scale_at_screen_y(sy_mid);
+            flat_x_left := self.vp_x + (self.col_x - self.vp_x) / k_mid;
+            flat_x_right := self.vp_x + (self.col_x + self.col_w - self.vp_x) / k_mid;
+            u0 := math.clamp((flat_x_left - tex_x0) * inv_tex_w, 0.0, 1.0);
+            u1 := math.clamp((flat_x_right - tex_x0) * inv_tex_w, 0.0, 1.0);
+
+            out.*[i] = MapPerspStrip{
+                y0 = prev_sy,
+                y1 = next_sy,
+                u0 = u0,
+                u1 = u1,
+                v0 = prev_v,
+                v1 = next_v,
+            };
+            prev_sy = next_sy;
+            prev_v = next_v;
+        }
+        n
+    }
+}

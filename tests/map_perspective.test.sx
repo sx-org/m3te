@@ -1,0 +1,287 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/test.sx";
+@import "modules/ui/types.sx";
+@import "src/platform/gyro.sx";
+@import "src/game/map_perspective.sx";
+
+@test("portrait viewports stay flat orthographic with identity projection and unit overscan") {
+    sizes : [2]Size = .[
+        .{ width = 393.0, height = 852.0 },
+        .{ width = 674.0, height = 841.0 },
+    ];
+    tilted := MotionSample{
+        g2 = .{ x = 0.7, y = 0.7 },
+        gz = 0.85,
+        active = true,
+    };
+
+    for sz in sizes {
+        try test.expectEqual(map_landscape_factor(sz.width, sz.height), 0.0 as f32);
+
+        st := MapPerspectiveState{};
+        for _ in 0..30 {
+            st.tick(1.0 / 60.0, sz.width, sz.height, tilted, false);
+        }
+        try test.expectEqual(st.landscape_sp.val, 0.0 as f32);
+        try test.expectEqual(st.sensor_pitch, 0.0 as f32);
+        try test.expectEqual(st.sensor_roll, 0.0 as f32);
+
+        cam := st.camera(0.0, sz.width, sz.height);
+        try test.expect(!cam.active);
+        try test.expectEqual(cam.pitch_rad, 0.0 as f32);
+        try test.expectEqual(cam.overscan, 1.0 as f32);
+        try test.expectEqual(cam.roll_parallax_px, 0.0 as f32);
+        try test.expectEqual(cam.haze_alpha, 0.0 as f32);
+        try test.expectEqual(cam.socket_scale_y(), 1.0 as f32);
+        try test.expectApproxEqual(cam.project_scroll_span(sz.height), sz.height, 1e-4 as f32);
+
+        probe := Point{ x = sz.width * 0.31, y = sz.height * 0.22 };
+        proj := cam.project(probe, 1.0);
+        try test.expect(proj.visible);
+        try test.expectEqual(proj.k, 1.0 as f32);
+        try test.expectEqual(proj.pos.x, probe.x);
+        try test.expectEqual(proj.pos.y, probe.y);
+
+        unproj := cam.unproject(probe);
+        try test.expectEqual(unproj.x, probe.x);
+        try test.expectEqual(unproj.y, probe.y);
+
+        strips : [MAP_PERSP_STRIPS]MapPerspStrip;
+        n := cam.slice_image_band(-200.0, 2200.0, 0.0, 1.0, 0.0, sz.height, *strips);
+        try test.expectEqual(n, 1);
+        try test.expectEqual(strips[0].y0, 0.0 as f32);
+        try test.expectEqual(strips[0].y1, sz.height);
+        try test.expectEqual(strips[0].u0, 0.0 as f32);
+        try test.expectEqual(strips[0].u1, 1.0 as f32);
+    }
+
+    try test.expectEqual(map_landscape_factor(0.0, 800.0), 0.0 as f32);
+    try test.expectEqual(map_landscape_factor(800.0, 0.0), 0.0 as f32);
+}
+
+@test("landscape viewports activate bijective perspective with monotonic depth scale and expanded vertical span") {
+    cases : [3]Size = .[
+        .{ width = 852.0, height = 393.0 },
+        .{ width = 841.0, height = 674.0 },
+        .{ width = 1024.0, height = 768.0 },
+    ];
+    calm := MotionSample{};
+
+    for sz in cases {
+        lt := map_landscape_factor(sz.width, sz.height);
+        try test.expect(lt > 0.85 and lt <= 1.0);
+
+        st := MapPerspectiveState{};
+        st.tick(1.0 / 60.0, sz.width, sz.height, calm, false);
+        try test.expectApproxEqual(st.landscape_sp.val, lt, 1e-5 as f32);
+
+        col_w := math.min(sz.width, 540.0);
+        col_x := (sz.width - col_w) * 0.5;
+        cam := st.camera(col_x, col_w, sz.height);
+        try test.expect(cam.active);
+        try test.expect(cam.overscan > 1.0);
+        try test.expect(cam.socket_scale_y() > 0.85 and cam.socket_scale_y() < 1.0);
+        try test.expect(cam.haze_alpha > 0.10);
+
+        span := cam.project_scroll_span(sz.height);
+        try test.expect(span > 1.30 * sz.height);
+
+        k_top := cam.project(cam.unproject(Point{ x = cam.vp_x, y = 0.0 })).k;
+        k_mid := cam.project(cam.unproject(Point{ x = cam.vp_x, y = sz.height * 0.5 })).k;
+        k_bot := cam.project(cam.unproject(Point{ x = cam.vp_x, y = sz.height })).k;
+        try test.expect(k_top < k_mid);
+        try test.expect(k_mid < k_bot);
+        try test.expect(k_top < 1.0);
+        try test.expect(k_bot > 1.0);
+
+        for gy in 0..10 {
+            sy := sz.height * ((gy as f32) / 9.0);
+            for gx in 0..10 {
+                sx := col_x + col_w * ((gx as f32) / 9.0);
+                screen_pt := Point{ x = sx, y = sy };
+                flat_pt := cam.unproject(screen_pt);
+                rt := cam.project(flat_pt);
+                try test.expect(rt.visible);
+                try test.expectApproxEqual(rt.pos.x, screen_pt.x, 0.01 as f32);
+                try test.expectApproxEqual(rt.pos.y, screen_pt.y, 0.01 as f32);
+            }
+        }
+
+        past_near := Point{ x = cam.vp_x, y = cam.pivot_y + cam.focal_d / cam.sin_p };
+        try test.expect(!cam.project(past_near).visible);
+    }
+}
+
+@test("sensor tilt and roll steer pitch and vanishing point while all 44 strips stay inside UV bounds") {
+    w : f32 = 852.0;
+    h : f32 = 393.0;
+    col_x : f32 = 156.0;
+    col_w : f32 = 540.0;
+    dt : f32 = 1.0 / 60.0;
+
+    st_base := MapPerspectiveState{};
+    st_base.tick(dt, w, h, MotionSample{}, false);
+    cam_base := st_base.camera(col_x, col_w, h);
+
+    // Upright (gz = 0.0) lowers pitch; flat toward table (gz = 0.85) raises pitch.
+    st_up := MapPerspectiveState{};
+    st_flat := MapPerspectiveState{};
+    m_up := MotionSample{ g2 = .{ x = -0.7, y = 0.7 }, gz = 0.0, active = true };
+    m_flat := MotionSample{ g2 = .{ x = 0.7, y = 0.7 }, gz = 0.85, active = true };
+
+    for _ in 0..90 {
+        st_up.tick(dt, w, h, m_up, false);
+        st_flat.tick(dt, w, h, m_flat, false);
+    }
+    cam_up := st_up.camera(col_x, col_w, h);
+    cam_flat := st_flat.camera(col_x, col_w, h);
+
+    try test.expect(cam_up.pitch_rad < cam_base.pitch_rad);
+    try test.expect(cam_flat.pitch_rad > cam_base.pitch_rad);
+    try test.expect(cam_up.vp_x < cam_base.vp_x);
+    try test.expect(cam_flat.vp_x > cam_base.vp_x);
+    try test.expect(cam_flat.roll_parallax_px > 0.0);
+    try test.expect(cam_up.roll_parallax_px < 0.0);
+
+    probe := Point{ x = col_x + col_w * 0.5, y = h * 0.5 };
+    p_ground := cam_flat.project(probe, 0.0);
+    p_elev := cam_flat.project(probe, 1.0);
+    try test.expect(p_elev.pos.x > p_ground.pos.x + 1.0);
+    try test.expectEqual(p_elev.pos.y, p_ground.pos.y);
+
+    extremes : [2]MotionSample = .[
+        .{ g2 = .{ x = 1.0, y = 0.0 }, gz = 1.3, active = true },
+        .{ g2 = .{ x = -1.0, y = 0.0 }, gz = 1.3, active = true },
+    ];
+    prev_overscan : f32 = 0.0;
+    for ei in 0..2 {
+        st_ext := MapPerspectiveState{};
+        for _ in 0..120 {
+            st_ext.tick(dt, w, h, extremes[ei], false);
+        }
+        cam_ext := st_ext.camera(col_x, col_w, h);
+        try test.expectApproxEqual(cam_ext.pitch_rad, MAP_PERSP_MAX_PITCH_DEG * math.DEG2RAD, 0.02 as f32);
+        if ei == 0 {
+            prev_overscan = cam_ext.overscan;
+        } else {
+            try test.expectApproxEqual(cam_ext.overscan, prev_overscan, 1e-5 as f32);
+        }
+
+        strips : [MAP_PERSP_STRIPS]MapPerspStrip;
+        n := cam_ext.slice_image_band(-800.0, 2000.0, 0.0, 1.0, 0.0, h, *strips);
+        try test.expectEqual(n, MAP_PERSP_STRIPS);
+        try test.expectApproxEqual(strips[0].y0, 0.0 as f32, 1e-4 as f32);
+        try test.expectApproxEqual(strips[n - 1].y1, h, 1e-4 as f32);
+
+        tex_w := col_w * cam_ext.overscan;
+        tex_x0 := col_x + 0.5 * (col_w - tex_w);
+
+        for i in 0..n {
+            s := strips[i];
+            try test.expect(s.y1 > s.y0);
+            try test.expect(s.u0 > 0.0 and s.u1 < 1.0);
+            try test.expect(s.u1 > s.u0);
+            try test.expect(s.v0 >= 0.0 and s.v1 <= 1.0);
+            try test.expect(s.v1 > s.v0);
+            if i > 0 {
+                try test.expectEqual(s.y0, strips[i - 1].y1);
+                try test.expectEqual(s.v0, strips[i - 1].v1);
+            }
+            // Strip horizontal UV mapping matches project() for a flat feature at strip midpoint.
+            sy_mid := 0.5 * (s.y0 + s.y1);
+            flat_y := cam_ext.unproject_y(sy_mid);
+            flat_x := col_x + col_w * 0.62;
+            u_feat := (flat_x - tex_x0) / tex_w;
+            sx_strip := col_x + col_w * ((u_feat - s.u0) / (s.u1 - s.u0));
+            proj_feat := cam_ext.project(Point{ x = flat_x, y = flat_y });
+            try test.expect(proj_feat.visible);
+            try test.expectApproxEqual(sx_strip, proj_feat.pos.x, 0.01 as f32);
+        }
+        try test.expect((strips[0].u1 - strips[0].u0) > (strips[n - 1].u1 - strips[n - 1].u0));
+    }
+
+    partial : [MAP_PERSP_STRIPS]MapPerspStrip;
+    n_top := cam_flat.slice_image_band(120.0, 1800.0, 0.0, 1.0, 0.0, h, *partial);
+    try test.expect(n_top > 0 and n_top <= MAP_PERSP_STRIPS);
+    try test.expectApproxEqual(partial[0].v0, 0.0 as f32, 1e-4 as f32);
+    try test.expectApproxEqual(partial[n_top - 1].y1, h, 1e-4 as f32);
+
+    n_off := cam_flat.slice_image_band(-4000.0, -3000.0, 0.0, 1.0, 0.0, h, *partial);
+    try test.expectEqual(n_off, 0);
+
+    for _ in 0..120 {
+        st_flat.tick(dt, w, h, MotionSample{}, false);
+    }
+    try test.expectEqual(st_flat.sensor_pitch, 0.0 as f32);
+    try test.expectEqual(st_flat.sensor_roll, 0.0 as f32);
+}
+
+@test("reduce motion keeps static base landscape perspective with zero sensor wobble") {
+    w : f32 = 852.0;
+    h : f32 = 393.0;
+    dt : f32 = 1.0 / 60.0;
+    tilted := MotionSample{ g2 = .{ x = 0.8, y = 0.6 }, gz = 0.9, active = true };
+
+    st := MapPerspectiveState{};
+    st.tick(dt, 393.0, 852.0, tilted, true);
+    try test.expectEqual(st.landscape_sp.val, 0.0 as f32);
+
+    st.tick(dt, w, h, tilted, true);
+    try test.expectEqual(st.landscape_sp.val, 1.0 as f32);
+    try test.expectEqual(st.sensor_pitch, 0.0 as f32);
+    try test.expectEqual(st.sensor_roll, 0.0 as f32);
+
+    cam := st.camera(100.0, 500.0, h);
+    try test.expect(cam.active);
+    try test.expectApproxEqual(cam.pitch_rad, MAP_PERSP_BASE_PITCH_DEG * math.DEG2RAD, 1e-5 as f32);
+    try test.expectEqual(cam.vp_x, 350.0 as f32);
+    try test.expectEqual(cam.roll_parallax_px, 0.0 as f32);
+
+    live := MapPerspectiveState{};
+    for _ in 0..60 {
+        live.tick(dt, w, h, tilted, false);
+    }
+    try test.expect(math.abs(live.sensor_roll) > 0.5);
+    for _ in 0..120 {
+        live.tick(dt, w, h, tilted, true);
+    }
+    try test.expectEqual(live.sensor_pitch, 0.0 as f32);
+    try test.expectEqual(live.sensor_roll, 0.0 as f32);
+}
+
+@test("continuous portrait to landscape rotation glides monotonically without overshoot") {
+    dt : f32 = 1.0 / 120.0;
+    calm := MotionSample{};
+
+    st := MapPerspectiveState{};
+    st.tick(dt, 393.0, 852.0, calm, false);
+    try test.expectEqual(st.landscape_sp.val, 0.0 as f32);
+
+    prev : f32 = 0.0;
+    steps : i64 = 0;
+    while !st.settled(852.0, 393.0) {
+        st.tick(dt, 852.0, 393.0, calm, false);
+        try test.expect(st.landscape_sp.val >= prev - 1e-5);
+        try test.expect(st.landscape_sp.val <= 1.0 + 1e-5);
+        prev = st.landscape_sp.val;
+        steps += 1;
+        try test.expect(steps < 240);
+    }
+    try test.expect(steps > 10);
+    try test.expectEqual(st.landscape_sp.val, 1.0 as f32);
+
+    prev_back : f32 = 1.0;
+    steps_back : i64 = 0;
+    while !st.settled(393.0, 852.0) {
+        st.tick(dt, 393.0, 852.0, calm, false);
+        try test.expect(st.landscape_sp.val <= prev_back + 1e-5);
+        try test.expect(st.landscape_sp.val >= -1e-5);
+        prev_back = st.landscape_sp.val;
+        steps_back += 1;
+        try test.expect(steps_back < 240);
+    }
+    try test.expect(steps_back > 10);
+    try test.expectEqual(st.landscape_sp.val, 0.0 as f32);
+    try test.expect(!st.camera(0.0, 393.0, 852.0).active);
+}

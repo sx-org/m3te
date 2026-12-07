@@ -1,8 +1,8 @@
-"""Directional Lapidary Facet Engine & 3-Face TTF Assembler for M3teCrystal.
+"""Sword-Blade Medial-Ridge Facet Engine & 3-Face TTF Assembler for M3teCrystal.
 
-Generates physically grounded 3-layer crystal bevel geometry (Display body,
-FacetLight top-left lit bevels, FacetDark bottom-right shadow bevels) and
-packages registered TrueType font triplets with exact 0.000 u alignment.
+Partitions each glyph silhouette along its exact medial ridge (Edge-Voronoi
+roof-prism) into opposing sunlit (FacetLight) and shadowed (FacetDark) slopes
+and packages registered TrueType font triplets with 0.000 u alignment.
 """
 
 from __future__ import annotations
@@ -10,21 +10,18 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTFont, newTable
 from fontTools.ttLib.tables._k_e_r_n import KernTable_format_0
-from shapely.geometry import LineString, MultiPolygon, Point, Polygon
+from shapely import STRtree
+from shapely.geometry import MultiPoint, MultiPolygon, Point, Polygon
 from shapely.geometry.polygon import orient
-from shapely.ops import unary_union
+from shapely.ops import unary_union, voronoi_diagram
 from shapely.validation import make_valid
 
-
-# ---------------------------------------------------------------------------
-# Constants: Master Foundry Metrics & World Lighting
-# ---------------------------------------------------------------------------
 
 UPM = 1000
 CAP_HEIGHT = 700
@@ -35,9 +32,9 @@ LINE_GAP = 0
 WIN_ASCENT = 860
 WIN_DESCENT = 220
 
-# World light vector in Y-up font coordinates (top-left warm key light)
+# Y-up world key light from top-left.
 LIGHT_VEC: Tuple[float, float] = (-0.65, 0.76)
-LIGHT_THRESHOLD: float = 0.20
+LIGHT_THRESHOLD: float = 0.04
 
 
 @dataclass(frozen=True)
@@ -45,15 +42,10 @@ class GlyphSpec:
     """Single glyph definition in Y-up font design space (UPM = 1000)."""
 
     name: str
-    codepoint: Optional[int]  # None for .notdef
+    codepoint: Optional[int]
     advance: int
     geometry: Optional[Polygon | MultiPolygon]
     max_bevel: float = 42.0
-
-
-# ---------------------------------------------------------------------------
-# Polygon Cleanup & Orientation Helpers
-# ---------------------------------------------------------------------------
 
 
 def extract_polygons(geom, min_area: float = 1.0) -> List[Polygon]:
@@ -86,8 +78,7 @@ def clean_multipolygon(geom, min_area: float = 1.0, simplify_tol: float = 0.0) -
         merged = merged.simplify(simplify_tol, preserve_topology=True)
     cleaned: List[Polygon] = []
     for p in extract_polygons(merged, min_area=min_area):
-        # Also filter ultra-thin needle slivers that arise at grazing clips
-        if p.area < 450.0 and p.length > 0.0 and (p.area / p.length) < 2.2:
+        if p.area < 220.0 and p.length > 0.0 and (p.area / p.length) < 1.5:
             continue
         cleaned.append(orient(p, sign=-1.0))
     return MultiPolygon(cleaned) if cleaned else MultiPolygon()
@@ -107,7 +98,7 @@ def signed_ring_area(coords: Sequence[Tuple[float, float]]) -> float:
 
 
 def _clean_ring_vertices(coords: Sequence[Tuple[float, float]], eps: float = 1.2) -> List[Tuple[float, float]]:
-    """Drop closing duplicate and near-duplicate consecutive vertices."""
+    """Drop closing duplicate, near-duplicate, and near-collinear redundant vertices."""
     pts = list(coords)
     if len(pts) >= 2 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-6:
         pts = pts[:-1]
@@ -117,7 +108,6 @@ def _clean_ring_vertices(coords: Sequence[Tuple[float, float]], eps: float = 1.2
             out.append((float(p[0]), float(p[1])))
     while len(out) >= 2 and math.hypot(out[0][0] - out[-1][0], out[0][1] - out[-1][1]) < eps:
         out.pop()
-    # Remove near-collinear redundant midpoints (keeps sharp corners intact)
     if len(out) >= 4:
         pruned: List[Tuple[float, float]] = []
         n = len(out)
@@ -141,113 +131,82 @@ def _clean_ring_vertices(coords: Sequence[Tuple[float, float]], eps: float = 1.2
     return out
 
 
-# ---------------------------------------------------------------------------
-# Linear Half-Plane Clipping & Ray Geometry
-# ---------------------------------------------------------------------------
+def _classify_edge_side(
+    nx: float,
+    ny: float,
+    light: Tuple[float, float],
+    threshold: float,
+) -> int:
+    """Classify an outward unit normal as sunlit (+1) or shadowed (-1) without dropouts."""
+    lx, ly = light
+    dot_val = nx * lx + ny * ly
+    if dot_val > threshold:
+        return 1
+    if dot_val < -threshold:
+        return -1
+    # Antisymmetric perpendicular tie-break assigns skyward facets (+ly, -lx) to lit.
+    perp = nx * ly - ny * lx
+    if abs(perp) > 1e-9:
+        return 1 if perp > 0.0 else -1
+    return 1 if ny >= 0.0 else -1
 
 
-def _halfplane_box(
-    a: float,
-    b: float,
-    c: float,
-    bounds: Tuple[float, float, float, float],
-    pad: float = 80.0,
-) -> Optional[Polygon]:
-    """Return polygon of { (x, y) in padded bounds : a*x + b*y <= c }."""
-    minx, miny, maxx, maxy = bounds
-    minx -= pad
-    miny -= pad
-    maxx += pad
-    maxy += pad
-    rect = [(minx, miny), (maxx, miny), (maxx, maxy), (minx, maxy)]
-    out: List[Tuple[float, float]] = []
-    n = len(rect)
+def _sample_ring_edges(
+    ring: Sequence[Tuple[float, float]],
+    light: Tuple[float, float],
+    threshold: float,
+    step: float,
+    out_pts: List[Point],
+    out_sides: List[int],
+) -> None:
+    """Sample ring edges with symmetric corner bracketing so Voronoi bisectors hit every vertex."""
+    n = len(ring)
     for i in range(n):
-        p0 = rect[i]
-        p1 = rect[(i + 1) % n]
-        v0 = a * p0[0] + b * p0[1] - c
-        v1 = a * p1[0] + b * p1[1] - c
-        in0 = v0 <= 1e-9
-        in1 = v1 <= 1e-9
-        if in0:
-            out.append(p0)
-        if in0 != in1:
-            denom = v0 - v1
-            if abs(denom) > 1e-12:
-                t = v0 / denom
-                out.append((p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1])))
-    if len(out) < 3:
-        return None
-    poly = Polygon(out)
-    if not poly.is_valid:
-        poly = make_valid(poly)
-    polys = extract_polygons(poly, min_area=0.1)
-    return polys[0] if polys else None
+        a = ring[i]
+        b = ring[(i + 1) % n]
+        dx = b[0] - a[0]
+        dy = b[1] - a[1]
+        length = math.hypot(dx, dy)
+        if length < 0.5:
+            continue
+        tx, ty = dx / length, dy / length
+        # Left-hand normal points outward for both CW exteriors and CCW holes in Y-up space.
+        nx, ny = -ty, tx
+        side = _classify_edge_side(nx, ny, light, threshold)
 
+        eps_c = min(1.5, 0.22 * length)
+        dists: List[float] = [eps_c]
+        if length > 12.0:
+            d0 = min(4.0, 0.32 * length)
+            d1 = length - d0
+            dists.append(d0)
+            span = d1 - d0
+            if span > step:
+                m = max(1, int(round(span / step)))
+                for k in range(1, m):
+                    dists.append(d0 + span * (k / m))
+            dists.append(d1)
+        elif length > 4.0 * eps_c:
+            dists.append(0.5 * length)
+        dists.append(length - eps_c)
 
-def _ray_intersection(
-    p0: Tuple[float, float],
-    d0: Tuple[float, float],
-    p1: Tuple[float, float],
-    d1: Tuple[float, float],
-) -> Optional[Tuple[float, float, Tuple[float, float]]]:
-    """Solve p0 + t*d0 = p1 + s*d1. Returns (t, s, point) or None."""
-    det = d0[0] * (-d1[1]) - d0[1] * (-d1[0])
-    if abs(det) < 1e-8:
-        return None
-    rx = p1[0] - p0[0]
-    ry = p1[1] - p0[1]
-    t = (rx * (-d1[1]) - ry * (-d1[0])) / det
-    s = (d0[0] * ry - d0[1] * rx) / det
-    pt = (p0[0] + t * d0[0], p0[1] + t * d0[1])
-    return t, s, pt
-
-
-def _estimate_inscribed_radius(poly: Polygon, hi: float = 120.0) -> float:
-    """Fast binary search for the maximum inscribed radius of poly."""
-    lo = 0.0
-    # Quick bound from bbox
-    minx, miny, maxx, maxy = poly.bounds
-    hi = min(hi, 0.5 * min(maxx - minx, maxy - miny) + 2.0)
-    if hi <= 1.0:
-        return hi
-    for _ in range(9):
-        mid = 0.5 * (lo + hi)
-        shrunk = poly.buffer(-mid, join_style="mitre", mitre_limit=2.5)
-        if shrunk.is_empty or shrunk.area < 4.0:
-            hi = mid
-        else:
-            lo = mid
-    return lo
-
-
-# ---------------------------------------------------------------------------
-# Exact Per-Edge Directional Lapidary Bevel Engine
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class _EdgeBevel:
-    a: Tuple[float, float]
-    b: Tuple[float, float]
-    u: Tuple[float, float]  # verified inward unit normal
-    dot: float
-    kind: str  # 'light' | 'dark' | 'neutral'
-    seg: LineString
-    geom: Polygon | MultiPolygon
+        for d in dists:
+            out_pts.append(Point(a[0] + d * tx, a[1] + d * ty))
+            out_sides.append(side)
 
 
 def _compute_component_facets(
     poly: Polygon,
     light: Tuple[float, float],
     threshold: float,
-    max_bevel: float,
+    sample_step: float = 7.0,
+    ridge_simplify: float = 1.6,
+    ridge_gap: float = 0.0,
+    min_sliver_area: float = 120.0,
 ) -> Tuple[List[Polygon], List[Polygon]]:
-    """Compute non-overlapping Lit and Dark bevel polygons for a single component."""
+    """Split a component polygon along its exact medial sword ridge into Lit and Dark slopes."""
     poly = orient(poly, sign=-1.0)
-    # Clean rings FIRST and rebuild poly from the cleaned rings so every edge
-    # lies strictly on the polygon boundary with zero micro-steps.
-    ext = _clean_ring_vertices(poly.exterior.coords, eps=2.5)
+    ext = _clean_ring_vertices(poly.exterior.coords, eps=1.5)
     if len(ext) < 3:
         return [], []
     if signed_ring_area(ext) > 0.0:
@@ -255,7 +214,7 @@ def _compute_component_facets(
 
     holes: List[List[Tuple[float, float]]] = []
     for interior in poly.interiors:
-        hole = _clean_ring_vertices(interior.coords, eps=2.5)
+        hole = _clean_ring_vertices(interior.coords, eps=1.5)
         if len(hole) >= 3:
             if signed_ring_area(hole) < 0.0:
                 hole.reverse()
@@ -268,219 +227,97 @@ def _compute_component_facets(
         if not polys_c:
             return [], []
         clean_poly = orient(max(polys_c, key=lambda p: p.area), sign=-1.0)
-        ext = _clean_ring_vertices(clean_poly.exterior.coords, eps=1.5)
+        ext = _clean_ring_vertices(clean_poly.exterior.coords, eps=1.2)
         if signed_ring_area(ext) > 0.0:
             ext.reverse()
         holes = []
         for interior in clean_poly.interiors:
-            hole = _clean_ring_vertices(interior.coords, eps=1.5)
+            hole = _clean_ring_vertices(interior.coords, eps=1.2)
             if len(hole) >= 3:
                 if signed_ring_area(hole) < 0.0:
                     hole.reverse()
                 holes.append(hole)
 
-    r_max = _estimate_inscribed_radius(clean_poly)
-    if r_max < 6.0:
-        return [], []
-    if r_max < 24.0:
-        bevel = max(8.0, 0.68 * r_max)
-    else:
-        bevel = max(18.0, min(max_bevel, 0.54 * r_max))
+    raw_pts: List[Point] = []
+    raw_sides: List[int] = []
+    for ring in [ext] + holes:
+        _sample_ring_edges(ring, light, threshold, sample_step, raw_pts, raw_sides)
 
-    crown = clean_poly.buffer(-bevel, join_style="mitre", mitre_limit=2.5)
-    if crown.is_empty or crown.area < 16.0:
-        bevel_band = clean_poly
-    else:
-        bevel_band = clean_poly.difference(crown)
-    if bevel_band.is_empty:
+    if len(raw_pts) < 4:
         return [], []
 
-    rings: List[List[Tuple[float, float]]] = [ext] + holes
-    lx, ly = light
-    edges: List[_EdgeBevel] = []
-
-    for ring in rings:
-        n = len(ring)
-        # Analytical exact normals for strictly oriented TrueType rings (Y-up):
-        # - Exterior CW ring: left-hand (-dy/L, dx/L) points OUTWARD (away from crystal).
-        # - Interior CCW hole: left-hand (-dy/L, dx/L) points INTO hole (away from crystal).
-        # In BOTH cases, right-hand (dy/L, -dx/L) points strictly INWARD into filled crystal!
-        out_normals: List[Tuple[float, float]] = []
-        in_normals: List[Tuple[float, float]] = []
-        valid_edge: List[bool] = []
-
-        for i in range(n):
-            a = ring[i]
-            b = ring[(i + 1) % n]
-            dx = b[0] - a[0]
-            dy = b[1] - a[1]
-            length = math.hypot(dx, dy)
-            if length < 1.0:
-                out_normals.append((0.0, 0.0))
-                in_normals.append((0.0, 0.0))
-                valid_edge.append(False)
-                continue
-            nx, ny = -dy / length, dx / length
-            out_normals.append((nx, ny))
-            in_normals.append((-nx, -ny))
-            valid_edge.append(True)
-
-        # Second pass: compute miter vectors at every vertex
-        miters: List[Tuple[float, float]] = [(0.0, 0.0)] * n
-        for i in range(n):
-            prev_i = (i - 1) % n
-            if not valid_edge[prev_i] or not valid_edge[i]:
-                u = in_normals[i] if valid_edge[i] else in_normals[prev_i]
-                miters[i] = (bevel * u[0], bevel * u[1])
-                continue
-            u_prev = in_normals[prev_i]
-            u_curr = in_normals[i]
-            v_curr = ring[i]
-            v_next = ring[(i + 1) % n]
-            next_dx = v_next[0] - v_curr[0]
-            next_dy = v_next[1] - v_curr[1]
-            # Convex if next edge turns toward u_prev; reflex otherwise
-            is_convex = (u_prev[0] * next_dx + u_prev[1] * next_dy) > 0.0
-            denom = 1.0 + (u_prev[0] * u_curr[0] + u_prev[1] * u_curr[1])
-            bx = u_prev[0] + u_curr[0]
-            by = u_prev[1] + u_curr[1]
-            blen = math.hypot(bx, by)
-            if denom > 0.08 and blen > 1e-6:
-                mx_v = bevel * bx / denom
-                my_v = bevel * by / denom
-                mlen = math.hypot(mx_v, my_v)
-                limit = (4.5 * bevel) if is_convex else (2.5 * bevel)
-                if mlen > limit:
-                    scale = limit / mlen
-                    mx_v *= scale
-                    my_v *= scale
-                miters[i] = (mx_v, my_v)
-            else:
-                miters[i] = (bevel * u_curr[0], bevel * u_curr[1])
-
-        # Third pass: construct exact bevel quad/triangle per edge clipped to bevel_band
-        for i in range(n):
-            if not valid_edge[i]:
-                continue
-            a = ring[i]
-            b = ring[(i + 1) % n]
-            ma = miters[i]
-            mb = miters[(i + 1) % n]
-            u = in_normals[i]
-            nx, ny = out_normals[i]
-
-            hit = _ray_intersection(a, ma, b, mb)
-            if hit is not None and 0.0 < hit[0] < 1.0 and 0.0 < hit[1] < 1.0:
-                # Short convex chamfer edge collapses cleanly into a crystal triangle
-                raw_poly = Polygon([a, b, hit[2]])
-            else:
-                a_in = (a[0] + ma[0], a[1] + ma[1])
-                b_in = (b[0] + mb[0], b[1] + mb[1])
-                raw_poly = Polygon([a, b, b_in, a_in])
-                if not raw_poly.is_valid:
-                    # Fallback for extreme local pinch: clip simple inward strip
-                    a_s = (a[0] + bevel * u[0], a[1] + bevel * u[1])
-                    b_s = (b[0] + bevel * u[0], b[1] + bevel * u[1])
-                    raw_poly = Polygon([a, b, b_s, a_s])
-
-            if not raw_poly.is_valid:
-                raw_poly = make_valid(raw_poly)
-            clipped = raw_poly.intersection(bevel_band)
-            c_polys = extract_polygons(clipped, min_area=1.0)
-            if not c_polys:
-                continue
-            c_geom = unary_union(c_polys)
-
-            dot_val = nx * lx + ny * ly
-            if dot_val > threshold:
-                kind = "light"
-            elif dot_val < -threshold:
-                kind = "dark"
-            else:
-                kind = "neutral"
-
-            edges.append(
-                _EdgeBevel(
-                    a=a,
-                    b=b,
-                    u=u,
-                    dot=dot_val,
-                    kind=kind,
-                    seg=LineString([a, b]),
-                    geom=c_geom,
-                )
-            )
-
-    # Fourth pass: exact pairwise bisector partition on overlaps between
-    # edges of different lighting classes (Light vs Dark, Light vs Neutral, Dark vs Neutral).
-    # This creates razor-sharp medial ridges on thin crossbars and spires!
-    num_e = len(edges)
-    for i in range(num_e):
-        ei = edges[i]
-        if ei.geom.is_empty:
+    # Deduplicate coincident sites and apply deterministic 1e-3 u SoS jitter
+    # to eliminate co-circular circumcenter degeneracies in GEOS Voronoi.
+    sample_pts: List[Point] = []
+    sample_sides: List[int] = []
+    seen: set[Tuple[int, int]] = set()
+    for pt, s in zip(raw_pts, raw_sides):
+        key = (int(round(pt.x * 100.0)), int(round(pt.y * 100.0)))
+        if key in seen:
             continue
-        bi = ei.geom.bounds
-        for j in range(i + 1, num_e):
-            ej = edges[j]
-            if ei.kind == ej.kind or ej.geom.is_empty:
-                continue
-            bj = ej.geom.bounds
-            if bi[2] < bj[0] or bj[2] < bi[0] or bi[3] < bj[1] or bj[3] < bi[1]:
-                continue
-            if not ei.geom.intersects(ej.geom):
-                continue
-            overlap = ei.geom.intersection(ej.geom)
-            if overlap.is_empty or overlap.area < 0.5:
-                continue
+        seen.add(key)
+        idx = len(sample_pts)
+        jx = 1e-3 * math.sin(idx * 1.6180339887)
+        jy = 1e-3 * math.cos(idx * 2.7182818284)
+        sample_pts.append(Point(pt.x + jx, pt.y + jy))
+        sample_sides.append(s)
 
-            # Perpendicular signed distance to infinite lines:
-            # d_i(p) = dot(p - a_i, u_i) <= d_j(p) = dot(p - a_j, u_j)
-            # <=> dot(p, u_i - u_j) <= dot(a_i, u_i) - dot(a_j, u_j)
-            ca = ei.u[0] - ej.u[0]
-            cb = ei.u[1] - ej.u[1]
-            cc = (ei.a[0] * ei.u[0] + ei.a[1] * ei.u[1]) - (
-                ej.a[0] * ej.u[0] + ej.a[1] * ej.u[1]
-            )
-            norm_ab = math.hypot(ca, cb)
+    if len(sample_pts) < 4:
+        return [], []
 
-            # Guard against far non-projected short edges using centroid segment distance
-            rep = overlap.representative_point()
-            seg_di = rep.distance(ei.seg)
-            seg_dj = rep.distance(ej.seg)
-            line_di = (rep.x - ei.a[0]) * ei.u[0] + (rep.y - ei.a[1]) * ei.u[1]
-            line_dj = (rep.x - ej.a[0]) * ej.u[0] + (rep.y - ej.a[1]) * ej.u[1]
-            line_valid = (abs(seg_di - max(0.0, line_di)) < 12.0) and (
-                abs(seg_dj - max(0.0, line_dj)) < 12.0
-            )
+    env = clean_poly.envelope.buffer(250.0)
+    vor = voronoi_diagram(MultiPoint(sample_pts), envelope=env)
+    tree = STRtree(sample_pts)
 
-            if norm_ab > 1e-5 and line_valid:
-                hp = _halfplane_box(ca, cb, cc, overlap.bounds)
-                if hp is not None:
-                    give_i = overlap.intersection(hp)
-                    give_j = overlap.difference(hp)
-                    if not give_j.is_empty:
-                        ei.geom = ei.geom.difference(give_j)
-                    if not give_i.is_empty:
-                        ej.geom = ej.geom.difference(give_i)
-                    bi = ei.geom.bounds if not ei.geom.is_empty else (0, 0, 0, 0)
-                    continue
-
-            # Fallback for collinear or non-projecting overlaps: closer actual segment wins
-            if seg_di <= seg_dj:
-                ej.geom = ej.geom.difference(overlap)
-            else:
-                ei.geom = ei.geom.difference(overlap)
-                bi = ei.geom.bounds if not ei.geom.is_empty else (0, 0, 0, 0)
-
-    lit_polys: List[Polygon] = []
-    dark_polys: List[Polygon] = []
-    for e in edges:
-        if e.geom.is_empty:
+    lit_cells: List[Polygon] = []
+    for cell in vor.geoms:
+        if not isinstance(cell, Polygon) or cell.is_empty:
             continue
-        if e.kind == "light":
-            lit_polys.extend(extract_polygons(e.geom, min_area=1.0))
-        elif e.kind == "dark":
-            dark_polys.extend(extract_polygons(e.geom, min_area=1.0))
+        if not clean_poly.intersects(cell):
+            continue
+        hits = tree.query(cell, predicate="contains")
+        if len(hits) == 1:
+            idx = int(hits[0])
+        else:
+            cand = tree.query(cell, predicate="intersects")
+            if len(cand) == 0:
+                continue
+            rp = cell.representative_point()
+            idx = int(min(cand, key=lambda k: sample_pts[int(k)].distance(rp)))
+        if sample_sides[idx] > 0:
+            lit_cells.append(cell)
+
+    if not lit_cells:
+        return [], extract_polygons(clean_poly, min_area=min_sliver_area)
+
+    lit_region = unary_union(lit_cells)
+    if ridge_simplify > 0.0:
+        lit_region = lit_region.simplify(ridge_simplify, preserve_topology=True)
+    if not lit_region.is_valid:
+        lit_region = make_valid(lit_region)
+
+    lit_geom = lit_region.intersection(clean_poly)
+    lit_polys = [
+        p for p in extract_polygons(lit_geom, min_area=min_sliver_area)
+        if not (p.area < 220.0 and p.length > 0.0 and (p.area / p.length) < 1.5)
+    ]
+    lit_union = unary_union(lit_polys) if lit_polys else MultiPolygon()
+
+    # Exact complement guarantees shared ridge vertices, zero cracks, and 0.0000 u^2 overlap.
+    dark_geom = clean_poly.difference(lit_union) if not lit_union.is_empty else clean_poly
+    dark_polys = [
+        p for p in extract_polygons(dark_geom, min_area=min_sliver_area)
+        if not (p.area < 220.0 and p.length > 0.0 and (p.area / p.length) < 1.5)
+    ]
+
+    if ridge_gap > 0.0 and lit_polys and dark_polys:
+        lit_u = unary_union(lit_polys)
+        dark_u = unary_union(dark_polys)
+        ridge = lit_u.boundary.intersection(dark_u.boundary)
+        if not ridge.is_empty:
+            groove = ridge.buffer(0.5 * ridge_gap, cap_style="flat", join_style="mitre")
+            lit_polys = extract_polygons(lit_u.difference(groove), min_area=min_sliver_area)
+            dark_polys = extract_polygons(dark_u.difference(groove), min_area=min_sliver_area)
 
     return lit_polys, dark_polys
 
@@ -491,15 +328,11 @@ def compute_facets(
     threshold: float = LIGHT_THRESHOLD,
     max_bevel: float = 42.0,
     tuck: float = 2.0,
-    min_sliver_area: float = 250.0,
+    min_sliver_area: float = 120.0,
+    ridge_gap: float = 0.0,
 ) -> Tuple[MultiPolygon, MultiPolygon, MultiPolygon]:
-    """Compute (P_tuck, FacetLight, FacetDark) from a glyph silhouette polygon.
-
-    Guarantees:
-    - Both FacetLight and FacetDark lie strictly inside P_tuck (2 u anti-alias tuck).
-    - FacetLight and FacetDark are disjoint (0.000 u overlap).
-    - All returned contours are oriented CW exterior / CCW interior for TrueType.
-    """
+    """Compute (P_tuck, FacetLight, FacetDark) split along the exact medial sword ridge."""
+    del max_bevel
     if geom is None or geom.is_empty:
         empty = MultiPolygon()
         return empty, empty, empty
@@ -509,9 +342,9 @@ def compute_facets(
         empty = MultiPolygon()
         return empty, empty, empty
 
-    p_tuck_raw = base_clean.buffer(-tuck, join_style="mitre", mitre_limit=3.0)
+    p_tuck_raw = base_clean.buffer(-tuck, join_style=2, mitre_limit=3.0)
     if p_tuck_raw.is_empty:
-        p_tuck_raw = base_clean.buffer(-1.0, join_style="mitre", mitre_limit=3.0)
+        p_tuck_raw = base_clean.buffer(-1.0, join_style=2, mitre_limit=3.0)
     p_tuck = clean_multipolygon(p_tuck_raw, min_area=40.0, simplify_tol=0.35)
     if p_tuck.is_empty:
         empty = MultiPolygon()
@@ -522,7 +355,11 @@ def compute_facets(
 
     for comp in p_tuck.geoms:
         lit_c, dark_c = _compute_component_facets(
-            comp, light=light, threshold=threshold, max_bevel=max_bevel
+            comp,
+            light=light,
+            threshold=threshold,
+            ridge_gap=ridge_gap,
+            min_sliver_area=min_sliver_area,
         )
         all_lit.extend(lit_c)
         all_dark.extend(dark_c)
@@ -530,7 +367,6 @@ def compute_facets(
     lit_union = unary_union(all_lit) if all_lit else MultiPolygon()
     dark_union = unary_union(all_dark) if all_dark else MultiPolygon()
 
-    # Clip strictly inside P_tuck & ensure strict disjointness
     if not lit_union.is_empty:
         lit_union = lit_union.intersection(p_tuck)
     if not dark_union.is_empty:
@@ -539,14 +375,9 @@ def compute_facets(
         if lit_union.intersects(dark_union):
             dark_union = dark_union.difference(lit_union)
 
-    lit_final = clean_multipolygon(lit_union, min_area=min_sliver_area, simplify_tol=0.8)
-    dark_final = clean_multipolygon(dark_union, min_area=min_sliver_area, simplify_tol=0.8)
+    lit_final = clean_multipolygon(lit_union, min_area=min_sliver_area)
+    dark_final = clean_multipolygon(dark_union, min_area=min_sliver_area)
 
-    # Re-verify strict containment after simplify (simplify can shift a point by <= 0.8 u)
-    if not lit_final.is_empty:
-        lit_final = clean_multipolygon(lit_final.intersection(p_tuck), min_area=min_sliver_area)
-    if not dark_final.is_empty:
-        dark_final = clean_multipolygon(dark_final.intersection(p_tuck), min_area=min_sliver_area)
     if not lit_final.is_empty and not dark_final.is_empty and lit_final.intersects(dark_final):
         dark_final = clean_multipolygon(dark_final.difference(lit_final), min_area=min_sliver_area)
 

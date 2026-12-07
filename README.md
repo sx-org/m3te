@@ -87,7 +87,7 @@ Open `http://localhost:8000` in a browser. Browser autoplay pauses audio until t
 `main.sx` initializes `UiRoot` and `UIRenderer` and routes pointer, scroll, and lifecycle events into the fluent view tree.
 
 - **Fluent view layer** (`modules/ui/fluent`): Screens, crests, medallions, buttons, and overlays build as `View` trees.
-- **Diegetic storybook chrome** (`src/views/candy.sx`): This module renders jewel medallions, gold bezels, parchment crests, responsive Fraunces em-pt typography (`Face.sizeForEm`) with gradient paints and contours, and elastic press springs.
+- **Diegetic storybook chrome** (`src/views/candy.sx`): This module renders jewel medallions, gold bezels, parchment crests, responsive crystal-faceted em-pt typography (`Face.sizeForEm` with Kumar One solid/outline bevels and Oxanium HUD labels), gradient paints, contours, and elastic press springs.
 - **Responsive layout and fold bridge** (`src/game/layout_tier.sx`, `src/platform/hinge.sx`): The tier solver adapts typography, spacing, and layouts across iPhone, iPad, Split View, and iPhone Duo cover and inner screens. On iOS 27.1+, `hinge.sx` reads live `UIHingeInteraction` angle and `UIView` reserved division and occlusion regions, and supports scripted captures (`M3TE_HINGE`, `M3TE_DISPLAY`).
 - **World map** (`src/views/menu.sx`): This screen renders the scrolling 5-biome map in Scroll and tablet two-page Spread layouts with radial vellum margins, elastic map-end bounce, biome-moored level medallions (`src/game/medallions.sx`), unlock animations, and floating or docked level preview crests. It also renders top-edge 2D elastic-cord ornament globes (`src/game/globes.sx`) and wordless guide overlays (`src/game/guide.sx`).
 - **CoreMotion** (`src/platform/gyro.sx`): This module samples CoreMotion gravity, linear acceleration, and gyroscope rates (`MotionSample`) on iOS to drive the ornament globes. It also runs scripted motion (`M3TE_MOTION`) for deterministic captures.
@@ -106,7 +106,7 @@ Open `http://localhost:8000` in a browser. Browser autoplay pauses audio until t
 | `src/game/` | Headless game model: board, combo pieces, 15 levels, bot calibrator, responsive layout tiers (`layout_tier.sx`), board layout, animation, vector FX, 3D Glass Swift (`swift3d.sx`), wordless guide (`guide.sx`), ornament globes (`globes.sx`), biome medallions (`medallions.sx`), session, and swipe |
 | `src/platform/gyro.sx` | iOS CoreMotion gravity, linear acceleration, and gyroscope sampler (`MotionSample`) plus scripted motion (`M3TE_MOTION`) for the ornament globes |
 | `src/platform/hinge.sx` | Live iOS `UIHingeInteraction` and `UIView` reserved-region bridge, fold light and spine glow helpers, and scripted fold playback (`M3TE_HINGE`, `M3TE_DISPLAY`) |
-| `src/views/candy.sx` | Diegetic storybook chrome, responsive Fraunces em-pt typography, jewel medallions, parchment crests, and elastic press springs |
+| `src/views/candy.sx` | Diegetic storybook chrome, crystal-faceted em-pt typography, jewel medallions, parchment crests, and elastic press springs |
 | `src/views/menu.sx` | Scrolling 5-biome world map (Scroll and two-page Spread), vellum margins, elastic map-end bounce, biome-moored level medallions, level preview crests, top-edge 2D elastic-cord ornament globes, and wordless guide overlays |
 | `src/views/board_view.sx` | Twilight velvet board (Stack, Rail, Open Box, and Split Stack trays), astrolabe special halos, plucked score arch and vertical gauge, tactical swap feedback, icon-first crests, vector FX, popups, `BoardGuideOverlay`, and 3D Swift overlay |
 | `src/views/app_view.sx` | Horizontal page slide compositor (`AppSlide`) between map and board |
@@ -185,7 +185,7 @@ xcrun simctl spawn "$udid" log show --last 30s \
 - **Art**: Original hand-painted crystal sprites (`assets/gems/gems.png`, `assets/gems/specials.png`) and UI chrome atlas (`assets/ui/chrome.png`). Match shards, glints, blast rings, and filaments render procedurally as vector paths. Original map and icon art live in `assets/map/world_map.jpg` (5-biome map), `assets/map/world_map_blur.jpg` (board backdrop), and `icons/AppIcon.png`.
 - **SFX**: 33 warm G-major clips live in `assets/audio/` (44100 Hz, mono, signed 16-bit PCM WAV). `src/audio/synth.sx` adds procedural globe-clink synthesis. See `assets/audio/LICENSE.txt` for the full cue list and ownership. Measure clip pitch with `python3 tools/measure_pitch.py <file.wav>`.
 - **Music**: `src/audio/qoa.sx` decodes the 32 kHz mono `assets/audio/pastel-puzzle-time.qoa` loop in pure `sx`. Toggle music and SFX with the ornament globes on the world map.
-- **Font**: Fraunces static cuts (`assets/fonts/Fraunces_9pt_Soft-SemiBold.ttf` and `assets/fonts/Fraunces_72pt_Soft-Bold.ttf`) use the SIL OFL 1.1 license (`assets/fonts/OFL.txt`).
+- **Fonts**: Faceted display fonts (`assets/fonts/KumarOne-Regular.ttf` and `assets/fonts/KumarOneOutline-Regular.ttf`) and emerald-cut HUD font (`assets/fonts/Oxanium-SemiBold.ttf`) use the SIL OFL 1.1 license (`assets/fonts/OFL.txt`).
 
 ---
 

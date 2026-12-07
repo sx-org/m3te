@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract portrait-matched watercolor pop-up paper cutouts and clean ground from world_map.jpg."""
+"""Extract panoramic watercolor pop-up paper cutouts and clean ground from world_map_pano_source.jpg (2688x3098)."""
 
 from __future__ import annotations
 
@@ -13,18 +13,35 @@ from PIL import Image, ImageDraw
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SRC_MAP = ROOT / "tools" / "map_cutouts" / "world_map_source.jpg"
+SRC_MAP = ROOT / "tools" / "map_cutouts" / "world_map_pano_source.jpg"
 OUT_GROUND = ROOT / "assets" / "map" / "world_map.jpg"
+OUT_BLUR = ROOT / "assets" / "map" / "world_map_blur.jpg"
 OUT_ATLAS = ROOT / "assets" / "map" / "world_map_cutouts.png"
 OUT_SX_DATA = ROOT / "src" / "game" / "map_cutouts_data.sx"
 SCRATCH = Path("/Users/agra/.gemini/antigravity-cli/brain/a9348be5-39d3-4b9e-99fb-e7c06038cbba/scratch")
+
+WING_W = 960
+PANO_W = 2688
+PANO_H = 3098
+
+
+def _sx(x: int) -> int:
+    return x + WING_W
+
+
+def _sbox(x0: int, y0: int, x1: int, y1: int) -> tuple[int, int, int, int]:
+    return (x0 + WING_W, y0, x1 + WING_W, y1)
+
+
+def _spoly(pts: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    return [(x + WING_W, y) for x, y in pts]
 
 
 @dataclass
 class LandmarkDef:
     name: str
     zone: str
-    box: tuple[int, int, int, int]          # (x0, y0, x1, y1) in 768x3098 source
+    box: tuple[int, int, int, int]          # (x0, y0, x1, y1) in 2688x3098 panoramic source
     base_y: int                             # ground hinge baseline in source pixels
     wind_amp: float                         # gentle breeze sway amplitude
     side: str                               # 'L', 'R', or 'C'
@@ -35,272 +52,426 @@ class LandmarkDef:
     poly: list[tuple[int, int]] | None = None
     holes: list[list[tuple[int, int]]] | None = None
     fill_holes: bool = True
+    feather_right_px: int = 0               # optional soft fade into continuous right slope
+    feather_left_px: int = 0                # optional soft fade into continuous left slope
+    feather_bottom_px: int = 0              # optional soft fade into ground base crease
 
 
-# Hand-traced from 2x 20px-grid zoom plates of world_map_source.jpg (768x3098).
-# Strictly avoids y < 12 and y > 3076 so top/bottom overscroll seams stay invisible.
+# All coordinates in 2688x3098 panoramic space (original 768px portrait strip occupies x in [960..1728]).
+# Edge-straddling landmarks are extended cleanly across x=960/1728 so zero cutout shows a straight razor cut in landscape.
 LANDMARKS: list[LandmarkDef] = [
     # --- Zone 5: Star Summit ---
     LandmarkDef(
-        "summit_temple", "star_summit", (256, 14, 512, 242), 232, 0.000, "C", "summit_temple",
+        "summit_temple", "star_summit", _sbox(256, 14, 512, 242), 232, 0.000, "C", "summit_temple",
         50, 0.70, 1.08, fill_holes=True,
     ),
+    # Full unchopped left crystal bouquet spanning x=896..1102
     LandmarkDef(
-        "summit_crystal_l", "star_summit", (0, 578, 146, 862), 846, 0.000, "L", "poly",
+        "summit_crystal_l", "star_summit", (892, 578, 1106, 862), 846, 0.000, "L", "poly",
         45, 0.65, 1.15,
         poly=[
-            (0, 694), (10, 702), (20, 765), (38, 630), (80, 584), (100, 645),
-            (84, 742), (106, 724), (138, 708), (138, 754), (100, 828),
-            (114, 832), (100, 852), (80, 838), (58, 832), (38, 818), (0, 806),
+            (1040, 584), (1060, 645), (1044, 742), (1066, 724), (1098, 708), (1098, 754),
+            (1060, 828), (1074, 832), (1060, 852), (1040, 838), (1018, 832), (998, 818),
+            (960, 804), (924, 820), (898, 782), (900, 754), (928, 766), (944, 788),
+            (932, 718), (944, 680), (968, 708), (978, 762), (998, 630),
         ],
     ),
+    # Full unchopped right crystal cluster spanning x=1580..1765 (bottom smoothly feathered into ruby cliff rock!)
     LandmarkDef(
-        "summit_crystal_r", "star_summit", (616, 598, 768, 902), 886, 0.000, "R", "poly",
+        "summit_crystal_r", "star_summit", (1576, 598, 1772, 902), 886, 0.000, "R", "poly",
         45, 0.65, 1.15,
         poly=[
-            (686, 604), (728, 650), (748, 744), (758, 722), (768, 712),
-            (768, 898), (674, 898), (642, 882), (624, 840), (644, 838),
-            (660, 848), (632, 794), (632, 756), (664, 772), (682, 812), (664, 664),
+            (1646, 604), (1688, 650), (1708, 744), (1718, 722), (1736, 710), (1746, 748),
+            (1764, 822), (1758, 898), (1634, 898), (1602, 882), (1584, 840), (1604, 838),
+            (1620, 848), (1592, 794), (1592, 756), (1624, 772), (1642, 812), (1624, 664),
         ],
+        feather_bottom_px=28,
     ),
-    # Sculpted inner golden cloud crests framing the starry lavender sky.
+    # Soft feathered inner golden cloud crests framing the starry lavender sky.
     LandmarkDef(
-        "summit_cloud_l", "star_summit", (0, 260, 232, 576), 548, 0.014, "L", "summit_cloud",
+        "summit_cloud_l", "star_summit", _sbox(0, 260, 232, 576), 548, 0.014, "L", "summit_cloud",
         15, 1.80, 0.85,
     ),
     LandmarkDef(
-        "summit_cloud_r", "star_summit", (544, 270, 768, 594), 564, 0.014, "R", "summit_cloud",
+        "summit_cloud_r", "star_summit", _sbox(544, 270, 768, 594), 564, 0.014, "R", "summit_cloud",
         15, 1.80, 0.85,
+    ),
+    # Wing Star Summit crystals
+    LandmarkDef(
+        "wing_summit_crystal_fl", "star_summit", (42, 606, 224, 822), 808, 0.000, "L", "summit_wing_crystal",
+        45, 0.65, 1.15, fill_holes=True,
+    ),
+    LandmarkDef(
+        "wing_summit_crystal_ml", "star_summit", (264, 646, 348, 754), 744, 0.000, "L", "summit_wing_crystal",
+        40, 0.60, 1.08, fill_holes=True,
+    ),
+    LandmarkDef(
+        "wing_summit_crystal_mr", "star_summit", (1724, 486, 1894, 704), 686, 0.000, "R", "poly",
+        42, 0.65, 1.15,
+        poly=[
+            (1766, 490), (1792, 526), (1790, 646), (1822, 578), (1856, 558), (1860, 594),
+            (1836, 650), (1872, 622), (1880, 646), (1842, 684), (1750, 686), (1734, 652),
+            (1748, 636), (1744, 530),
+        ],
+    ),
+    LandmarkDef(
+        "wing_summit_crystal_fr", "star_summit", (2460, 456, 2624, 668), 656, 0.000, "R", "summit_wing_crystal",
+        45, 0.65, 1.15, fill_holes=True,
     ),
 
     # --- Zone 4: Ruby Cliffs ---
     LandmarkDef(
-        "ruby_crystal_top_l", "ruby_cliffs", (192, 896, 246, 954), 948, 0.000, "L", "poly",
+        "ruby_crystal_top_l", "ruby_cliffs", _sbox(192, 896, 246, 954), 948, 0.000, "L", "poly",
         40, 0.60, 1.08,
-        poly=[
+        poly=_spoly([
             (204, 900), (218, 916), (222, 932), (232, 924), (242, 936),
             (234, 950), (212, 952), (198, 944), (196, 920),
-        ],
+        ]),
     ),
     LandmarkDef(
-        "ruby_crystal_amber_l", "ruby_cliffs", (142, 1006, 224, 1142), 1134, 0.000, "L", "poly",
+        "ruby_crystal_amber_l", "ruby_cliffs", _sbox(142, 1006, 224, 1142), 1134, 0.000, "L", "poly",
         45, 0.65, 1.14,
-        poly=[
+        poly=_spoly([
             (164, 1012), (186, 1040), (188, 1084), (206, 1068), (210, 1096),
             (204, 1104), (216, 1108), (218, 1122), (200, 1134), (176, 1136),
             (154, 1124), (149, 1040),
-        ],
+        ]),
     ),
     LandmarkDef(
-        "ruby_crystal_r1", "ruby_cliffs", (534, 1292, 588, 1348), 1342, 0.000, "R", "poly",
+        "ruby_crystal_r1", "ruby_cliffs", _sbox(534, 1292, 588, 1348), 1342, 0.000, "R", "poly",
         40, 0.60, 1.08,
-        poly=[
+        poly=_spoly([
             (572, 1296), (582, 1316), (570, 1342), (550, 1344),
             (538, 1332), (538, 1322), (550, 1324), (554, 1314),
-        ],
+        ]),
     ),
     LandmarkDef(
-        "ruby_crystal_r2", "ruby_cliffs", (476, 1380, 526, 1432), 1426, 0.000, "R", "poly",
+        "ruby_crystal_r2", "ruby_cliffs", _sbox(476, 1380, 526, 1432), 1426, 0.000, "R", "poly",
         40, 0.60, 1.08,
-        poly=[
+        poly=_spoly([
             (512, 1384), (522, 1404), (512, 1426), (492, 1426),
             (480, 1410), (486, 1406), (498, 1414), (498, 1394),
-        ],
+        ]),
     ),
     LandmarkDef(
-        "ruby_arch_l", "ruby_cliffs", (32, 1262, 224, 1458), 1446, 0.000, "L", "poly",
+        "ruby_arch_l", "ruby_cliffs", _sbox(32, 1262, 224, 1458), 1446, 0.000, "L", "poly",
         55, 0.65, 1.22,
-        poly=[
+        poly=_spoly([
             (126, 1268), (160, 1300), (184, 1328), (184, 1376), (204, 1358),
             (210, 1382), (204, 1398), (216, 1398), (218, 1414), (206, 1424),
             (176, 1424), (154, 1416), (146, 1404), (148, 1394), (154, 1398),
             (154, 1346), (129, 1314), (105, 1352), (104, 1426), (110, 1422),
             (114, 1438), (94, 1452), (72, 1450), (40, 1438), (38, 1426),
             (56, 1426), (42, 1396), (48, 1378), (68, 1388), (66, 1342), (96, 1296),
-        ],
+        ]),
+    ),
+    # Wing Ruby Cliffs crystals
+    LandmarkDef(
+        "wing_ruby_amber_ml", "ruby_cliffs", (568, 1160, 680, 1280), 1270, 0.000, "L", "ruby_wing_amber",
+        45, 0.65, 1.14, fill_holes=True,
+    ),
+    LandmarkDef(
+        "wing_ruby_magenta_ml", "ruby_cliffs", (690, 1054, 766, 1126), 1120, 0.000, "L", "ruby_wing_magenta",
+        45, 0.60, 1.10, fill_holes=True,
+    ),
+    LandmarkDef(
+        "wing_ruby_creek_r", "ruby_cliffs", (1758, 1276, 1848, 1352), 1344, 0.000, "R", "ruby_wing_magenta",
+        45, 0.60, 1.12, fill_holes=True,
+    ),
+    LandmarkDef(
+        "wing_ruby_cliff_fr", "ruby_cliffs", (2476, 1178, 2600, 1278), 1268, 0.000, "R", "ruby_wing_magenta",
+        45, 0.65, 1.16, fill_holes=True,
     ),
 
     # --- Zone 3: Amethyst Grove ---
-    # 3-plane front-to-back extraction: ferns (70) -> fg trees (50) -> bg trees (30).
+    # Split left/right fern bouquets so each individual fern sways organically without empty box gaps!
     LandmarkDef(
-        "amethyst_fern_l", "amethyst_grove", (0, 1668, 180, 1802), 1792, 0.026, "L", "amethyst_fern",
+        "amethyst_fern_l", "amethyst_grove", (956, 1668, 1140, 1802), 1792, 0.026, "L", "amethyst_fern_wide",
         70, 0.70, 1.08, fill_holes=False,
     ),
     LandmarkDef(
-        "amethyst_fern_r", "amethyst_grove", (608, 1678, 768, 1806), 1796, 0.026, "R", "amethyst_fern",
+        "wing_amethyst_fern_l2", "amethyst_grove", (740, 1668, 956, 1802), 1792, 0.026, "L", "amethyst_fern_wide",
         70, 0.70, 1.08, fill_holes=False,
     ),
     LandmarkDef(
-        "amethyst_tree_fg_l", "amethyst_grove", (0, 1452, 158, 1742), 1726, 0.020, "L", "poly",
+        "amethyst_fern_r", "amethyst_grove", (1568, 1678, 1732, 1806), 1796, 0.026, "R", "amethyst_fern_wide",
+        70, 0.70, 1.08, fill_holes=False,
+    ),
+    LandmarkDef(
+        "wing_amethyst_fern_r2", "amethyst_grove", (1742, 1692, 1922, 1808), 1798, 0.026, "R", "amethyst_fern_wide",
+        70, 0.70, 1.08, fill_holes=False,
+    ),
+    # Full unchopped fg amethyst tree L (canopy wraps cleanly to x=924)
+    LandmarkDef(
+        "amethyst_tree_fg_l", "amethyst_grove", (920, 1452, 1118, 1742), 1726, 0.020, "L", "poly",
         50, 0.65, 1.20,
         poly=[
-            (0, 1486), (22, 1466), (54, 1490), (80, 1458), (114, 1504), (144, 1494),
-            (138, 1536), (152, 1546), (148, 1586), (152, 1596), (130, 1614), (106, 1624),
-            (92, 1648), (68, 1672), (62, 1738), (38, 1738), (44, 1676), (44, 1648),
-            (32, 1626), (0, 1618),
+            (922, 1528), (944, 1524), (962, 1528), (966, 1492), (982, 1466), (1014, 1490),
+            (1040, 1458), (1074, 1504), (1104, 1494), (1098, 1536), (1112, 1546),
+            (1108, 1586), (1112, 1596), (1090, 1614), (1066, 1624), (1052, 1648),
+            (1028, 1672), (1022, 1738), (998, 1738), (1004, 1676), (1004, 1648),
+            (992, 1626), (958, 1624), (924, 1612), (920, 1564),
         ],
         holes=[
-            [(36, 1618), (48, 1618), (46, 1642)],
-            [(72, 1624), (96, 1624), (70, 1654)],
+            [(996, 1618), (1008, 1618), (1006, 1642)],
+            [(1032, 1624), (1056, 1624), (1030, 1654)],
+        ],
+    ),
+    # Full unchopped fg amethyst tree R (canopy wraps cleanly to x=1760)
+    LandmarkDef(
+        "amethyst_tree_fg_r", "amethyst_grove", (1576, 1456, 1764, 1748), 1734, 0.020, "R", "poly",
+        50, 0.65, 1.20,
+        poly=[
+            (1654, 1462), (1694, 1502), (1714, 1490), (1730, 1516), (1750, 1542),
+            (1756, 1588), (1746, 1624), (1724, 1642), (1704, 1646), (1696, 1676),
+            (1714, 1736), (1682, 1744), (1670, 1690), (1654, 1666), (1638, 1648),
+            (1616, 1652), (1590, 1638), (1602, 1618), (1582, 1574), (1582, 1546),
+            (1594, 1546), (1594, 1486), (1624, 1506),
+        ],
+        holes=[
+            [(1642, 1642), (1666, 1642), (1672, 1666)],
         ],
     ),
     LandmarkDef(
-        "amethyst_tree_fg_r", "amethyst_grove", (616, 1456, 768, 1748), 1734, 0.020, "R", "poly",
-        50, 0.65, 1.20,
-        poly=[
-            (694, 1462), (734, 1502), (754, 1490), (768, 1516), (768, 1638),
-            (746, 1644), (736, 1676), (754, 1736), (722, 1744), (710, 1690),
-            (694, 1666), (678, 1648), (656, 1652), (630, 1638), (642, 1618),
-            (622, 1574), (622, 1546), (634, 1546), (634, 1486), (664, 1506),
-        ],
-        holes=[
-            [(682, 1642), (706, 1642), (712, 1666)],
-        ],
-    ),
-    LandmarkDef(
-        "amethyst_tree_bg_l", "amethyst_grove", (134, 1462, 252, 1676), 1666, 0.015, "L", "poly",
+        "amethyst_tree_bg_l", "amethyst_grove", _sbox(134, 1462, 252, 1676), 1666, 0.015, "L", "poly",
         30, 0.75, 1.08,
-        poly=[
+        poly=_spoly([
             (186, 1466), (218, 1504), (240, 1490), (246, 1516), (236, 1536),
             (242, 1584), (224, 1592), (210, 1586), (190, 1614), (186, 1668),
             (170, 1668), (176, 1606), (176, 1584), (156, 1580), (140, 1546),
             (148, 1518), (168, 1508), (164, 1492),
-        ],
-        holes=[
-            [(188, 1588), (202, 1586), (188, 1604)],
-        ],
+        ]),
+        holes=[_spoly([(188, 1588), (202, 1586), (188, 1604)])],
     ),
     LandmarkDef(
-        "amethyst_tree_bg_r", "amethyst_grove", (530, 1484, 638, 1694), 1684, 0.015, "R", "poly",
+        "amethyst_tree_bg_r", "amethyst_grove", _sbox(530, 1484, 638, 1694), 1684, 0.015, "R", "poly",
         30, 0.75, 1.08,
-        poly=[
+        poly=_spoly([
             (606, 1488), (632, 1510), (632, 1604), (612, 1616), (608, 1688),
             (586, 1688), (596, 1628), (584, 1608), (544, 1604), (534, 1584),
             (534, 1546), (552, 1514), (582, 1524), (586, 1506),
-        ],
-        holes=[
-            [(594, 1606), (608, 1606), (602, 1622)],
-        ],
+        ]),
+        holes=[_spoly([(594, 1606), (608, 1606), (602, 1622)])],
     ),
     LandmarkDef(
-        "amethyst_crystal_r", "amethyst_grove", (542, 1762, 648, 1882), 1872, 0.000, "R", "poly",
+        "amethyst_crystal_r", "amethyst_grove", _sbox(542, 1762, 648, 1882), 1872, 0.000, "R", "poly",
         70, 0.65, 1.16,
-        poly=[
+        poly=_spoly([
             (602, 1766), (618, 1794), (614, 1822), (636, 1804), (642, 1824),
             (628, 1854), (590, 1862), (566, 1874), (548, 1850), (548, 1842),
             (562, 1842), (546, 1822), (552, 1804), (576, 1818), (578, 1790),
-        ],
+        ]),
     ),
     LandmarkDef(
-        "amethyst_crystal_l", "amethyst_grove", (38, 1862, 160, 1986), 1974, 0.000, "L", "amethyst_crystal",
+        "amethyst_crystal_l", "amethyst_grove", _sbox(38, 1862, 160, 1986), 1974, 0.000, "L", "amethyst_crystal",
         70, 0.65, 1.16, fill_holes=True,
+    ),
+    # Wing Amethyst Grove trees & crystals
+    LandmarkDef(
+        "wing_amethyst_tree_l2", "amethyst_grove", (748, 1452, 922, 1742), 1726, 0.020, "L", "poly",
+        48, 0.65, 1.20,
+        poly=[
+            (840, 1458), (874, 1508), (912, 1496), (918, 1542), (918, 1612), (880, 1624),
+            (866, 1646), (870, 1736), (842, 1736), (846, 1662), (812, 1622), (766, 1606),
+            (754, 1572), (754, 1510), (776, 1484), (804, 1496),
+        ],
+        holes=[[(846, 1614), (866, 1614), (854, 1638)]],
+    ),
+    LandmarkDef(
+        "wing_amethyst_tree_ml", "amethyst_grove", (616, 1462, 756, 1756), 1744, 0.018, "L", "amethyst_wing_tree",
+        38, 0.70, 1.15, fill_holes=True,
+    ),
+    LandmarkDef(
+        "wing_amethyst_cryst_fl", "amethyst_grove", (480, 1858, 608, 1998), 1984, 0.000, "L", "amethyst_crystal",
+        70, 0.65, 1.16, fill_holes=True,
+    ),
+    LandmarkDef(
+        "wing_amethyst_cryst_l2", "amethyst_grove", (760, 1862, 882, 1986), 1974, 0.000, "L", "amethyst_crystal",
+        70, 0.65, 1.16, fill_holes=True,
+    ),
+    LandmarkDef(
+        "wing_amethyst_tree_fr", "amethyst_grove", (2260, 1460, 2462, 1826), 1812, 0.020, "R", "amethyst_wing_tree",
+        48, 0.70, 1.20, fill_holes=True,
     ),
 
     # --- Zone 2: Clover Glade ---
     LandmarkDef(
-        "clover_crystal_top_l", "clover_glade", (94, 2118, 160, 2206), 2196, 0.000, "L", "emerald_crystal",
+        "clover_crystal_top_l", "clover_glade", _sbox(94, 2118, 160, 2206), 2196, 0.000, "L", "emerald_crystal",
         65, 0.60, 1.12, fill_holes=True,
     ),
     LandmarkDef(
-        "clover_crystal_r", "clover_glade", (544, 2138, 652, 2254), 2244, 0.000, "R", "emerald_crystal",
+        "clover_crystal_r", "clover_glade", _sbox(544, 2138, 652, 2254), 2244, 0.000, "R", "emerald_crystal",
         70, 0.65, 1.18, fill_holes=True,
     ),
     LandmarkDef(
-        "clover_crystal_fg_l", "clover_glade", (40, 2230, 160, 2358), 2348, 0.000, "L", "poly",
+        "clover_crystal_fg_l", "clover_glade", _sbox(40, 2230, 160, 2358), 2348, 0.000, "L", "poly",
         70, 0.65, 1.20,
-        poly=[
+        poly=_spoly([
             (84, 2234), (112, 2262), (120, 2296), (146, 2272), (154, 2294),
             (142, 2318), (156, 2320), (150, 2338), (124, 2352), (104, 2352),
             (68, 2330), (44, 2298), (47, 2278), (72, 2286), (70, 2262),
-        ],
+        ]),
     ),
+    # Full complete rounded mossy clover hill spanning both sides of x=960 (soft bottom crease into meadow!)
     LandmarkDef(
-        "clover_hill_l", "clover_glade", (0, 2136, 256, 2290), 2274, 0.000, "L", "poly",
+        "clover_hill_l", "clover_glade", (704, 2136, 1216, 2290), 2274, 0.000, "L", "poly",
         40, 0.90, 0.96,
         poly=[
-            (0, 2146), (52, 2144), (104, 2166), (140, 2194), (160, 2220),
-            (196, 2224), (242, 2254), (248, 2274), (218, 2284), (170, 2280),
-            (130, 2266), (72, 2276), (0, 2272),
+            (960, 2146), (1012, 2144), (1064, 2166), (1100, 2194), (1120, 2220),
+            (1156, 2224), (1202, 2254), (1208, 2274), (1178, 2284), (1130, 2280),
+            (1090, 2266), (1032, 2276), (960, 2272), (888, 2276), (830, 2266),
+            (790, 2280), (742, 2284), (712, 2274), (718, 2254), (764, 2224),
+            (800, 2220), (820, 2194), (856, 2166), (908, 2144),
         ],
+        feather_bottom_px=24,
     ),
+    # Right mossy clover hills softly feathered into the broad right clover meadow (ZERO sharp vertical/bottom edge!)
     LandmarkDef(
-        "clover_hill_r", "clover_glade", (556, 2142, 768, 2298), 2286, 0.000, "R", "poly",
+        "clover_hill_r", "clover_glade", (1516, 2142, 1800, 2298), 2286, 0.000, "R", "poly",
         40, 0.90, 0.96,
         poly=[
-            (768, 2148), (710, 2150), (664, 2178), (642, 2224), (588, 2246),
-            (564, 2274), (586, 2290), (642, 2284), (696, 2294), (768, 2288),
+            (1796, 2152), (1730, 2148), (1670, 2150), (1624, 2178), (1602, 2224),
+            (1548, 2246), (1524, 2274), (1546, 2290), (1602, 2284), (1656, 2294),
+            (1796, 2288),
         ],
+        feather_right_px=72,
+        feather_bottom_px=24,
     ),
     LandmarkDef(
-        "clover_hill_low_r", "clover_glade", (574, 2278, 768, 2418), 2406, 0.000, "R", "poly",
+        "clover_hill_low_r", "clover_glade", (1534, 2278, 1876, 2418), 2406, 0.000, "R", "poly",
         40, 0.90, 0.96,
         poly=[
-            (768, 2282), (718, 2284), (660, 2306), (620, 2342), (580, 2376),
-            (582, 2394), (646, 2406), (710, 2414), (768, 2404),
+            (1872, 2348), (1830, 2306), (1760, 2284), (1678, 2284), (1620, 2306),
+            (1580, 2342), (1540, 2376), (1542, 2394), (1606, 2406), (1670, 2414),
+            (1868, 2394),
         ],
+        feather_right_px=56,
+        feather_bottom_px=24,
+    ),
+    # Wing Clover Glade emerald crystals
+    LandmarkDef(
+        "wing_clover_cryst_fl", "clover_glade", (88, 2116, 166, 2212), 2202, 0.000, "L", "emerald_crystal",
+        65, 0.60, 1.12, fill_holes=True,
+    ),
+    LandmarkDef(
+        "wing_clover_cryst_ml1", "clover_glade", (234, 2178, 328, 2288), 2278, 0.000, "L", "emerald_crystal",
+        70, 0.65, 1.16, fill_holes=True,
+    ),
+    LandmarkDef(
+        "wing_clover_cryst_ml2", "clover_glade", (594, 2166, 696, 2270), 2260, 0.000, "L", "emerald_crystal",
+        70, 0.65, 1.16, fill_holes=True,
+    ),
+    LandmarkDef(
+        "wing_clover_cryst_l_top", "clover_glade", (758, 2118, 826, 2206), 2196, 0.000, "L", "emerald_crystal",
+        65, 0.60, 1.12, fill_holes=True,
+    ),
+    LandmarkDef(
+        "wing_clover_cryst_fr", "clover_glade", (2484, 2132, 2598, 2266), 2256, 0.000, "R", "emerald_crystal",
+        70, 0.65, 1.18, fill_holes=True,
     ),
 
     # --- Zone 1: Dewdrop Shore ---
-    # Front-to-back: pearl rocks (70) -> corals (50) -> aqua crystals (30).
+    # Complete unchopped rock islands, full coral clusters, and full crystal spires across x=960 and x=1728!
     LandmarkDef(
-        "dewdrop_rock_u_l", "dewdrop_shore", (0, 2618, 194, 2744), 2722, 0.000, "L", "dewdrop_rock",
+        "dewdrop_rock_u_l", "dewdrop_shore", (748, 2594, 1154, 2750), 2722, 0.000, "L", "dewdrop_rock",
         70, 0.80, 1.04, fill_holes=True,
     ),
     LandmarkDef(
-        "dewdrop_rock_u_r", "dewdrop_shore", (618, 2606, 768, 2766), 2742, 0.000, "R", "dewdrop_rock",
-        70, 0.80, 1.04, fill_holes=True,
-    ),
-    LandmarkDef(
-        "dewdrop_coral_u_l", "dewdrop_shore", (0, 2482, 168, 2660), 2642, 0.028, "L", "coral_peach",
-        50, 0.65, 1.16, fill_holes=False,
-    ),
-    LandmarkDef(
-        "dewdrop_coral_u_r", "dewdrop_shore", (612, 2500, 768, 2662), 2648, 0.028, "R", "coral_lavender",
-        50, 0.65, 1.16, fill_holes=False,
-    ),
-    LandmarkDef(
-        "dewdrop_crystal_u_l", "dewdrop_shore", (0, 2386, 116, 2524), 2514, 0.000, "L", "poly",
-        30, 0.65, 1.16,
+        "dewdrop_rock_u_r", "dewdrop_shore", (1576, 2586, 1796, 2766), 2742, 0.000, "R", "poly",
+        70, 0.75, 1.04,
         poly=[
-            (28, 2390), (58, 2416), (62, 2464), (72, 2438), (94, 2428),
-            (100, 2454), (86, 2488), (110, 2484), (102, 2502), (72, 2518),
-            (34, 2514), (0, 2486), (0, 2438), (16, 2448), (12, 2420),
+            (1646, 2592), (1672, 2608), (1686, 2650), (1704, 2624), (1716, 2616),
+            (1724, 2658), (1744, 2678), (1764, 2704), (1788, 2722), (1788, 2744),
+            (1756, 2758), (1696, 2762), (1628, 2758), (1586, 2736), (1588, 2706),
+            (1612, 2682), (1614, 2652), (1638, 2652), (1636, 2616),
         ],
     ),
     LandmarkDef(
-        "dewdrop_crystal_u_r", "dewdrop_shore", (676, 2414, 768, 2540), 2530, 0.000, "R", "poly",
-        30, 0.65, 1.16,
-        poly=[
-            (748, 2418), (766, 2450), (768, 2518), (720, 2534), (688, 2516),
-            (680, 2500), (696, 2494), (688, 2476), (692, 2454), (714, 2468),
-            (720, 2486), (724, 2442),
-        ],
-    ),
-    LandmarkDef(
-        "dewdrop_coral_d_l", "dewdrop_shore", (0, 2878, 168, 3046), 3032, 0.028, "L", "coral_peach",
+        "dewdrop_coral_u_l", "dewdrop_shore", (788, 2480, 1128, 2660), 2642, 0.028, "L", "coral_peach",
         50, 0.65, 1.16, fill_holes=False,
     ),
     LandmarkDef(
-        "dewdrop_coral_d_r", "dewdrop_shore", (612, 2894, 768, 3048), 3036, 0.028, "R", "coral_lavender",
+        "dewdrop_coral_u_r", "dewdrop_shore", (1570, 2498, 1762, 2662), 2648, 0.028, "R", "coral_lavender",
+        50, 0.65, 1.16, fill_holes=False,
+    ),
+    # Full upper-left blue crystal (ends naturally at x=948, zero vertical clip!)
+    LandmarkDef(
+        "dewdrop_crystal_u_l", "dewdrop_shore", (946, 2386, 1076, 2528), 2514, 0.000, "L", "poly",
+        30, 0.65, 1.16,
+        poly=[
+            (988, 2390), (1018, 2416), (1022, 2464), (1032, 2438), (1054, 2428),
+            (1060, 2454), (1046, 2488), (1070, 2484), (1062, 2502), (1032, 2518),
+            (994, 2514), (958, 2486), (950, 2442), (968, 2438), (972, 2420),
+        ],
+    ),
+    # Companion left crystal on the upper-left island (x=830..960)
+    LandmarkDef(
+        "wing_dewdrop_cryst_ul", "dewdrop_shore", (830, 2466, 962, 2616), 2604, 0.000, "L", "poly",
+        30, 0.65, 1.14,
+        poly=[
+            (880, 2472), (912, 2504), (914, 2544), (946, 2512), (958, 2536), (944, 2594),
+            (912, 2610), (874, 2610), (854, 2592), (836, 2524), (866, 2532), (864, 2506),
+        ],
+    ),
+    # Full upper-right blue crystal (ends naturally at x=1746, zero vertical clip!)
+    LandmarkDef(
+        "dewdrop_crystal_u_r", "dewdrop_shore", (1634, 2414, 1748, 2540), 2530, 0.000, "R", "poly",
+        30, 0.65, 1.16,
+        poly=[
+            (1708, 2418), (1726, 2450), (1742, 2462), (1744, 2488), (1724, 2520),
+            (1680, 2534), (1648, 2516), (1640, 2500), (1656, 2494), (1648, 2476),
+            (1652, 2454), (1674, 2468), (1680, 2486), (1684, 2442),
+        ],
+    ),
+    # Companion turquoise crystal on upper-right island (x=1750..1846)
+    LandmarkDef(
+        "wing_dewdrop_cryst_ur", "dewdrop_shore", (1748, 2562, 1848, 2692), 2680, 0.000, "R", "poly",
+        35, 0.65, 1.14,
+        poly=[
+            (1796, 2566), (1818, 2598), (1818, 2634), (1842, 2608), (1844, 2648),
+            (1826, 2684), (1776, 2684), (1754, 2648), (1756, 2602), (1778, 2616),
+        ],
+    ),
+    # Lower-left coral & twin crystals (complete across x=960!)
+    LandmarkDef(
+        "dewdrop_coral_d_l", "dewdrop_shore", (754, 2824, 1128, 3046), 3032, 0.028, "L", "coral_peach",
         50, 0.65, 1.16, fill_holes=False,
     ),
     LandmarkDef(
-        "dewdrop_crystal_d_l", "dewdrop_shore", (0, 2774, 116, 2912), 2902, 0.000, "L", "poly",
+        "dewdrop_crystal_d_l", "dewdrop_shore", (946, 2774, 1076, 2916), 2902, 0.000, "L", "poly",
         30, 0.65, 1.16,
         poly=[
-            (28, 2776), (58, 2802), (62, 2850), (72, 2826), (94, 2814),
-            (100, 2842), (86, 2876), (110, 2868), (102, 2888), (70, 2906),
-            (32, 2900), (0, 2870), (0, 2826), (16, 2836), (12, 2808),
+            (988, 2776), (1018, 2802), (1022, 2850), (1032, 2826), (1054, 2814),
+            (1060, 2842), (1046, 2876), (1070, 2868), (1062, 2888), (1030, 2906),
+            (992, 2900), (958, 2870), (950, 2826), (968, 2834), (972, 2808),
         ],
     ),
+    # Lower-right corals (split into pink-lavender center coral + tall cool-violet wing coral branch!)
     LandmarkDef(
-        "dewdrop_crystal_d_r", "dewdrop_shore", (676, 2800, 768, 2922), 2912, 0.000, "R", "poly",
+        "dewdrop_coral_d_r", "dewdrop_shore", (1572, 2890, 1738, 3048), 3036, 0.028, "R", "coral_lavender",
+        50, 0.65, 1.16, fill_holes=False,
+    ),
+    LandmarkDef(
+        "wing_dewdrop_coral_dr", "dewdrop_shore", (1730, 2748, 1924, 2978), 2966, 0.028, "R", "coral_violet",
+        50, 0.65, 1.18, fill_holes=False,
+    ),
+    LandmarkDef(
+        "dewdrop_crystal_d_r", "dewdrop_shore", (1634, 2800, 1738, 2924), 2912, 0.000, "R", "poly",
         30, 0.65, 1.16,
         poly=[
-            (746, 2802), (764, 2834), (768, 2898), (718, 2916), (686, 2898),
-            (680, 2884), (694, 2878), (686, 2860), (692, 2836), (714, 2852),
-            (722, 2870), (724, 2826),
+            (1706, 2802), (1724, 2834), (1732, 2898), (1678, 2916), (1646, 2898),
+            (1640, 2884), (1654, 2878), (1646, 2860), (1652, 2836), (1674, 2852),
+            (1682, 2870), (1684, 2826),
         ],
+    ),
+    # Wing Dewdrop Shore outer lagoon islets
+    LandmarkDef(
+        "wing_dewdrop_islet_fl", "dewdrop_shore", (560, 2896, 704, 3052), 3038, 0.012, "L", "dewdrop_islet",
+        55, 0.70, 1.12, fill_holes=False,
+    ),
+    LandmarkDef(
+        "wing_dewdrop_islet_fr", "dewdrop_shore", (2352, 2850, 2682, 3080), 3066, 0.016, "R", "dewdrop_islet",
+        55, 0.70, 1.15, fill_holes=False,
     ),
 ]
 
@@ -337,6 +508,29 @@ def _grabcut_refine(rgb: np.ndarray, gc_mask: np.ndarray, iters: int = 5) -> np.
     return np.where((m == cv2.GC_FGD) | (m == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
 
 
+def _apply_edge_feathers(alpha: np.ndarray, lm: LandmarkDef) -> np.ndarray:
+    if lm.feather_right_px <= 0 and lm.feather_left_px <= 0 and lm.feather_bottom_px <= 0:
+        return alpha
+    out = alpha.astype(np.float32)
+    h, w = out.shape[:2]
+    if lm.feather_right_px > 0:
+        fw = min(w, lm.feather_right_px)
+        t = np.linspace(1.0, 0.0, fw, dtype=np.float32)
+        t = t * t * (3.0 - 2.0 * t)
+        out[:, w - fw :] *= t[None, :]
+    if lm.feather_left_px > 0:
+        fw = min(w, lm.feather_left_px)
+        t = np.linspace(0.0, 1.0, fw, dtype=np.float32)
+        t = t * t * (3.0 - 2.0 * t)
+        out[:, :fw] *= t[None, :]
+    if lm.feather_bottom_px > 0:
+        fh = min(h, lm.feather_bottom_px)
+        t = np.linspace(1.0, 0.0, fh, dtype=np.float32)
+        t = t * t * (3.0 - 2.0 * t)
+        out[h - fh :, :] *= t[:, None]
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
 def segment_landmark(rgb_full: np.ndarray, lm: LandmarkDef) -> np.ndarray:
     """Return clean anti-aliased uint8 alpha mask (0..255) within lm.box."""
     x0, y0, x1, y1 = lm.box
@@ -353,7 +547,7 @@ def segment_landmark(rgb_full: np.ndarray, lm: LandmarkDef) -> np.ndarray:
                 hpts = np.array([[px - x0, py - y0] for px, py in hole], dtype=np.int32)
                 cv2.fillPoly(mask, [hpts], 0)
         alpha = cv2.GaussianBlur(mask.astype(np.float32), (0, 0), lm.edge_soft)
-        return np.clip(alpha, 0, 255).astype(np.uint8)
+        return _apply_edge_feathers(np.clip(alpha, 0, 255).astype(np.uint8), lm)
 
     r = crop[:, :, 0].astype(np.float32)
     g = crop[:, :, 1].astype(np.float32)
@@ -362,15 +556,14 @@ def segment_landmark(rgb_full: np.ndarray, lm: LandmarkDef) -> np.ndarray:
     hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
 
     if lm.method == "summit_cloud":
-        # Smooth organic cloud puff mask fading gently into surrounding clouds so ground stays spotless!
+        # Smooth organic cloud puff mask fading gently on ALL outer edges so it blends seamlessly into panoramic clouds!
         warm = np.clip((r - b - 10.0) / 18.0, 0.0, 1.0)
         yy = np.linspace(0.0, 1.0, h)[:, None]
         xx = np.linspace(0.0, 1.0, w)[None, :]
-        # Smooth bell envelope fading to 0 at top, bottom, and outer map edge.
-        vy = np.clip(yy / 0.18, 0.0, 1.0) * np.clip((1.0 - yy) / 0.18, 0.0, 1.0)
-        vx = np.clip(xx / 0.22, 0.0, 1.0) if lm.side == "R" else np.clip((1.0 - xx) / 0.22, 0.0, 1.0)
-        # Keep full opacity on the crisp billow facing the lavender sky, feather smoothly into outer clouds.
-        m = warm * vy * np.clip(vx * 1.4, 0.0, 1.0)
+        vy = np.clip(yy / 0.20, 0.0, 1.0) * np.clip((1.0 - yy) / 0.20, 0.0, 1.0)
+        # Smooth bell envelope on BOTH left and right edges (never a hard step at x=960/1728!).
+        vx = np.clip(xx / 0.26, 0.0, 1.0) * np.clip((1.0 - xx) / 0.26, 0.0, 1.0)
+        m = warm * vy * np.clip(vx * 1.6, 0.0, 1.0)
         m = cv2.GaussianBlur(m.astype(np.float32), (0, 0), lm.edge_soft)
         return np.clip(m * 255.0, 0, 255).astype(np.uint8)
 
@@ -397,21 +590,56 @@ def segment_landmark(rgb_full: np.ndarray, lm: LandmarkDef) -> np.ndarray:
         bin_m = _grabcut_refine(crop, gc, iters=6)
         bin_m = _largest_components(bin_m, min_area=400, keep_top_k=1)
 
-    elif lm.method == "amethyst_fern":
-        yy, xx = np.mgrid[0:h, 0:w]
-        fern_lum = (b > 205) & (r > 185) & (b > g + 16)
-        dark_bg = (val < 165) | ((r > g + 10) & (g > b + 5))
-        pale_meadow = (val > 218) & (sat < 38)
-        gc[pale_meadow | dark_bg] = cv2.GC_BGD
-        gc[fern_lum] = cv2.GC_PR_FGD
-        if lm.side == "L":
-            gc[(b > 225) & (r > 205) & (xx < int(w * 0.85)) & (yy > int(h * 0.15))] = cv2.GC_FGD
-            gc[:, int(w * 0.92):] = cv2.GC_BGD
-        else:
-            gc[(b > 225) & (r > 205) & (xx > int(w * 0.15)) & (yy > int(h * 0.15))] = cv2.GC_FGD
-            gc[:, :int(w * 0.08)] = cv2.GC_BGD
+    elif lm.method == "summit_wing_crystal":
+        # Golden-peach crystal spires rising out of lavender starry sky and soft cream clouds.
+        sky = (b > r - 4.0) & (val < 240.0)
+        cream_cloud = (val > 234.0) & (sat < 48.0) & ((r - b) < 38.0)
+        cryst_fg = ((r - b) > 52.0) & (sat > 55.0) & (val < 246.0)
+        cryst_pr = ((r - b) > 32.0) & (sat > 38.0) & (val < 248.0)
+        gc[sky | cream_cloud] = cv2.GC_BGD
+        gc[cryst_pr] = cv2.GC_PR_FGD
+        gc[cryst_fg] = cv2.GC_FGD
         bin_m = _grabcut_refine(crop, gc, iters=6)
-        bin_m = _largest_components(bin_m, min_area=350, keep_top_k=2)
+        bin_m = _largest_components(bin_m, min_area=200, keep_top_k=1)
+
+    elif lm.method == "ruby_wing_magenta":
+        # Direct HSV/chroma segmentation cleanly separates saturated crimson-pink crystals from peach terracotta rock.
+        # Crimson-magenta crystals have high R-G (> 58) AND high saturation (> 105) AND cool pink B >= G - 18.
+        bin_m = (((r - g) > 58.0) & (sat > 102.0) & (b >= g - 18.0) & (r > 150.0)).astype(np.uint8) * 255
+        k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        bin_m = cv2.morphologyEx(bin_m, cv2.MORPH_CLOSE, k3, iterations=1)
+        bin_m = _largest_components(bin_m, min_area=120, keep_top_k=1)
+
+    elif lm.method == "ruby_wing_amber":
+        # Luminous golden-amber crystal cluster against muted coral-peach mesa.
+        cryst_fg = ((g - b) > 44.0) & (r > 218.0) & (g > 175.0)
+        cryst_pr = ((g - b) > 28.0) & (r > 205.0) & (g > 162.0)
+        rock_bg = ((g - b) < 22.0) | ((r - g) > 52.0) | (val < 175.0)
+        gc[rock_bg] = cv2.GC_BGD
+        gc[cryst_pr] = cv2.GC_PR_FGD
+        gc[cryst_fg] = cv2.GC_FGD
+        bin_m = _grabcut_refine(crop, gc, iters=6)
+        bin_m = _largest_components(bin_m, min_area=200, keep_top_k=1)
+
+    elif lm.method == "amethyst_fern_wide":
+        # Direct luminous lavender frond mask keeps pale misty meadow 100% excluded (zero box edge!).
+        bin_m = ((b > 212.0) & (r > 190.0) & ((b - g) > 28.0) & (sat > 44.0)).astype(np.uint8) * 255
+        k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        bin_m = cv2.morphologyEx(bin_m, cv2.MORPH_CLOSE, k3, iterations=1)
+        bin_m = _largest_components(bin_m, min_area=260, keep_top_k=2)
+
+    elif lm.method == "amethyst_wing_tree":
+        # Vibrant purple crystal canopy + dark brown trunk against misty lilac woodland.
+        yy, xx = np.mgrid[0:h, 0:w]
+        canopy_fg = ((b - g) > 38.0) & (sat > 72.0) & (yy < int(h * 0.68))
+        canopy_pr = ((b - g) > 22.0) & (sat > 48.0) & (yy < int(h * 0.72))
+        trunk_fg = (val < 155.0) & (r >= b - 8.0) & (yy > int(h * 0.50)) & (xx > int(w * 0.25)) & (xx < int(w * 0.78))
+        mist_bg = ((sat < 42.0) & (val > 195.0)) | ((r > 205.0) & (g > 155.0) & (b < 160.0))
+        gc[mist_bg] = cv2.GC_BGD
+        gc[canopy_pr] = cv2.GC_PR_FGD
+        gc[canopy_fg | trunk_fg] = cv2.GC_FGD
+        bin_m = _grabcut_refine(crop, gc, iters=6)
+        bin_m = _largest_components(bin_m, min_area=500, keep_top_k=1)
 
     elif lm.method == "amethyst_crystal":
         violet_fg = ((b - g) > 35) & (sat > 62)
@@ -443,7 +671,7 @@ def segment_landmark(rgb_full: np.ndarray, lm: LandmarkDef) -> np.ndarray:
         gc[coral_pr] = cv2.GC_PR_FGD
         gc[coral_fg] = cv2.GC_FGD
         bin_m = _grabcut_refine(crop, gc, iters=6)
-        bin_m = _largest_components(bin_m, min_area=250, keep_top_k=2)
+        bin_m = _largest_components(bin_m, min_area=250, keep_top_k=3)
 
     elif lm.method == "coral_lavender":
         water_bg = (g > r + 18) & (b > r + 20)
@@ -453,35 +681,44 @@ def segment_landmark(rgb_full: np.ndarray, lm: LandmarkDef) -> np.ndarray:
         gc[coral_pr] = cv2.GC_PR_FGD
         gc[coral_fg] = cv2.GC_FGD
         bin_m = _grabcut_refine(crop, gc, iters=6)
-        bin_m = _largest_components(bin_m, min_area=250, keep_top_k=2)
+        bin_m = _largest_components(bin_m, min_area=250, keep_top_k=3)
 
-    elif lm.method == "aqua_crystal":
-        mint_bg = (g > b + 6) & (r > 155) & (val > 180)
-        water_bg = (hue >= 88) & (hue <= 104) & (sat > 110) & (val < 225)
-        pink_sand = (r > 220) & (b > 210) & (g > 205) & (np.abs(r - b) < 20)
-        cryst_fg = (b > 215) & (val > 218) & ((b - r) > 12)
-        cryst_hi = (r > 235) & (g > 240) & (b > 242)
-        gc[mint_bg | pink_sand | water_bg] = cv2.GC_BGD
-        gc[cryst_hi] = cv2.GC_PR_FGD
-        gc[cryst_fg] = cv2.GC_FGD
-        bin_m = _grabcut_refine(crop, gc, iters=6)
-        bin_m = _largest_components(bin_m, min_area=350, keep_top_k=1)
+    elif lm.method == "coral_violet":
+        # Direct chroma mask for cool periwinkle-violet coral branches (keeps turquoise water gaps 100% transparent!).
+        bin_m = (((b - g) > 26.0) & (r > 125.0) & (b > 170.0) & (r >= g - 18.0)).astype(np.uint8) * 255
+        k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        bin_m = cv2.morphologyEx(bin_m, cv2.MORPH_CLOSE, k3, iterations=1)
+        bin_m = _largest_components(bin_m, min_area=200, keep_top_k=1)
 
     elif lm.method == "dewdrop_rock":
         water_bg = (hue >= 88) & (hue <= 108) & (sat > 95) & (g > r + 28)
         coral_avoid = ((r - b) > 35) | ((r > g + 18) & (b > g + 24))
         rock_fg = ((val > 205) & (sat < 72)) | ((g > r + 8) & (g > b - 10) & (val > 185) & (sat < 90))
+        rock_pr = (sat < 85) & (val > 135) & (val < 215) & (b > r - 12)
         gc[water_bg | coral_avoid] = cv2.GC_BGD
+        gc[rock_pr] = cv2.GC_PR_FGD
         gc[rock_fg] = cv2.GC_FGD
         bin_m = _grabcut_refine(crop, gc, iters=6)
         bin_m = _largest_components(bin_m, min_area=500, keep_top_k=1)
+
+    elif lm.method == "dewdrop_islet":
+        # Complete freestanding coral + crystal + pearl islet surrounded by turquoise lagoon water.
+        water_bg = (hue >= 88) & (hue <= 106) & (sat > 105) & (g > r + 35) & (b > r + 40)
+        coral_fg = ((r - b) > 25) | ((r > g + 12) & (b > g + 18)) | ((b > g + 30) & (r > 120))
+        pearl_cryst_fg = (val > 214) & (sat < 85)
+        mint_cryst_fg = (g > 205) & (r > 160) & (sat < 115)
+        gc[water_bg] = cv2.GC_BGD
+        gc[coral_fg | pearl_cryst_fg | mint_cryst_fg] = cv2.GC_FGD
+        bin_m = _grabcut_refine(crop, gc, iters=6)
+        bin_m = _largest_components(bin_m, min_area=280, keep_top_k=4)
+
     else:
         raise ValueError(f"Unknown method: {lm.method}")
 
     if lm.fill_holes:
         bin_m = _fill_internal_holes(bin_m)
     alpha = cv2.GaussianBlur(bin_m.astype(np.float32), (0, 0), lm.edge_soft)
-    return np.clip(alpha, 0, 255).astype(np.uint8)
+    return _apply_edge_feathers(np.clip(alpha, 0, 255).astype(np.uint8), lm)
 
 
 def inpaint_patch(img: np.ndarray, mask: np.ndarray, radius: int = 9) -> np.ndarray:
@@ -509,7 +746,6 @@ def inpaint_patch(img: np.ndarray, mask: np.ndarray, radius: int = 9) -> np.ndar
 def build_clean_ground(orig: np.ndarray, union_mask: np.ndarray) -> np.ndarray:
     """Reconstruct seamless watercolor ground in one union-mask pass so neighboring cutouts never smear."""
     H, W = orig.shape[:2]
-    # Protect top/bottom overscroll seams strictly!
     m = (union_mask > 24).astype(np.uint8) * 255
     m[:12, :] = 0
     m[H - 16 :, :] = 0
@@ -519,20 +755,16 @@ def build_clean_ground(orig: np.ndarray, union_mask: np.ndarray) -> np.ndarray:
     m_dil[:12, :] = 0
     m_dil[H - 16 :, :] = 0
 
-    # Clean multi-scale inpaint (TELEA + NS) using ONLY pure non-cutout background pixels!
     bgr = cv2.cvtColor(orig, cv2.COLOR_RGB2BGR)
     tel = cv2.inpaint(bgr, m_dil, 13, cv2.INPAINT_TELEA)
     ns = cv2.inpaint(bgr, m_dil, 11, cv2.INPAINT_NS)
     base = cv2.addWeighted(tel, 0.55, ns, 0.45, 0.0).astype(np.float32)
 
-    # Smooth interior of large filled regions gently like watercolor wash (zero crisp smear seams!).
     soft = cv2.GaussianBlur(base, (0, 0), 3.0)
-    # Distance-from-edge blend: exact match at mask boundary, softly smoothed deep inside.
     dist = cv2.distanceTransform((m_dil > 0).astype(np.uint8), cv2.DIST_L2, 5)
     smooth_w = np.clip(dist / 14.0, 0.0, 0.80)[:, :, None]
     out_f = base * (1.0 - smooth_w) + soft * smooth_w
 
-    # Blend boundary seamlessly back into original untouched pixels.
     m_feather = cv2.GaussianBlur((m_dil > 0).astype(np.float32), (0, 0), 2.0)[:, :, None]
     final_bgr = np.clip(bgr.astype(np.float32) * (1.0 - m_feather) + out_f * m_feather, 0, 255).astype(np.uint8)
     return cv2.cvtColor(final_bgr, cv2.COLOR_BGR2RGB)
@@ -540,7 +772,6 @@ def build_clean_ground(orig: np.ndarray, union_mask: np.ndarray) -> np.ndarray:
 
 def make_shadow_sprite(alpha: np.ndarray, scale: float = 0.5) -> Image.Image:
     """Create vertically pre-flipped, softly blurred cast shadow with smooth far-edge fade."""
-    h, w = alpha.shape
     pad = 8
     padded = cv2.copyMakeBorder(alpha, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
     sw = max(10, int(round(padded.shape[1] * scale)))
@@ -548,7 +779,6 @@ def make_shadow_sprite(alpha: np.ndarray, scale: float = 0.5) -> Image.Image:
     small = cv2.resize(padded, (sw, sh), interpolation=cv2.INTER_AREA)
     flipped = small[::-1, :]
     blurred = cv2.GaussianBlur(flipped.astype(np.float32), (0, 0), 3.6)
-    # Soft vertical attenuation so cast shadows melt gracefully onto the watercolor floor.
     fade = np.linspace(1.0, 0.20, sh, dtype=np.float32)[:, None]
     rgba = np.zeros((sh, sw, 4), dtype=np.uint8)
     rgba[:, :, 0] = 42
@@ -558,13 +788,19 @@ def make_shadow_sprite(alpha: np.ndarray, scale: float = 0.5) -> Image.Image:
     return Image.fromarray(rgba, mode="RGBA")
 
 
-def make_paper_edge_sprite(alpha: np.ndarray, scale: float = 0.75) -> Image.Image:
-    """Create a crisp 1.5px dilated warm archival ivory cardstock edge (not a blurry glow)."""
+def make_paper_edge_sprite(alpha: np.ndarray, scale: float = 0.75, suppress_bottom: bool = False) -> Image.Image:
+    """Create a crisp 1.5px dilated warm archival ivory cardstock edge, fading cleanly at ground creases."""
     pad = 3
     padded = cv2.copyMakeBorder(alpha, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (4, 4))
     dilated = cv2.dilate(padded, k, iterations=1)
     soft = cv2.GaussianBlur(dilated.astype(np.float32), (0, 0), 0.45)
+    # Fade the cardstock rim smoothly near the ground fold crease so grounded bases never draw a white bar.
+    fade_h = min(soft.shape[0], 26 if suppress_bottom else 10)
+    if fade_h > 2:
+        t = np.linspace(1.0, 0.0, fade_h, dtype=np.float32)
+        t = t * t * (3.0 - 2.0 * t)
+        soft[-fade_h:, :] *= t[:, None]
     sw = max(8, int(round(dilated.shape[1] * scale)))
     sh = max(8, int(round(dilated.shape[0] * scale)))
     small = cv2.resize(soft, (sw, sh), interpolation=cv2.INTER_AREA)
@@ -576,7 +812,7 @@ def make_paper_edge_sprite(alpha: np.ndarray, scale: float = 0.75) -> Image.Imag
     return Image.fromarray(rgba, mode="RGBA")
 
 
-def pack_shelf(items: list[tuple[str, Image.Image]], atlas_w: int = 1024, pad: int = 4):
+def pack_shelf(items: list[tuple[str, Image.Image]], atlas_w: int = 2048, pad: int = 4):
     order = sorted(items, key=lambda kv: (-kv[1].height, -kv[1].width))
     x, y, row_h = pad, pad, 0
     placed: dict[str, tuple[int, int, int, int]] = {}
@@ -606,7 +842,7 @@ def write_sx_table(
     map_h: int,
 ) -> None:
     lines: list[str] = [
-        "// Generated by tools/map_cutouts/extract_cutouts.py from world_map_source.jpg.",
+        "// Generated by tools/map_cutouts/extract_cutouts.py from world_map_pano_source.jpg (2688x3098).",
         "",
         "@import \"levels.sx\";",
         "",
@@ -643,7 +879,6 @@ def write_sx_table(
 
     def uv_box(key: str) -> tuple[float, float, float, float]:
         px, py, pw, ph = placed[key]
-        # Inset by 0.5 atlas texel so bilinear sampling never bleeds from neighbor padding.
         return (
             (px + 0.5) / atlas_w,
             (py + 0.5) / atlas_h,
@@ -679,8 +914,8 @@ def main(write_assets: bool = False):
     SCRATCH.mkdir(parents=True, exist_ok=True)
     orig = np.array(Image.open(SRC_MAP).convert("RGB"))
     H, W = orig.shape[:2]
+    assert (W, H) == (PANO_W, PANO_H), f"Expected {PANO_W}x{PANO_H}, got {W}x{H}"
 
-    # Extract strictly front-to-back on temporary canvas so back layers behind ferns/rocks are clean!
     working = orig.copy()
     union_mask = np.zeros((H, W), dtype=np.uint8)
     extracted: dict[str, tuple[LandmarkDef, np.ndarray, np.ndarray, tuple[int, int, int, int]]] = {}
@@ -700,44 +935,39 @@ def main(write_assets: bool = False):
         tight_a = mask[ly0:ly1, lx0:lx1].copy()
         extracted[lm.name] = (lm, tight_rgb, tight_a, (gx0, gy0, gx1, gy1))
 
-        # Accumulate into union mask (skip soft clouds from erasing background clouds!).
         full_m = np.zeros((H, W), dtype=np.uint8)
         full_m[gy0:gy1, gx0:gx1] = tight_a
         if lm.method != "summit_cloud":
             union_mask = np.maximum(union_mask, full_m)
             working = inpaint_patch(working, (full_m > 28).astype(np.uint8) * 255, radius=7)
-        print(f"  Cut {lm.name:22s}: ({gx0:3d},{gy0:4d},{gx1:3d},{gy1:4d}) {gx1-gx0:3d}x{gy1-gy0:3d} area={area:5d}")
+        print(f"  Cut {lm.name:24s}: ({gx0:4d},{gy0:4d},{gx1:4d},{gy1:4d}) {gx1-gx0:3d}x{gy1-gy0:3d} area={area:6d}")
 
-    # Build final pristine ground map in ONE union-mask pass!
     ground = build_clean_ground(orig, union_mask)
 
-    # Sort strictly back-to-front by effective clamped v_base for runtime painter's order!
     back_to_front = sorted(
         extracted.values(),
         key=lambda t: (min(t[3][3], max(t[3][1] + 2, t[0].base_y)), t[0].extract_order),
     )
 
-    # Verify 0-degree flat composite vs original world_map.jpg!
     comp = ground.astype(np.float32)
     for lm, rgb, alpha, (gx0, gy0, gx1, gy1) in back_to_front:
         af = (alpha.astype(np.float32) / 255.0)[:, :, None]
         comp[gy0:gy1, gx0:gx1] = comp[gy0:gy1, gx0:gx1] * (1.0 - af) + rgb.astype(np.float32) * af
     diff_mae = float(np.mean(np.abs(comp - orig.astype(np.float32))))
-    print(f"0-degree flat composite MAE vs original world_map.jpg: {diff_mae:.3f} LSB")
+    print(f"0-degree flat panoramic composite MAE vs world_map_pano_source.jpg: {diff_mae:.3f} LSB")
 
-    # Pack all 3 layers (main + shadow + cream cardstock edge) into ONE atlas!
     atlas_items: list[tuple[str, Image.Image]] = []
     for lm, rgb, alpha, _ in back_to_front:
         rgba = np.dstack([rgb, alpha])
         atlas_items.append((f"{lm.name}:main", Image.fromarray(rgba, mode="RGBA")))
         atlas_items.append((f"{lm.name}:sh", make_shadow_sprite(alpha, 0.5)))
-        atlas_items.append((f"{lm.name}:edge", make_paper_edge_sprite(alpha, 0.75)))
-    atlas, placed = pack_shelf(atlas_items, atlas_w=1024, pad=4)
+        atlas_items.append((f"{lm.name}:edge", make_paper_edge_sprite(alpha, 0.75, suppress_bottom=(lm.feather_bottom_px > 0))))
+    atlas, placed = pack_shelf(atlas_items, atlas_w=2048, pad=4)
     print(f"Packed {len(back_to_front)} cutouts (x3 layers) into {atlas.size[0]}x{atlas.size[1]} atlas")
 
-    # Save QA contact sheet & 5 zone side-by-side proofs!
-    cols = 6
-    cell_w, cell_h = 220, 220
+    # Save QA contact sheet of all extracted cutouts
+    cols = 7
+    cell_w, cell_h = 200, 200
     rows = math.ceil(len(back_to_front) / cols)
     sheet = Image.new("RGB", (cols * cell_w, rows * cell_h), (28, 24, 42))
     draw = ImageDraw.Draw(sheet)
@@ -753,25 +983,32 @@ def main(write_assets: bool = False):
         nw, nh = max(1, int(im.width * scale)), max(1, int(im.height * scale))
         im_r = im.resize((nw, nh), Image.Resampling.LANCZOS)
         sheet.paste(im_r, (cx + (cell_w - nw) // 2, cy + (cell_h - 24 - nh) // 2), im_r)
-        draw.text((cx + 6, cy + cell_h - 20), f"{idx+1:02d} {lm.name}", fill=(245, 240, 255))
-    sheet.save(SCRATCH / "qa2_cutouts_sheet.png")
+        draw.text((cx + 4, cy + cell_h - 20), f"{idx+1:02d} {lm.name[:22]}", fill=(245, 240, 255))
+    sheet.save(SCRATCH / "qa3_pano_cutouts_sheet.png")
 
+    # Save panoramic ground-vs-composite QA plates (top = clean ground, bottom = 0-deg flat composite)
     comp_u8 = np.clip(comp, 0, 255).astype(np.uint8)
     for fname, sy0, sy1 in [
-        ("qa2_z5_summit.png", 0, 910),
-        ("qa2_z4_ruby.png", 860, 1480),
-        ("qa2_z3_amethyst.png", 1440, 2020),
-        ("qa2_z2_clover.png", 2000, 2430),
-        ("qa2_z1_dewdrop.png", 2380, H),
+        ("qa3_pano_z5_summit.jpg",   0,    900),
+        ("qa3_pano_z4_ruby.jpg",     860,  1480),
+        ("qa3_pano_z3_amethyst.jpg", 1440, 2020),
+        ("qa3_pano_z2_clover.jpg",   2000, 2430),
+        ("qa3_pano_z1_dewdrop.jpg",  2380, H),
     ]:
-        trip = np.concatenate([orig[sy0:sy1], ground[sy0:sy1], comp_u8[sy0:sy1]], axis=1)
-        Image.fromarray(trip).save(SCRATCH / fname)
+        pair = np.concatenate([ground[sy0:sy1], comp_u8[sy0:sy1]], axis=0)
+        Image.fromarray(pair).resize((1344, pair.shape[0] // 2), Image.Resampling.LANCZOS).save(
+            SCRATCH / fname, quality=92
+        )
 
     if write_assets:
-        Image.fromarray(ground).save(OUT_GROUND, quality=92, subsampling=0)
+        Image.fromarray(ground).save(OUT_GROUND, quality=90, optimize=True)
+        # Generate matching panoramic soft bokeh backdrop for BoardBackdrop (1/3 resolution = 896x1033).
+        blur_small = cv2.resize(orig, (896, 1033), interpolation=cv2.INTER_AREA)
+        blur_small = cv2.GaussianBlur(blur_small, (0, 0), 11.0)
+        Image.fromarray(blur_small).save(OUT_BLUR, quality=86, optimize=True)
         atlas.save(OUT_ATLAS, optimize=True)
         write_sx_table(back_to_front, placed, atlas.size[0], atlas.size[1], W, H)
-        print(f"Wrote {OUT_GROUND}, {OUT_ATLAS}, and {OUT_SX_DATA}")
+        print(f"Wrote {OUT_GROUND}, {OUT_BLUR}, {OUT_ATLAS}, and {OUT_SX_DATA}")
 
 
 if __name__ == "__main__":

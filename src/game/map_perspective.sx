@@ -125,7 +125,9 @@ MapPerspectiveState :: struct {
         col_w: f32,
         view_h: f32,
         view_y: f32 = 0.0,
-    ) -> MapCamera => MapCamera.from_state(self, col_x, col_w, view_h, view_y);
+        tex_x: ?f32 = null,
+        tex_w: ?f32 = null,
+    ) -> MapCamera => MapCamera.from_state(self, col_x, col_w, view_h, view_y, tex_x, tex_w);
 
     settled :: (self: *MapPerspectiveState, w: f32, h: f32) -> bool =>
         self.initialized and self.landscape_sp.settled(map_landscape_factor(w, h));
@@ -135,6 +137,8 @@ MapCamera :: struct {
     active: bool = false;
     col_x: f32 = 0.0;
     col_w: f32 = 0.0;
+    tex_x: f32 = 0.0;
+    tex_w: f32 = 0.0;
     view_y: f32 = 0.0;
     view_h: f32 = 0.0;
     pitch_rad: f32 = 0.0;
@@ -154,9 +158,13 @@ MapCamera :: struct {
         col_w: f32,
         view_h: f32,
         view_y: f32 = 0.0,
+        tex_x_opt: ?f32 = null,
+        tex_w_opt: ?f32 = null,
     ) -> MapCamera {
         lt := math.clamp(st.landscape_sp.val, 0.0, 1.0);
-        cx := col_x + col_w * 0.5;
+        tx := tex_x_opt ?? col_x;
+        tw := tex_w_opt ?? col_w;
+        cx := tx + tw * 0.5;
         pivot_y := view_y + view_h * MAP_PERSP_PIVOT_FRAC;
         focal_mult := math.lerp(MAP_PERSP_PORT_FOCAL_MULT, MAP_PERSP_FOCAL_MULT, lt);
         focal_d := math.max(1.0, view_h * focal_mult);
@@ -164,6 +172,8 @@ MapCamera :: struct {
             active = false,
             col_x = col_x,
             col_w = col_w,
+            tex_x = tx,
+            tex_w = tw,
             view_y = view_y,
             view_h = view_h,
             pitch_rad = 0.0,
@@ -177,7 +187,7 @@ MapCamera :: struct {
             haze_alpha = 0.0,
             tilt_t = 0.0,
         };
-        if col_w <= 0.0 or view_h <= 0.0 {
+        if col_w <= 0.0 or tw <= 0.0 or view_h <= 0.0 {
             return flat_cam;
         }
 
@@ -203,6 +213,8 @@ MapCamera :: struct {
             active = true,
             col_x = col_x,
             col_w = col_w,
+            tex_x = tx,
+            tex_w = tw,
             view_y = view_y,
             view_h = view_h,
             pitch_rad = pitch_rad,
@@ -216,10 +228,13 @@ MapCamera :: struct {
             haze_alpha = MAP_PERSP_HAZE_ALPHA * eff_t,
             tilt_t = tilt_t,
         };
-        // Reserve full horizontal roll travel in overscan so rolling never pumps background scale or clips corners.
-        k_top := cam.scale_at_screen_y(view_y);
-        max_vp_shift := vp_shift_max * eff_t;
-        cam.overscan = math.max(1.0, (1.0 + 2.0 * max_vp_shift) / math.max(MAP_PERSP_MIN_K_TOP, k_top));
+        // Only engage overscan if the panoramic texture width does not already cover full horizon + roll travel.
+        k_top := math.max(MAP_PERSP_MIN_K_TOP, cam.scale_at_screen_y(view_y));
+        max_vp_dx := vp_shift_max * eff_t * col_w;
+        need_left := (cx - col_x + max_vp_dx) / k_top - max_vp_dx;
+        need_right := (col_x + col_w - cx + max_vp_dx) / k_top - max_vp_dx;
+        need_half := math.max(need_left, need_right);
+        cam.overscan = math.max(1.0, (2.0 * need_half) / math.max(1.0, tw));
         cam
     }
 
@@ -288,24 +303,29 @@ MapCamera :: struct {
         if img_h <= 1e-4 or view_y1 <= view_y0 + 1e-4 return 0;
         inv_img_h := 1.0 / img_h;
 
+        eff_base_w := if self.tex_w > 0.0 then self.tex_w else self.col_w;
+        eff_base_x := if self.tex_w > 0.0 then self.tex_x else self.col_x;
+
         if !self.active {
             sy_lo := math.max(view_y0, img_y0);
             sy_hi := math.min(view_y1, img_y1);
             if sy_hi <= sy_lo + 1e-4 return 0;
             frac0 := math.clamp((sy_lo - img_y0) * inv_img_h, 0.0, 1.0);
             frac1 := math.clamp((sy_hi - img_y0) * inv_img_h, 0.0, 1.0);
+            u0 : f32 = if eff_base_w > 1e-4 then math.clamp((self.col_x - eff_base_x) / eff_base_w, 0.0, 1.0) else 0.0;
+            u1 : f32 = if eff_base_w > 1e-4 then math.clamp((self.col_x + self.col_w - eff_base_x) / eff_base_w, 0.0, 1.0) else 1.0;
             out.*[0] = MapPerspStrip{
                 y0 = sy_lo,
                 y1 = sy_hi,
-                u0 = 0.0,
-                u1 = 1.0,
+                u0 = u0,
+                u1 = u1,
                 v0 = math.lerp(v_start, v_end, frac0),
                 v1 = math.lerp(v_start, v_end, frac1),
             };
             return 1;
         }
 
-        if self.col_w <= 0.0 return 0;
+        if self.col_w <= 0.0 or eff_base_w <= 0.0 return 0;
 
         flat_vis_top := self.unproject_y(view_y0);
         flat_vis_bot := self.unproject_y(view_y1);
@@ -327,8 +347,8 @@ MapCamera :: struct {
         n := math.clamp(n_est, 1, MAP_PERSP_STRIPS);
         n_f := n as f32;
 
-        tex_w := self.col_w * self.overscan;
-        tex_x0 := self.col_x + 0.5 * (self.col_w - tex_w);
+        tex_w := eff_base_w * self.overscan;
+        tex_x0 := (eff_base_x + eff_base_w * 0.5) - tex_w * 0.5;
         inv_tex_w := 1.0 / tex_w;
 
         prev_sy := sy_lo;

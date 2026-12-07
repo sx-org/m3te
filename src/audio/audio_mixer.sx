@@ -133,15 +133,35 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         stop: bool;
     }
 
-    private MAX_VOICES      :: 16;
-    private CUE_RING        :: 64;
-    private SFX_GAIN        :f32: 0.55;
-    private MUSIC_GAIN      :f32: 0.28;
-    private MUSIC_RAMP_STEP :f32: MUSIC_GAIN / 220.0;
-    private FULL_SCALE      :f32: 32767.0;
-    private LIMIT_KNEE      :f32: 0.85 * FULL_SCALE;
-    private LIMIT_HEADROOM  :f32: (0.995 - 0.85) * FULL_SCALE;
-    private MIXER_RATE      :u64: 44100;
+    private PCM_SLOT_FREE    :: 0;
+    private PCM_SLOT_QUEUED  :: 1;
+    private PCM_SLOT_PLAYING :: 2;
+
+    private PcmSlot :: struct {
+        buf:   []i16 = .[];
+        len:   i64;
+        state: atomic.Atomic(i64) = .{ value = PCM_SLOT_FREE };
+    }
+
+    private PcmVoice :: struct {
+        active: bool;
+        slot:   i64;
+        pos:    i64;
+    }
+
+    private MAX_VOICES       :: 16;
+    private CUE_RING         :: 64;
+    private PCM_POOL_SLOTS   :: 8;
+    private PCM_RING_CAP     :: 16;
+    private PCM_SLOT_CAP     :: 132300;
+    private BREATH_CHUNK_CAP :: 256;
+    private SFX_GAIN         :f32: 0.55;
+    private MUSIC_GAIN       :f32: 0.28;
+    private MUSIC_RAMP_STEP  :f32: MUSIC_GAIN / 220.0;
+    private FULL_SCALE       :f32: 32767.0;
+    private LIMIT_KNEE       :f32: 0.85 * FULL_SCALE;
+    private LIMIT_HEADROOM   :f32: (0.995 - 0.85) * FULL_SCALE;
+    private MIXER_RATE       :u64: 44100;
 
     private g_clips    : [AUDIO_CUE_COUNT]AudioClip;
     private g_voices   : [MAX_VOICES]Voice;
@@ -149,13 +169,26 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
     private g_cue_head : atomic.Atomic(i64) = .{ value = 0 };
     private g_cue_tail : atomic.Atomic(i64) = .{ value = 0 };
 
-    private g_music       : AudioClip;
-    private g_music_phase : u64 = 0;      // 16.16 fixed-point frame cursor
-    private g_music_step  : u64 = 65536;  // (source_rate << 16) / MIXER_RATE
-    private g_music_gain  : f32 = 0.0;
-    private g_music_on     : atomic.Atomic(i64) = .{ value = 0 };
-    private g_sfx_on       : atomic.Atomic(i64) = .{ value = 1 };
-    private g_clear_voices : atomic.Atomic(i64) = .{ value = 0 };
+    private g_pcm_pool   : [PCM_POOL_SLOTS]PcmSlot;
+    private g_pcm_voices : [HINGE_MAX_VOICES]PcmVoice;
+    private g_pcm_q      : [PCM_RING_CAP]i64;
+    private g_pcm_head   : atomic.Atomic(i64) = .{ value = 0 };
+    private g_pcm_tail   : atomic.Atomic(i64) = .{ value = 0 };
+    private g_stop_pcm   : atomic.Atomic(i64) = .{ value = 0 };
+
+    private g_breath_theta_q16 : atomic.Atomic(i64) = .{ value = 0 };
+    private g_breath_omega_q16 : atomic.Atomic(i64) = .{ value = 0 };
+    private g_breath_filter    : PageBreathFilter;
+    private g_breath_scratch   : [BREATH_CHUNK_CAP]f32;
+
+    private g_music          : AudioClip;
+    private g_music_phase    : u64 = 0;      // 16.16 fixed-point frame cursor
+    private g_music_step     : u64 = 65536;  // (source_rate << 16) / MIXER_RATE
+    private g_music_gain     : f32 = 0.0;
+    private g_music_duck_q16 : atomic.Atomic(i64) = .{ value = 65536 };
+    private g_music_on       : atomic.Atomic(i64) = .{ value = 0 };
+    private g_sfx_on         : atomic.Atomic(i64) = .{ value = 1 };
+    private g_clear_voices   : atomic.Atomic(i64) = .{ value = 0 };
 
     // Walks canonical mono Int16 RIFF WAVE chunks past the 12-byte header to "data".
     private wav_pcm :: (data: []u8) -> ?[]i16 {
@@ -200,9 +233,25 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
 
     mixer_unload_bank :: () {
         mem.zero(g_voices[..]);
+        mem.zero(g_pcm_voices[..]);
         g_cue_head.store(0, .relaxed);
         g_cue_tail.store(0, .relaxed);
+        g_pcm_head.store(0, .relaxed);
+        g_pcm_tail.store(0, .relaxed);
+        g_stop_pcm.store(0, .relaxed);
         g_clear_voices.store(0, .relaxed);
+        g_music_duck_q16.store(65536, .relaxed);
+        g_breath_theta_q16.store(0, .relaxed);
+        g_breath_omega_q16.store(0, .relaxed);
+        g_breath_filter = PageBreathFilter{};
+        for *s in g_pcm_pool {
+            if s.buf.len > 0 {
+                context.allocator.free(s.buf);
+                s.buf = .[];
+            }
+            s.len = 0;
+            s.state.store(PCM_SLOT_FREE, .relaxed);
+        }
         for *c in g_clips {
             if c.raw.len > 0 {
                 context.allocator.free(c.raw);
@@ -232,6 +281,14 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
             mx_log("[sx] audio: bank load failed");
             return false;
         }
+        for *s in g_pcm_pool {
+            buf := context.allocator.alloc(i16, PCM_SLOT_CAP);
+            if buf.ptr != null {
+                s.buf = buf;
+            }
+            s.len = 0;
+            s.state.store(PCM_SLOT_FREE, .relaxed);
+        }
         mx_log("[sx] audio: bank loaded (33 cues)");
         if load_music() {
             mx_log("[sx] audio: music loaded");
@@ -244,6 +301,47 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
     mixer_set_sfx_on   :: (on: bool) => g_sfx_on.store(if on then 1 else 0, .release);
     mixer_set_music_on :: (on: bool) => g_music_on.store(if on then 1 else 0, .release);
     mixer_clear_voices :: ()         => g_clear_voices.store(1, .release);
+
+    mixer_set_music_duck :: (duck_linear: f32) {
+        clamped := math.clamp(duck_linear, 0.0 as f32, 1.0 as f32);
+        g_music_duck_q16.store(math.round((clamped as f64) * 65536.0) as i64, .release);
+    }
+
+    mixer_set_page_breath :: (theta: f32, omega_abs: f32) {
+        t_q := math.round((math.clamp(theta, 0.0 as f32, math.PI as f32) as f64) * 65536.0) as i64;
+        w_q := math.round((math.clamp(math.abs(omega_abs), 0.0 as f32, 12.0 as f32) as f64) * 65536.0) as i64;
+        g_breath_theta_q16.store(t_q, .release);
+        g_breath_omega_q16.store(w_q, .release);
+    }
+
+    // Lock-free SPSC submission of synthesized mono float PCM into the 6-voice hinge pool.
+    mixer_play_pcm :: (samples: []f32) -> bool {
+        if g_sfx_on.load(.acquire) == 0 or samples.len <= 0 return false;
+        free_slot : ?i64 = null;
+        for i in 0..PCM_POOL_SLOTS {
+            if g_pcm_pool[i].buf.len > 0 and g_pcm_pool[i].state.load(.acquire) == PCM_SLOT_FREE {
+                free_slot = i;
+                break;
+            }
+        }
+        slot_idx := free_slot ?? return false;
+        head := g_pcm_head.load(.relaxed);
+        next := (head + 1) % PCM_RING_CAP;
+        if next == g_pcm_tail.load(.acquire) return false;
+
+        n := math.min(samples.len, g_pcm_pool[slot_idx].buf.len);
+        for i in 0..n {
+            scaled := math.clamp(samples[i] * FULL_SCALE, i16.min as f32, i16.max as f32);
+            g_pcm_pool[slot_idx].buf[i] = scaled as i16;
+        }
+        g_pcm_pool[slot_idx].len = n;
+        g_pcm_pool[slot_idx].state.store(PCM_SLOT_QUEUED, .release);
+        g_pcm_q[head] = slot_idx;
+        g_pcm_head.store(next, .release);
+        true
+    }
+
+    mixer_stop_pcm :: () => g_stop_pcm.store(1, .release);
 
     private apply_cue_cmd :: (cmd: CueCmd) {
         if cmd.stop {
@@ -304,14 +402,48 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         if x < 0.0 then -mag else mag
     }
 
+    private release_pcm_voices :: () {
+        for *v in g_pcm_voices {
+            if v.active {
+                g_pcm_pool[v.slot].state.store(PCM_SLOT_FREE, .release);
+                v.active = false;
+            }
+        }
+    }
+
+    private activate_pcm_slot :: (slot_idx: i64) {
+        free_v : ?i64 = null;
+        oldest_v : i64 = 0;
+        oldest_pos := g_pcm_voices[0].pos;
+        for v, i in g_pcm_voices, 0.. {
+            if !v.active { free_v = i; break; }
+            if v.pos > oldest_pos {
+                oldest_pos = v.pos;
+                oldest_v = i;
+            }
+        }
+        vi := free_v ?? {
+            if g_pcm_voices[oldest_v].active {
+                g_pcm_pool[g_pcm_voices[oldest_v].slot].state.store(PCM_SLOT_FREE, .release);
+            }
+            oldest_v
+        };
+        g_pcm_pool[slot_idx].state.store(PCM_SLOT_PLAYING, .release);
+        g_pcm_voices[vi] = .{ active = true, slot = slot_idx, pos = 0 };
+    }
+
     // Drains the SPSC cue ring and mixes BGM + active voices into `out`. Audio callback only.
     mix_into :: (out: []i16, frames: i64, ch: i64) {
-        if g_clear_voices.swap(0, .acqRel) != 0 {
+        clear_all := g_clear_voices.swap(0, .acqRel) != 0;
+        stop_pcm := g_stop_pcm.swap(0, .acqRel) != 0;
+        sfx_on := g_sfx_on.load(.acquire) != 0;
+
+        if clear_all {
             for *v in g_voices { v.active = false; }
         }
         head := g_cue_head.load(.acquire);
         tail := g_cue_tail.load(.relaxed);
-        if g_sfx_on.load(.acquire) == 0 {
+        if !sfx_on {
             g_cue_tail.store(head, .release);
             for *v in g_voices { v.active = false; }
         } else {
@@ -322,14 +454,39 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
             g_cue_tail.store(tail, .release);
         }
 
+        pcm_head := g_pcm_head.load(.acquire);
+        pcm_tail := g_pcm_tail.load(.relaxed);
+        if clear_all or stop_pcm or !sfx_on {
+            release_pcm_voices();
+            while pcm_tail != pcm_head {
+                g_pcm_pool[g_pcm_q[pcm_tail]].state.store(PCM_SLOT_FREE, .release);
+                pcm_tail = (pcm_tail + 1) % PCM_RING_CAP;
+            }
+            g_pcm_tail.store(pcm_tail, .release);
+            if clear_all or !sfx_on { g_breath_filter.env = 0.0; }
+        } else {
+            while pcm_tail != pcm_head {
+                activate_pcm_slot(g_pcm_q[pcm_tail]);
+                pcm_tail = (pcm_tail + 1) % PCM_RING_CAP;
+            }
+            g_pcm_tail.store(pcm_tail, .release);
+        }
+
         if frames <= 0 or ch <= 0 return;
 
         music_pcm := g_music.pcm;
-        target_music_gain : f32 = if g_music_on.load(.acquire) != 0 and music_pcm.len > 0 then MUSIC_GAIN else 0.0;
+        duck := (g_music_duck_q16.load(.acquire) as f32) / 65536.0;
+        target_music_gain : f32 = if g_music_on.load(.acquire) != 0 and music_pcm.len > 0 then MUSIC_GAIN * duck else 0.0;
         music_phase := g_music_phase;
         music_step := g_music_step;
         music_limit := (music_pcm.len as u64) << 16;
         music_gain := g_music_gain;
+
+        b_theta := (g_breath_theta_q16.load(.acquire) as f32) / 65536.0;
+        b_omega : f32 = if sfx_on then (g_breath_omega_q16.load(.acquire) as f32) / 65536.0 else 0.0;
+        breath_active := b_omega > 0.001 or g_breath_filter.env > 0.00001;
+        breath_pos : i64 = 0;
+        breath_len : i64 = 0;
 
         for i in 0..frames {
             mus : f32 = 0.0;
@@ -350,8 +507,42 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
                 if music_phase >= music_limit { music_phase -= music_limit; }
             }
 
+            hinge_mono : f32 = 0.0;
+            for *pv in g_pcm_voices {
+                if !pv.active continue;
+                si := pv.slot;
+                if pv.pos < g_pcm_pool[si].len {
+                    hinge_mono += g_pcm_pool[si].buf[pv.pos] as f32;
+                    pv.pos += 1;
+                    if pv.pos >= g_pcm_pool[si].len {
+                        pv.active = false;
+                        g_pcm_pool[si].state.store(PCM_SLOT_FREE, .release);
+                    }
+                } else {
+                    pv.active = false;
+                    g_pcm_pool[si].state.store(PCM_SLOT_FREE, .release);
+                }
+            }
+            if breath_active {
+                if breath_pos >= breath_len {
+                    chunk := math.min(frames - i, BREATH_CHUNK_CAP);
+                    breath_len = synth_render_page_breath_chunk(
+                        b_theta,
+                        b_omega,
+                        *g_breath_filter,
+                        MIXER_RATE as i64,
+                        g_breath_scratch[0..chunk],
+                    );
+                    breath_pos = 0;
+                }
+                if breath_pos < breath_len {
+                    hinge_mono += g_breath_scratch[breath_pos] * FULL_SCALE;
+                    breath_pos += 1;
+                }
+            }
+
             if ch == 1 {
-                acc := mus;
+                acc := mus + hinge_mono;
                 for *v in g_voices {
                     if !v.active continue;
                     pcm := g_clips[v.clip].pcm;
@@ -365,8 +556,8 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
                 }
                 out[i] = math.clamp(soft_limit(acc), i16.min as f32, i16.max as f32) as i16;
             } else {
-                acc_l := mus;
-                acc_r := mus;
+                acc_l := mus + hinge_mono;
+                acc_r := mus + hinge_mono;
                 for *v in g_voices {
                     if !v.active continue;
                     pcm := g_clips[v.clip].pcm;

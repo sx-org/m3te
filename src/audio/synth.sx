@@ -225,3 +225,216 @@ synth_render_globe_clink :: (vn_abs: f32, sfx_on: bool, detune_seed: ?u64 = null
     }
     frames
 }
+
+HINGE_MAX_VOICES          :: 6;
+HINGE_TINE_PARTIAL_RATIOS : [4]f64 : .[ 1.00, 2.00, 3.01, 5.40 ];
+HINGE_TINE_PARTIAL_AMPS   : [4]f64 : .[ 1.00, 0.28, 0.10, 0.04 ];
+HINGE_TINE_ATTACK_S       :f64: 0.004;
+HINGE_TINE_DECAY_TAU_S    :f32: 0.38;
+HINGE_OPEN_DECAY_TAU_S    :f32: 0.90;
+HINGE_CLOSED_DECAY_TAU_S  :f32: 0.25;
+HINGE_CLOSED_LP_HZ        :f32: 900.0;
+HINGE_OPEN_STRUM_S        :f64: 0.028;
+HINGE_OPEN_GAIN           :f32: 0.12;
+HINGE_CLOSED_GAIN         :f32: 0.14;
+PAGE_BREATH_Q             :f64: 0.9;
+PAGE_BREATH_ATTACK_S      :f64: 0.030;
+PAGE_BREATH_RELEASE_S     :f64: 0.200;
+PAGE_BREATH_MAX_GAIN      :f64: 0.08;
+
+private HINGE_TINE_PARTIAL_NORM :f64: 1.0 / (1.00 + 0.28 + 0.10 + 0.04);
+private HINGE_DECAY_SPAN_TAUS   :f64: 5.0;
+private HINGE_TAIL_FADE_S       :f64: 0.010;
+private PAGE_BREATH_RNG_SEED    :u32: 0x6D2B79F5;
+private INV_U32_HALF            :f64: 1.0 / 2147483647.5;
+
+PageBreathFilter :: struct {
+    rng: u32 = PAGE_BREATH_RNG_SEED;
+    x1:  f64;
+    x2:  f64;
+    y1:  f64;
+    y2:  f64;
+    env: f64;
+}
+
+private xorshift32_next :: (state: *u32) -> u32 {
+    x := state.*;
+    if x == 0 { x = PAGE_BREATH_RNG_SEED; }
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    state.* = x;
+    x
+}
+
+synth_hinge_tine_frames :: (decay_tau: f32, sample_rate: i64) -> i64 {
+    if sample_rate <= 0 or decay_tau <= 0.0 return 0;
+    dur := math.max(0.05, HINGE_DECAY_SPAN_TAUS * (decay_tau as f64));
+    math.round(dur * (sample_rate as f64)) as i64
+}
+
+synth_hinge_open_frames :: (sample_rate: i64) -> i64 {
+    if sample_rate <= 0 return 0;
+    dur := 3.0 * HINGE_OPEN_STRUM_S + HINGE_DECAY_SPAN_TAUS * (HINGE_OPEN_DECAY_TAU_S as f64);
+    math.round(dur * (sample_rate as f64)) as i64
+}
+
+synth_hinge_closed_frames :: (sample_rate: i64) -> i64 {
+    synth_hinge_tine_frames(HINGE_CLOSED_DECAY_TAU_S, sample_rate)
+}
+
+private mix_hinge_tine_into :: (
+    freq_hz: f32,
+    gain: f32,
+    decay_tau: f32,
+    lp_hz: ?f32,
+    start_frame: i64,
+    sample_rate: i64,
+    out: []f32,
+    frames: i64,
+) {
+    if freq_hz <= 0.0 or gain <= 0.0 or decay_tau <= 0.0 return;
+    if start_frame >= frames return;
+
+    sr := sample_rate as f64;
+    f0 := freq_hz as f64;
+    nyquist_lim := 0.495 * sr;
+
+    omega  : [4]f64;
+    active : [4]bool;
+    for k in 0..4 {
+        pf := f0 * HINGE_TINE_PARTIAL_RATIOS[k];
+        active[k] = pf < nyquist_lim;
+        omega[k] = math.TAU * pf / sr;
+    }
+
+    atk_samples := math.max(HINGE_TINE_ATTACK_S * sr, 1.0);
+    decay_mul := math.exp(-1.0 / ((decay_tau as f64) * sr));
+    scale := (gain as f64) * HINGE_TINE_PARTIAL_NORM;
+    use_lp := false;
+    lp_alpha : f64 = 1.0;
+    if cut := lp_hz {
+        if cut > 0.0 {
+            use_lp = true;
+            lp_alpha = 1.0 - math.exp(-math.TAU * (cut as f64) / sr);
+        }
+    }
+    lp_y : f64 = 0.0;
+    dec : f64 = 1.0;
+
+    n := frames - start_frame;
+    for i in 0..n {
+        fi := i as f64;
+        atk := math.min(fi / atk_samples, 1.0);
+        s : f64 = 0.0;
+        for k in 0..4 {
+            if active[k] {
+                s += HINGE_TINE_PARTIAL_AMPS[k] * math.sin(omega[k] * fi);
+            }
+        }
+        v := s * scale * atk * dec;
+        dec *= decay_mul;
+        if use_lp {
+            lp_y += lp_alpha * (v - lp_y);
+            v = lp_y;
+        }
+        idx := start_frame + i;
+        out[idx] = ((out[idx] as f64) + v) as f32;
+    }
+}
+
+private apply_hinge_tail_fade :: (out: []f32, frames: i64, natural_frames: i64, sample_rate: i64) {
+    if frames < natural_frames or frames <= 0 return;
+    fade_n := math.min(frames, math.max(1 as i64, math.round(HINGE_TAIL_FADE_S * (sample_rate as f64)) as i64));
+    fade_start := frames - fade_n;
+    for i in fade_start..frames {
+        k := (i - fade_start + 1) as f64;
+        w := 0.5 * (1.0 + math.cos(math.PI * k / (fade_n as f64)));
+        out[i] = ((out[i] as f64) * w) as f32;
+    }
+}
+
+synth_render_hinge_tine :: (freq_hz: f32, gain: f32, decay_tau: f32, lp_hz: ?f32 = null, sample_rate: i64, out: []f32) -> i64 {
+    for *s in out { s.* = 0.0; }
+    if sample_rate <= 0 or out.len == 0 or freq_hz <= 0.0 or gain <= 0.0 or decay_tau <= 0.0 return 0;
+    natural := synth_hinge_tine_frames(decay_tau, sample_rate);
+    frames := math.min(out.len, natural);
+    mix_hinge_tine_into(freq_hz, gain, decay_tau, lp_hz, 0, sample_rate, out, frames);
+    apply_hinge_tail_fade(out, frames, natural, sample_rate);
+    frames
+}
+
+synth_render_hinge_open_chord :: (sample_rate: i64, out: []f32) -> i64 {
+    for *s in out { s.* = 0.0; }
+    if sample_rate <= 0 or out.len == 0 return 0;
+    natural := synth_hinge_open_frames(sample_rate);
+    frames := math.min(out.len, natural);
+    sr := sample_rate as f64;
+    strum := math.round(HINGE_OPEN_STRUM_S * sr) as i64;
+
+    mix_hinge_tine_into(1174.66, HINGE_OPEN_GAIN, HINGE_OPEN_DECAY_TAU_S, null, 0, sample_rate, out, frames);
+    mix_hinge_tine_into(196.00,  HINGE_OPEN_GAIN, HINGE_OPEN_DECAY_TAU_S, null, 0, sample_rate, out, frames);
+    mix_hinge_tine_into(293.66,  HINGE_OPEN_GAIN, HINGE_OPEN_DECAY_TAU_S, null, strum, sample_rate, out, frames);
+    mix_hinge_tine_into(493.88,  HINGE_OPEN_GAIN, HINGE_OPEN_DECAY_TAU_S, null, strum * 2, sample_rate, out, frames);
+    mix_hinge_tine_into(783.99,  HINGE_OPEN_GAIN, HINGE_OPEN_DECAY_TAU_S, null, strum * 3, sample_rate, out, frames);
+    apply_hinge_tail_fade(out, frames, natural, sample_rate);
+    frames
+}
+
+synth_render_hinge_closed_chord :: (sample_rate: i64, out: []f32) -> i64 {
+    for *s in out { s.* = 0.0; }
+    if sample_rate <= 0 or out.len == 0 return 0;
+    natural := synth_hinge_closed_frames(sample_rate);
+    frames := math.min(out.len, natural);
+    mix_hinge_tine_into(196.00, HINGE_CLOSED_GAIN, HINGE_CLOSED_DECAY_TAU_S, HINGE_CLOSED_LP_HZ, 0, sample_rate, out, frames);
+    mix_hinge_tine_into(293.66, HINGE_CLOSED_GAIN, HINGE_CLOSED_DECAY_TAU_S, HINGE_CLOSED_LP_HZ, 0, sample_rate, out, frames);
+    apply_hinge_tail_fade(out, frames, natural, sample_rate);
+    frames
+}
+
+synth_render_page_breath_chunk :: (theta: f32, omega_abs: f32, state: *PageBreathFilter, sample_rate: i64, out: []f32) -> i64 {
+    if sample_rate <= 0 or out.len == 0 return 0;
+    sr := sample_rate as f64;
+    norm_theta := math.clamp((theta as f64) / math.PI, 0.0, 1.0);
+    fc := math.min(700.0 + 1900.0 * norm_theta, 0.45 * sr);
+
+    w0 := math.TAU * fc / sr;
+    alpha := math.sin(w0) / (2.0 * PAGE_BREATH_Q);
+    a0 := 1.0 + alpha;
+    b0 := alpha / a0;
+    b2 := -alpha / a0;
+    a1 := (-2.0 * math.cos(w0)) / a0;
+    a2 := (1.0 - alpha) / a0;
+
+    target_env := PAGE_BREATH_MAX_GAIN * math.clamp(math.abs(omega_abs as f64) / 5.0, 0.0, 1.0);
+    dt_s := 1.0 / sr;
+    k_atk := 1.0 - math.exp(-dt_s / PAGE_BREATH_ATTACK_S);
+    k_rel := 1.0 - math.exp(-dt_s / PAGE_BREATH_RELEASE_S);
+
+    rng := state.rng;
+    x1 := state.x1;
+    x2 := state.x2;
+    y1 := state.y1;
+    y2 := state.y2;
+    env := state.env;
+
+    for i in 0..out.len {
+        k := if target_env > env then k_atk else k_rel;
+        env += (target_env - env) * k;
+        x0 := (xorshift32_next(*rng) as f64) * INV_U32_HALF - 1.0;
+        y0 := b0 * x0 + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1;
+        x1 = x0;
+        y2 = y1;
+        y1 = y0;
+        out[i] = (y0 * env) as f32;
+    }
+
+    state.rng = rng;
+    state.x1 = x1;
+    state.x2 = x2;
+    state.y1 = y1;
+    state.y2 = y2;
+    state.env = env;
+    out.len
+}

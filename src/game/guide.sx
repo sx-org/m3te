@@ -4,6 +4,8 @@
 @import "modules/ui/path.sx";
 @import "modules/ui/render.sx";
 @import "board.sx";
+@import "layout_tier.sx";
+@import "board_layout.sx";
 
 // save.seen_tips bit positions; bits 11..31 stay 0.
 TIP_MAP_START      :u32: 0;
@@ -236,6 +238,7 @@ GuideBoardContext :: struct {
     moves_remaining: i64 = DEFAULT_MOVE_LIMIT;
     settled: bool = false;
     cascade_running: bool = false;
+    fold_orient: FoldOrientation = .none;
 
     override_footprint: ?GuideFootprint = null;
     resolve_footprint: ?GuideFootprintFn = null;
@@ -500,7 +503,8 @@ GuideState :: struct {
     }
 
     on_play_pressed :: (self: *GuideState, seen_tips: *u32) -> bool {
-        if self.active == .crest_play {
+        was_map_start := self.active == .map_start;
+        if self.active == .crest_play or was_map_start {
             self.active = .none;
             self.elapsed = 0.0;
         }
@@ -513,7 +517,11 @@ GuideState :: struct {
         self.closing = false;
         self.close_elapsed = 0.0;
         self.close_start_alpha = 0.0;
-        tip_mark_bit(seen_tips, TIP_CREST_PLAY)
+        changed := tip_mark_bit(seen_tips, TIP_CREST_PLAY);
+        if was_map_start {
+            if tip_mark_bit(seen_tips, TIP_MAP_START) { changed = true; }
+        }
+        changed
     }
 
     on_matching_swap_committed :: (self: *GuideState, seen_tips: *u32) -> bool {
@@ -845,7 +853,7 @@ GuideState :: struct {
         if !tip_seen(seen_tips.*, TIP_FIRST_SWAP) {
             wait_dur := if self.board_yielded_once then RECUE_FIRST_SWAP else DELAY_FIRST_SWAP;
             if self.board_idle_timer >= wait_dur {
-                if fs := guide_find_first_swap(board) {
+                if fs := guide_find_first_swap(board, ctx.fold_orient) {
                     activate_first_swap(self, fs);
                 }
             }
@@ -883,7 +891,7 @@ GuideState :: struct {
             }
 
             if !tip_seen(seen_tips.*, TIP_MEGA_COMBO) {
-                if mp := guide_find_mega_pair(board) {
+                if mp := guide_find_mega_pair(board, ctx.fold_orient) {
                     fp := resolve_demo_footprint(board, ctx, .mega_combo, mp.a, mp.b);
                     activate_mega_combo(self, mp.a, mp.b, fp);
                     self.demo_shown_this_settle = true;
@@ -897,7 +905,7 @@ GuideState :: struct {
             and !tip_seen(seen_tips.*, TIP_TACTICAL_DONE)
             and ctx.moves_remaining >= TACTICAL_PROACTIVE_MIN_MOVES
             and self.board_idle_timer >= DELAY_TACTICAL_PROACTIVE {
-                if tp := guide_find_tactical_pair(board) {
+                if tp := guide_find_tactical_pair(board, ctx.fold_orient) {
                     activate_tactical_proactive(self, tp.a, tp.b);
                     self.demo_shown_this_settle = true;
                     marked : ?u32 = null;
@@ -1173,7 +1181,7 @@ guide_freeze_at_tip_time :: (
         if b := c.board {
             match kind {
                 case .first_swap: {
-                    if fs := guide_find_first_swap(b) {
+                    if fs := guide_find_first_swap(b, c.fold_orient) {
                         state.mover_cell = fs.mover;
                         state.dest_cell = fs.dest;
                         if fs.match_count >= 3 {
@@ -1215,7 +1223,7 @@ guide_freeze_at_tip_time :: (
                     }
                 }
                 case .mega_combo: {
-                    if mp := guide_find_mega_pair(b) {
+                    if mp := guide_find_mega_pair(b, c.fold_orient) {
                         fp := resolve_demo_footprint(b, c, kind, mp.a, mp.b);
                         state.pair_a = mp.a;
                         state.pair_b = mp.b;
@@ -1226,7 +1234,7 @@ guide_freeze_at_tip_time :: (
                 }
                 case .tactical_proactive: {
                     if state.pair_a == null or state.pair_b == null {
-                        if tp := guide_find_tactical_pair(b) {
+                        if tp := guide_find_tactical_pair(b, c.fold_orient) {
                             state.pair_a = tp.a;
                             state.pair_b = tp.b;
                         }
@@ -1331,7 +1339,24 @@ private is_strict_exact3_line :: (sim: *Board, m: *MatchMask, a: i64, b: i64) ->
     same_row or same_col
 }
 
-board_has_exact3_line_swap :: (board: *Board) -> bool {
+private pair_crosses_fold :: (c0: i64, r0: i64, c1: i64, r1: i64, fold_orient: FoldOrientation) -> bool => match fold_orient {
+    case .vertical:   (c0 < 4) != (c1 < 4);
+    case .horizontal: (r0 < 4) != (r1 < 4);
+    case .none:       false;
+};
+
+private mask_single_tray :: (mask: *[BOARD_CELLS]bool, ref_idx: i64, fold_orient: FoldOrientation) -> bool {
+    if fold_orient == .none return true;
+    rc := ref_idx % BOARD_COLS;
+    rr := ref_idx / BOARD_COLS;
+    for i in 0..BOARD_CELLS {
+        if !mask[i] continue;
+        if pair_crosses_fold(rc, rr, i % BOARD_COLS, i / BOARD_COLS, fold_orient) return false;
+    }
+    true
+}
+
+board_has_exact3_line_swap :: (board: *Board, fold_orient: FoldOrientation = .none) -> bool {
     sim := board.*;
     for row in 0..BOARD_ROWS {
         for col in 0..BOARD_COLS {
@@ -1345,6 +1370,7 @@ board_has_exact3_line_swap :: (board: *Board) -> bool {
                 nc := col + (if dir == 0 then 1 else 0);
                 nr := row + (if dir == 1 then 1 else 0);
                 if nc >= BOARD_COLS or nr >= BOARD_ROWS or !sim.is_active_cell(nc, nr) continue;
+                if pair_crosses_fold(col, row, nc, nr, fold_orient) continue;
                 b := Board.idx(nc, nr);
                 gb := sim.cells[b];
                 if !gem_is_normal(gb) or ga == gb continue;
@@ -1364,10 +1390,11 @@ board_has_exact3_line_swap :: (board: *Board) -> bool {
 
 // Picks the legal swap nearest the board center whose match is one line of 3 gems (ties: lower row, then left).
 // Falls back to the nearest legal swap with mover and every matched cell in the hole when none exists.
-guide_find_first_swap :: (board: *Board) -> ?GuideFirstSwap {
+guide_find_first_swap :: (board: *Board, fold_orient: FoldOrientation = .none) -> ?GuideFirstSwap {
     sim := board.*;
     best : ?GuideFirstSwap = null;
     best_exact3 := false;
+    best_single_tray := false;
 
     for row in 0..BOARD_ROWS {
         for col in 0..BOARD_COLS {
@@ -1381,6 +1408,7 @@ guide_find_first_swap :: (board: *Board) -> ?GuideFirstSwap {
                 nc := col + (if dir == 0 then 1 else 0);
                 nr := row + (if dir == 1 then 1 else 0);
                 if nc >= BOARD_COLS or nr >= BOARD_ROWS or !sim.is_active_cell(nc, nr) continue;
+                if pair_crosses_fold(col, row, nc, nr, fold_orient) continue;
                 b := Board.idx(nc, nr);
                 gb := sim.cells[b];
                 if gb == .empty continue;
@@ -1409,10 +1437,13 @@ guide_find_first_swap :: (board: *Board) -> ?GuideFirstSwap {
                     ds = a;
                 }
 
+                single_tray := mask_single_tray(*m.cells, mv, fold_orient);
                 better := false;
                 if cur := best {
                     if exact3 != best_exact3 {
                         better = exact3;
+                    } else if single_tray != best_single_tray {
+                        better = single_tray;
                     } else {
                         better = pair_better(mv, ds, cur.mover, cur.dest);
                     }
@@ -1459,6 +1490,7 @@ guide_find_first_swap :: (board: *Board) -> ?GuideFirstSwap {
                         match_count = mc,
                     };
                     best_exact3 = exact3;
+                    best_single_tray = single_tray;
                 }
 
                 mem.swap(*sim.cells[a], *sim.cells[b]);
@@ -1498,7 +1530,7 @@ guide_find_prism_neighbor :: (board: *Board, orb_cell: i64) -> ?i64 {
     best_nb
 }
 
-guide_find_mega_pair :: (board: *Board) -> ?GuidePair {
+guide_find_mega_pair :: (board: *Board, fold_orient: FoldOrientation = .none) -> ?GuidePair {
     best : ?GuidePair = null;
     for row in 0..BOARD_ROWS {
         for col in 0..BOARD_COLS {
@@ -1509,6 +1541,7 @@ guide_find_mega_pair :: (board: *Board) -> ?GuidePair {
                 nc := col + (if dir == 0 then 1 else 0);
                 nr := row + (if dir == 1 then 1 else 0);
                 if nc >= BOARD_COLS or nr >= BOARD_ROWS or !board.is_active_cell(nc, nr) continue;
+                if pair_crosses_fold(col, row, nc, nr, fold_orient) continue;
                 b := Board.idx(nc, nr);
                 if !gem_is_special(board.cells[b]) continue;
                 if cur := best {
@@ -1522,7 +1555,7 @@ guide_find_mega_pair :: (board: *Board) -> ?GuidePair {
     best
 }
 
-guide_find_tactical_pair :: (board: *Board) -> ?GuidePair {
+guide_find_tactical_pair :: (board: *Board, fold_orient: FoldOrientation = .none) -> ?GuidePair {
     best : ?GuidePair = null;
     for row in 0..BOARD_ROWS {
         for col in 0..BOARD_COLS {
@@ -1534,6 +1567,7 @@ guide_find_tactical_pair :: (board: *Board) -> ?GuidePair {
                 nc := col + (if dir == 0 then 1 else 0);
                 nr := row + (if dir == 1 then 1 else 0);
                 if nc >= BOARD_COLS or nr >= BOARD_ROWS or !board.is_active_cell(nc, nr) continue;
+                if pair_crosses_fold(col, row, nc, nr, fold_orient) continue;
                 b := Board.idx(nc, nr);
                 gb := board.cells[b];
                 if !gem_is_normal(gb) or ga == gb continue;
@@ -1769,19 +1803,13 @@ private ease_in_out_cubic :: (t: f32) -> f32 {
 private pt_lerp :: (a: Point, b: Point, t: f32) -> Point =>
     Point{ x = math.lerp(a.x, b.x, t), y = math.lerp(a.y, b.y, t) };
 
-private cell_center_pt :: (grid_frame: Frame, cell_size: f32, idx: i64) -> Point =>
-    Point{
-        x = grid_frame.origin.x + ((idx % BOARD_COLS) as f32 + 0.5) * cell_size,
-        y = grid_frame.origin.y + ((idx / BOARD_COLS) as f32 + 0.5) * cell_size,
-    };
+private cell_frame_rect :: (lay: *BoardLayout, idx: i64) -> Frame =>
+    lay.cell_frame(idx % BOARD_COLS, idx / BOARD_COLS);
 
-private cell_frame_rect :: (grid_frame: Frame, cell_size: f32, idx: i64) -> Frame =>
-    Frame.make(
-        grid_frame.origin.x + ((idx % BOARD_COLS) as f32) * cell_size,
-        grid_frame.origin.y + ((idx / BOARD_COLS) as f32) * cell_size,
-        cell_size,
-        cell_size,
-    );
+private cell_center_pt :: (lay: *BoardLayout, idx: i64) -> Point {
+    cf := lay.cell_frame(idx % BOARD_COLS, idx / BOARD_COLS);
+    Point{ x = cf.midX(), y = cf.midY() }
+}
 
 private nightbloom_cell_hit_time :: (origin: i64, cell: i64) -> f32 {
     dc := ((cell % BOARD_COLS) - (origin % BOARD_COLS)) as f32;
@@ -2065,40 +2093,44 @@ private MaskCorner :: struct {
     loop_start: bool;
 }
 
-private mask_at :: (mask: *[BOARD_CELLS]bool, col: i64, row: i64) -> bool =>
-    0 <= col < BOARD_COLS and 0 <= row < BOARD_ROWS and mask[Board.idx(col, row)];
+private mask_at_in :: (mask: *[BOARD_CELLS]bool, col: i64, row: i64, col_lo: i64, col_hi: i64, row_lo: i64, row_hi: i64) -> bool =>
+    col_lo <= col < col_hi and row_lo <= row < row_hi and mask[Board.idx(col, row)];
 
-private mask_has_diagonal_pinch :: (mask: *[BOARD_CELLS]bool) -> bool {
-    for r in 0..(BOARD_ROWS - 1) {
-        for c in 0..(BOARD_COLS - 1) {
-            a := mask_at(mask, c, r);
-            b := mask_at(mask, c + 1, r);
-            d := mask_at(mask, c, r + 1);
-            e := mask_at(mask, c + 1, r + 1);
+private mask_has_diagonal_pinch_in :: (mask: *[BOARD_CELLS]bool, col_lo: i64, col_hi: i64, row_lo: i64, row_hi: i64) -> bool {
+    for r in row_lo..(row_hi - 1) {
+        for c in col_lo..(col_hi - 1) {
+            a := mask_at_in(mask, c, r, col_lo, col_hi, row_lo, row_hi);
+            b := mask_at_in(mask, c + 1, r, col_lo, col_hi, row_lo, row_hi);
+            d := mask_at_in(mask, c, r + 1, col_lo, col_hi, row_lo, row_hi);
+            e := mask_at_in(mask, c + 1, r + 1, col_lo, col_hi, row_lo, row_hi);
             if (a and e and !b and !d) or (b and d and !a and !e) return true;
         }
     }
     false
 }
 
-private trace_mask_corners :: (mask: *[BOARD_CELLS]bool) -> List(MaskCorner) {
+private trace_mask_corners_in :: (
+    mask: *[BOARD_CELLS]bool,
+    col_lo: i64 = 0, col_hi: i64 = BOARD_COLS,
+    row_lo: i64 = 0, row_hi: i64 = BOARD_ROWS,
+) -> List(MaskCorner) {
     corners := List(MaskCorner){};
     edges := List(MaskEdge){};
     defer edges.deinit();
 
-    for r in 0..BOARD_ROWS {
-        for c in 0..BOARD_COLS {
-            if !mask_at(mask, c, r) continue;
-            if !mask_at(mask, c, r - 1) {
+    for r in row_lo..row_hi {
+        for c in col_lo..col_hi {
+            if !mask_at_in(mask, c, r, col_lo, col_hi, row_lo, row_hi) continue;
+            if !mask_at_in(mask, c, r - 1, col_lo, col_hi, row_lo, row_hi) {
                 edges.append(MaskEdge{ x0 = c, y0 = r, x1 = c + 1, y1 = r, nx = 0, ny = -1 });
             }
-            if !mask_at(mask, c + 1, r) {
+            if !mask_at_in(mask, c + 1, r, col_lo, col_hi, row_lo, row_hi) {
                 edges.append(MaskEdge{ x0 = c + 1, y0 = r, x1 = c + 1, y1 = r + 1, nx = 1, ny = 0 });
             }
-            if !mask_at(mask, c, r + 1) {
+            if !mask_at_in(mask, c, r + 1, col_lo, col_hi, row_lo, row_hi) {
                 edges.append(MaskEdge{ x0 = c + 1, y0 = r + 1, x1 = c, y1 = r + 1, nx = 0, ny = 1 });
             }
-            if !mask_at(mask, c - 1, r) {
+            if !mask_at_in(mask, c - 1, r, col_lo, col_hi, row_lo, row_hi) {
                 edges.append(MaskEdge{ x0 = c, y0 = r + 1, x1 = c, y1 = r, nx = -1, ny = 0 });
             }
         }
@@ -2236,12 +2268,11 @@ private append_mask_contours :: (
     }
 }
 
-draw_tip_veil_mask :: (
+private draw_tip_veil_mask_layout :: (
     rc: *RenderContext,
     bounds: Frame,
     mask: *[BOARD_CELLS]bool,
-    grid_origin: Point,
-    cell_size: f32,
+    lay: *BoardLayout,
     pad: f32,
     corner_r: f32,
     alpha: f32,
@@ -2250,22 +2281,86 @@ draw_tip_veil_mask :: (
     a := math.clamp(alpha, 0.0, 1.0);
     if a <= 0.002 or bounds.size.width <= 0.0 or bounds.size.height <= 0.0 return;
 
-    corners := trace_mask_corners(mask);
+    cs := lay.cell_size;
+    if lay.is_folded() {
+        c_a := if lay.seam_orient == .vertical
+            then trace_mask_corners_in(mask, 0, 4, 0, BOARD_ROWS)
+            else trace_mask_corners_in(mask, 0, BOARD_COLS, 0, 4);
+        defer c_a.deinit();
+        c_b := if lay.seam_orient == .vertical
+            then trace_mask_corners_in(mask, 4, BOARD_COLS, 0, BOARD_ROWS)
+            else trace_mask_corners_in(mask, 0, BOARD_COLS, 4, BOARD_ROWS);
+        defer c_b.deinit();
+
+        if c_a.len == 0 and c_b.len == 0 {
+            rc.addRect(bounds, veil_color(a));
+            return;
+        }
+
+        pinch_a := if lay.seam_orient == .vertical
+            then mask_has_diagonal_pinch_in(mask, 0, 4, 0, BOARD_ROWS)
+            else mask_has_diagonal_pinch_in(mask, 0, BOARD_COLS, 0, 4);
+        pinch_b := if lay.seam_orient == .vertical
+            then mask_has_diagonal_pinch_in(mask, 4, BOARD_COLS, 0, BOARD_ROWS)
+            else mask_has_diagonal_pinch_in(mask, 0, BOARD_COLS, 4, BOARD_ROWS);
+        eff_pad_a := if pinch_a then math.min(pad, 0.0) else pad;
+        eff_pad_b := if pinch_b then math.min(pad, 0.0) else pad;
+        eff_f := math.clamp(feather, 0.0, math.max(0.0, cs * 0.44 + math.min(eff_pad_a, eff_pad_b)));
+        base_ccv := math.max(1.5, corner_r * 0.35);
+
+        orig_a := lay.origin;
+        orig_b := if lay.seam_orient == .vertical
+            then Point{ x = lay.origin.x + lay.seam_width, y = lay.origin.y }
+            else Point{ x = lay.origin.x, y = lay.origin.y + lay.seam_width };
+
+        rc.pushClip(bounds);
+        p := Path.init();
+        defer p.deinit();
+        p.addRect(bounds.expand(256.0));
+        if c_a.len > 0 { append_mask_contours(*p, *c_a, orig_a, cs, eff_pad_a, corner_r, base_ccv); }
+        if c_b.len > 0 { append_mask_contours(*p, *c_b, orig_b, cs, eff_pad_b, corner_r, base_ccv); }
+        rc.addFill(*p, veil_color(a), .evenOdd);
+
+        if eff_f > 0.2 {
+            band := Path.init();
+            defer band.deinit();
+            for k in 0..VEIL_FEATHER_BANDS {
+                inc_a := feather_step_alpha(a, k);
+                if inc_a <= 0.001 continue;
+                inner_d := eff_f * ((k + 1) as f32) / (VEIL_FEATHER_BANDS as f32);
+                center_d := inner_d * 0.5;
+                band.reset();
+                if c_a.len > 0 {
+                    append_mask_contours(*band, *c_a, orig_a, cs,
+                        eff_pad_a - center_d, math.max(0.5, corner_r - center_d), base_ccv + center_d);
+                }
+                if c_b.len > 0 {
+                    append_mask_contours(*band, *c_b, orig_b, cs,
+                        eff_pad_b - center_d, math.max(0.5, corner_r - center_d), base_ccv + center_d);
+                }
+                rc.addStroke(*band, veil_color(inc_a), StrokeStyle{ width = inner_d, cap = .round, join = .round });
+            }
+        }
+        rc.popClip();
+        return;
+    }
+
+    corners := trace_mask_corners_in(mask);
     defer corners.deinit();
     if corners.len == 0 {
         rc.addRect(bounds, veil_color(a));
         return;
     }
 
-    eff_pad := if mask_has_diagonal_pinch(mask) then math.min(pad, 0.0) else pad;
-    eff_f := math.clamp(feather, 0.0, math.max(0.0, cell_size * 0.44 + eff_pad));
+    eff_pad := if mask_has_diagonal_pinch_in(mask, 0, BOARD_COLS, 0, BOARD_ROWS) then math.min(pad, 0.0) else pad;
+    eff_f := math.clamp(feather, 0.0, math.max(0.0, cs * 0.44 + eff_pad));
     base_ccv := math.max(1.5, corner_r * 0.35);
 
     rc.pushClip(bounds);
     p := Path.init();
     defer p.deinit();
     p.addRect(bounds.expand(256.0));
-    append_mask_contours(*p, *corners, grid_origin, cell_size, eff_pad, corner_r, base_ccv);
+    append_mask_contours(*p, *corners, lay.origin, cs, eff_pad, corner_r, base_ccv);
     rc.addFill(*p, veil_color(a), .evenOdd);
 
     if eff_f > 0.2 {
@@ -2277,12 +2372,27 @@ draw_tip_veil_mask :: (
             inner_d := eff_f * ((k + 1) as f32) / (VEIL_FEATHER_BANDS as f32);
             center_d := inner_d * 0.5;
             band.reset();
-            append_mask_contours(*band, *corners, grid_origin, cell_size,
+            append_mask_contours(*band, *corners, lay.origin, cs,
                 eff_pad - center_d, math.max(0.5, corner_r - center_d), base_ccv + center_d);
             rc.addStroke(*band, veil_color(inc_a), StrokeStyle{ width = inner_d, cap = .round, join = .round });
         }
     }
     rc.popClip();
+}
+
+draw_tip_veil_mask :: (
+    rc: *RenderContext,
+    bounds: Frame,
+    mask: *[BOARD_CELLS]bool,
+    grid_origin: Point,
+    cell_size: f32,
+    pad: f32,
+    corner_r: f32,
+    alpha: f32,
+    feather: f32,
+) {
+    lay := BoardLayout{ cell_size = cell_size, origin = grid_origin };
+    draw_tip_veil_mask_layout(rc, bounds, mask, *lay, pad, corner_r, alpha, feather);
 }
 
 private beam_local_pt :: (target: Point, ux: f32, uy: f32, px: f32, py: f32, d: f32, w: f32) -> Point =>
@@ -2736,7 +2846,7 @@ private draw_starlance_demo :: (
     state: *GuideState,
     bounds: Frame,
     grid_frame: Frame,
-    c: f32,
+    lay: *BoardLayout,
     s: f32,
     horiz: bool,
     a: f32,
@@ -2745,7 +2855,8 @@ private draw_starlance_demo :: (
     orig := state.origin_cell ?? return;
     oc := orig % BOARD_COLS;
     orow := orig / BOARD_COLS;
-    op := cell_center_pt(grid_frame, c, orig);
+    c := lay.cell_size;
+    op := cell_center_pt(lay, orig);
     t := state.elapsed;
 
     open_mask : [BOARD_CELLS]bool;
@@ -2758,7 +2869,7 @@ private draw_starlance_demo :: (
     if extra_open == 0 {
         draw_single_circle_veil(rc, bounds, op.x, op.y, 0.62 * c, a, 8.0 * s);
     } else {
-        draw_tip_veil_mask(rc, bounds, *open_mask, grid_frame.origin, c, 0.10 * c, 0.30 * c, a, 8.0 * s);
+        draw_tip_veil_mask_layout(rc, bounds, *open_mask, lay, 0.10 * c, 0.30 * c, a, 8.0 * s);
     }
 
     if state.reduce_motion {
@@ -2821,7 +2932,7 @@ private draw_starlance_demo :: (
         t_open := 0.320 + (dist as f32) * 0.040;
         gt := (t - t_open) / 0.240;
         if gt > 0.0 and gt < 1.0 {
-            cp := cell_center_pt(grid_frame, c, i);
+            cp := cell_center_pt(lay, i);
             draw_tip_glint(rc, cp.x, cp.y, 11.5 * s, GUIDE_LANCE_TINT, gt, 0.0, light_mul);
         }
     }
@@ -2831,14 +2942,14 @@ private draw_nightbloom_demo :: (
     rc: *RenderContext,
     state: *GuideState,
     bounds: Frame,
-    grid_frame: Frame,
-    c: f32,
+    lay: *BoardLayout,
     s: f32,
     a: f32,
     light_mul: f32,
 ) {
     orig := state.origin_cell ?? return;
-    op := cell_center_pt(grid_frame, c, orig);
+    c := lay.cell_size;
+    op := cell_center_pt(lay, orig);
     t := state.elapsed;
 
     u_ring := ease_out_cubic(math.clamp((t - 0.320) / 0.420, 0.0, 1.0));
@@ -2854,7 +2965,7 @@ private draw_nightbloom_demo :: (
     if extra_open == 0 {
         draw_single_circle_veil(rc, bounds, op.x, op.y, 0.62 * c, a, 8.0 * s);
     } else {
-        draw_tip_veil_mask(rc, bounds, *open_mask, grid_frame.origin, c, 2.0 * s, 10.0 * s, a, 8.0 * s);
+        draw_tip_veil_mask_layout(rc, bounds, *open_mask, lay, 2.0 * s, 10.0 * s, a, 8.0 * s);
     }
 
     if state.reduce_motion {
@@ -2878,7 +2989,7 @@ private draw_nightbloom_demo :: (
         t_hit := nightbloom_cell_hit_time(orig, i);
         gt := (t - t_hit) / 0.240;
         if gt > 0.0 and gt < 1.0 {
-            cp := cell_center_pt(grid_frame, c, i);
+            cp := cell_center_pt(lay, i);
             draw_tip_glint(rc, cp.x, cp.y, 10.5 * s, GUIDE_BLOOM_TINT, gt, 0.0, light_mul);
         }
     }
@@ -2940,25 +3051,25 @@ private draw_glass_swift_demo :: (
     rc: *RenderContext,
     state: *GuideState,
     bounds: Frame,
-    grid_frame: Frame,
-    c: f32,
+    lay: *BoardLayout,
     s: f32,
     a: f32,
     light_mul: f32,
 ) {
     orig := state.origin_cell ?? return;
-    op := cell_center_pt(grid_frame, c, orig);
+    c := lay.cell_size;
+    op := cell_center_pt(lay, orig);
     t := state.elapsed;
     tgt_opt := state.target_cell;
     target_open := tgt_opt != null and (state.reduce_motion or (t >= 0.720 and t <= 1.660));
 
     if target_open {
         if tgt := tgt_opt {
-            tp := cell_center_pt(grid_frame, c, tgt);
+            tp := cell_center_pt(lay, tgt);
             dist := op.distance(tp);
             if dist > c * 1.30 {
                 open_u := if state.reduce_motion then 1.0 else ease_out_cubic(math.clamp((t - 0.720) / 0.100, 0.0, 1.0));
-                tgt_f := cell_frame_rect(grid_frame, c, tgt).expand(math.lerp(-0.20 * c, 4.0 * s, open_u));
+                tgt_f := cell_frame_rect(lay, tgt).expand(math.lerp(-0.20 * c, 4.0 * s, open_u));
                 holes : [2]GuideHole = .[
                     .circle(GuideHoleCircle{ cx = op.x, cy = op.y, r = 0.62 * c }),
                     .rrect(GuideHoleRRect{ frame = tgt_f, corner_r = 11.0 * s }),
@@ -2968,7 +3079,7 @@ private draw_glass_swift_demo :: (
                 mask : [BOARD_CELLS]bool;
                 mask[orig] = true;
                 mask[tgt] = true;
-                draw_tip_veil_mask(rc, bounds, *mask, grid_frame.origin, c, 2.0 * s, 10.0 * s, a, 8.0 * s);
+                draw_tip_veil_mask_layout(rc, bounds, *mask, lay, 2.0 * s, 10.0 * s, a, 8.0 * s);
             }
         }
     } else {
@@ -2981,8 +3092,8 @@ private draw_glass_swift_demo :: (
         }
         return;
     };
-    tp := cell_center_pt(grid_frame, c, tgt);
-    tf := cell_frame_rect(grid_frame, c, tgt);
+    tp := cell_center_pt(lay, tgt);
+    tf := cell_frame_rect(lay, tgt);
 
     if state.reduce_motion {
         draw_target_reticle(rc, tf, 3.0 * s, 8.0 * s, s, 0.85 * light_mul);
@@ -3050,8 +3161,7 @@ private draw_prism_orb_demo :: (
     rc: *RenderContext,
     state: *GuideState,
     bounds: Frame,
-    grid_frame: Frame,
-    c: f32,
+    lay: *BoardLayout,
     s: f32,
     a: f32,
     light_mul: f32,
@@ -3059,7 +3169,8 @@ private draw_prism_orb_demo :: (
     orig := state.origin_cell ?? return;
     oc := orig % BOARD_COLS;
     orow := orig / BOARD_COLS;
-    op := cell_center_pt(grid_frame, c, orig);
+    c := lay.cell_size;
+    op := cell_center_pt(lay, orig);
     t := state.elapsed;
     hue := guide_gem_tint(state.target_color_idx);
 
@@ -3073,7 +3184,7 @@ private draw_prism_orb_demo :: (
     if extra_open == 0 {
         draw_single_circle_veil(rc, bounds, op.x, op.y, 0.62 * c, a, 8.0 * s);
     } else {
-        draw_tip_veil_mask(rc, bounds, *open_mask, grid_frame.origin, c, 0.0, 8.0 * s, a, 8.0 * s);
+        draw_tip_veil_mask_layout(rc, bounds, *open_mask, lay, 0.0, 8.0 * s, a, 8.0 * s);
     }
 
     if state.reduce_motion {
@@ -3083,7 +3194,7 @@ private draw_prism_orb_demo :: (
 
     if nb := state.partner_cell {
         if t >= 0.320 and t <= 0.960 {
-            np := cell_center_pt(grid_frame, c, nb);
+            np := cell_center_pt(lay, nb);
             u := math.clamp((t - 0.320) / 0.520, 0.0, 1.0);
             wa := if t <= 0.840 then 1.0 else math.clamp(1.0 - (t - 0.840) / 0.120, 0.0, 1.0);
             tf := if t <= 0.840 then 1.0 else wa;
@@ -3100,7 +3211,7 @@ private draw_prism_orb_demo :: (
             t_open := 0.840 + dist * 0.030;
             dt := t - t_open;
             if dt < 0.0 continue;
-            cp := cell_center_pt(grid_frame, c, i);
+            cp := cell_center_pt(lay, i);
             if dt <= 0.600 {
                 in_a := math.clamp(dt / 0.060, 0.0, 1.0);
                 out_a := math.clamp((0.600 - dt) / 0.120, 0.0, 1.0);
@@ -3124,16 +3235,16 @@ private draw_mega_combo_demo :: (
     rc: *RenderContext,
     state: *GuideState,
     bounds: Frame,
-    grid_frame: Frame,
-    c: f32,
+    lay: *BoardLayout,
     s: f32,
     a: f32,
     light_mul: f32,
 ) {
     pa_idx := state.pair_a ?? return;
     pb_idx := state.pair_b ?? return;
-    pa := cell_center_pt(grid_frame, c, pa_idx);
-    pb := cell_center_pt(grid_frame, c, pb_idx);
+    c := lay.cell_size;
+    pa := cell_center_pt(lay, pa_idx);
+    pb := cell_center_pt(lay, pb_idx);
     t := state.elapsed;
     cap_r := 0.5 * c + 4.0 * s;
 
@@ -3141,7 +3252,7 @@ private draw_mega_combo_demo :: (
     if flash_active {
         open_mask : [BOARD_CELLS]bool;
         guide_lit_cells(state, *open_mask);
-        draw_tip_veil_mask(rc, bounds, *open_mask, grid_frame.origin, c, 4.0 * s, 10.0 * s, a, 8.0 * s);
+        draw_tip_veil_mask_layout(rc, bounds, *open_mask, lay, 4.0 * s, 10.0 * s, a, 8.0 * s);
     } else {
         holes : [1]GuideHole = .[
             .capsule(GuideHoleCapsule{ p0 = pa, p1 = pb, r = cap_r }),
@@ -3152,7 +3263,7 @@ private draw_mega_combo_demo :: (
     if state.reduce_motion {
         for i in 0..BOARD_CELLS {
             if !state.footprint_cells[i] continue;
-            cf := cell_frame_rect(grid_frame, c, i);
+            cf := cell_frame_rect(lay, i);
             rc.addRoundedRect(cf.expand(-1.5 * s), white_a(0.25 * light_mul), 6.0 * s);
         }
         mid := pt_lerp(pa, pb, 0.5);
@@ -3186,7 +3297,7 @@ private draw_mega_combo_demo :: (
         if fa > 0.005 {
             for i in 0..BOARD_CELLS {
                 if !state.footprint_cells[i] continue;
-                cf := cell_frame_rect(grid_frame, c, i);
+                cf := cell_frame_rect(lay, i);
                 rc.addRoundedRect(cf.expand(-1.5 * s), white_a(fa), 6.0 * s);
             }
         }
@@ -3294,8 +3405,7 @@ private draw_tactical_demo :: (
     rc: *RenderContext,
     state: *GuideState,
     bounds: Frame,
-    grid_frame: Frame,
-    c: f32,
+    lay: *BoardLayout,
     moves_rect: Frame,
     s: f32,
     a: f32,
@@ -3304,8 +3414,9 @@ private draw_tactical_demo :: (
 ) {
     pa_idx := state.pair_a ?? return;
     pb_idx := state.pair_b ?? return;
-    pa := cell_center_pt(grid_frame, c, pa_idx);
-    pb := cell_center_pt(grid_frame, c, pb_idx);
+    c := lay.cell_size;
+    pa := cell_center_pt(lay, pa_idx);
+    pb := cell_center_pt(lay, pb_idx);
     cap_r := 0.5 * c + 4.0 * s;
 
     counter_hole := Frame.make(
@@ -3372,8 +3483,7 @@ private draw_first_swap_overlay :: (
     rc: *RenderContext,
     state: *GuideState,
     bounds: Frame,
-    grid_frame: Frame,
-    c: f32,
+    lay: *BoardLayout,
     s: f32,
     a: f32,
     light_mul: f32,
@@ -3381,11 +3491,11 @@ private draw_first_swap_overlay :: (
     mv := state.mover_cell ?? return;
     ds := state.dest_cell ?? return;
 
-    draw_tip_veil_mask(rc, bounds, *state.footprint_cells, grid_frame.origin, c, 3.0 * s, 10.0 * s, a, 10.0 * s);
+    draw_tip_veil_mask_layout(rc, bounds, *state.footprint_cells, lay, 3.0 * s, 10.0 * s, a, 10.0 * s);
 
-    mp := cell_center_pt(grid_frame, c, mv);
-    dp := cell_center_pt(grid_frame, c, ds);
-    df := cell_frame_rect(grid_frame, c, ds);
+    mp := cell_center_pt(lay, mv);
+    dp := cell_center_pt(lay, ds);
+    df := cell_frame_rect(lay, ds);
     hue := guide_gem_tint(state.target_color_idx);
 
     if state.reduce_motion {
@@ -3425,13 +3535,13 @@ private draw_first_swap_overlay :: (
 
     if ma := state.match_other_a {
         if tc >= 0.790 and tc <= 1.010 {
-            ap := cell_center_pt(grid_frame, c, ma);
+            ap := cell_center_pt(lay, ma);
             draw_tip_glint(rc, ap.x, ap.y, 12.0 * s, hue, (tc - 0.790) / 0.220, 0.0, light_mul);
         }
     }
     if mb := state.match_other_b {
         if tc >= 0.870 and tc <= 1.090 {
-            bp := cell_center_pt(grid_frame, c, mb);
+            bp := cell_center_pt(lay, mb);
             draw_tip_glint(rc, bp.x, bp.y, 12.0 * s, hue, (tc - 0.870) / 0.220, 0.0, light_mul);
         }
     }
@@ -3440,8 +3550,7 @@ private draw_first_swap_overlay :: (
 private draw_post_demo_glints :: (
     rc: *RenderContext,
     state: *GuideState,
-    grid_frame: Frame,
-    c: f32,
+    lay: *BoardLayout,
     s: f32,
 ) {
     if state.reduce_motion or !state.board_settled return;
@@ -3450,7 +3559,7 @@ private draw_post_demo_glints :: (
         sp := state.specials[i];
         if !sp.occupied or !sp.demoed_this_level continue;
         if sp.glint_timer >= glint_start and sp.glint_timer < POST_DEMO_GLINT_PERIOD {
-            cp := cell_center_pt(grid_frame, c, i);
+            cp := cell_center_pt(lay, i);
             tint := match sp.piece {
                 case .rocket_h: GUIDE_LANCE_TINT;
                 case .rocket_v: GUIDE_LANCE_TINT;
@@ -3472,13 +3581,20 @@ guide_draw_board_overlay :: (
     cell_size: f32,
     moves_rect: Frame,
     scale: f32,
+    layout: ?*BoardLayout = null,
 ) {
     if cell_size <= 0.5 return;
     s := if scale > 0.0 then scale else guide_scale(bounds);
+    lay := if lp := layout { lp.* } else {
+        BoardLayout{
+            cell_size = cell_size,
+            origin = grid_frame.origin,
+        }
+    };
 
     kind := if state.yielding or state.closing then state.yield_kind else state.active;
     if kind == .none {
-        draw_post_demo_glints(rc, state, grid_frame, cell_size, s);
+        draw_post_demo_glints(rc, state, *lay, s);
         return;
     }
 
@@ -3488,31 +3604,31 @@ guide_draw_board_overlay :: (
 
     match kind {
         case .first_swap: {
-            draw_first_swap_overlay(rc, state, bounds, grid_frame, cell_size, s, a, light_mul);
+            draw_first_swap_overlay(rc, state, bounds, *lay, s, a, light_mul);
         }
         case .starlance_h: {
-            draw_starlance_demo(rc, state, bounds, grid_frame, cell_size, s, true, a, light_mul);
+            draw_starlance_demo(rc, state, bounds, grid_frame, *lay, s, true, a, light_mul);
         }
         case .starlance_v: {
-            draw_starlance_demo(rc, state, bounds, grid_frame, cell_size, s, false, a, light_mul);
+            draw_starlance_demo(rc, state, bounds, grid_frame, *lay, s, false, a, light_mul);
         }
         case .nightbloom: {
-            draw_nightbloom_demo(rc, state, bounds, grid_frame, cell_size, s, a, light_mul);
+            draw_nightbloom_demo(rc, state, bounds, *lay, s, a, light_mul);
         }
         case .glass_swift: {
-            draw_glass_swift_demo(rc, state, bounds, grid_frame, cell_size, s, a, light_mul);
+            draw_glass_swift_demo(rc, state, bounds, *lay, s, a, light_mul);
         }
         case .prism_orb: {
-            draw_prism_orb_demo(rc, state, bounds, grid_frame, cell_size, s, a, light_mul);
+            draw_prism_orb_demo(rc, state, bounds, *lay, s, a, light_mul);
         }
         case .mega_combo: {
-            draw_mega_combo_demo(rc, state, bounds, grid_frame, cell_size, s, a, light_mul);
+            draw_mega_combo_demo(rc, state, bounds, *lay, s, a, light_mul);
         }
         case .tactical_proactive: {
-            draw_tactical_demo(rc, state, bounds, grid_frame, cell_size, moves_rect, s, a, light_mul, true);
+            draw_tactical_demo(rc, state, bounds, *lay, moves_rect, s, a, light_mul, true);
         }
         case .tactical_reactive: {
-            draw_tactical_demo(rc, state, bounds, grid_frame, cell_size, moves_rect, s, a, light_mul, false);
+            draw_tactical_demo(rc, state, bounds, *lay, moves_rect, s, a, light_mul, false);
         }
         else: {}
     }

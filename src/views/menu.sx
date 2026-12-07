@@ -38,9 +38,11 @@ DRAG_TAP_SLOP            :f32: 10.0;
 WHEEL_SCROLL_STEP        :f32: 40.0;
 UNLOCK_ANIM_DUR          :f32: 1.40;
 UNLOCK_PATH_DUR          :f32: 0.50;
-MAP_OVERSCROLL_DRAG_MAX  :f32: 320.0;
-MAP_OVERSCROLL_MAX       :f32: 320.0;
-MAP_OVERSCROLL_WHEEL_MAX :f32: 42.0;
+MAP_OVERSCROLL_DRAG_MAX       :f32: 320.0;
+MAP_OVERSCROLL_MAX            :f32: 320.0;
+MAP_OVERSCROLL_WHEEL_MAX      :f32: 42.0;
+MAP_OVERSCROLL_STRETCH_BAND   :f32: 120.0;
+MAP_OVERSCROLL_STRETCH_STRIPS :: 8;
 MAP_BOUNCE_K             :f32: 180.0;
 MAP_BOUNCE_C             :f32: 18.78;
 MAP_BOUNCE_C_REDUCED     :f32: 26.8328157;
@@ -82,6 +84,88 @@ private STAR_DEN_45 :: "/45";
 private BounceEdge :: enum {
     top;
     bottom;
+}
+
+MapStretchStrip :: struct {
+    y0: f32 = 0.0;
+    y1: f32 = 0.0;
+    v0: f32 = 0.0;
+    v1: f32 = 0.0;
+}
+
+// Smooth C1 elastic displacement curve u^(3/2): slope 0 at the rigid seam, rising toward the pulled edge.
+map_overscroll_stretch_curve :: (u: f32) -> f32 {
+    uc := math.clamp(u, 0.0, 1.0);
+    uc * math.sqrt(uc)
+}
+
+// Splits the map artwork vertically into a rigid interior plus C1-stretched edge bands during overscroll.
+map_overscroll_art_strips :: (
+    art_y: f32,
+    art_h: f32,
+    top_over: f32,
+    bot_over: f32,
+    band_h: f32,
+    out: *[MAP_OVERSCROLL_STRETCH_STRIPS * 2 + 1]MapStretchStrip,
+) -> i64 {
+    if art_h <= 1e-4 return 0;
+    has_top := top_over > 0.01;
+    has_bot := bot_over > 0.01;
+    eff_band := math.clamp(band_h, 0.0, art_h * 0.45);
+    if (!has_top and !has_bot) or eff_band <= 1.0 {
+        out.*[0] = MapStretchStrip{
+            y0 = art_y - (if has_top then top_over else 0.0),
+            y1 = art_y + art_h + (if has_bot then bot_over else 0.0),
+            v0 = 0.0,
+            v1 = 1.0,
+        };
+        return 1;
+    }
+
+    band_uv := eff_band / art_h;
+    n_f := MAP_OVERSCROLL_STRETCH_STRIPS as f32;
+    count : i64 = 0;
+
+    if has_top {
+        y_split := art_y + eff_band;
+        for k in 0..MAP_OVERSCROLL_STRETCH_STRIPS {
+            t0 := 1.0 - (k as f32) / n_f;
+            t1 := 1.0 - ((k + 1) as f32) / n_f;
+            out.*[count] = MapStretchStrip{
+                y0 = y_split - eff_band * t0 - top_over * map_overscroll_stretch_curve(t0),
+                y1 = y_split - eff_band * t1 - top_over * map_overscroll_stretch_curve(t1),
+                v0 = band_uv * (1.0 - t0),
+                v1 = band_uv * (1.0 - t1),
+            };
+            count += 1;
+        }
+    }
+
+    v_mid0 : f32 = if has_top then band_uv else 0.0;
+    v_mid1 : f32 = if has_bot then 1.0 - band_uv else 1.0;
+    out.*[count] = MapStretchStrip{
+        y0 = art_y + v_mid0 * art_h,
+        y1 = art_y + v_mid1 * art_h,
+        v0 = v_mid0,
+        v1 = v_mid1,
+    };
+    count += 1;
+
+    if has_bot {
+        y_split := art_y + art_h - eff_band;
+        for k in 0..MAP_OVERSCROLL_STRETCH_STRIPS {
+            u0 := (k as f32) / n_f;
+            u1 := ((k + 1) as f32) / n_f;
+            out.*[count] = MapStretchStrip{
+                y0 = y_split + eff_band * u0 + bot_over * map_overscroll_stretch_curve(u0),
+                y1 = y_split + eff_band * u1 + bot_over * map_overscroll_stretch_curve(u1),
+                v0 = (1.0 - band_uv) + band_uv * u0,
+                v1 = (1.0 - band_uv) + band_uv * u1,
+            };
+            count += 1;
+        }
+    }
+    count
 }
 
 map_bounce_drag_offset :: (raw_x: f32, safe_h: f32) -> f32 {
@@ -196,6 +280,7 @@ MapState :: struct {
     scroll_y: f32 = 0.0;
     scroll_vel: f32 = 0.0;
     bounce_edge: ?BounceEdge = null;
+    overscroll_stretch_band: f32 = MAP_OVERSCROLL_STRETCH_BAND;
     dragging: bool = false;
     pointer: ?u64 = null;
     drag_last_y: f32 = 0.0;
@@ -2236,29 +2321,38 @@ private WorldMapCanvas :: @OpenVariant(View) {
 
         art_y := b.origin.y + m.top_pad - scroll_y;
         art_bot := art_y + m.art_h;
+        top_over : f32 = if scroll_y < 0.0 then -scroll_y else 0.0;
+        bot_over : f32 = if scroll_y > m.max_scroll then scroll_y - m.max_scroll else 0.0;
+        cfg_band := if self.map_state != null
+            then self.map_state.overscroll_stretch_band
+            else MAP_OVERSCROLL_STRETCH_BAND;
+        stretch_band_h := math.clamp(cfg_band * s, 0.0, m.art_h * 0.45);
+
+        art_top_over : f32 = 0.0;
+        sky_top_over : f32 = 0.0;
+        if top_over > 0.01 {
+            top_zone := m.top_pad + stretch_band_h;
+            art_top_over = if top_zone > 1e-4 then top_over * (stretch_band_h / top_zone) else 0.0;
+            sky_top_over = top_over - art_top_over;
+        }
+        art_bot_over : f32 = if bot_over > 0.01
+            then math.max(bot_over, b.maxY() - art_bot) + 1.0
+            else 0.0;
+
+        sky_y : f32 = if top_over > 0.01 then b.origin.y - 1.0 else b.origin.y - scroll_y;
+        sky_extra : f32 = if top_over > 0.01 then 1.0 else 0.0;
+        sky_h : f32 = m.top_pad + sky_top_over + sky_extra;
+        sky_scale := (m.top_pad + sky_top_over) / math.max(1.0, m.top_pad);
+        art_top_y := art_y - art_top_over;
 
         rc.pushClip(plate_f);
 
-        if scroll_y < 0.0 {
-            top_ext := Frame.make(plate_f.origin.x, b.origin.y - scroll_y - ext_h, plate_f.size.width, ext_h + 1.0);
-            rc.addRect(top_ext, Color{ r = 178, g = 148, b = 212, a = 255 });
-            dark_top := LinearGradient{
-                from = Point{ x = 0.5, y = 0.0 },
-                to = Point{ x = 0.5, y = 1.0 },
-                stops = .[
-                    GradientStop{ at = 0.0, color = Color{ r = 0, g = 0, b = 0, a = 31 } },
-                    GradientStop{ at = 1.0, color = Color{ r = 0, g = 0, b = 0, a = 0 } },
-                ],
-            };
-            rc.addRect(top_ext, dark_top);
-        }
-
-        sky_frame := Frame.make(m.col_x, b.origin.y - scroll_y, m.col_w, m.top_pad + 2.0);
+        sky_frame := Frame.make(m.col_x, sky_y, m.col_w, sky_h + 2.0);
         rc.addRect(sky_frame, sky_grad);
 
         w_l := m.col_w * 0.095;
         w_r := m.col_w * 0.105;
-        cloud_h : f32 = 38.0 * s;
+        cloud_h : f32 = 38.0 * s * sky_scale;
         left_cloud := RadialGradient{
             center = Point{ x = 0.0, y = 1.0 },
             radius = Size{ width = 1.0, height = 1.0 },
@@ -2277,32 +2371,29 @@ private WorldMapCanvas :: @OpenVariant(View) {
                 GradientStop{ at = 1.0,  color = Color{ r = 244, g = 224, b = 194, a = 0 } },
             ],
         };
-        rc.addRect(Frame.make(m.col_x, sky_frame.maxY() - cloud_h, w_l, cloud_h), left_cloud);
-        rc.addRect(Frame.make(m.col_x + m.col_w - w_r, sky_frame.maxY() - cloud_h, w_r, cloud_h), right_cloud);
+        rc.addRect(Frame.make(m.col_x, art_top_y + 2.0 - cloud_h, w_l, cloud_h), left_cloud);
+        rc.addRect(Frame.make(m.col_x + m.col_w - w_r, art_top_y + 2.0 - cloud_h, w_r, cloud_h), right_cloud);
 
-        art_frame := Frame.make(m.col_x, art_y, m.col_w, m.art_h);
+        art_frame := Frame.make(m.col_x, art_top_y, m.col_w, (art_bot + art_bot_over) - art_top_y);
         if self.assets != null and self.assets.map_tex != 0 {
-            rc.addImage(art_frame, self.assets.map_tex);
+            strips : [MAP_OVERSCROLL_STRETCH_STRIPS * 2 + 1]MapStretchStrip;
+            strip_n := map_overscroll_art_strips(art_y, m.art_h, art_top_over, art_bot_over, stretch_band_h, *strips);
+            if strip_n == 1 and art_top_over <= 0.01 and art_bot_over <= 0.01 {
+                rc.addImage(Frame.make(m.col_x, art_y, m.col_w, m.art_h), self.assets.map_tex);
+            } else {
+                for si in 0..strip_n {
+                    st := strips[si];
+                    if st.y1 <= st.y0 continue;
+                    rc.addImageUv(
+                        Frame.make(m.col_x, st.y0, m.col_w, st.y1 - st.y0),
+                        self.assets.map_tex,
+                        Point{ x = 0.0, y = st.v0 },
+                        Point{ x = 1.0, y = st.v1 },
+                    );
+                }
+            }
         } else {
             rc.addRect(art_frame, fallback);
-        }
-
-        if scroll_y > m.max_scroll {
-            bot_ext := Frame.make(m.col_x, art_bot - 1.0, m.col_w, ext_h + 1.0);
-            if self.assets != null and self.assets.map_tex != 0 {
-                rc.addImageUv(bot_ext, self.assets.map_tex, Point{ x = 0.0, y = 0.996 }, Point{ x = 1.0, y = 1.0 });
-            } else {
-                rc.addRect(bot_ext, Color{ r = 56, g = 148, b = 204, a = 255 });
-            }
-            dark_bot := LinearGradient{
-                from = Point{ x = 0.5, y = 0.0 },
-                to = Point{ x = 0.5, y = 1.0 },
-                stops = .[
-                    GradientStop{ at = 0.0, color = Color{ r = 0, g = 0, b = 0, a = 0 } },
-                    GradientStop{ at = 1.0, color = Color{ r = 0, g = 0, b = 0, a = 31 } },
-                ],
-            };
-            rc.addRect(Frame.make(plate_f.origin.x, art_bot, plate_f.size.width, ext_h), dark_bot);
         }
 
         top_seam := LinearGradient{
@@ -2315,7 +2406,32 @@ private WorldMapCanvas :: @OpenVariant(View) {
         };
         seam_x := m.col_x + w_l * 0.45;
         seam_w := math.max(0.0, m.col_w - (w_l + w_r) * 0.45);
-        rc.addRect(Frame.make(seam_x, art_frame.origin.y - 1.0, seam_w, 14.0 * s), top_seam);
+        rc.addRect(Frame.make(seam_x, art_top_y - 1.0, seam_w, 14.0 * s * sky_scale), top_seam);
+
+        if top_over > 0.01 {
+            top_sh_h := math.min(top_over, ext_h);
+            dark_top := LinearGradient{
+                from = Point{ x = 0.5, y = 0.0 },
+                to = Point{ x = 0.5, y = 1.0 },
+                stops = .[
+                    GradientStop{ at = 0.0, color = Color{ r = 0, g = 0, b = 0, a = 31 } },
+                    GradientStop{ at = 1.0, color = Color{ r = 0, g = 0, b = 0, a = 0 } },
+                ],
+            };
+            rc.addRect(Frame.make(plate_f.origin.x, b.origin.y, plate_f.size.width, top_sh_h), dark_top);
+        }
+        if bot_over > 0.01 {
+            bot_sh_h := math.min(bot_over, ext_h);
+            dark_bot := LinearGradient{
+                from = Point{ x = 0.5, y = 0.0 },
+                to = Point{ x = 0.5, y = 1.0 },
+                stops = .[
+                    GradientStop{ at = 0.0, color = Color{ r = 0, g = 0, b = 0, a = 0 } },
+                    GradientStop{ at = 1.0, color = Color{ r = 0, g = 0, b = 0, a = 31 } },
+                ],
+            };
+            rc.addRect(Frame.make(plate_f.origin.x, b.maxY() - bot_sh_h, plate_f.size.width, bot_sh_h), dark_bot);
+        }
 
         draw_ambient_sparkles(rc, m, b, scroll_y, b.origin.y + self.safe.top + 8.0, self.clock);
 

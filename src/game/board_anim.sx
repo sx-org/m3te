@@ -681,6 +681,11 @@ seeker_swarm_index :: (rd: *AnimRound, ev_idx: i64) -> i64 {
     k
 }
 
+private event_duration_with_guided :: (has_guided_bomb: bool, ev: *SpecialEvent) -> f32 {
+    if ev.kind == .seeker_flight and ev.wave == 0 and has_guided_bomb return EVENT_DUR_GUIDED_BOMB;
+    wave_duration(ev.wave, ev.kind)
+}
+
 event_duration :: (rd: *AnimRound, ev: *SpecialEvent) -> f32 {
     if ev.kind == .seeker_flight and ev.wave == 0 and round_has_guided_bomb(rd) return EVENT_DUR_GUIDED_BOMB;
     wave_duration(ev.wave, ev.kind)
@@ -702,6 +707,7 @@ event_start_time :: (rd: *AnimRound, ev_idx: i64) -> f32 {
     ev : *SpecialEvent = *rd.events.items[ev_idx];
     if ev.kind == .finale_convert return wave_start_offset(ev.wave, true);
     base := wave_start_offset(ev.wave, false) + (seeker_swarm_index(rd, ev_idx) as f32) * TRIPLE_SEEKER_STAGGER;
+    guided_bomb : ?bool = null;
     causal : f32 = 0.0;
     cur := ev_idx;
     while true {
@@ -713,7 +719,10 @@ event_start_time :: (rd: *AnimRound, ev_idx: i64) -> f32 {
         };
         p_ev : *SpecialEvent = *rd.events.items[p];
         if p_ev.kind == .seeker_flight and p_ev.target == c_ev.origin {
-            causal += 0.92 * event_duration(rd, p_ev);
+            if p_ev.wave == 0 and guided_bomb == null {
+                guided_bomb = round_has_guided_bomb(rd);
+            }
+            causal += 0.92 * event_duration_with_guided(guided_bomb ?? false, p_ev);
         } else if p_ev.kind == .disco_beams {
             causal += 0.44 + (wave_start_offset(c_ev.wave, false) - wave_start_offset(p_ev.wave + 1, false));
         } else if p_ev.kind == .mega_bomb {
@@ -776,11 +785,128 @@ disco_shatter_step :: (nt: i64) -> f32 =>
 
 round_clear_dur :: (rd: *AnimRound) -> f32 {
     dur := CLEAR_ANIM_DUR;
+    has_guided := round_has_guided_bomb(rd);
     for *ev, i in rd.events, 0.. {
-        end := event_start_time(rd, i) + event_duration(rd, ev);
+        end := event_start_time(rd, i) + event_duration_with_guided(has_guided, ev);
         if end > dur { dur = end; }
     }
     dur
+}
+
+DiscoEventTargets :: struct {
+    ev_idx: i64;
+    count: i64;
+    cells: [BOARD_CELLS]i64;
+}
+
+RoundTimeline :: struct {
+    start_time: f32 = 0.0;
+    clear_dur: f32 = CLEAR_ANIM_DUR;
+    fall_dur: f32 = 0.0;
+    has_guided_bomb: bool = false;
+    clear_span: ?ClearDiag = null;
+    event_start: List(f32);
+    event_dur: List(f32);
+    cell_earliest_event: [BOARD_CELLS]?i64;
+    cell_later_origin: [BOARD_CELLS]?i64;
+    cell_finale_convert: [BOARD_CELLS]?i64;
+    disco_targets: List(DiscoEventTargets);
+
+    deinit :: (self: *RoundTimeline) {
+        self.event_start.deinit();
+        self.event_dur.deinit();
+        self.disco_targets.deinit();
+    }
+
+    find_disco_targets :: (self: *RoundTimeline, ev_idx: i64) -> ?*DiscoEventTargets {
+        for *dt in self.disco_targets {
+            if dt.ev_idx == ev_idx return dt;
+        }
+        null
+    }
+}
+
+build_round_timeline :: (rd: *AnimRound, start_time: f32) -> RoundTimeline {
+    has_guided := round_has_guided_bomb(rd);
+    tl := RoundTimeline{
+        start_time = start_time,
+        clear_dur = CLEAR_ANIM_DUR,
+        fall_dur = round_fall_dur(rd),
+        has_guided_bomb = has_guided,
+        clear_span = clear_diag_span(*rd.cleared),
+    };
+
+    causal_chain := List(f32){};
+    defer causal_chain.deinit();
+
+    cell_earliest_t : [BOARD_CELLS]f32;
+    cdur := CLEAR_ANIM_DUR;
+
+    for *ev, i in rd.events, 0.. {
+        dur := event_duration_with_guided(has_guided, ev);
+        swarm_stagger := (seeker_swarm_index(rd, i) as f32) * TRIPLE_SEEKER_STAGGER;
+        causal_i : f32 = swarm_stagger;
+        if p := event_causal_parent(rd, i) {
+            p_ev : *SpecialEvent = *rd.events.items[p];
+            step : f32 = if p_ev.kind == .seeker_flight and p_ev.target == ev.origin
+                then 0.92 * tl.event_dur.items[p]
+                else if p_ev.kind == .disco_beams
+                    then 0.44 + (wave_start_offset(ev.wave, false) - wave_start_offset(p_ev.wave + 1, false))
+                else if p_ev.kind == .mega_bomb then 0.26
+                else if p_ev.kind == .bomb then 0.18
+                else if ev.wave <= WAVE_ACCEL_THRESHOLD then WAVE_STEP_BASE else WAVE_STEP_FAST;
+            causal_i += step + causal_chain.items[p];
+        } else {
+            causal_i += wave_start_offset(ev.wave, false);
+        }
+        causal_chain.append(causal_i);
+
+        t0 : f32 = if ev.kind == .finale_convert
+            then wave_start_offset(ev.wave, true)
+            else math.max(wave_start_offset(ev.wave, false) + swarm_stagger, causal_i);
+
+        tl.event_start.append(t0);
+        tl.event_dur.append(dur);
+        end := t0 + dur;
+        if end > cdur { cdur = end; }
+
+        if ev.kind == .finale_convert and tl.cell_finale_convert[ev.origin] == null {
+            tl.cell_finale_convert[ev.origin] = i;
+        }
+        if ev.wave > 0 and ev.kind != .finale_convert and tl.cell_later_origin[ev.origin] == null {
+            tl.cell_later_origin[ev.origin] = i;
+        }
+        for c in 0..BOARD_CELLS {
+            if !ev.hit_cells[c] continue;
+            if tl.cell_earliest_event[c] == null or t0 < cell_earliest_t[c] {
+                tl.cell_earliest_event[c] = i;
+                cell_earliest_t[c] = t0;
+            }
+        }
+        if ev.kind == .disco_beams {
+            dt := DiscoEventTargets{ ev_idx = i, count = 0 };
+            dt.count = disco_sorted_targets(ev, *dt.cells);
+            tl.disco_targets.append(dt);
+        }
+    }
+
+    tl.clear_dur = cdur;
+    tl
+}
+
+timeline_wave_start_time :: (rd: *AnimRound, tl: *RoundTimeline, wave: i64) -> f32 {
+    if wave <= 0 return 0.0;
+    best : ?f32 = null;
+    for *ev, i in rd.events, 0.. {
+        if ev.wave != wave continue;
+        t0 := tl.event_start.items[i];
+        if b := best {
+            if t0 < b { best = t0; }
+        } else {
+            best = t0;
+        }
+    }
+    best ?? wave_start_offset(wave, false)
 }
 
 round_fall_dur :: (rd: *AnimRound) -> f32 {
@@ -967,17 +1093,37 @@ AnimMove :: struct {
     b: Cell;
     pre: [BOARD_CELLS]Gem;
     rounds: List(AnimRound);
+    timelines: List(RoundTimeline);
+    total_dur: f32 = 0.0;
     final: [BOARD_CELLS]Gem;
     awarded: i64;
     pair_combo: ?PairComboKind;
     finale_triggered: bool;
     reshuffled: bool;
 
+    build_timelines :: (self: *AnimMove) {
+        for *tl in self.timelines {
+            tl.deinit();
+        }
+        self.timelines.len = 0;
+        t := move_swap_dur(self);
+        for *rd in self.rounds {
+            tl := build_round_timeline(rd, t);
+            t += tl.clear_dur + tl.fall_dur;
+            self.timelines.append(tl);
+        }
+        self.total_dur = t;
+    }
+
     deinit :: (self: *AnimMove) {
         for *rd in self.rounds {
             rd.deinit();
         }
         self.rounds.deinit();
+        for *tl in self.timelines {
+            tl.deinit();
+        }
+        self.timelines.deinit();
     }
 }
 
@@ -989,6 +1135,11 @@ move_swap_dur :: (mv: *AnimMove) -> f32 => match mv.action {
 };
 
 round_start_time :: (mv: *AnimMove, k: i64) -> f32 {
+    if mv.timelines.len == mv.rounds.len and mv.total_dur > 0.0 {
+        if k <= 0 return move_swap_dur(mv);
+        if k < mv.timelines.len return mv.timelines.items[k].start_time;
+        return mv.total_dur;
+    }
     t := move_swap_dur(mv);
     for *rd, j in mv.rounds, 0.. {
         if j >= k break;
@@ -999,7 +1150,9 @@ round_start_time :: (mv: *AnimMove, k: i64) -> f32 {
 
 move_cell_land_time :: (mv: *AnimMove, k: i64, cell: i64) -> f32 {
     rd : *AnimRound = *mv.rounds.items[k];
-    base := round_start_time(mv, k) + round_clear_dur(rd);
+    base := if mv.timelines.len == mv.rounds.len and mv.total_dur > 0.0
+        then mv.timelines.items[k].start_time + mv.timelines.items[k].clear_dur
+        else round_start_time(mv, k) + round_clear_dur(rd);
     if rd.after[cell] == .empty return base;
     row := cell / BOARD_COLS;
     base + cell_fall_land_offset(rd.src[cell], row)
@@ -1007,7 +1160,9 @@ move_cell_land_time :: (mv: *AnimMove, k: i64, cell: i64) -> f32 {
 
 move_round_land_time :: (mv: *AnimMove, k: i64, col: i64) -> f32 {
     rd : *AnimRound = *mv.rounds.items[k];
-    base := round_start_time(mv, k) + round_clear_dur(rd);
+    base := if mv.timelines.len == mv.rounds.len and mv.total_dur > 0.0
+        then mv.timelines.items[k].start_time + mv.timelines.items[k].clear_dur
+        else round_start_time(mv, k) + round_clear_dur(rd);
     max_t : f32 = 0.0;
     for row in 0..BOARD_ROWS {
         i := Board.idx(col, row);
@@ -1022,10 +1177,13 @@ move_rounds_started :: (mv: *AnimMove, elapsed: f32) -> i64 {
     if mv.rounds.len <= 0 return 0;
     e := elapsed - move_swap_dur(mv);
     if e < 0.0 return 0;
+    has_tl := mv.timelines.len == mv.rounds.len and mv.total_dur > 0.0;
     started : i64 = 0;
-    for *rd in mv.rounds {
+    for *rd, k in mv.rounds, 0.. {
         started += 1;
-        seg := round_clear_dur(rd) + round_fall_dur(rd);
+        seg := if has_tl
+            then mv.timelines.items[k].clear_dur + mv.timelines.items[k].fall_dur
+            else round_clear_dur(rd) + round_fall_dur(rd);
         if e < seg break;
         e -= seg;
     }
@@ -1066,7 +1224,7 @@ plan_and_commit_action :: (board: *Board, act: MoveAction) -> AnimMove {
 
     // `final` ends on the last settled round before any post-move deadlock reshuffle.
     final_cells := if rounds.len > 0 then rounds.items[rounds.len - 1].after else board.cells;
-    AnimMove{
+    mv := AnimMove{
         legal = true,
         action = act,
         a = a,
@@ -1078,7 +1236,9 @@ plan_and_commit_action :: (board: *Board, act: MoveAction) -> AnimMove {
         pair_combo = rep.pair_combo,
         finale_triggered = rep.finale_triggered,
         reshuffled = rep.reshuffled,
-    }
+    };
+    mv.build_timelines();
+    mv
 }
 
 plan_and_commit :: (board: *Board, a: Cell, b: Cell) -> AnimMove =>
@@ -1113,7 +1273,7 @@ plan_and_commit_tactical :: (board: *Board, a: Cell, b: Cell, allow_tactical: bo
     bi := Board.idx(b.col, b.row);
     mem.swap(*post_swap[ai], *post_swap[bi]);
 
-    AnimMove{
+    mv := AnimMove{
         legal = true,
         tactical = true,
         action = .swap(sw),
@@ -1126,7 +1286,9 @@ plan_and_commit_tactical :: (board: *Board, a: Cell, b: Cell, allow_tactical: bo
         pair_combo = null,
         finale_triggered = false,
         reshuffled = rep.reshuffled,
-    }
+    };
+    mv.build_timelines();
+    mv
 }
 
 AnimPhaseKind :: enum { swap; clear; fall; done; }
@@ -1143,26 +1305,37 @@ BoardAnim :: struct {
     elapsed: f32;
     move: AnimMove;
     cascade_fired: i64;
+    generation: u64 = 0;
 
     init :: (self: *BoardAnim) {
+        next_gen := self.generation + 1;
         self.move.deinit();
         self.* = .{};
+        self.generation = next_gen;
     }
 
     deinit :: (self: *BoardAnim) {
         self.move.deinit();
         self.active = false;
+        self.generation += 1;
     }
 
     begin :: (self: *BoardAnim, m: AnimMove) {
         self.move.deinit();
         self.move = m;
+        if self.move.timelines.len != self.move.rounds.len or self.move.total_dur <= 0.0 {
+            self.move.build_timelines();
+        }
         self.elapsed = 0.0;
         self.active = true;
         self.cascade_fired = 0;
+        self.generation += 1;
     }
 
-    total :: (self: *BoardAnim) -> f32 => round_start_time(*self.move, self.move.rounds.len);
+    total :: (self: *BoardAnim) -> f32 =>
+        if self.move.timelines.len == self.move.rounds.len and self.move.total_dur > 0.0
+            then self.move.total_dur
+            else round_start_time(*self.move, self.move.rounds.len);
 
     tick :: (self: *BoardAnim, dt: f32) {
         if !self.active return;
@@ -1178,11 +1351,12 @@ BoardAnim :: struct {
             return AnimPhase{ kind = .swap, round = 0, t = t, local_elapsed = e };
         }
         e -= sdur;
+        has_tl := self.move.timelines.len == self.move.rounds.len and self.move.total_dur > 0.0;
         for *rd, k in self.move.rounds, 0.. {
-            cdur := round_clear_dur(rd);
+            cdur := if has_tl then self.move.timelines.items[k].clear_dur else round_clear_dur(rd);
             if e < cdur return AnimPhase{ kind = .clear, round = k, t = e / cdur, local_elapsed = e };
             e -= cdur;
-            fdur := round_fall_dur(rd);
+            fdur := if has_tl then self.move.timelines.items[k].fall_dur else round_fall_dur(rd);
             if fdur > 0.0 and e < fdur return AnimPhase{ kind = .fall, round = k, t = e / fdur, local_elapsed = e };
             e -= fdur;
         }

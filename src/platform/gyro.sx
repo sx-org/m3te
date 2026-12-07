@@ -21,7 +21,9 @@ ScreenOrient :: enum {
 
 MotionSample :: struct {
     g2: Point = .{ x = 0.0, y = 1.0 };
+    gz: f32 = 0.0;
     a_true: Point = .{ x = 0.0, y = 0.0 };
+    a_true_z: f32 = 0.0;
     omega_x: f32 = 0.0;
     omega_y: f32 = 0.0;
     omega_z: f32 = 0.0;
@@ -35,6 +37,8 @@ MotionScript :: enum {
     jerk_right;
     roll_right;
     flat;
+    face_up;
+    face_down;
 }
 
 gyro_map_screen :: (x: f32, y: f32, orient: ScreenOrient) -> Point => match orient {
@@ -51,18 +55,21 @@ gyro_map_motion :: (
     ux: f32, uy: f32,
     rx: f32, ry: f32, rz: f32,
     orient: ScreenOrient,
+    gz: f32 = 0.0,
+    uz: f32 = 0.0,
 ) -> MotionSample {
     g2 := gyro_map_screen(gx, gy, orient);
     u2 := gyro_map_screen(ux, uy, orient);
     a_raw := Point{ x = -u2.x, y = -u2.y };
-    a_mag := math.hypot(a_raw.x, a_raw.y);
-    a_clamped := if a_mag > MOTION_ACCEL_CLAMP
-        then a_raw.scale(MOTION_ACCEL_CLAMP / a_mag)
-        else a_raw;
+    a_raw_z := uz;
+    a_mag := math.sqrt(a_raw.x * a_raw.x + a_raw.y * a_raw.y + a_raw_z * a_raw_z);
+    a_scale : f32 = if a_mag > MOTION_ACCEL_CLAMP then MOTION_ACCEL_CLAMP / a_mag else 1.0;
     w2 := gyro_map_screen(rx, ry, orient);
     MotionSample{
         g2 = g2,
-        a_true = a_clamped,
+        gz = -gz,
+        a_true = a_raw.scale(a_scale),
+        a_true_z = a_raw_z * a_scale,
         omega_x = w2.x,
         omega_y = w2.y,
         omega_z = -rz,
@@ -77,13 +84,17 @@ gyro_map_android_motion :: (
     lin_x: f32, lin_y: f32,
     rx: f32, ry: f32, rz: f32,
     orient: ScreenOrient,
+    grav_z: f32 = 0.0,
+    lin_z: f32 = 0.0,
 ) -> MotionSample {
     inv_g : f32 = 1.0 / ANDROID_STD_GRAVITY;
     gyro_map_motion(
         -grav_x * inv_g, -grav_y * inv_g,
         -lin_x * inv_g, -lin_y * inv_g,
         rx, ry, rz,
-        orient)
+        orient,
+        -grav_z * inv_g,
+        -lin_z * inv_g)
 }
 
 gyro_orient_from_android_rotation :: (rot: i32) -> ScreenOrient => match rot {
@@ -103,6 +114,8 @@ private parse_motion_script :: (script: string) -> MotionScript {
     if script == "jerk_right"  return .jerk_right;
     if script == "roll_right"  return .roll_right;
     if script == "flat"        return .flat;
+    if script == "face_up"     return .face_up;
+    if script == "face_down"   return .face_down;
     .none
 }
 
@@ -159,6 +172,21 @@ gyro_sample_script_kind :: (kind: MotionScript, t: f32) -> MotionSample {
         case .flat: {
             return MotionSample{
                 g2 = .{ x = 0.0, y = 0.0 },
+                gz = 0.0,
+                active = true,
+            };
+        }
+        case .face_up: {
+            return MotionSample{
+                g2 = .{ x = 0.0, y = 0.0 },
+                gz = 1.0,
+                active = true,
+            };
+        }
+        case .face_down: {
+            return MotionSample{
+                g2 = .{ x = 0.0, y = 0.0 },
+                gz = -1.0,
                 active = true,
             };
         }
@@ -259,7 +287,7 @@ inline if @host.os == .android {
     private ASensorManager_createEventQueue :: (mgr: *void, looper: *void, ident: i32, cb: ?*void, data: ?*void) -> ?*void @extern();
     private ASensorEventQueue_registerSensor :: (q: *void, sensor: *void, sampling_period_us: i32, max_batch_report_latency_us: i64) -> i32 @extern();
     private ASensorEventQueue_disableSensor :: (q: *void, sensor: *void) -> i32 @extern();
-    private ASensorEventQueue_getEvents :: (q: *void, events: [*]ASensorEvent, count: usize) -> isize @extern();
+    private ASensorEventQueue_getEvents :: (q: *void, events: *void, count: usize) -> isize @extern();
     private ASensor_getMinDelay :: (sensor: *void) -> i32 @extern();
 
     private g_and_mgr        : ?*void = null;
@@ -277,6 +305,7 @@ inline if @host.os == .android {
     private g_and_grav_z     : f32 = 0.0;
     private g_and_lin_x      : f32 = 0.0;
     private g_and_lin_y      : f32 = 0.0;
+    private g_and_lin_z      : f32 = 0.0;
     private g_and_gyro_x     : f32 = 0.0;
     private g_and_gyro_y     : f32 = 0.0;
     private g_and_gyro_z     : f32 = 0.0;
@@ -298,7 +327,7 @@ inline if @host.os == .android {
     private android_flush_queue :: (q: *void) {
         evs : [32]ASensorEvent;
         for _ in 0..4096 {
-            if ASensorEventQueue_getEvents(q, *evs[0], 32) <= 0 break;
+            if ASensorEventQueue_getEvents(q, *evs[0] as *void, 32) <= 0 break;
         }
     }
 
@@ -326,8 +355,10 @@ inline if @host.os == .android {
             android_flush_queue(q);
             g_and_running = false;
             g_and_has_grav = false;
+            g_and_grav_z = 0.0;
             g_and_lin_x = 0.0;
             g_and_lin_y = 0.0;
+            g_and_lin_z = 0.0;
             g_and_gyro_x = 0.0;
             g_and_gyro_y = 0.0;
             g_and_gyro_z = 0.0;
@@ -434,7 +465,8 @@ gyro_tick :: (dt: f32) {
             g.x as f32, g.y as f32,
             u.x as f32, u.y as f32,
             r.x as f32, r.y as f32, r.z as f32,
-            g_orient);
+            g_orient,
+            g.z as f32, u.z as f32);
     }
     inline if @host.os == .android {
         android_gyro_sync();
@@ -444,7 +476,7 @@ gyro_tick :: (dt: f32) {
         // ASensorEventQueue uses a SOCK_SEQPACKET socket, so each getEvents call returns one packet.
         // Drain until EAGAIN (<= 0) so the socket and SensorService cache never build a multi-second backlog.
         for _ in 0..4096 {
-            n := ASensorEventQueue_getEvents(q, *evs[0], 32);
+            n := ASensorEventQueue_getEvents(q, *evs[0] as *void, 32);
             if n <= 0 break;
             for i in 0..n {
                 ev := evs[i];
@@ -456,6 +488,7 @@ gyro_tick :: (dt: f32) {
                 } else if ev.type == ASENSOR_TYPE_LINEAR_ACCELERATION {
                     g_and_lin_x = ev.data[0];
                     g_and_lin_y = ev.data[1];
+                    g_and_lin_z = ev.data[2];
                 } else if ev.type == ASENSOR_TYPE_GYROSCOPE {
                     g_and_gyro_x = ev.data[0];
                     g_and_gyro_y = ev.data[1];
@@ -474,6 +507,7 @@ gyro_tick :: (dt: f32) {
                     }
                     g_and_lin_x = ev.data[0] - g_and_grav_x;
                     g_and_lin_y = ev.data[1] - g_and_grav_y;
+                    g_and_lin_z = ev.data[2] - g_and_grav_z;
                 }
             }
         }
@@ -483,7 +517,8 @@ gyro_tick :: (dt: f32) {
                 g_and_grav_x, g_and_grav_y,
                 g_and_lin_x, g_and_lin_y,
                 g_and_gyro_x, g_and_gyro_y, g_and_gyro_z,
-                orient);
+                orient,
+                g_and_grav_z, g_and_lin_z);
         }
     }
 }

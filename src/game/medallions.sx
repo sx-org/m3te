@@ -31,9 +31,10 @@ MED_SHAKE_ANGLE     :f32: 4.0 * math.DEG2RAD;
 MED_BURST_DUR       :f32: 0.420;
 MED_BURST_TAU_MIN   :f32: 0.5;
 
-MED_MAX_BURSTS      :: 4;
+MED_MAX_DRAGS       :: 6;
+MED_MAX_BURSTS      :: 6;
 MED_MAX_BURST_PARTS :: 12;
-MED_MAX_TICK_EVENTS :: 4;
+MED_MAX_TICK_EVENTS :: 12;
 
 private MED_TETHER_ANGLES : [3]f32 : .[
     90.0 * math.DEG2RAD,
@@ -489,6 +490,20 @@ private push_tick_haptic :: (ev: *MedTickEvents, h: MedHapticEvent) {
     }
 }
 
+MedDragSlot :: struct {
+    active: bool = false;
+    pointer: u64 = 0;
+    phase: MedGesturePhase = .idle;
+    level: ?i64 = null;
+    press_elapsed: f32 = 0.0;
+    grab_screen: Point = .{ x = 0.0, y = 0.0 };
+    grab_map: Point = .{ x = 0.0, y = 0.0 };
+    last_screen: Point = .{ x = 0.0, y = 0.0 };
+    tau_peak_ticked: bool = false;
+    pluck_cooldown: f32 = 0.0;
+    last_pluck_u: Point = .{ x = 0.0, y = 0.0 };
+}
+
 MedallionSim :: struct {
     phase: MedGesturePhase = .idle;
     active_pointer: ?u64 = null;
@@ -500,6 +515,7 @@ MedallionSim :: struct {
     tau_peak_ticked: bool = false;
     pluck_cooldown: f32 = 0.0;
     last_pluck_u: Point = .{ x = 0.0, y = 0.0 };
+    drags: [MED_MAX_DRAGS]MedDragSlot;
     accum: f32 = 0.0;
     burst_next: i64 = 0;
     burst_seq: u64 = 0;
@@ -510,6 +526,89 @@ MedallionSim :: struct {
 
     reset :: (self: *MedallionSim) {
         self.* = .{};
+    }
+
+    find_slot :: (self: *MedallionSim, pointer: u64) -> ?i64 {
+        for i in 0..MED_MAX_DRAGS {
+            if self.drags[i].active and self.drags[i].pointer == pointer {
+                return i;
+            }
+        }
+        null
+    }
+
+    alloc_slot :: (self: *MedallionSim) -> ?i64 {
+        for i in 0..MED_MAX_DRAGS {
+            if !self.drags[i].active return i;
+        }
+        null
+    }
+
+    is_level_held :: (self: *MedallionSim, lv: i64) -> bool {
+        for i in 0..MED_MAX_DRAGS {
+            if self.drags[i].active and self.drags[i].level == lv {
+                return true;
+            }
+        }
+        false
+    }
+
+    is_level_active :: (self: *MedallionSim, lv: i64) -> bool =>
+        self.is_level_held(lv) or self.active_level == lv;
+
+    captures_pointer :: (self: *MedallionSim, pointer: u64) -> bool =>
+        self.find_slot(pointer) != null;
+
+    has_active_pointer :: (self: *MedallionSim) -> bool {
+        for i in 0..MED_MAX_DRAGS {
+            if self.drags[i].active return true;
+        }
+        false
+    }
+
+    active_count :: (self: *MedallionSim) -> i64 {
+        n : i64 = 0;
+        for i in 0..MED_MAX_DRAGS {
+            if self.drags[i].active { n += 1; }
+        }
+        n
+    }
+
+    can_background_scroll :: (self: *MedallionSim) -> bool {
+        for i in 0..MED_MAX_DRAGS {
+            if !self.drags[i].active continue;
+            if self.drags[i].phase == .scroll_handoff return false;
+        }
+        true
+    }
+
+    last_release_tau :: (self: *MedallionSim, lv: i64) -> f32 =>
+        self.nodes[math.clamp(lv, 1, LEVEL_COUNT) - 1].release_tau;
+
+    sync_summary :: (self: *MedallionSim, clear_when_empty: bool = true) {
+        for i in 0..MED_MAX_DRAGS {
+            if !self.drags[i].active continue;
+            s := self.drags[i];
+            self.phase = s.phase;
+            self.active_pointer = s.pointer;
+            self.active_level = s.level;
+            self.press_elapsed = s.press_elapsed;
+            self.grab_screen = s.grab_screen;
+            self.grab_map = s.grab_map;
+            self.last_screen = s.last_screen;
+            self.tau_peak_ticked = s.tau_peak_ticked;
+            self.pluck_cooldown = s.pluck_cooldown;
+            self.last_pluck_u = s.last_pluck_u;
+            return;
+        }
+        if clear_when_empty {
+            self.phase = .idle;
+            self.active_pointer = null;
+            self.active_level = null;
+            self.press_elapsed = 0.0;
+            self.tau_peak_ticked = false;
+            self.pluck_cooldown = 0.0;
+        }
     }
 
     // `node_anchors_map` holds each medallion's fixed anchor in map space (y = screen_y + scroll_y).
@@ -525,17 +624,21 @@ MedallionSim :: struct {
         scale: f32 = 1.0,
     ) -> MedDownOutcome {
         _ = unlocked_level;
-        // Keep the existing active pointer untouched so a second finger can scroll the map during a pull.
-        if self.active_pointer != null return .not_medallion;
+        if self.find_slot(pointer) != null return .not_medallion;
+        slot_idx := self.alloc_slot() ?? return .not_medallion;
 
         if math.abs(scroll_vel) > MED_CATCH_VEL * scale {
-            self.phase = .catch_scroll;
-            self.active_pointer = pointer;
-            self.active_level = null;
-            self.press_elapsed = 0.0;
-            self.grab_screen = screen_pos;
-            self.last_screen = screen_pos;
-            self.grab_map = Point{ x = screen_pos.x, y = screen_pos.y + scroll_y };
+            self.drags[slot_idx] = MedDragSlot{
+                active = true,
+                pointer = pointer,
+                phase = .catch_scroll,
+                level = null,
+                press_elapsed = 0.0,
+                grab_screen = screen_pos,
+                grab_map = Point{ x = screen_pos.x, y = screen_pos.y + scroll_y },
+                last_screen = screen_pos,
+            };
+            self.sync_summary(true);
             return .caught_scroll;
         }
 
@@ -545,6 +648,7 @@ MedallionSim :: struct {
         best_dist : f32 = 0.0;
         for i in 0..count {
             self.nodes[i].radius = node_radii[i];
+            if self.is_level_held(i + 1) continue;
             center_map := node_anchors_map[i].add(self.nodes[i].u);
             hit_r := med_hit_radius(node_radii[i], scale);
             d := map_pos.distance(center_map);
@@ -568,16 +672,20 @@ MedallionSim :: struct {
         node.vel = Point.zero();
         node.burst_fired = true;
 
-        self.phase = .press;
-        self.active_pointer = pointer;
-        self.active_level = lv;
-        self.press_elapsed = 0.0;
-        self.grab_screen = screen_pos;
-        self.last_screen = screen_pos;
-        self.grab_map = map_pos;
-        self.tau_peak_ticked = false;
-        self.pluck_cooldown = 0.0;
-        self.last_pluck_u = node.u;
+        self.drags[slot_idx] = MedDragSlot{
+            active = true,
+            pointer = pointer,
+            phase = .press,
+            level = lv,
+            press_elapsed = 0.0,
+            grab_screen = screen_pos,
+            grab_map = map_pos,
+            last_screen = screen_pos,
+            tau_peak_ticked = false,
+            pluck_cooldown = 0.0,
+            last_pluck_u = node.u,
+        };
+        self.sync_summary(true);
         .claimed_press(lv)
     }
 
@@ -589,34 +697,31 @@ MedallionSim :: struct {
         dt: f32,
         scale: f32 = 1.0,
     ) -> MedMoveOutcome {
-        ap := self.active_pointer ?? return .{};
-        if ap != pointer return .{};
+        slot_idx := self.find_slot(pointer) ?? return .{};
+        slot : *MedDragSlot = *self.drags[slot_idx];
 
         _ = dt;
-        self.last_screen = screen_pos;
+        slot.last_screen = screen_pos;
 
-        match self.phase {
-            case .idle: return .{};
-            case .catch_scroll: {
-                return MedMoveOutcome{
-                    kind = .scroll_active,
-                    total_dx = screen_pos.x - self.grab_screen.x,
-                    total_dy = screen_pos.y - self.grab_screen.y,
-                };
-            }
-            case .scroll_handoff: {
-                return MedMoveOutcome{
-                    kind = .scroll_active,
-                    total_dx = screen_pos.x - self.grab_screen.x,
-                    total_dy = screen_pos.y - self.grab_screen.y,
-                };
-            }
+        out := match slot.phase {
+            case .idle: MedMoveOutcome{};
+            case .catch_scroll: MedMoveOutcome{
+                kind = .scroll_active,
+                total_dx = screen_pos.x - slot.grab_screen.x,
+                total_dy = screen_pos.y - slot.grab_screen.y,
+            };
+            case .scroll_handoff: MedMoveOutcome{
+                kind = .scroll_active,
+                total_dx = screen_pos.x - slot.grab_screen.x,
+                total_dy = screen_pos.y - slot.grab_screen.y,
+            };
             case .press: {
-                lv := self.active_level ?? return .{};
-                sdx := screen_pos.x - self.grab_screen.x;
-                sdy := screen_pos.y - self.grab_screen.y;
+                lv := slot.level ?? return .{};
+                sdx := screen_pos.x - slot.grab_screen.x;
+                sdy := screen_pos.y - slot.grab_screen.y;
                 slop := MED_TAP_SLOP * scale;
                 if math.hypot(sdx, sdy) < slop {
+                    self.sync_summary(false);
                     return MedMoveOutcome{ kind = .pressing, level = lv };
                 }
 
@@ -626,42 +731,50 @@ MedallionSim :: struct {
                     node.pressed = false;
                     node.gripped = false;
                     sim_start_recoil(self, lv, scale, false);
-                    self.phase = .scroll_handoff;
-                    self.active_level = null;
+                    slot.phase = .scroll_handoff;
+                    slot.level = null;
+                    pe := slot.press_elapsed;
+                    self.sync_summary(false);
                     return MedMoveOutcome{
                         kind = .handoff_to_scroll,
                         total_dx = sdx,
                         total_dy = sdy,
-                        press_elapsed = self.press_elapsed,
+                        press_elapsed = pe,
                     };
                 }
 
-                sim_enter_pull(self, lv, screen_pos, scroll_y, scale)
+                sim_enter_pull(self, slot, lv, screen_pos, scroll_y, scale)
             }
             case .gripped: {
-                lv := self.active_level ?? return .{};
-                sdx := screen_pos.x - self.grab_screen.x;
-                sdy := screen_pos.y - self.grab_screen.y;
+                lv := slot.level ?? return .{};
+                sdx := screen_pos.x - slot.grab_screen.x;
+                sdy := screen_pos.y - slot.grab_screen.y;
                 if math.hypot(sdx, sdy) < MED_TAP_SLOP * scale {
+                    self.sync_summary(false);
                     return MedMoveOutcome{ kind = .gripped, level = lv };
                 }
-                sim_enter_pull(self, lv, screen_pos, scroll_y, scale)
+                sim_enter_pull(self, slot, lv, screen_pos, scroll_y, scale)
             }
             case .pull: {
-                lv := self.active_level ?? return .{};
-                sim_update_pull(self, lv, screen_pos, scroll_y, scale)
+                lv := slot.level ?? return .{};
+                sim_update_pull(self, slot, lv, screen_pos, scroll_y, scale)
             }
-        }
+        };
+        self.sync_summary(false);
+        out
     }
 
     sync_pull_scroll :: (self: *MedallionSim, scroll_y: f32, scale: f32 = 1.0) {
-        if self.phase != .pull return;
-        lv := self.active_level ?? return;
-        node : *MedNodeAnim = *self.nodes[lv - 1];
-        map_pos := Point{ x = self.last_screen.x, y = self.last_screen.y + scroll_y };
-        f := map_pos.sub(self.grab_map);
-        node.u = med_follow_offset(f, scale);
-        node.tau = med_tension(node.u, scale);
+        for i in 0..MED_MAX_DRAGS {
+            slot := self.drags[i];
+            if !slot.active or slot.phase != .pull continue;
+            lv := slot.level ?? continue;
+            node : *MedNodeAnim = *self.nodes[lv - 1];
+            map_pos := Point{ x = slot.last_screen.x, y = slot.last_screen.y + scroll_y };
+            f := map_pos.sub(slot.grab_map);
+            node.u = med_follow_offset(f, scale);
+            node.tau = med_tension(node.u, scale);
+        }
     }
 
     tick :: (self: *MedallionSim, dt: f32, scale: f32 = 1.0, scroll_y: ?f32 = null) -> MedTickEvents {
@@ -672,8 +785,13 @@ MedallionSim :: struct {
         step_dt := math.clamp(dt, 0.0, 0.1);
         if step_dt <= 0.0 return ev;
 
-        self.pluck_cooldown = math.max(0.0, self.pluck_cooldown - step_dt);
+        for i in 0..MED_MAX_DRAGS {
+            if self.drags[i].active {
+                self.drags[i].pluck_cooldown = math.max(0.0, self.drags[i].pluck_cooldown - step_dt);
+            }
+        }
         sim_advance_timers(self, step_dt, *ev);
+        self.sync_summary(false);
 
         self.accum = math.min(self.accum + step_dt, MED_FIXED_DT * (MED_MAX_SUBSTEPS as f32));
         sub : i64 = 0;
@@ -687,22 +805,23 @@ MedallionSim :: struct {
 
     step_fixed :: (self: *MedallionSim, scale: f32 = 1.0) -> MedTickEvents {
         ev := MedTickEvents{};
-        self.pluck_cooldown = math.max(0.0, self.pluck_cooldown - MED_FIXED_DT);
+        for i in 0..MED_MAX_DRAGS {
+            if self.drags[i].active {
+                self.drags[i].pluck_cooldown = math.max(0.0, self.drags[i].pluck_cooldown - MED_FIXED_DT);
+            }
+        }
         sim_advance_timers(self, MED_FIXED_DT, *ev);
+        self.sync_summary(false);
         sim_step_springs_once(self, scale, *ev);
         ev
     }
 
     on_pointer_up :: (self: *MedallionSim, pointer: u64, unlocked_level: i64, scale: f32 = 1.0) -> MedUpOutcome {
-        ap := self.active_pointer ?? return .none;
-        if ap != pointer return .none;
-
-        prev_phase := self.phase;
-        prev_lv := self.active_level;
-        self.phase = .idle;
-        self.active_pointer = null;
-        self.active_level = null;
-        self.press_elapsed = 0.0;
+        slot_idx := self.find_slot(pointer) ?? return .none;
+        prev_phase := self.drags[slot_idx].phase;
+        prev_lv := self.drags[slot_idx].level;
+        self.drags[slot_idx] = .{};
+        self.sync_summary(true);
 
         if prev_phase == .press or prev_phase == .gripped {
             lv := prev_lv ?? return .none;
@@ -731,14 +850,10 @@ MedallionSim :: struct {
     }
 
     on_pointer_cancel :: (self: *MedallionSim, pointer: u64, scale: f32 = 1.0) {
-        ap := self.active_pointer ?? return;
-        if ap != pointer return;
-
-        prev_lv := self.active_level;
-        self.phase = .idle;
-        self.active_pointer = null;
-        self.active_level = null;
-        self.press_elapsed = 0.0;
+        slot_idx := self.find_slot(pointer) ?? return;
+        prev_lv := self.drags[slot_idx].level;
+        self.drags[slot_idx] = .{};
+        self.sync_summary(true);
 
         if lv := prev_lv {
             node : *MedNodeAnim = *self.nodes[lv - 1];
@@ -746,6 +861,21 @@ MedallionSim :: struct {
             node.gripped = false;
             sim_start_recoil(self, lv, scale, false);
         }
+    }
+
+    cancel_all :: (self: *MedallionSim, scale: f32 = 1.0) {
+        for i in 0..MED_MAX_DRAGS {
+            if !self.drags[i].active continue;
+            prev_lv := self.drags[i].level;
+            self.drags[i] = .{};
+            if lv := prev_lv {
+                node : *MedNodeAnim = *self.nodes[lv - 1];
+                node.pressed = false;
+                node.gripped = false;
+                sim_start_recoil(self, lv, scale, false);
+            }
+        }
+        self.sync_summary(true);
     }
 
     release_from_offset :: (self: *MedallionSim, lv: i64, anchor_map: Point, offset: Point, scale: f32 = 1.0) {
@@ -1027,7 +1157,7 @@ MedallionSim :: struct {
     }
 
     is_animating :: (self: *MedallionSim) -> bool {
-        if self.phase != .idle return true;
+        if self.has_active_pointer() or self.phase != .idle return true;
         for i in 0..LEVEL_COUNT {
             n := self.nodes[i];
             if n.recoiling or n.shaking or n.press_t > 0.001 or n.grip_t > 0.001 or n.tether_glint > 0.001 {
@@ -1041,23 +1171,37 @@ MedallionSim :: struct {
     }
 }
 
-private sim_enter_pull :: (self: *MedallionSim, lv: i64, screen_pos: Point, scroll_y: f32, scale: f32) -> MedMoveOutcome {
-    self.phase = .pull;
-    self.tau_peak_ticked = false;
+private sim_enter_pull :: (
+    self: *MedallionSim,
+    slot: *MedDragSlot,
+    lv: i64,
+    screen_pos: Point,
+    scroll_y: f32,
+    scale: f32,
+) -> MedMoveOutcome {
+    slot.phase = .pull;
+    slot.tau_peak_ticked = false;
     node : *MedNodeAnim = *self.nodes[lv - 1];
     node.pressed = false;
     node.gripped = false;
     node.recoiling = false;
     node.vel = Point.zero();
     node.burst_fired = true;
-    self.last_pluck_u = node.u;
-    sim_update_pull(self, lv, screen_pos, scroll_y, scale)
+    slot.last_pluck_u = node.u;
+    sim_update_pull(self, slot, lv, screen_pos, scroll_y, scale)
 }
 
-private sim_update_pull :: (self: *MedallionSim, lv: i64, screen_pos: Point, scroll_y: f32, scale: f32) -> MedMoveOutcome {
+private sim_update_pull :: (
+    self: *MedallionSim,
+    slot: *MedDragSlot,
+    lv: i64,
+    screen_pos: Point,
+    scroll_y: f32,
+    scale: f32,
+) -> MedMoveOutcome {
     node : *MedNodeAnim = *self.nodes[lv - 1];
     map_pos := Point{ x = screen_pos.x, y = screen_pos.y + scroll_y };
-    f := map_pos.sub(self.grab_map);
+    f := map_pos.sub(slot.grab_map);
     next_u := med_follow_offset(f, scale);
     tau := med_tension(next_u, scale);
     node.u = next_u;
@@ -1066,23 +1210,23 @@ private sim_update_pull :: (self: *MedallionSim, lv: i64, screen_pos: Point, scr
     out := MedMoveOutcome{
         kind = .pulling,
         level = lv,
-        total_dx = screen_pos.x - self.grab_screen.x,
-        total_dy = screen_pos.y - self.grab_screen.y,
+        total_dx = screen_pos.x - slot.grab_screen.x,
+        total_dy = screen_pos.y - slot.grab_screen.y,
         tau = tau,
     };
 
-    du := next_u.distance(self.last_pluck_u);
-    if self.pluck_cooldown <= 0.0 and du >= MED_PLUCK_MIN_DU * scale {
-        self.pluck_cooldown = MED_PLUCK_MIN_GAP;
-        self.last_pluck_u = next_u;
+    du := next_u.distance(slot.last_pluck_u);
+    if slot.pluck_cooldown <= 0.0 and du >= MED_PLUCK_MIN_DU * scale {
+        slot.pluck_cooldown = MED_PLUCK_MIN_GAP;
+        slot.last_pluck_u = next_u;
         out.pluck = MedPluckEvent{
             kind = .pull_stretch,
             tau = tau,
         };
     }
 
-    if tau >= 0.9 and !self.tau_peak_ticked {
-        self.tau_peak_ticked = true;
+    if tau >= 0.9 and !slot.tau_peak_ticked {
+        slot.tau_peak_ticked = true;
         out.haptic = MedHapticEvent{ kind = .soft, intensity = 0.4 };
     }
     out
@@ -1095,6 +1239,7 @@ private sim_start_recoil :: (self: *MedallionSim, lv: i64, scale: f32, allow_bur
         node.u = Point.zero();
         node.vel = Point.zero();
         node.tau = 0.0;
+        node.release_tau = 0.0;
         node.recoiling = false;
         node.burst_fired = true;
         return;
@@ -1107,20 +1252,24 @@ private sim_start_recoil :: (self: *MedallionSim, lv: i64, scale: f32, allow_bur
 }
 
 private sim_advance_timers :: (self: *MedallionSim, dt: f32, ev: *MedTickEvents) {
-    if self.phase == .press {
-        self.press_elapsed += dt;
-        if self.press_elapsed >= MED_GRIP_TIME {
-            if lv := self.active_level {
-                self.phase = .gripped;
-                node : *MedNodeAnim = *self.nodes[lv - 1];
-                node.gripped = true;
-                node.tether_glint = 1.0;
-                ev.gripped_level = lv;
-                push_tick_haptic(ev, MedHapticEvent{ kind = .soft, intensity = 0.3 });
+    for i in 0..MED_MAX_DRAGS {
+        slot : *MedDragSlot = *self.drags[i];
+        if !slot.active continue;
+        if slot.phase == .press {
+            slot.press_elapsed += dt;
+            if slot.press_elapsed >= MED_GRIP_TIME {
+                if lv := slot.level {
+                    slot.phase = .gripped;
+                    node : *MedNodeAnim = *self.nodes[lv - 1];
+                    node.gripped = true;
+                    node.tether_glint = 1.0;
+                    if ev.gripped_level == null { ev.gripped_level = lv; }
+                    push_tick_haptic(ev, MedHapticEvent{ kind = .soft, intensity = 0.3 });
+                }
             }
+        } else if slot.phase == .gripped {
+            slot.press_elapsed += dt;
         }
-    } else if self.phase == .gripped {
-        self.press_elapsed += dt;
     }
 
     for i in 0..LEVEL_COUNT {
@@ -1322,11 +1471,49 @@ private draw_four_star :: (rc: *RenderContext, cx: f32, cy: f32, r: f32, angle: 
     rc.addFill(*inner, core, .nonZero, xf);
 }
 
-private draw_gold_star_stud :: (rc: *RenderContext, cx: f32, cy: f32, stud_r: f32, xform: Affine) {
-    gold_hi := Color{ r = 255, g = 236, b = 152, a = 255 };
-    gold_mid := Color{ r = 242, g = 188, b = 58,  a = 255 };
-    gold_lo := Color{ r = 166, g = 100, b = 18,  a = 255 };
-    key := Color{ r = 74, g = 40, b = 8, a = MED_KEYLINE_ALPHA };
+MED_STAR_SLOT_LEFT   :f32: -30.0 * math.DEG2RAD;
+MED_STAR_SLOT_CENTER :f32: 0.0;
+MED_STAR_SLOT_RIGHT  :f32: 30.0 * math.DEG2RAD;
+
+MedStarStud :: struct {
+    angle: f32 = 0.0;
+    scale: f32 = 1.0;
+    flash: f32 = 0.0;
+    alpha: f32 = 1.0;
+}
+
+med_star_stud_angles :: (stars: i64, out: *[3]f32) -> i64 {
+    n := math.clamp(stars, 0, 3);
+    if n == 1 {
+        out.*[0] = MED_STAR_SLOT_CENTER;
+    } else if n == 2 {
+        out.*[0] = MED_STAR_SLOT_LEFT;
+        out.*[1] = MED_STAR_SLOT_RIGHT;
+    } else if n == 3 {
+        out.*[0] = MED_STAR_SLOT_LEFT;
+        out.*[1] = MED_STAR_SLOT_CENTER;
+        out.*[2] = MED_STAR_SLOT_RIGHT;
+    }
+    n
+}
+
+med_default_star_studs :: (stars: i64, out: *[3]MedStarStud) -> i64 {
+    angles : [3]f32;
+    n := med_star_stud_angles(stars, *angles);
+    for k in 0..n {
+        out.*[k] = MedStarStud{ angle = angles[k], scale = 1.0, flash = 0.0, alpha = 1.0 };
+    }
+    n
+}
+
+private draw_gold_star_stud :: (rc: *RenderContext, cx: f32, cy: f32, stud_r: f32, flash: f32, alpha: f32, xform: Affine) {
+    a_c := math.clamp(alpha, 0.0, 1.0);
+    if stud_r <= 0.4 or a_c <= 0.01 return;
+    a_u8 := alpha_u8(a_c);
+    gold_hi := Color{ r = 255, g = 236, b = 152, a = a_u8 };
+    gold_mid := Color{ r = 242, g = 188, b = 58,  a = a_u8 };
+    gold_lo := Color{ r = 166, g = 100, b = 18,  a = a_u8 };
+    key := Color{ r = 74, g = 40, b = 8, a = alpha_u8((MED_KEYLINE_ALPHA as f32 / 255.0) * a_c) };
 
     base := Path.init();
     defer base.deinit();
@@ -1335,7 +1522,7 @@ private draw_gold_star_stud :: (rc: *RenderContext, cx: f32, cy: f32, stud_r: f3
 
     inner := Path.init();
     defer inner.deinit();
-    inner.addCircle(cx, cy, math.max(1.5, stud_r - 1.0));
+    inner.addCircle(cx, cy, math.max(1.2, stud_r - 1.0));
     rc.addFill(*inner, gold_mid, .nonZero, xform);
 
     star := Path.init();
@@ -1344,6 +1531,16 @@ private draw_gold_star_stud :: (rc: *RenderContext, cx: f32, cy: f32, stud_r: f3
     rc.addFill(*star, gold_hi, .nonZero, xform);
 
     draw_lower_keyline_arc(rc, cx, cy, stud_r, key, xform);
+
+    fl := math.clamp(flash, 0.0, 1.0);
+    if fl > 0.01 {
+        rc.addFill(*base, Color{ r = 255, g = 252, b = 236, a = alpha_u8(0.55 * fl * a_c) }, .nonZero, xform);
+        glint := Path.init();
+        defer glint.deinit();
+        build_four_star(*glint, stud_r * (1.15 + 0.65 * fl));
+        gxf := Affine.translation(cx, cy).then(xform);
+        rc.addFill(*glint, Color{ r = 255, g = 255, b = 248, a = alpha_u8(0.95 * fl * a_c) }, .nonZero, gxf);
+    }
 }
 
 draw_done_star_studs :: (
@@ -1351,34 +1548,23 @@ draw_done_star_studs :: (
     zone: Zone,
     anchor: Point,
     r: f32,
-    stars: i64,
+    studs: []MedStarStud,
     pull_u: Point = .{ x = 0.0, y = 0.0 },
     tau: f32 = 0.0,
 ) {
-    n := math.clamp(stars, 0, 3);
+    n := math.min(studs.len, 3);
     if n <= 0 or r <= 1.0 return;
 
     xform := socket_pull_xform(anchor, pull_u, tau);
     rim_r := med_socket_rim_r(zone, r);
     stud_r := math.max(3.6, 0.145 * r);
 
-    angles : [3]f32;
-    if n == 1 {
-        angles[0] = 0.0;
-    } else if n == 2 {
-        angles[0] = -30.0 * math.DEG2RAD;
-        angles[1] = 30.0 * math.DEG2RAD;
-    } else {
-        angles[0] = -30.0 * math.DEG2RAD;
-        angles[1] = 0.0;
-        angles[2] = 30.0 * math.DEG2RAD;
-    }
-
     for k in 0..n {
-        ang := angles[k];
-        sx := anchor.x + rim_r * math.sin(ang);
-        sy := anchor.y + rim_r * math.cos(ang);
-        draw_gold_star_stud(rc, sx, sy, stud_r, xform);
+        st := studs[k];
+        if st.scale <= 0.01 or st.alpha <= 0.01 continue;
+        sx := anchor.x + rim_r * math.sin(st.angle);
+        sy := anchor.y + rim_r * math.cos(st.angle);
+        draw_gold_star_stud(rc, sx, sy, stud_r * st.scale, st.flash, st.alpha, xform);
     }
 }
 
@@ -1999,7 +2185,9 @@ draw_biome_socket :: (
     draw_pull_rim_arc(rc, zone, anchor, r, pull_u, tau, pal.accent, xf);
 
     if draw_stars and !locked and !is_current and stars > 0 {
-        draw_done_star_studs(rc, zone, anchor, r, stars, pull_u, tau);
+        studs : [3]MedStarStud;
+        n := med_default_star_studs(stars, *studs);
+        draw_done_star_studs(rc, zone, anchor, r, studs[0..n], pull_u, tau);
     }
 }
 

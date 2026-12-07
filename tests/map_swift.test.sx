@@ -1,0 +1,744 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/test.sx";
+@import "modules/gpu/types.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/fluent/view.sx";
+@import "modules/ui/fluent/identity.sx";
+@import "src/save/save.sx";
+@import "src/game/levels.sx";
+@import "src/game/board.sx";
+@import "src/game/board_layout.sx";
+@import "src/game/board_anim.sx";
+@import "src/game/session.sx";
+@import "src/game/medallions.sx";
+@import "src/game/swift3d.sx";
+@import "src/game/map_swift.sx";
+@import "src/game/layout_tier.sx";
+@import "src/views/board_view.sx";
+@import "src/views/menu.sx";
+
+msTest :: scope {
+    VP :: Frame.make(0.0, 0.0, 402.0, 874.0);
+
+    make_nodes :: (sess: *Session, scroll_y: f32, out_pts: *[LEVEL_COUNT]Point, out_radii: *[LEVEL_COUNT]f32) -> f32 {
+        anchors : [LEVEL_COUNT]Point;
+        map_node_anchors_map(VP, *anchors, out_radii, sess);
+        for i in 0..LEVEL_COUNT {
+            out_pts.*[i] = Point{ x = anchors[i].x, y = anchors[i].y - scroll_y };
+        }
+        map_med_scale(VP)
+    }
+
+    poses_approx_equal :: (a: SwiftPose, b: SwiftPose, eps: f32) -> bool {
+        math.abs(a.gx - b.gx) <= eps
+            and math.abs(a.gy - b.gy) <= eps
+            and math.abs(a.z - b.z) <= eps
+            and math.abs(math.sin(a.yaw - b.yaw)) <= eps
+            and math.abs(math.cos(a.yaw - b.yaw) - 1.0) <= eps
+            and math.abs(a.pitch - b.pitch) <= eps
+            and math.abs(math.sin(a.roll - b.roll)) <= eps
+            and math.abs(math.cos(a.roll - b.roll) - 1.0) <= eps
+            and math.abs(a.body_scale_y - b.body_scale_y) <= eps
+            and math.abs(a.wing_in_flap - b.wing_in_flap) <= eps
+            and math.abs(a.wing_out_flap - b.wing_out_flap) <= eps
+            and math.abs(a.tail_spread - b.tail_spread) <= eps
+            and math.abs(a.tail_lift - b.tail_lift) <= eps
+    }
+
+    bones_equal :: (a: BoneMatrix, b: BoneMatrix) -> bool {
+        for r in 0..3 {
+            for c in 0..4 {
+                if a.rows[r][c] != b.rows[r][c] return false;
+            }
+        }
+        true
+    }
+}
+
+@test("9-slot bone bank math, slab pitch 0.0975, slot-8 isolation, and map_live survival across aerial pass") {
+    try test.expectEqual(SWIFT_MAX_SLOTS, 8);
+    try test.expectEqual(SWIFT_MAP_SLOT, 8);
+    try test.expectEqual(SWIFT_BANK_SLOTS, 9);
+    try test.expectEqual(SWIFT_TOTAL_BONES, 72);
+    try test.expect(SWIFT_TOTAL_BONES <= GPU_MAX_BONES);
+    try test.expectEqual(SWIFT_BANK_VERTS, 5184);
+
+    p0 := SwiftPose{ gx = 2.0, gy = 3.0, z = 0.85, visible = true };
+    prev_slab : f32 = 1.0;
+    for slot in 0..SWIFT_BANK_SLOTS {
+        pp := swift_proj_params(Point.zero(), 30.0, 402.0, 874.0, *p0, 1.0, slot);
+        want := 0.89 - (slot as f32) * 0.0975;
+        try test.expectApproxEqual(pp.slab_center, want, 0.0005 as f32);
+        try test.expect(0.05 < pp.slab_center and pp.slab_center < 0.95);
+        try test.expect(pp.slab_center < prev_slab);
+        prev_slab = pp.slab_center;
+    }
+
+    sess := Session{};
+    sess.start(save_defaults());
+    pts : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    s := msTest.make_nodes(*sess, 0.0, *pts, *radii);
+
+    // Put slot 0..7 sentinel bone values and ensure map_swift_draw touches only bones 64..71.
+    bank := SwiftMeshBank{};
+    palette : [GPU_MAX_BONES]BoneMatrix;
+    sentinel := BoneMatrix{
+        rows = .[
+            .[ 7.0, 0.0, 0.0, 1.5 ],
+            .[ 0.0, 7.0, 0.0, 2.5 ],
+            .[ 0.0, 0.0, 7.0, 3.5 ],
+        ],
+    };
+    for i in 0..GPU_MAX_BONES { palette[i] = sentinel; }
+
+    st := SwiftRenderState{
+        bank = *bank,
+        palette = *palette,
+        gpu_ready = false,
+        active_slots = 0,
+        map_live = false,
+    };
+
+    sin := MapSwiftInput{
+        node_pts = *pts,
+        node_radii = *radii,
+        frontier = 1,
+        all_cleared = false,
+        scale_s = s,
+        clock = 0.0,
+    };
+    sf := map_swift_frame(*sin, .{});
+
+    // Place mask around bird so map_swift_draw executes.
+    mask := Frame.make(0.0, sf.bird_pt.y - 200.0, 402.0, 400.0);
+    tree := RenderTree.init();
+    defer tree.deinit();
+    rc := RenderContext.init(*tree);
+    map_swift_draw(*rc, *sin, .{}, *sf, 402.0, 874.0, mask, Point.zero(),
+        st.bank, st.palette, st.gpu_ready, *st.map_live, false);
+
+    try test.expect(st.map_live);
+    for i in 0..64 {
+        try test.expect(msTest.bones_equal(palette[i], sentinel));
+    }
+    changed_map_bones : i64 = 0;
+    for i in 64..72 {
+        if !msTest.bones_equal(palette[i], sentinel) { changed_map_bones += 1; }
+    }
+    try test.expectEqual(changed_map_bones, 8);
+    for i in 72..GPU_MAX_BONES {
+        try test.expect(msTest.bones_equal(palette[i], sentinel));
+    }
+
+    // Board aerial pass resets active_slots without clearing map_live.
+    anim := BoardAnim{};
+    anim.init();
+    defer anim.deinit();
+    lay : BoardLayout;
+    lay.compute(msTest.VP, EdgeInsets.zero());
+    st.active_slots = 3;
+    layer := SwiftOverlayLayer{
+        anim = *anim,
+        swift_state = *st,
+        grid = lay,
+        pass = .aerial,
+    };
+    t2 := RenderTree.init();
+    defer t2.deinit();
+    rc2 := RenderContext.init(*t2);
+    layer.render(*rc2, msTest.VP);
+    try test.expectEqual(st.active_slots, 0);
+    try test.expect(st.map_live);
+}
+
+@test("hover center matches map_frontier_marker_y_center, half-extent scales as 21*s, guide dip drops 10*s, and modes derive") {
+    sess := Session{};
+    sess.start(save_defaults());
+    anchors : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    map_node_anchors_map(msTest.VP, *anchors, *radii, *sess);
+    s := map_med_scale(msTest.VP);
+    scroll_y : f32 = 1200.0;
+    pts : [LEVEL_COUNT]Point;
+    for i in 0..LEVEL_COUNT {
+        pts[i] = Point{ x = anchors[i].x, y = anchors[i].y - scroll_y };
+    }
+
+    try test.expectApproxEqual(map_frontier_marker_half_h(s), 21.0 * s, 0.0001 as f32);
+    try test.expectApproxEqual(map_frontier_marker_half_h(1.25), 26.25 as f32, 0.0001 as f32);
+
+    sin := MapSwiftInput{
+        node_pts = *pts,
+        node_radii = *radii,
+        frontier = 1,
+        all_cleared = false,
+        scale_s = s,
+        clock = 0.0,
+    };
+    f0 := map_swift_frame(*sin, .{});
+    try test.expectEqual(f0.mode, .hover);
+    want_y := map_frontier_marker_y_center(anchors[0].y, scroll_y, radii[0], s);
+    try test.expectApproxEqual(f0.bird_pt.y, want_y, 0.02 as f32);
+    try test.expectApproxEqual(f0.pose.z, MAP_SWIFT_HOVER_Z, 0.0001 as f32);
+
+    // 10*s guide dip drops bird_pt.y by exactly 10*s and pitches head down to -20 deg.
+    sin_dip := sin;
+    sin_dip.guide_dip = 10.0 * s;
+    f_dip := map_swift_frame(*sin_dip, .{});
+    try test.expectApproxEqual(f_dip.bird_pt.y - f0.bird_pt.y, 10.0 * s, 0.02 as f32);
+    try test.expectApproxEqual(f_dip.pose.head_pitch, -20.0 * math.DEG2RAD, 0.002 as f32);
+
+    // Level 15 hover points straight up (yaw 0 at t = 0).
+    sin_l15 := sin;
+    sin_l15.frontier = 15;
+    f_l15 := map_swift_frame(*sin_l15, .{});
+    try test.expectEqual(f_l15.mode, .hover);
+    try test.expectApproxEqual(f_l15.pose.yaw, 0.0 as f32, 0.001 as f32);
+
+    // Unlock active -> flight mode.
+    sin_fl := sin;
+    sin_fl.frontier = 2;
+    sin_fl.unlock_level = 2;
+    sin_fl.unlock_age = 0.25;
+    f_fl := map_swift_frame(*sin_fl, .{});
+    try test.expectEqual(f_fl.mode, .flight);
+
+    // All cleared -> summit orbit at level 15 with warm gold aura.
+    sin_sum := sin;
+    sin_sum.frontier = 15;
+    sin_sum.all_cleared = true;
+    f_sum0 := map_swift_frame(*sin_sum, .{});
+    try test.expectEqual(f_sum0.mode, .summit);
+    try test.expectApproxEqual(f_sum0.warm_gold_aura, 1.0 as f32, 0.001 as f32);
+    g15 := map_swift_roost_ground(pts[14], radii[14], s);
+    try test.expectApproxEqual(f_sum0.ground_pt.x - g15.x, 16.0 * s, 0.05 as f32);
+    try test.expectApproxEqual(f_sum0.ground_pt.y - g15.y, 0.0 as f32, 0.05 as f32);
+    sin_sum.clock = 7.2 * 0.25;
+    f_sumq := map_swift_frame(*sin_sum, .{});
+    try test.expectApproxEqual(f_sumq.ground_pt.x - g15.x, 0.0 as f32, 0.05 as f32);
+    try test.expectApproxEqual(f_sumq.ground_pt.y - g15.y, -7.0 * s, 0.05 as f32);
+    try test.expectApproxEqual(f_sumq.pose.z, 1.15 as f32, 0.01 as f32);
+}
+
+@test("unlock flight matches old hover at age 0, arrives at 0.50 s, settles at 0.95 s, and Reduce Motion fades") {
+    sess := Session{};
+    d := save_defaults();
+    save_record_level(*d, 1, 2200, 2);
+    sess.start(d);
+    pts : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    s := msTest.make_nodes(*sess, 1200.0, *pts, *radii);
+
+    h_old_in := MapSwiftInput{
+        node_pts = *pts,
+        node_radii = *radii,
+        frontier = 1,
+        scale_s = s,
+        clock = 1.25,
+    };
+    h_old := map_swift_frame(*h_old_in, .{});
+
+    fl_in := MapSwiftInput{
+        node_pts = *pts,
+        node_radii = *radii,
+        frontier = 2,
+        scale_s = s,
+        clock = 1.25,
+        unlock_level = 2,
+        unlock_age = 0.0,
+    };
+    f_start := map_swift_frame(*fl_in, .{});
+    try test.expect(msTest.poses_approx_equal(f_start.pose, h_old.pose, 0.002));
+
+    fl_in.unlock_age = 0.50;
+    f_arr := map_swift_frame(*fl_in, .{});
+    g_new := map_swift_roost_ground(pts[1], radii[1], s);
+    try test.expectApproxEqual(f_arr.ground_pt.x, g_new.x, 0.05 as f32);
+    try test.expectApproxEqual(f_arr.ground_pt.y, g_new.y, 0.05 as f32);
+
+    fl_in.clock = 2.20;
+    fl_in.unlock_age = 0.95;
+    f_set := map_swift_frame(*fl_in, .{});
+    h_new_in := MapSwiftInput{
+        node_pts = *pts,
+        node_radii = *radii,
+        frontier = 2,
+        scale_s = s,
+        clock = 2.20,
+    };
+    h_new := map_swift_frame(*h_new_in, .{});
+    try test.expect(msTest.poses_approx_equal(f_set.pose, h_new.pose, 0.002));
+
+    // Tick event arrival fires once when crossing 0.50 s.
+    sw := MapSwift{};
+    arr_count : i64 = 0;
+    for step in 0..80 {
+        t := (step as f32) * 0.01;
+        tin := fl_in;
+        tin.clock = t;
+        tin.unlock_age = t;
+        ev := sw.tick(*tin, 1200.0, 0.01);
+        if ev.arrived {
+            arr_count += 1;
+            try test.expect(t >= 0.50 and t < 0.52);
+        }
+        try test.expect(!ev.gem_pass);
+    }
+    try test.expectEqual(arr_count, 1);
+
+    // Reduce Motion: static hover regardless of clock, fade out 0..0.18 at old node, fade in 0.18..0.36 at new node.
+    rm_h0 := h_new_in;
+    rm_h0.reduce_motion = true;
+    rm_h0.clock = 0.0;
+    rm_h1 := rm_h0;
+    rm_h1.clock = 3.75;
+    try test.expect(msTest.poses_approx_equal(
+        map_swift_frame(*rm_h0, .{}).pose,
+        map_swift_frame(*rm_h1, .{}).pose,
+        0.0001));
+
+    rm_fl := fl_in;
+    rm_fl.reduce_motion = true;
+    rm_fl.unlock_age = 0.09;
+    f_rm_out := map_swift_frame(*rm_fl, .{});
+    try test.expectApproxEqual(f_rm_out.opacity, 0.5 as f32, 0.01 as f32);
+    g_old := map_swift_roost_ground(pts[0], radii[0], s);
+    try test.expectApproxEqual(f_rm_out.ground_pt.x, g_old.x, 0.05 as f32);
+
+    rm_fl.unlock_age = 0.27;
+    f_rm_in := map_swift_frame(*rm_fl, .{});
+    try test.expectApproxEqual(f_rm_in.opacity, 0.5 as f32, 0.01 as f32);
+    try test.expectApproxEqual(f_rm_in.ground_pt.x, g_new.x, 0.05 as f32);
+}
+
+@test("zone-crossing flights reach apex 2.6 with 360 deg barrel roll and gem pop at 0.16 s while 4->5 stays standard") {
+    try test.expect(map_swift_is_crossing(4));
+    try test.expect(map_swift_is_crossing(7));
+    try test.expect(map_swift_is_crossing(10));
+    try test.expect(map_swift_is_crossing(13));
+    try test.expect(!map_swift_is_crossing(2));
+    try test.expect(!map_swift_is_crossing(5));
+    try test.expect(!map_swift_is_crossing(15));
+
+    sess := Session{};
+    d := save_defaults();
+    for lv in 1..=3 { save_record_level(*d, lv, 3000, 3); }
+    sess.start(d);
+    pts : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    s := msTest.make_nodes(*sess, 800.0, *pts, *radii);
+
+    cin := MapSwiftInput{
+        node_pts = *pts,
+        node_radii = *radii,
+        frontier = 4,
+        scale_s = s,
+        clock = 0.0,
+        unlock_level = 4,
+        unlock_age = 0.0,
+    };
+
+    max_z_cross : f32 = 0.0;
+    for step in 0..=44 {
+        cin.unlock_age = 0.06 + (step as f32) * 0.01;
+        f := map_swift_frame(*cin, .{});
+        if f.pose.z > max_z_cross { max_z_cross = f.pose.z; }
+    }
+    try test.expectApproxEqual(max_z_cross, 2.60 as f32, 0.06 as f32);
+
+    // Net roll across 0.10..0.40 is 360 deg (TAU) relative to the unrolled bank.
+    cin.unlock_age = 0.10;
+    r_start := map_swift_frame(*cin, .{}).pose.roll;
+    cin.unlock_age = 0.25;
+    r_mid := map_swift_frame(*cin, .{}).pose.roll;
+    cin.unlock_age = 0.40;
+    r_end := map_swift_frame(*cin, .{}).pose.roll;
+    try test.expect(math.abs(r_mid - r_start) > 2.4);
+    try test.expectApproxEqual(math.abs(r_end - r_start), math.TAU, 0.5 as f32);
+
+    // Arrival stays at 0.50 s and gem_pass fires once at 0.16 s.
+    cin.unlock_age = 0.50;
+    g4 := map_swift_roost_ground(pts[3], radii[3], s);
+    f_arr := map_swift_frame(*cin, .{});
+    try test.expectApproxEqual(f_arr.ground_pt.x, g4.x, 0.05 as f32);
+    try test.expectApproxEqual(f_arr.ground_pt.y, g4.y, 0.05 as f32);
+
+    gp := map_swift_crossing_gem_pop(4, 0.16, false, false);
+    try test.expectEqual(try test.expectNonNull(gp.boundary_idx), 0);
+    try test.expectApproxEqual(gp.pop, 1.0 as f32, 0.01 as f32);
+    _ = try test.expectNonNull(gp.motes_age);
+
+    sw := MapSwift{};
+    gem_hits : i64 = 0;
+    arr_hits : i64 = 0;
+    for step in 0..60 {
+        t := (step as f32) * 0.01;
+        cin.clock = t;
+        cin.unlock_age = t;
+        ev := sw.tick(*cin, 800.0, 0.01);
+        if ev.gem_pass {
+            gem_hits += 1;
+            try test.expect(t >= 0.16 and t < 0.18);
+        }
+        if ev.arrived { arr_hits += 1; }
+    }
+    try test.expectEqual(gem_hits, 1);
+    try test.expectEqual(arr_hits, 1);
+
+    // 4->5 is unchanged (standard apex ~1.98, no gem_pass).
+    save_record_level(*d, 4, 3000, 3);
+    sess.start(d);
+    _ = msTest.make_nodes(*sess, 800.0, *pts, *radii);
+    std_in := MapSwiftInput{
+        node_pts = *pts,
+        node_radii = *radii,
+        frontier = 5,
+        scale_s = s,
+        clock = 0.0,
+        unlock_level = 5,
+        unlock_age = 0.0,
+    };
+    max_z_std : f32 = 0.0;
+    for step in 0..=44 {
+        std_in.unlock_age = 0.06 + (step as f32) * 0.01;
+        f := map_swift_frame(*std_in, .{});
+        if f.pose.z > max_z_std { max_z_std = f.pose.z; }
+    }
+    try test.expectApproxEqual(max_z_std, 1.98 as f32, 0.06 as f32);
+    try test.expectNull(map_swift_crossing_gem_pop(5, 0.16, false, false).boundary_idx);
+}
+
+@test("session just_improved covers replay improvements, equal stars, sub-15 unlocks, and level 15 first clear") {
+    g_persist_capture = true;
+    defer { g_persist_capture = false; }
+
+    sess := Session{};
+    sess.start(save_defaults());
+
+    // First clear below 15 sets unlock only.
+    try test.expect(sess.play_level(1));
+    sess.on_win_immediate(1800, 1);
+    try test.expectEqual(try test.expectNonNull(sess.just_unlocked_level), 2);
+    try test.expectNull(sess.just_improved);
+
+    // Replay with equal stars sets nothing.
+    sess.just_unlocked_level = null;
+    try test.expect(sess.play_level(1));
+    sess.on_win_immediate(1900, 1);
+    try test.expectNull(sess.just_unlocked_level);
+    try test.expectNull(sess.just_improved);
+
+    // Replay with more stars sets just_improved (1->3).
+    try test.expect(sess.play_level(1));
+    sess.on_win_immediate(4200, 3);
+    try test.expectNull(sess.just_unlocked_level);
+    si := try test.expectNonNull(sess.just_improved);
+    try test.expectEqual(si.level, 1);
+    try test.expectEqual(si.old_stars, 1 as u8);
+    try test.expectEqual(si.new_stars, 3 as u8);
+
+    // First clear of level 15 sets just_improved with old_stars = 0 and no unlock.
+    d14 := save_defaults();
+    for lv in 1..=14 { save_record_level(*d14, lv, 3000, 2); }
+    sess.start(d14);
+    try test.expect(sess.play_level(15));
+    sess.on_win_immediate(9000, 2);
+    try test.expectNull(sess.just_unlocked_level);
+    si15 := try test.expectNonNull(sess.just_improved);
+    try test.expectEqual(si15.level, 15);
+    try test.expectEqual(si15.old_stars, 0 as u8);
+    try test.expectEqual(si15.new_stars, 2 as u8);
+}
+
+@test("star polish stages studs, aligns bird on slot radials, fires events, handles L15 summit, and Reduce Motion") {
+    sess := Session{};
+    d := save_defaults();
+    save_record_level(*d, 1, 3000, 3);
+    save_record_level(*d, 2, 4200, 3);
+    sess.start(d);
+    pts : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    s := msTest.make_nodes(*sess, 1100.0, *pts, *radii);
+
+    roost_g := map_swift_roost_ground(pts[2], radii[2], s);
+    c2 := pts[1];
+    r2 := radii[1];
+    rim2 := med_socket_rim_r(level(2).zone, r2);
+
+    // Staging 1->3: 1 stud before beat 1, 2 studs after beat 1, 3 studs after beat 3.
+    si13 := MapStarImprove{ level = 2, old_stars = 1, new_stars = 3 };
+    t13 := map_swift_polish_timings(roost_g, c2, 2, 3, s, false);
+    studs : [3]MedStarStud;
+    try test.expectEqual(map_swift_staged_studs(si13, 0.0, t13, false, *studs), 1);
+    try test.expectApproxEqual(studs[0].angle, MED_STAR_SLOT_CENTER, 0.001 as f32);
+    try test.expectEqual(map_swift_staged_studs(si13, t13.t_polish + 0.30, t13, false, *studs), 2);
+    try test.expectEqual(map_swift_staged_studs(si13, t13.t_polish + 0.55, t13, false, *studs), 2);
+    try test.expectEqual(map_swift_staged_studs(si13, t13.t_polish + 0.80, t13, false, *studs), 3);
+
+    // Staging 1->2 slides old stud from 0 deg to -30 deg in last 0.18 s of approach.
+    si12 := MapStarImprove{ level = 2, old_stars = 1, new_stars = 2 };
+    t12 := map_swift_polish_timings(roost_g, c2, 2, 2, s, false);
+    try test.expectEqual(map_swift_staged_studs(si12, 0.0, t12, false, *studs), 1);
+    try test.expectApproxEqual(studs[0].angle, MED_STAR_SLOT_CENTER, 0.001 as f32);
+    try test.expectEqual(map_swift_staged_studs(si12, t12.d_approach - 0.09, t12, false, *studs), 1);
+    try test.expect(studs[0].angle < -0.10 and studs[0].angle > MED_STAR_SLOT_LEFT + 0.05);
+    try test.expectEqual(map_swift_staged_studs(si12, t12.d_approach, t12, false, *studs), 1);
+    try test.expectApproxEqual(studs[0].angle, MED_STAR_SLOT_LEFT, 0.001 as f32);
+    try test.expectEqual(map_swift_staged_studs(si12, t12.t_polish + 0.80, t12, false, *studs), 2);
+
+    // Staging 2->3 keeps -30 and +30 and adds middle 0 deg at beat 2.
+    si23 := MapStarImprove{ level = 2, old_stars = 2, new_stars = 3 };
+    try test.expectEqual(map_swift_staged_studs(si23, t13.t_polish + 0.30, t13, false, *studs), 2);
+    try test.expectEqual(map_swift_staged_studs(si23, t13.t_polish + 0.55, t13, false, *studs), 3);
+    try test.expectApproxEqual(studs[1].angle, MED_STAR_SLOT_CENTER, 0.001 as f32);
+
+    // Pose lies on each slot's radial at its beat and equals live roost hover pose at t_total.
+    pin := MapSwiftInput{
+        node_pts = *pts,
+        node_radii = *radii,
+        frontier = 3,
+        all_cleared = false,
+        scale_s = s,
+        clock = 0.0,
+        star_improve = si13,
+        star_improve_age = 0.0,
+    };
+    slot_angs : [3]f32 = .[ MED_STAR_SLOT_LEFT, MED_STAR_SLOT_CENTER, MED_STAR_SLOT_RIGHT ];
+    r_p := rim2 + 16.0 * s;
+    for k in 0..3 {
+        pin.star_improve_age = t13.t_polish + ((k + 1) as f32) * 0.25;
+        fp := map_swift_frame(*pin, .{});
+        try test.expectApproxEqual(fp.bird_pt.x, c2.x + r_p * math.sin(slot_angs[k]), 0.05 as f32);
+        try test.expectApproxEqual(fp.bird_pt.y, c2.y + r_p * math.cos(slot_angs[k]), 0.05 as f32);
+    }
+
+    pin.clock = t13.t_total;
+    pin.star_improve_age = t13.t_total;
+    fp_end := map_swift_frame(*pin, .{});
+    h_in := MapSwiftInput{
+        node_pts = *pts,
+        node_radii = *radii,
+        frontier = 3,
+        all_cleared = false,
+        scale_s = s,
+        clock = t13.t_total,
+    };
+    try test.expect(msTest.poses_approx_equal(fp_end.pose, map_swift_frame(*h_in, .{}).pose, 0.002));
+
+    // Events for 1->3: ordinals 2 and 3 once each plus perfect.
+    sw := MapSwift{};
+    ord_counts : [4]i64 = .[ 0, 0, 0, 0 ];
+    perf_count : i64 = 0;
+    steps := ((t13.t_total / 0.01) as i64) + 5;
+    for step in 0..steps {
+        t := (step as f32) * 0.01;
+        pin.clock = t;
+        pin.star_improve_age = t;
+        ev := sw.tick(*pin, 1100.0, 0.01);
+        for k in 0..ev.star_lit_count {
+            o := ev.star_lits[k];
+            if o >= 1 and o <= 3 { ord_counts[o] += 1; }
+        }
+        if ev.perfect { perf_count += 1; }
+    }
+    try test.expectEqual(ord_counts[1], 0);
+    try test.expectEqual(ord_counts[2], 1);
+    try test.expectEqual(ord_counts[3], 1);
+    try test.expectEqual(perf_count, 1);
+
+    // Reduce Motion polish: fires one event (new_stars = 3) and no perfect.
+    sw_rm := MapSwift{};
+    rm_events : i64 = 0;
+    rm_last_ord : i64 = 0;
+    rm_perf : i64 = 0;
+    for step in 0..30 {
+        t := (step as f32) * 0.01;
+        pin_rm := pin;
+        pin_rm.reduce_motion = true;
+        pin_rm.clock = t;
+        pin_rm.star_improve_age = t;
+        ev := sw_rm.tick(*pin_rm, 1100.0, 0.01);
+        rm_events += ev.star_lit_count;
+        if o := ev.star_lit { rm_last_ord = o; }
+        if ev.perfect { rm_perf += 1; }
+    }
+    try test.expectEqual(rm_events, 1);
+    try test.expectEqual(rm_last_ord, 3);
+    try test.expectEqual(rm_perf, 0);
+
+    // Level 15 first clear ends in live summit pose.
+    d15 := save_defaults();
+    for lv in 1..=15 { save_record_level(*d15, lv, 5000, 3); }
+    sess15 := Session{};
+    sess15.start(d15);
+    _ = msTest.make_nodes(*sess15, 0.0, *pts, *radii);
+    si15 := MapStarImprove{ level = 15, old_stars = 0, new_stars = 3 };
+    g15 := map_swift_roost_ground(pts[14], radii[14], s);
+    t15 := map_swift_polish_timings(g15, pts[14], 15, 3, s, false);
+    try test.expectApproxEqual(t15.d_approach, 0.20 as f32, 0.001 as f32);
+    try test.expectApproxEqual(t15.d_return, 0.45 as f32, 0.001 as f32);
+    p15_in := MapSwiftInput{
+        node_pts = *pts,
+        node_radii = *radii,
+        frontier = 15,
+        all_cleared = true,
+        scale_s = s,
+        clock = t15.t_total,
+        star_improve = si15,
+        star_improve_age = t15.t_total,
+    };
+    sum_in := MapSwiftInput{
+        node_pts = *pts,
+        node_radii = *radii,
+        frontier = 15,
+        all_cleared = true,
+        scale_s = s,
+        clock = t15.t_total,
+    };
+    try test.expect(msTest.poses_approx_equal(
+        map_swift_frame(*p15_in, .{}).pose,
+        map_swift_frame(*sum_in, .{}).pose,
+        0.002));
+
+    // Non-blocking interruption clears star_improve and restores settled state.
+    ms := MapState{};
+    ms.focus_level(2, msTest.VP, false, EdgeInsets.zero(), .{}, *sess);
+    ms.begin_star_improve(StarImprove{ level = 2, old_stars = 1, new_stars = 3 }, 0.0);
+    try test.expect(!ms.is_settled());
+    ms.clear_star_improve();
+    try test.expect(ms.is_settled());
+}
+
+@test("passive tap flutter respects medallion overlap, tap slop, roost crest, and busy guards") {
+    sess := Session{};
+    sess.start(save_defaults());
+    ms := MapState{};
+    ms.focus_level(1, msTest.VP, false, EdgeInsets.zero(), .{}, *sess);
+
+    anchors : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    map_node_anchors_map(msTest.VP, *anchors, *radii, *sess);
+    s := map_med_scale(msTest.VP);
+
+    _ = ms.tick_swift(0.016, msTest.VP, 0.0, EdgeInsets.zero(), .{}, false, *sess, null);
+    try test.expect(ms.swift.last_bird_valid);
+    bird_pt := ms.swift.last_bird_pt;
+    med1_screen := Point{ x = anchors[0].x, y = anchors[0].y - ms.scroll_y };
+
+    // Overlap point inside both medallion hit circle and bird circle goes to medallion.
+    overlap_pt := Point{ x = med1_screen.x, y = med1_screen.y - radii[0] - 2.0 * s };
+    try test.expect(overlap_pt.distance(bird_pt) <= MAP_SWIFT_FLUTTER_TAP_R * s);
+    down_overlap := ms.medallions.on_pointer_down(1, overlap_pt, ms.scroll_y, 0.0,
+        anchors[0..LEVEL_COUNT], radii[0..LEVEL_COUNT], sess.unlocked(), s);
+    claimed := match down_overlap {
+        case .claimed_press: true;
+        else: false;
+    };
+    try test.expect(claimed);
+    ms.medallions.on_pointer_cancel(1, s);
+
+    // Drag past DRAG_TAP_SLOP over the bird does not flutter.
+    tap_pt := Point{ x = bird_pt.x, y = bird_pt.y - 6.0 * s };
+    down_bird := ms.medallions.on_pointer_down(2, tap_pt, ms.scroll_y, 0.0,
+        anchors[0..LEVEL_COUNT], radii[0..LEVEL_COUNT], sess.unlocked(), s);
+    try test.expectEqual(down_bird, .not_medallion);
+    ms.on_pointer_down(2, tap_pt.y, tap_pt.x);
+    ms.on_pointer_move(2, tap_pt.y + DRAG_TAP_SLOP + 5.0, 0.016, tap_pt.x);
+    _ = ms.on_pointer_up(2);
+    try test.expect(!ms.try_bird_tap(Point{ x = tap_pt.x, y = tap_pt.y + DRAG_TAP_SLOP + 5.0 }, 0.1, s));
+
+    // Clean tap on the bird outside the medallion triggers flutter + cue + z hop.
+    ms.on_pointer_down(3, tap_pt.y, tap_pt.x);
+    _ = ms.on_pointer_up(3);
+    try test.expect(ms.try_bird_tap(tap_pt, 0.2, s));
+    ev_fl := ms.tick_swift(0.016, msTest.VP, 0.216, EdgeInsets.zero(), .{}, false, *sess, null);
+    try test.expect(ev_fl.flutter);
+    try test.expect(ms.swift.flutter_age(0.35) != null);
+
+    // Ignored while already fluttering.
+    try test.expect(!ms.swift.trigger_flutter(0.35, true, false, false));
+
+    // Roost crest open triggers flutter without cue after prior flutter finishes.
+    try test.expect(ms.swift.trigger_flutter(1.0, false, false, false));
+    ev_crest := ms.tick_swift(0.016, msTest.VP, 1.016, EdgeInsets.zero(), .{}, false, *sess, null);
+    try test.expect(!ev_crest.flutter);
+    try test.expect(ms.swift.flutter_age(1.10) != null);
+
+    // Ignored during active flight or polish.
+    try test.expect(!ms.swift.trigger_flutter(2.0, true, true, false));
+    try test.expect(!ms.swift.trigger_flutter(2.0, true, false, true));
+}
+
+@test("map_swift_draw and WorldMapCanvas render all modes leak-free via CPU fallback and GPU slot") {
+    arena := mem.Arena.init(512 * 1024);
+    defer arena.deinit();
+
+    assets := BoardAssets{};
+    sess := Session{};
+    d := save_defaults();
+    save_record_level(*d, 1, 3000, 3);
+    save_record_level(*d, 2, 4200, 3);
+    save_record_level(*d, 3, 4500, 3);
+    sess.start(d);
+
+    bank := SwiftMeshBank{};
+    palette : [GPU_MAX_BONES]BoneMatrix;
+    st := SwiftRenderState{ bank = *bank, palette = *palette, gpu_ready = false };
+
+    // 1. CPU fallback via WorldMapCanvas (swift_state = null) during zone-crossing flight.
+    ident := Identity.init(arena);
+    push .{ allocator = arena, fluentUi = *ident } {
+        ms := MapState{};
+        ms.focus_level(4, msTest.VP, false, EdgeInsets.zero(), .{}, *sess);
+        ms.unlock_anim_level = 4;
+        ms.unlock_anim_pending = false;
+        ms.unlock_anim_since = 0.0;
+
+        tree := RenderTree.init();
+        rc := RenderContext.init(*tree);
+        view := build_menu(*sess, *ms, *assets, EdgeInsets.zero(), msTest.VP, 0.16, true);
+        view.layout(msTest.VP);
+        view.render(*rc, msTest.VP);
+        try test.expect(tree.nodes.len > 200);
+    }
+
+    // 2. GPU slot via WorldMapCanvas during star polish and Reduce Motion unlock mask.
+    arena.reset();
+    ident2 := Identity.init(arena);
+    push .{ allocator = arena, fluentUi = *ident2 } {
+        ms := MapState{};
+        ms.focus_level(2, msTest.VP, false, EdgeInsets.zero(), .{}, *sess);
+        ms.begin_star_improve(StarImprove{ level = 2, old_stars = 1, new_stars = 3 }, 0.0);
+
+        tree := RenderTree.init();
+        rc := RenderContext.init(*tree);
+        view := build_menu(*sess, *ms, *assets, EdgeInsets.zero(), msTest.VP, 0.85, true,
+            null, null, .{}, null, 0.0, 0.0, false, *st);
+        view.layout(msTest.VP);
+        view.render(*rc, msTest.VP);
+        try test.expect(st.map_live);
+        try test.expect(tree.nodes.len > 200);
+    }
+
+    // 3. Reduce Motion unlock crossfade uses group mask cleanly.
+    arena.reset();
+    ident3 := Identity.init(arena);
+    push .{ allocator = arena, fluentUi = *ident3 } {
+        ms := MapState{};
+        ms.focus_level(4, msTest.VP, false, EdgeInsets.zero(), .{}, *sess);
+        ms.unlock_anim_level = 4;
+        ms.unlock_anim_pending = false;
+        ms.unlock_anim_since = 0.0;
+
+        tree := RenderTree.init();
+        rc := RenderContext.init(*tree);
+        view := build_menu(*sess, *ms, *assets, EdgeInsets.zero(), msTest.VP, 0.09, true,
+            null, null, .{}, null, 0.0, 0.0, true, *st);
+        view.layout(msTest.VP);
+        view.render(*rc, msTest.VP);
+        try test.expect(tree.nodes.len > 200);
+    }
+}

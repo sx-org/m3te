@@ -174,8 +174,8 @@ CREST_SCRIM         :: Color{ r = 0x28, g = 0x2B, b = 0x50, a = 140 };
 RAIL_CARD_FILL      :: Color{ r = 0xEC, g = 0xE7, b = 0xF3, a = 107 };
 RAIL_CARD_BORDER    :: Color{ r = 0xE8, g = 0xB7, b = 0x47, a = 178 };
 RAIL_CARD_RADIUS    :f32: 16.0;
-BOARD_TRANS_W0        :f32: 22.0;
 BOARD_TRANS_CROSSFADE :f32: 0.20;
+BOARD_HUD_CROSSFADE_S :f32: 0.22;
 BOARD_TRANS_SETTLE_S  :f32: 0.30;
 BANNER_STAR_DELAY   :f32: 0.22;
 BANNER_STAR_STEP    :f32: 0.25;
@@ -198,14 +198,30 @@ FrameReadout :: struct {
     path_count: i64;
 }
 
+private ActiveSwift :: struct {
+    spec: SwiftFlightSpec;
+    pose: SwiftPose;
+}
+
 SwiftRenderState :: struct {
     bank: *SwiftMeshBank = null;
     palette: *[GPU_MAX_BONES]BoneMatrix = null;
     gpu_ready: bool = false;
     active_slots: i64 = 0;
+    map_live: bool = false;
     extra_specs: [SWIFT_MAX_SLOTS]SwiftFlightSpec;
     extra_count: i64 = 0;
     annotate_swift: bool = false;
+    cached_valid: bool = false;
+    cached_anim_ptr: *BoardAnim = null;
+    cached_anim_gen: u64 = 0;
+    cached_anim_active: bool = false;
+    cached_anim_elapsed: f32 = 0.0;
+    cached_extra_count: i64 = 0;
+    cached_extra_specs: [SWIFT_MAX_SLOTS]SwiftFlightSpec;
+    cached_count: i64 = 0;
+    cached_birds: [SWIFT_MAX_SLOTS]ActiveSwift;
+    trails: SwiftTrailCache;
 }
 
 MedallionColors :: struct {
@@ -550,7 +566,7 @@ private append_rounded_rect_bezel_pts :: (pts: *List(Point), f: Frame, radius: f
 }
 
 private append_contour_bezel_pts :: (
-    pts: *List(Point), corners: *List(GridCorner), lay: BoardLayout,
+    pts: *List(Point), corners: []GridCorner, lay: BoardLayout,
     pad: f32, radius: f32, concave_r: f32,
     tm: TrayPadMask = .{ origin = Point.zero() },
     use_tm: bool = false,
@@ -559,15 +575,15 @@ private append_contour_bezel_pts :: (
     if corners.len < 3 return;
     lo : i64 = 0;
     hi : i64 = 1;
-    while hi < corners.len and !corners.items[hi].loop_start { hi += 1; }
+    while hi < corners.len and !corners[hi].loop_start { hi += 1; }
     n := hi - lo;
     if n < 3 return;
 
     mask := if use_tm then tm else TrayPadMask{ origin = lay.origin };
     for i in 0..n {
-        c_prev := corners.items[lo + (i + n - 1) % n];
-        c_curr := corners.items[lo + i];
-        c_next := corners.items[lo + (i + 1) % n];
+        c_prev := corners[lo + (i + n - 1) % n];
+        c_curr := corners[lo + i];
+        c_next := corners[lo + (i + 1) % n];
         pp := corner_point_tray(c_prev, lay, mask, pad, pad, pad);
         pc := corner_point_tray(c_curr, lay, mask, pad, pad, pad);
         pn := corner_point_tray(c_next, lay, mask, pad, pad, pad);
@@ -710,9 +726,10 @@ private draw_swift_dissolve_sprite :: (
     if dissolve_a >= 0.995 {
         rc.addImageUv(sp_f, assets.specials_tex, uv.uv_min, uv.uv_max);
     } else {
-        rc.pushMask(sp_f, Color{ r = 255, g = 255, b = 255, a = clamp_u8(dissolve_a * 255.0) });
+        prev_op := rc.opacity;
+        rc.pushOpacity(dissolve_a);
         rc.addImageUv(sp_f, assets.specials_tex, uv.uv_min, uv.uv_max);
-        rc.popMask();
+        rc.popOpacity(prev_op);
     }
 }
 
@@ -868,53 +885,28 @@ lerp_frame :: (a: Frame, b: Frame, t: f32) -> Frame => Frame.make(
     math.lerp(a.size.width, b.size.width, t),
     math.lerp(a.size.height, b.size.height, t));
 
-private ScalarSpring :: struct {
-    val: f32 = 0.0;
-    vel: f32 = 0.0;
+BoardRenderMetrics :: struct {
+    moves_em: f32 = 40.0;
+    score_em: f32 = 28.0;
+    target_em: f32 = 15.0;
+    chapter_em: f32 = 20.0;
+    star_diam: f32 = 26.0;
+    vert_bow: f32 = 20.0;
+    back_diam: f32 = 48.0;
+    win_btn_diam: f32 = 64.0;
 
-    snap :: (self: *ScalarSpring, v: f32) {
-        self.val = v;
-        self.vel = 0.0;
-    }
-
-    step :: (self: *ScalarSpring, target: f32, dt: f32, w0: f32 = BOARD_TRANS_W0) -> bool {
-        dx := self.val - target;
-        if math.abs(dx) < 0.05 and math.abs(self.vel) < 0.5 {
-            self.val = target;
-            self.vel = 0.0;
-            return false;
-        }
-        e := math.exp(-w0 * dt);
-        b := self.vel + w0 * dx;
-        self.val = target + (dx + b * dt) * e;
-        self.vel = (self.vel - w0 * b * dt) * e;
-        math.abs(self.val - target) >= 0.05 or math.abs(self.vel) >= 0.5
-    }
-}
-
-private RectSpring :: struct {
-    x: ScalarSpring = .{};
-    y: ScalarSpring = .{};
-    w: ScalarSpring = .{};
-    h: ScalarSpring = .{};
-
-    snap :: (self: *RectSpring, f: Frame) {
-        self.x.snap(f.origin.x);
-        self.y.snap(f.origin.y);
-        self.w.snap(f.size.width);
-        self.h.snap(f.size.height);
-    }
-
-    step :: (self: *RectSpring, target: Frame, dt: f32, w0: f32 = BOARD_TRANS_W0) -> bool {
-        m0 := self.x.step(target.origin.x, dt, w0);
-        m1 := self.y.step(target.origin.y, dt, w0);
-        m2 := self.w.step(target.size.width, dt, w0);
-        m3 := self.h.step(target.size.height, dt, w0);
-        m0 or m1 or m2 or m3
-    }
-
-    frame :: (self: *RectSpring) -> Frame =>
-        Frame.make(self.x.val, self.y.val, math.max(0.0, self.w.val), math.max(0.0, self.h.val));
+    from_spec :: (spec: *BoardLayoutSpec) -> BoardRenderMetrics => BoardRenderMetrics{
+        moves_em = tier_moves_em(spec.tier),
+        score_em = tier_score_em(spec.tier),
+        target_em = tier_target_em(spec.tier),
+        chapter_em = tier_chapter_em(spec.tier),
+        star_diam = tier_gauge_star_diam(spec.tier),
+        vert_bow = tier_vert_gauge_bow(spec.tier),
+        back_diam = if spec.back_chip_rect.size.width > 0.0
+            then spec.back_chip_rect.size.width
+            else tier_back_diam(spec.tier),
+        win_btn_diam = spec.win_btn_diam,
+    };
 }
 
 private edge_insets_eq :: (a: EdgeInsets, b: EdgeInsets) -> bool =>
@@ -948,23 +940,174 @@ private frame_approx_eq :: (a: Frame, b: Frame) -> bool =>
     and math.abs(a.size.width - b.size.width) < 0.05
     and math.abs(a.size.height - b.size.height) < 0.05;
 
-board_spec_back_chip :: (spec: *BoardLayoutSpec) -> Frame {
-    d := tier_back_diam(spec.tier);
-    if spec.has_rail() {
-        hr := spec.rail_header_rect;
-        return Frame.make(hr.origin.x + 6.0, hr.midY() - d * 0.5, d, d);
+private frame_max_delta :: (a: Frame, b: Frame) -> f32 {
+    dx := math.abs(a.origin.x - b.origin.x);
+    dy := math.abs(a.origin.y - b.origin.y);
+    dw := math.abs(a.size.width - b.size.width);
+    dh := math.abs(a.size.height - b.size.height);
+    cd := Point{ x = a.midX(), y = a.midY() }.distance(Point{ x = b.midX(), y = b.midY() });
+    math.max(math.max(math.max(dx, dy), math.max(dw, dh)), cd)
+}
+
+private spec_target_seam_x :: (spec: *BoardLayoutSpec) -> f32 =>
+    if spec.form == .open_box then spec.seam_width else 0.0;
+
+private spec_target_seam_y :: (spec: *BoardLayoutSpec) -> f32 =>
+    if spec.form == .split_stack then spec.seam_width else 0.0;
+
+private hud_topology_changed :: (a: *BoardLayoutSpec, b: *BoardLayoutSpec) -> bool =>
+    a.has_rail() != b.has_rail()
+        or (a.has_rail() and (a.rail_on_left != b.rail_on_left or a.has_split_rail != b.has_split_rail));
+
+private BoardHysteresisConsts :: struct {
+    mo: f32;
+    g: f32;
+    hA: f32;
+    hBf: f32;
+    hBc: f32;
+    rw: f32;
+    rg: f32;
+}
+
+private board_hysteresis_consts :: (t: LayoutTier) -> BoardHysteresisConsts => match t {
+    case .t1: .{ mo = 10.0, g = 8.0,  hA = 60.0, hBf = 116.0, hBc = 84.0,  rw = 132.0, rg = 12.0 };
+    case .t2: .{ mo = 20.0, g = 12.0, hA = 72.0, hBf = 140.0, hBc = 100.0, rw = 156.0, rg = 16.0 };
+    case .t3: .{ mo = 28.0, g = 16.0, hA = 84.0, hBf = 164.0, hBc = 116.0, rw = 208.0, rg = 24.0 };
+};
+
+private solve_board_layout_with_hysteresis :: (
+    w: f32,
+    h: f32,
+    safe: EdgeInsets,
+    fold: FoldInfo,
+    prev_form: ?BoardForm,
+) -> BoardLayoutSpec {
+    spec := solve_board_layout(w, h, safe, fold);
+    pf := prev_form ?? return spec;
+    if fold.orientation != .none or cover_has_top_cluster(fold, w, h) != null return spec;
+    if (pf != .stack and pf != .rail) or spec.form == pf return spec;
+    if h <= 0.0 return spec;
+    ratio := w / h;
+    if ratio < 0.94 or ratio > 1.06 return spec;
+
+    tier := spec.tier;
+    c := board_hysteresis_consts(tier);
+    sw := spec.safe_rect.size.width;
+    sh := spec.safe_rect.size.height;
+    p_s := math.min(
+        math.min(board_fit_pitch(sw - 2.0 * c.mo), board_fit_pitch(sh - c.hA - c.hBc - 4.0 * c.g)),
+        BOARD_MAX_PITCH,
+    );
+    p_r := math.min(
+        math.min(board_fit_pitch(sh - 2.0 * c.mo), board_fit_pitch(sw - c.rw - c.rg - 2.0 * c.mo)),
+        BOARD_MAX_PITCH,
+    );
+
+    alt_gain : f32 = if pf == .stack then ((p_r - p_s) as f32) else ((p_s - p_r) as f32);
+    if alt_gain >= 2.0 return spec;
+
+    out := BoardLayoutSpec{
+        tier = tier,
+        form = pf,
+        fold = fold,
+        window = spec.window,
+        safe_rect = spec.safe_rect,
+        outer_margin = c.mo,
+        gap = c.g,
+        win_btn_diam = tier_win_btn_diam(tier),
+    };
+    d := tier_back_diam(tier);
+    if pf == .rail {
+        p := p_r as f32;
+        f := board_frame_pad(p);
+        b := board_side_for_pitch(p);
+        group_w := c.rw + c.rg + b;
+        gx := safe.left + (sw - group_w) * 0.5;
+        by := safe.top + (sh - b) * 0.5;
+        bx := gx + c.rw + c.rg;
+
+        out.pitch = p;
+        out.frame_pad = f;
+        out.board_rect = Frame.make(bx, by, b, b);
+        out.tray_a_rect = out.board_rect;
+        out.rail_on_left = true;
+        out.rail_rect = Frame.make(gx, by, c.rw, b);
+        out.rail_header_rect = Frame.make(gx, by, c.rw, c.hA);
+        moves_h := tier_moves_em(tier) + 28.0;
+        out.rail_moves_rect = Frame.make(gx, by + c.hA + c.g, c.rw, moves_h);
+        score_h := tier_score_em(tier) + 24.0;
+        out.rail_score_rect = Frame.make(gx, by + b - score_h, c.rw, score_h);
+        vg_y := out.rail_moves_rect.maxY() + c.g;
+        vg_h := math.max(0.0, out.rail_score_rect.origin.y - c.g - vg_y);
+        out.rail_gauge_rect = Frame.make(gx, vg_y, c.rw, vg_h);
+        out.back_chip_rect = Frame.make(
+            out.rail_header_rect.origin.x + 6.0,
+            out.rail_header_rect.midY() - d * 0.5,
+            d, d,
+        );
+    } else {
+        p := p_s as f32;
+        f := board_frame_pad(p);
+        b := board_side_for_pitch(p);
+        h_b := math.clamp(sh - c.hA - 4.0 * c.g - b, c.hBc, c.hBf);
+        free_h := sh - (c.hA + h_b + b + 4.0 * c.g);
+        top_y := if tier == .t1
+            then safe.top + math.max(0.0, 0.40 * (free_h - 240.0))
+            else safe.top + math.max(0.0, 0.40 * free_h);
+        bar_y := top_y + c.g;
+        gauge_y := bar_y + c.hA + c.g;
+        by := gauge_y + h_b + c.g;
+        bx := safe.left + (sw - b) * 0.5;
+
+        out.pitch = p;
+        out.frame_pad = f;
+        out.board_rect = Frame.make(bx, by, b, b);
+        out.tray_a_rect = out.board_rect;
+        out.top_bar_rect = Frame.make(bx, bar_y, b, c.hA);
+        out.gauge_rect = Frame.make(bx, gauge_y, b, h_b);
+        out.gauge_rise = math.clamp(h_b - c.hBc + 18.0, 18.0, tier_gauge_rise_max(tier));
+        out.back_chip_rect = Frame.make(
+            out.top_bar_rect.origin.x + 6.0,
+            out.top_bar_rect.midY() - d * 0.5,
+            d, d,
+        );
     }
-    tb := spec.top_bar_rect;
-    Frame.make(tb.origin.x + 6.0, tb.midY() - d * 0.5, d, d)
+
+    base_w := match tier {
+        case .t1: math.clamp(0.84 * sw, 300.0, 360.0);
+        case .t2: 440.0;
+        case .t3: 500.0;
+    };
+    cw := math.min(base_w, sw);
+    ch := math.min(0.855 * cw, sh);
+    wx := math.clamp(out.board_rect.midX() - cw * 0.5, safe.left, math.max(safe.left, w - safe.right - cw));
+    wy := math.clamp(out.board_rect.midY() - ch * 0.5, safe.top, math.max(safe.top, h - safe.bottom - ch));
+    out.win_crest_rect = Frame.make(wx, wy, cw, ch);
+    out
+}
+
+board_spec_back_chip :: (spec: *BoardLayoutSpec) -> Frame {
+    if spec.back_chip_rect.size.width > 0.0 and spec.back_chip_rect.size.height > 0.0 {
+        return spec.back_chip_frame();
+    }
+    if spec.has_rail() {
+        if spec.rail_header_rect.size.width > 0.0 and spec.rail_header_rect.size.height > 0.0 {
+            return spec.back_chip_frame();
+        }
+    } else if spec.top_bar_rect.size.width > 0.0 and spec.top_bar_rect.size.height > 0.0 {
+        return spec.back_chip_frame();
+    }
+    d := tier_back_diam(spec.tier);
+    Frame.make(spec.safe_rect.origin.x + 6.0, spec.safe_rect.origin.y + 6.0, d, d)
 }
 
 board_spec_hud_frame :: (spec: *BoardLayoutSpec) -> Frame =>
     if spec.has_rail() then spec.rail_rect else spec.top_bar_rect;
 
-board_spec_moves_rect :: (spec: *BoardLayoutSpec) -> Frame {
+board_spec_moves_rect :: (spec: *BoardLayoutSpec, metrics: ?*BoardRenderMetrics = null) -> Frame {
     if spec.has_rail() return spec.rail_moves_rect;
-    moves_em := tier_moves_em(spec.tier);
-    icon_w := tier_moves_icon_w(spec.tier);
+    moves_em := if m := metrics { m.moves_em } else { tier_moves_em(spec.tier) };
+    icon_w := 0.55 * moves_em;
     gap := 0.2 * moves_em;
     num_w := math.max(1.24 * moves_em, measure_styled_em("99", moves_em, font_display(), true, -0.015));
     total_w := icon_w + gap + num_w;
@@ -991,28 +1134,35 @@ offset_board_spec :: (spec: BoardLayoutSpec, delta: Point) -> BoardLayoutSpec {
     out.rail_moves_rect = out.rail_moves_rect.moved(delta);
     out.rail_gauge_rect = out.rail_gauge_rect.moved(delta);
     out.rail_score_rect = out.rail_score_rect.moved(delta);
+    out.rail_upper_rect = out.rail_upper_rect.moved(delta);
+    out.rail_lower_rect = out.rail_lower_rect.moved(delta);
+    out.back_chip_rect = out.back_chip_rect.moved(delta);
     out.win_crest_rect = out.win_crest_rect.moved(delta);
     if out.fold.orientation == .vertical {
         out.fold.pos += delta.x;
     } else if out.fold.orientation == .horizontal {
         out.fold.pos += delta.y;
     }
+    if cl := out.fold.cover_cluster {
+        out.fold.cover_cluster = cl.moved(delta);
+    }
     out
 }
 
-private sync_folded_trays :: (spec: *BoardLayoutSpec) {
+private sync_folded_trays :: (spec: *BoardLayoutSpec, sx: f32, sy: f32) {
     br := spec.board_rect;
     p := spec.pitch;
     f := spec.frame_pad;
-    seam := spec.seam_width;
-    if spec.form == .open_box {
-        spec.tray_a_rect = Frame.make(br.origin.x, br.origin.y, f + 4.0 * p, br.size.height);
-        spec.seam_rect = Frame.make(br.origin.x + f + 4.0 * p, br.origin.y, seam, br.size.height);
-        spec.tray_b_rect = Frame.make(br.origin.x + f + 4.0 * p + seam, br.origin.y, 4.0 * p + f, br.size.height);
-    } else if spec.form == .split_stack {
-        spec.tray_a_rect = Frame.make(br.origin.x, br.origin.y, br.size.width, f + 4.0 * p);
-        spec.seam_rect = Frame.make(br.origin.x, br.origin.y + f + 4.0 * p, br.size.width, seam);
-        spec.tray_b_rect = Frame.make(br.origin.x, br.origin.y + f + 4.0 * p + seam, br.size.width, 4.0 * p + f);
+    if sx > 0.0 and sx >= sy {
+        h := 2.0 * f + 8.0 * p + sy;
+        spec.tray_a_rect = Frame.make(br.origin.x, br.origin.y, f + 4.0 * p, h);
+        spec.seam_rect = Frame.make(br.origin.x + f + 4.0 * p, br.origin.y, sx, h);
+        spec.tray_b_rect = Frame.make(br.origin.x + f + 4.0 * p + sx, br.origin.y, 4.0 * p + f, h);
+    } else if sy > 0.0 {
+        w := 2.0 * f + 8.0 * p + sx;
+        spec.tray_a_rect = Frame.make(br.origin.x, br.origin.y, w, f + 4.0 * p);
+        spec.seam_rect = Frame.make(br.origin.x, br.origin.y + f + 4.0 * p, w, sy);
+        spec.tray_b_rect = Frame.make(br.origin.x, br.origin.y + f + 4.0 * p + sy, w, 4.0 * p + f);
     } else {
         spec.tray_a_rect = br;
         spec.tray_b_rect = Frame.zero();
@@ -1020,7 +1170,11 @@ private sync_folded_trays :: (spec: *BoardLayoutSpec) {
     }
 }
 
-private sync_rail_subrects :: (cur: *BoardLayoutSpec, target: *BoardLayoutSpec) {
+private sync_rail_subrects :: (
+    cur: *BoardLayoutSpec,
+    target: *BoardLayoutSpec,
+    metrics: *BoardRenderMetrics,
+) {
     rr := cur.rail_rect;
     rx := rr.origin.x;
     ry := rr.origin.y;
@@ -1028,8 +1182,8 @@ private sync_rail_subrects :: (cur: *BoardLayoutSpec, target: *BoardLayoutSpec) 
     rh := rr.size.height;
     h_a := target.rail_header_rect.size.height;
     g := target.gap;
-    moves_h := target.rail_moves_rect.size.height;
-    score_h := target.rail_score_rect.size.height;
+    moves_h := metrics.moves_em + 28.0;
+    score_h := metrics.score_em + 24.0;
 
     cur.rail_header_rect = Frame.make(rx, ry, rw, h_a);
     cur.rail_moves_rect = Frame.make(rx, ry + h_a + g, rw, moves_h);
@@ -1037,6 +1191,32 @@ private sync_rail_subrects :: (cur: *BoardLayoutSpec, target: *BoardLayoutSpec) 
     vg_y := cur.rail_moves_rect.maxY() + g;
     vg_h := math.max(0.0, cur.rail_score_rect.origin.y - g - vg_y);
     cur.rail_gauge_rect = Frame.make(rx, vg_y, rw, vg_h);
+}
+
+private sync_split_rail_subrects :: (
+    cur: *BoardLayoutSpec,
+    target: *BoardLayoutSpec,
+    metrics: *BoardRenderMetrics,
+) {
+    ur := cur.rail_upper_rect;
+    lr := cur.rail_lower_rect;
+    h_a := target.rail_header_rect.size.height;
+    g := target.gap;
+    moves_h := metrics.moves_em + 28.0;
+    score_h := metrics.score_em + 24.0;
+
+    cur.rail_header_rect = Frame.make(ur.origin.x, ur.origin.y, ur.size.width, h_a);
+    cur.rail_moves_rect = Frame.make(ur.origin.x, ur.origin.y + h_a + g, ur.size.width, moves_h);
+    cur.rail_score_rect = Frame.make(lr.origin.x, lr.maxY() - score_h, lr.size.width, score_h);
+    vg_y := lr.origin.y + g;
+    vg_h := math.max(0.0, cur.rail_score_rect.origin.y - g - vg_y);
+    cur.rail_gauge_rect = Frame.make(lr.origin.x, vg_y, lr.size.width, vg_h);
+
+    min_x := math.min(ur.origin.x, lr.origin.x);
+    min_y := math.min(ur.origin.y, lr.origin.y);
+    max_x := math.max(ur.maxX(), lr.maxX());
+    max_y := math.max(ur.maxY(), lr.maxY());
+    cur.rail_rect = Frame.make(min_x, min_y, math.max(0.0, max_x - min_x), math.max(0.0, max_y - min_y));
 }
 
 BoardTransitionState :: struct {
@@ -1054,22 +1234,41 @@ BoardTransitionState :: struct {
     disp_layout: BoardLayout = .{};
     disp_chip: Frame = Frame.zero();
     disp_hud: Frame = Frame.zero();
+    disp_metrics: BoardRenderMetrics = .{};
 
     prev_spec: BoardLayoutSpec = .{};
     prev_layout: BoardLayout = .{};
     prev_chip: Frame = Frame.zero();
     prev_hud: Frame = Frame.zero();
 
-    board_sp: RectSpring = .{};
-    top_bar_sp: RectSpring = .{};
-    gauge_sp: RectSpring = .{};
-    rail_sp: RectSpring = .{};
-    chip_sp: RectSpring = .{};
-    pitch_sp: ScalarSpring = .{};
-    pad_sp: ScalarSpring = .{};
-    seam_sp: ScalarSpring = .{};
-    rise_sp: ScalarSpring = .{};
+    out_hud_spec: BoardLayoutSpec = .{};
+    out_hud_layout: BoardLayout = .{};
+    out_hud_metrics: BoardRenderMetrics = .{};
+    hud_fade_active: bool = false;
+    hud_fade_t: f32 = 1.0;
 
+    board_sp: LayoutRectSpring = .{};
+    top_bar_sp: LayoutRectSpring = .{};
+    gauge_sp: LayoutRectSpring = .{};
+    rail_sp: LayoutRectSpring = .{};
+    rail_upper_sp: LayoutRectSpring = .{};
+    rail_lower_sp: LayoutRectSpring = .{};
+    chip_sp: LayoutRectSpring = .{};
+    win_crest_sp: LayoutRectSpring = .{};
+    pitch_sp: LayoutScalarSpring = .{};
+    pad_sp: LayoutScalarSpring = .{};
+    seam_x_sp: LayoutScalarSpring = .{};
+    seam_y_sp: LayoutScalarSpring = .{};
+    rise_sp: LayoutScalarSpring = .{};
+    moves_em_sp: LayoutScalarSpring = .{};
+    score_em_sp: LayoutScalarSpring = .{};
+    target_em_sp: LayoutScalarSpring = .{};
+    chapter_em_sp: LayoutScalarSpring = .{};
+    star_diam_sp: LayoutScalarSpring = .{};
+    vert_bow_sp: LayoutScalarSpring = .{};
+    win_btn_diam_sp: LayoutScalarSpring = .{};
+
+    spring_w0: f32 = LAYOUT_SPRING_W0_TOPOLOGY;
     transitioning: bool = false;
     guard_timer: f32 = 0.0;
     crossfade_active: bool = false;
@@ -1088,16 +1287,81 @@ BoardTransitionState :: struct {
         false
     }
 
-    snap_springs :: (self: *BoardTransitionState, spec: *BoardLayoutSpec) {
-        self.board_sp.snap(spec.board_rect);
+    snap_hud_springs :: (self: *BoardTransitionState, spec: *BoardLayoutSpec) {
         self.top_bar_sp.snap(spec.top_bar_rect);
         self.gauge_sp.snap(spec.gauge_rect);
         self.rail_sp.snap(spec.rail_rect);
+        self.rail_upper_sp.snap(spec.rail_upper_rect);
+        self.rail_lower_sp.snap(spec.rail_lower_rect);
+        self.rise_sp.snap(spec.gauge_rise);
+    }
+
+    snap_springs :: (self: *BoardTransitionState, spec: *BoardLayoutSpec) {
+        self.board_sp.snap(spec.board_rect);
+        self.snap_hud_springs(spec);
         self.chip_sp.snap(board_spec_back_chip(spec));
+        self.win_crest_sp.snap(spec.win_crest_rect);
         self.pitch_sp.snap(spec.pitch);
         self.pad_sp.snap(spec.frame_pad);
-        self.seam_sp.snap(spec.seam_width);
-        self.rise_sp.snap(spec.gauge_rise);
+        self.seam_x_sp.snap(spec_target_seam_x(spec));
+        self.seam_y_sp.snap(spec_target_seam_y(spec));
+        self.moves_em_sp.snap(tier_moves_em(spec.tier));
+        self.score_em_sp.snap(tier_score_em(spec.tier));
+        self.target_em_sp.snap(tier_target_em(spec.tier));
+        self.chapter_em_sp.snap(tier_chapter_em(spec.tier));
+        self.star_diam_sp.snap(tier_gauge_star_diam(spec.tier));
+        self.vert_bow_sp.snap(tier_vert_gauge_bow(spec.tier));
+        self.win_btn_diam_sp.snap(spec.win_btn_diam);
+    }
+
+    current_metrics :: (self: *BoardTransitionState) -> BoardRenderMetrics => BoardRenderMetrics{
+        moves_em = math.max(1.0, self.moves_em_sp.val),
+        score_em = math.max(1.0, self.score_em_sp.val),
+        target_em = math.max(1.0, self.target_em_sp.val),
+        chapter_em = math.max(1.0, self.chapter_em_sp.val),
+        star_diam = math.max(1.0, self.star_diam_sp.val),
+        vert_bow = math.max(0.0, self.vert_bow_sp.val),
+        back_diam = math.max(1.0, self.chip_sp.w.val),
+        win_btn_diam = math.max(1.0, self.win_btn_diam_sp.val),
+    };
+
+    local_board_layout :: (self: *BoardTransitionState) -> BoardLayout =>
+        BoardLayout.make_folded_dual_seam(
+            self.local_spec.grid_origin(),
+            self.local_spec.pitch,
+            self.local_spec.frame_pad,
+            math.max(0.0, self.seam_x_sp.val),
+            math.max(0.0, self.seam_y_sp.val),
+        );
+
+    apply_springs_to_local :: (self: *BoardTransitionState) {
+        cur := self.target_spec;
+        sx := math.max(0.0, self.seam_x_sp.val);
+        sy := math.max(0.0, self.seam_y_sp.val);
+        cur.board_rect = self.board_sp.frame();
+        cur.pitch = math.max(1.0, self.pitch_sp.val);
+        cur.frame_pad = math.max(0.0, self.pad_sp.val);
+        cur.seam_width = math.max(sx, sy);
+        cur.gauge_rise = math.max(0.0, self.rise_sp.val);
+        cur.back_chip_rect = self.chip_sp.frame();
+        cur.win_crest_rect = self.win_crest_sp.frame();
+        cur.win_btn_diam = math.max(1.0, self.win_btn_diam_sp.val);
+        sync_folded_trays(*cur, sx, sy);
+        m := self.current_metrics();
+        if cur.has_rail() {
+            if cur.has_split_rail {
+                cur.rail_upper_rect = self.rail_upper_sp.frame();
+                cur.rail_lower_rect = self.rail_lower_sp.frame();
+                sync_split_rail_subrects(*cur, *self.target_spec, *m);
+            } else {
+                cur.rail_rect = self.rail_sp.frame();
+                sync_rail_subrects(*cur, *self.target_spec, *m);
+            }
+        } else {
+            cur.top_bar_rect = self.top_bar_sp.frame();
+            cur.gauge_rect = self.gauge_sp.frame();
+        }
+        self.local_spec = cur;
     }
 
     update :: (
@@ -1118,7 +1382,11 @@ BoardTransitionState :: struct {
             and fold_info_eq(self.last_fold, fold);
 
         if !same_inputs {
-            new_spec := solve_board_layout(w, h, safe, fold);
+            prev_w := self.last_w;
+            prev_h := self.last_h;
+            prev_fold := self.last_fold;
+            prev_form : ?BoardForm = if self.seeded then self.target_spec.form else null;
+            new_spec := solve_board_layout_with_hysteresis(w, h, safe, fold, prev_form);
             self.solve_count += 1;
             self.last_w = w;
             self.last_h = h;
@@ -1130,43 +1398,91 @@ BoardTransitionState :: struct {
                 self.target_spec = new_spec;
                 self.local_spec = new_spec;
                 self.prev_spec = new_spec;
+                self.out_hud_spec = new_spec;
                 self.snap_springs(*new_spec);
+                self.out_hud_layout = self.local_board_layout();
+                self.out_hud_metrics = self.current_metrics();
+                self.spring_w0 = LAYOUT_SPRING_W0_TOPOLOGY;
                 self.transitioning = false;
                 self.guard_timer = 0.0;
                 self.crossfade_active = false;
                 self.crossfade_t = 1.0;
+                self.hud_fade_active = false;
+                self.hud_fade_t = 1.0;
             } else {
-                changed := new_spec.form != self.target_spec.form
-                    or !frame_approx_eq(new_spec.board_rect, self.target_spec.board_rect)
-                    or !frame_approx_eq(new_spec.rail_rect, self.target_spec.rail_rect)
-                    or !frame_approx_eq(new_spec.top_bar_rect, self.target_spec.top_bar_rect)
-                    or !frame_approx_eq(new_spec.gauge_rect, self.target_spec.gauge_rect);
+                prev_tgt := self.target_spec;
+                changed := new_spec.form != prev_tgt.form
+                    or new_spec.tier != prev_tgt.tier
+                    or new_spec.rail_on_left != prev_tgt.rail_on_left
+                    or new_spec.has_split_rail != prev_tgt.has_split_rail
+                    or new_spec.has_top_hud_open_box != prev_tgt.has_top_hud_open_box
+                    or math.abs(new_spec.pitch - prev_tgt.pitch) >= 0.05
+                    or math.abs(new_spec.seam_width - prev_tgt.seam_width) >= 0.05
+                    or math.abs(new_spec.gauge_rise - prev_tgt.gauge_rise) >= 0.05
+                    or !frame_approx_eq(new_spec.board_rect, prev_tgt.board_rect)
+                    or !frame_approx_eq(new_spec.rail_rect, prev_tgt.rail_rect)
+                    or !frame_approx_eq(new_spec.rail_upper_rect, prev_tgt.rail_upper_rect)
+                    or !frame_approx_eq(new_spec.rail_lower_rect, prev_tgt.rail_lower_rect)
+                    or !frame_approx_eq(new_spec.top_bar_rect, prev_tgt.top_bar_rect)
+                    or !frame_approx_eq(new_spec.gauge_rect, prev_tgt.gauge_rect)
+                    or !frame_approx_eq(new_spec.back_chip_rect, prev_tgt.back_chip_rect)
+                    or !frame_approx_eq(new_spec.win_crest_rect, prev_tgt.win_crest_rect);
                 if changed {
+                    topo_change := new_spec.form != prev_tgt.form
+                        or new_spec.has_rail() != prev_tgt.has_rail()
+                        or new_spec.rail_on_left != prev_tgt.rail_on_left
+                        or new_spec.has_split_rail != prev_tgt.has_split_rail
+                        or new_spec.has_top_hud_open_box != prev_tgt.has_top_hud_open_box;
+                    fold_change := fold.orientation != prev_fold.orientation
+                        or fold.is_cover != prev_fold.is_cover;
+                    large_vp_jump := prev_w > 0.0 and prev_h > 0.0
+                        and (math.abs(w - prev_w) > 0.20 * prev_w or math.abs(h - prev_h) > 0.20 * prev_h);
+                    br_jump := frame_max_delta(new_spec.board_rect, prev_tgt.board_rect);
+                    arm_guard := topo_change or fold_change or br_jump > 40.0;
+
                     self.prev_spec = self.local_spec;
-                    self.prev_layout.compute_from_spec(*self.prev_spec);
+                    self.prev_layout = self.local_board_layout();
                     self.prev_chip = board_spec_back_chip(*self.prev_spec);
                     self.prev_hud = board_spec_hud_frame(*self.prev_spec);
-                    if hg := hinge { hg.notify_form_change(); }
-                    self.guard_timer = if reduce_motion then BOARD_TRANS_CROSSFADE else BOARD_TRANS_SETTLE_S;
+                    if arm_guard {
+                        if hg := hinge { hg.notify_form_change(); }
+                        self.guard_timer = if reduce_motion then BOARD_TRANS_CROSSFADE else BOARD_TRANS_SETTLE_S;
+                    }
+                    self.target_spec = new_spec;
                     if reduce_motion {
                         self.local_spec = new_spec;
                         self.snap_springs(*new_spec);
-                        self.crossfade_active = true;
-                        self.crossfade_t = 0.0;
-                        self.transitioning = true;
-                    } else {
-                        if new_spec.has_rail() and !self.local_spec.has_rail() {
-                            self.rail_sp.snap(self.local_spec.top_bar_rect);
-                        } else if !new_spec.has_rail() and self.local_spec.has_rail() {
-                            self.top_bar_sp.snap(self.local_spec.rail_header_rect);
-                            self.gauge_sp.snap(self.local_spec.rail_gauge_rect);
+                        self.hud_fade_active = false;
+                        self.hud_fade_t = 1.0;
+                        if topo_change or fold_change or large_vp_jump {
+                            self.crossfade_active = true;
+                            self.crossfade_t = 0.0;
+                            self.transitioning = true;
+                        } else {
+                            self.crossfade_active = false;
+                            self.crossfade_t = 1.0;
+                            self.transitioning = false;
                         }
+                    } else {
+                        self.spring_w0 = if topo_change or fold_change or large_vp_jump
+                            then LAYOUT_SPRING_W0_TOPOLOGY
+                            else LAYOUT_SPRING_W0_RESIZE;
                         self.crossfade_active = false;
                         self.crossfade_t = 1.0;
+                        if hud_topology_changed(*self.local_spec, *new_spec) {
+                            self.out_hud_spec = self.local_spec;
+                            self.out_hud_layout = self.local_board_layout();
+                            self.out_hud_metrics = self.current_metrics();
+                            self.snap_hud_springs(*new_spec);
+                            self.hud_fade_active = true;
+                            self.hud_fade_t = 0.0;
+                            self.apply_springs_to_local();
+                        }
                         self.transitioning = true;
                     }
+                } else {
+                    self.target_spec = new_spec;
                 }
-                self.target_spec = new_spec;
             }
         }
 
@@ -1182,52 +1498,65 @@ BoardTransitionState :: struct {
                     self.transitioning = false;
                 }
             } else {
-                tgt := *self.target_spec;
-                m0 := self.board_sp.step(tgt.board_rect, dt);
-                m1 := self.chip_sp.step(board_spec_back_chip(tgt), dt);
-                m2 := self.pitch_sp.step(tgt.pitch, dt);
-                m3 := self.pad_sp.step(tgt.frame_pad, dt);
-                m4 := self.seam_sp.step(tgt.seam_width, dt);
-                m5 := self.rise_sp.step(tgt.gauge_rise, dt);
-                m6 := false;
-                m7 := false;
-                if tgt.has_rail() {
-                    m6 = self.rail_sp.step(tgt.rail_rect, dt);
-                } else {
-                    m6 = self.top_bar_sp.step(tgt.top_bar_rect, dt);
-                    m7 = self.gauge_sp.step(tgt.gauge_rect, dt);
+                if self.hud_fade_active {
+                    self.hud_fade_t = math.clamp(self.hud_fade_t + dt / BOARD_HUD_CROSSFADE_S, 0.0, 1.0);
+                    if self.hud_fade_t >= 1.0 {
+                        self.hud_fade_active = false;
+                    }
                 }
 
-                if !(m0 or m1 or m2 or m3 or m4 or m5 or m6 or m7) {
+                tgt := *self.target_spec;
+                w0 := self.spring_w0;
+                moving := self.board_sp.step(tgt.board_rect, dt, w0);
+                moving = self.chip_sp.step(board_spec_back_chip(tgt), dt, w0) or moving;
+                moving = self.win_crest_sp.step(tgt.win_crest_rect, dt, w0) or moving;
+                moving = self.pitch_sp.step(tgt.pitch, dt, w0) or moving;
+                moving = self.pad_sp.step(tgt.frame_pad, dt, w0) or moving;
+                moving = self.seam_x_sp.step(spec_target_seam_x(tgt), dt, w0) or moving;
+                moving = self.seam_y_sp.step(spec_target_seam_y(tgt), dt, w0) or moving;
+                moving = self.rise_sp.step(tgt.gauge_rise, dt, w0) or moving;
+                moving = self.moves_em_sp.step(tier_moves_em(tgt.tier), dt, w0) or moving;
+                moving = self.score_em_sp.step(tier_score_em(tgt.tier), dt, w0) or moving;
+                moving = self.target_em_sp.step(tier_target_em(tgt.tier), dt, w0) or moving;
+                moving = self.chapter_em_sp.step(tier_chapter_em(tgt.tier), dt, w0) or moving;
+                moving = self.star_diam_sp.step(tier_gauge_star_diam(tgt.tier), dt, w0) or moving;
+                moving = self.vert_bow_sp.step(tier_vert_gauge_bow(tgt.tier), dt, w0) or moving;
+                moving = self.win_btn_diam_sp.step(tgt.win_btn_diam, dt, w0) or moving;
+                if tgt.has_rail() {
+                    if tgt.has_split_rail {
+                        moving = self.rail_upper_sp.step(tgt.rail_upper_rect, dt, w0) or moving;
+                        moving = self.rail_lower_sp.step(tgt.rail_lower_rect, dt, w0) or moving;
+                    } else {
+                        moving = self.rail_sp.step(tgt.rail_rect, dt, w0) or moving;
+                    }
+                } else {
+                    moving = self.top_bar_sp.step(tgt.top_bar_rect, dt, w0) or moving;
+                    moving = self.gauge_sp.step(tgt.gauge_rect, dt, w0) or moving;
+                }
+
+                if !moving {
                     self.local_spec = self.target_spec;
                     self.snap_springs(*self.target_spec);
-                    self.transitioning = false;
-                } else {
-                    cur := self.target_spec;
-                    cur.board_rect = self.board_sp.frame();
-                    cur.pitch = math.max(1.0, self.pitch_sp.val);
-                    cur.frame_pad = math.max(0.0, self.pad_sp.val);
-                    cur.seam_width = math.max(0.0, self.seam_sp.val);
-                    cur.gauge_rise = math.max(0.0, self.rise_sp.val);
-                    sync_folded_trays(*cur);
-                    if cur.has_rail() {
-                        cur.rail_rect = self.rail_sp.frame();
-                        sync_rail_subrects(*cur, tgt);
-                    } else {
-                        cur.top_bar_rect = self.top_bar_sp.frame();
-                        cur.gauge_rect = self.gauge_sp.frame();
+                    if !self.hud_fade_active {
+                        self.transitioning = false;
                     }
-                    self.local_spec = cur;
+                } else {
+                    self.apply_springs_to_local();
                 }
             }
         }
 
         self.disp_spec = offset_board_spec(self.local_spec, frame.origin);
-        self.disp_layout.compute_from_spec(*self.disp_spec);
-        self.disp_chip = if self.transitioning and !self.crossfade_active
-            then self.chip_sp.frame().moved(frame.origin)
-            else board_spec_back_chip(*self.disp_spec);
+        self.disp_layout = BoardLayout.make_folded_dual_seam(
+            self.disp_spec.grid_origin(),
+            self.disp_spec.pitch,
+            self.disp_spec.frame_pad,
+            math.max(0.0, self.seam_x_sp.val),
+            math.max(0.0, self.seam_y_sp.val),
+        );
+        self.disp_chip = board_spec_back_chip(*self.disp_spec);
         self.disp_hud = board_spec_hud_frame(*self.disp_spec);
+        self.disp_metrics = self.current_metrics();
         self.stepped = true;
     }
 
@@ -1296,10 +1625,14 @@ BoardAssets :: struct {
     gems_tex: u32 = 0;
     specials_tex: u32 = 0;
     map_tex: u32 = 0;
+    map_top_ext_tex: u32 = 0;
+    map_bot_ext_tex: u32 = 0;
     map_blur_tex: u32 = 0;
     chrome_tex: u32 = 0;
     map_w: i32 = 0;
     map_h: i32 = 0;
+    map_top_ext_aspect: f32 = 640.0 / 768.0;
+    map_bot_ext_aspect: f32 = 503.0 / 768.0;
     cell_u: f32 = 1.0 / (GEM_COUNT as f32);
     special_u: f32 = 1.0 / (SPECIAL_COUNT as f32);
 
@@ -1310,6 +1643,14 @@ BoardAssets :: struct {
             self.map_tex = map.id;
             self.map_w = map.w;
             self.map_h = map.h;
+        }
+        if top_ext := load_texture_dims("assets/map/world_map_top_ext.jpg", gpu) {
+            self.map_top_ext_tex = top_ext.id;
+            if top_ext.w > 0 { self.map_top_ext_aspect = (top_ext.h as f32) / (top_ext.w as f32); }
+        }
+        if bot_ext := load_texture_dims("assets/map/world_map_bot_ext.jpg", gpu) {
+            self.map_bot_ext_tex = bot_ext.id;
+            if bot_ext.w > 0 { self.map_bot_ext_aspect = (bot_ext.h as f32) / (bot_ext.w as f32); }
         }
         self.map_blur_tex = load_texture("assets/map/world_map_blur.jpg", gpu) ?? 0;
         self.chrome_tex = load_texture("assets/ui/chrome.png", gpu) ?? 0;
@@ -1640,7 +1981,8 @@ compute_banner_card_from_spec :: (
     frame: Frame, spec: *BoardLayoutSpec, is_win: bool, is_final_level: bool,
 ) -> BannerCardLayout {
     btn_d := spec.win_btn_diam;
-    finial_d := math.max(CREST_FINIAL_DIM, tier_back_diam(spec.tier) + 8.0);
+    back_d := if spec.back_chip_rect.size.width > 0.0 then spec.back_chip_rect.size.width else tier_back_diam(spec.tier);
+    finial_d := math.max(CREST_FINIAL_DIM, back_d + 8.0);
     base := spec.win_crest_rect;
 
     cover_cl := cover_has_top_cluster(spec.fold, spec.window.size.width, spec.window.size.height);
@@ -1727,6 +2069,11 @@ zone_map_max_dv :: (z: Zone) -> f32 => match z {
     case .star_summit:    0.20;
 };
 
+private smoothstep :: (edge0: f32, edge1: f32, x: f32) -> f32 {
+    t := math.clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 // Portrait widens du toward 0.85 so flanking landmarks frame the board;
 // landscape spans full width at screen aspect clamped to the zone band.
 zone_map_uv :: (z: Zone, frame_w: f32, frame_h: f32, map_w: i32, map_h: i32) -> GemUV {
@@ -1742,9 +2089,11 @@ zone_map_uv :: (z: Zone, frame_w: f32, frame_h: f32, map_w: i32, map_h: i32) -> 
     dv := math.clamp(scr_aspect / tex_aspect, 0.05, 1.0);
     if dv > max_dv {
         dv = max_dv;
-        if scr_aspect > 1.0 {
+        portrait_t := smoothstep(0.85, 1.15, scr_aspect);
+        if portrait_t > 0.0 {
             nat_du := math.clamp(dv * tex_aspect / scr_aspect, 0.05, 1.0);
-            du = math.clamp(math.lerp(nat_du, 0.85, 0.82), 0.05, 0.88);
+            portrait_du := math.clamp(math.lerp(nat_du, 0.85, 0.82), 0.05, 0.88);
+            du = math.lerp(1.0, portrait_du, portrait_t);
         }
     }
 
@@ -1864,13 +2213,20 @@ private GridCorner :: struct {
     loop_start: bool;
 }
 
-private board_all_active :: (board: *Board) -> bool {
-    if board == null return true;
-    for active in board.active {
-        if !active return false;
+private BOARD_CONTOUR_MAX_CORNERS :: 144;
+private CONTOUR_GEOM_CACHE_SLOTS  :: 4;
+
+private board_active_mask :: (board: *Board) -> u64 {
+    if board == null return 0xFFFFFFFFFFFFFFFF;
+    mask : u64 = 0;
+    for i in 0..BOARD_CELLS {
+        if board.active[i] { mask |= (1 as u64) << (i as u64); }
     }
-    true
+    mask
 }
+
+private board_all_active :: (board: *Board) -> bool =>
+    board_active_mask(board) == 0xFFFFFFFFFFFFFFFF;
 
 private board_tray_active :: (
     board: *Board, c: i64, r: i64,
@@ -1878,59 +2234,61 @@ private board_tray_active :: (
 ) -> bool =>
     col_lo <= c < col_hi and row_lo <= r < row_hi and board.is_active_cell(c, r);
 
-private trace_board_corners :: (
+private trace_board_corners_into :: (
     board: *Board,
-    col_lo: i64 = 0, col_hi: i64 = BOARD_COLS,
-    row_lo: i64 = 0, row_hi: i64 = BOARD_ROWS,
-) -> List(GridCorner) {
-    corners := List(GridCorner){};
-    if board == null return corners;
+    col_lo: i64, col_hi: i64, row_lo: i64, row_hi: i64,
+    out_corners: *[BOARD_CONTOUR_MAX_CORNERS]GridCorner,
+) -> i64 {
+    if board == null return 0;
 
-    edges := List(GridEdge){};
-    defer edges.deinit();
+    edges : [BOARD_CONTOUR_MAX_CORNERS]GridEdge;
+    edge_count : i64 = 0;
 
     for r in row_lo..row_hi {
         for c in col_lo..col_hi {
             if !board_tray_active(board, c, r, col_lo, col_hi, row_lo, row_hi) continue;
             if !board_tray_active(board, c, r - 1, col_lo, col_hi, row_lo, row_hi) {
-                edges.append(GridEdge{ x0 = c, y0 = r, x1 = c + 1, y1 = r, nx = 0, ny = -1 });
+                edges[edge_count] = GridEdge{ x0 = c, y0 = r, x1 = c + 1, y1 = r, nx = 0, ny = -1 };
+                edge_count += 1;
             }
             if !board_tray_active(board, c + 1, r, col_lo, col_hi, row_lo, row_hi) {
-                edges.append(GridEdge{ x0 = c + 1, y0 = r, x1 = c + 1, y1 = r + 1, nx = 1, ny = 0 });
+                edges[edge_count] = GridEdge{ x0 = c + 1, y0 = r, x1 = c + 1, y1 = r + 1, nx = 1, ny = 0 };
+                edge_count += 1;
             }
             if !board_tray_active(board, c, r + 1, col_lo, col_hi, row_lo, row_hi) {
-                edges.append(GridEdge{ x0 = c + 1, y0 = r + 1, x1 = c, y1 = r + 1, nx = 0, ny = 1 });
+                edges[edge_count] = GridEdge{ x0 = c + 1, y0 = r + 1, x1 = c, y1 = r + 1, nx = 0, ny = 1 };
+                edge_count += 1;
             }
             if !board_tray_active(board, c - 1, r, col_lo, col_hi, row_lo, row_hi) {
-                edges.append(GridEdge{ x0 = c, y0 = r + 1, x1 = c, y1 = r, nx = -1, ny = 0 });
+                edges[edge_count] = GridEdge{ x0 = c, y0 = r + 1, x1 = c, y1 = r, nx = -1, ny = 0 };
+                edge_count += 1;
             }
         }
     }
-    if edges.len == 0 return corners;
+    if edge_count == 0 return 0;
 
-    used := context.allocator.alloc(bool, edges.len);
-    defer context.allocator.free(used);
-    for *u in used { u.* = false; }
+    used : [BOARD_CONTOUR_MAX_CORNERS]bool;
+    loop : [BOARD_CONTOUR_MAX_CORNERS]GridEdge;
+    corner_count : i64 = 0;
 
-    loop := List(GridEdge){};
-    defer loop.deinit();
-
-    for start_i in 0..edges.len {
+    for start_i in 0..edge_count {
         if used[start_i] continue;
-        loop.len = 0;
+        loop_len : i64 = 0;
         cur := start_i;
         while true {
             used[cur] = true;
-            e := edges.items[cur];
-            loop.append(e);
-            if e.x1 == edges.items[start_i].x0 and e.y1 == edges.items[start_i].y0 break;
+            e := edges[cur];
+            loop[loop_len] = e;
+            loop_len += 1;
+            if e.x1 == edges[start_i].x0 and e.y1 == edges[start_i].y0 break;
 
             next_idx : ?i64 = null;
             best_turn : i64 = 0;
             dx0 := e.x1 - e.x0;
             dy0 := e.y1 - e.y0;
-            for cand, j in edges, 0.. {
+            for j in 0..edge_count {
                 if used[j] continue;
+                cand := edges[j];
                 if cand.x0 != e.x1 or cand.y0 != e.y1 continue;
                 dx1 := cand.x1 - cand.x0;
                 dy1 := cand.y1 - cand.y0;
@@ -1943,34 +2301,35 @@ private trace_board_corners :: (
             cur = next_idx ?? break;
         }
 
-        m := loop.len;
+        m := loop_len;
         if m < 4 continue;
-        base := corners.len;
+        base := corner_count;
         for i in 0..m {
-            prev := loop.items[(i + m - 1) % m];
-            curr := loop.items[i];
+            prev := loop[(i + m - 1) % m];
+            curr := loop[i];
             if prev.nx == curr.nx and prev.ny == curr.ny continue;
             dx0 := prev.x1 - prev.x0;
             dy0 := prev.y1 - prev.y0;
             dx1 := curr.x1 - curr.x0;
             dy1 := curr.y1 - curr.y0;
             cross := dx0 * dy1 - dy0 * dx1;
-            corners.append(GridCorner{
+            out_corners[corner_count] = GridCorner{
                 x = curr.x0,
                 y = curr.y0,
                 nx_sum = prev.nx + curr.nx,
                 ny_sum = prev.ny + curr.ny,
                 convex = cross > 0,
                 loop_start = false,
-            });
+            };
+            corner_count += 1;
         }
-        if corners.len - base < 3 {
-            corners.len = base;
+        if corner_count - base < 3 {
+            corner_count = base;
         } else {
-            corners.items[base].loop_start = true;
+            out_corners[base].loop_start = true;
         }
     }
-    corners
+    corner_count
 }
 
 private TrayPadMask :: struct {
@@ -1995,28 +2354,50 @@ private corner_point_tray :: (
     }
 }
 
-private append_contour_from_corners_tray :: (
-    path: *Path, corners: *List(GridCorner), lay: BoardLayout, tm: TrayPadMask,
+private ContourSeg :: struct {
+    ax: f32;
+    ay: f32;
+    c1x: f32;
+    c1y: f32;
+    c2x: f32;
+    c2y: f32;
+    bx: f32;
+    by: f32;
+    start_loop: bool;
+    close_loop: bool;
+}
+
+private ContourSegList :: struct {
+    segs: [BOARD_CONTOUR_MAX_CORNERS]ContourSeg;
+    count: i64 = 0;
+}
+
+private build_contour_segs :: (
+    corners: []GridCorner, cell_size: f32, seam_col: ?i64, seam_row: ?i64,
     pad_top: f32, pad_side: f32, pad_bot: f32, radius: f32, concave_r: f32,
+    out: *ContourSegList,
 ) {
+    out.count = 0;
     k : f32 = 0.5522847;
-    idx := 0;
+    lay_rel := BoardLayout{ cell_size = cell_size };
+    tm_rel := TrayPadMask{ origin = Point.zero(), seam_col = seam_col, seam_row = seam_row };
+    idx : i64 = 0;
     while idx < corners.len {
         lo := idx;
         hi := lo + 1;
-        while hi < corners.len and !corners.items[hi].loop_start {
+        while hi < corners.len and !corners[hi].loop_start {
             hi += 1;
         }
         n := hi - lo;
         if n >= 3 {
-            started := false;
+            first_out := out.count;
             for i in 0..n {
-                c_prev := corners.items[lo + (i + n - 1) % n];
-                c_curr := corners.items[lo + i];
-                c_next := corners.items[lo + (i + 1) % n];
-                pp := corner_point_tray(c_prev, lay, tm, pad_top, pad_side, pad_bot);
-                pc := corner_point_tray(c_curr, lay, tm, pad_top, pad_side, pad_bot);
-                pn := corner_point_tray(c_next, lay, tm, pad_top, pad_side, pad_bot);
+                c_prev := corners[lo + (i + n - 1) % n];
+                c_curr := corners[lo + i];
+                c_next := corners[lo + (i + 1) % n];
+                pp := corner_point_tray(c_prev, lay_rel, tm_rel, pad_top, pad_side, pad_bot);
+                pc := corner_point_tray(c_curr, lay_rel, tm_rel, pad_top, pad_side, pad_bot);
+                pn := corner_point_tray(c_next, lay_rel, tm_rel, pad_top, pad_side, pad_bot);
                 v1x := pp.x - pc.x;
                 v1y := pp.y - pc.y;
                 v2x := pn.x - pc.x;
@@ -2030,30 +2411,155 @@ private append_contour_from_corners_tray :: (
                 ay := pc.y + (v1y / l1) * r;
                 bx := pc.x + (v2x / l2) * r;
                 by := pc.y + (v2y / l2) * r;
-                if !started {
-                    path.moveTo(ax, ay);
-                    started = true;
-                } else {
-                    path.lineTo(ax, ay);
-                }
-                path.cubicTo(
-                    math.lerp(ax, pc.x, k), math.lerp(ay, pc.y, k),
-                    math.lerp(bx, pc.x, k), math.lerp(by, pc.y, k),
-                    bx, by);
+                out.segs[out.count] = ContourSeg{
+                    ax = ax, ay = ay,
+                    c1x = math.lerp(ax, pc.x, k), c1y = math.lerp(ay, pc.y, k),
+                    c2x = math.lerp(bx, pc.x, k), c2y = math.lerp(by, pc.y, k),
+                    bx = bx, by = by,
+                    start_loop = out.count == first_out,
+                    close_loop = false,
+                };
+                out.count += 1;
             }
-            if started { path.close(); }
+            if out.count > first_out {
+                out.segs[out.count - 1].close_loop = true;
+            }
         }
         idx = hi;
     }
 }
 
-private append_contour_from_corners :: (
-    path: *Path, corners: *List(GridCorner), lay: BoardLayout,
-    pad_top: f32, pad_side: f32, pad_bot: f32, radius: f32, concave_r: f32,
-) {
-    append_contour_from_corners_tray(
-        path, corners, lay, TrayPadMask{ origin = lay.origin },
-        pad_top, pad_side, pad_bot, radius, concave_r);
+private append_cached_contour :: (path: *Path, list: *ContourSegList, ox: f32, oy: f32) {
+    for i in 0..list.count {
+        s := list.segs[i];
+        if s.start_loop {
+            path.moveTo(ox + s.ax, oy + s.ay);
+        } else {
+            path.lineTo(ox + s.ax, oy + s.ay);
+        }
+        path.cubicTo(
+            ox + s.c1x, oy + s.c1y,
+            ox + s.c2x, oy + s.c2y,
+            ox + s.bx, oy + s.by);
+        if s.close_loop {
+            path.close();
+        }
+    }
+}
+
+private ContourGeomEntry :: struct {
+    valid: bool = false;
+    last_use: u64 = 0;
+    mask: u64 = 0;
+    col_lo: i64 = 0;
+    col_hi: i64 = 0;
+    row_lo: i64 = 0;
+    row_hi: i64 = 0;
+    seam_col: ?i64 = null;
+    seam_row: ?i64 = null;
+    cell_size: f32 = 0.0;
+    pad: f32 = 0.0;
+    corners: [BOARD_CONTOUR_MAX_CORNERS]GridCorner;
+    corner_count: i64 = 0;
+    velvet: ContourSegList;
+    rim: ContourSegList;
+    inner: ContourSegList;
+    shadow_inner: ContourSegList;
+    shadow_outer: [10]ContourSegList;
+    shadow_built: bool = false;
+}
+
+private g_contour_geom_cache : [CONTOUR_GEOM_CACHE_SLOTS]ContourGeomEntry;
+private g_contour_geom_tick  : u64 = 0;
+
+private contour_geom_get :: (
+    board: *Board,
+    col_lo: i64, col_hi: i64, row_lo: i64, row_hi: i64,
+    seam_col: ?i64, seam_row: ?i64, cell_size: f32, pad: f32,
+    need_full: bool,
+) -> *ContourGeomEntry {
+    g_contour_geom_tick += 1;
+    mask := board_active_mask(board);
+    for i in 0..CONTOUR_GEOM_CACHE_SLOTS {
+        e : *ContourGeomEntry = *g_contour_geom_cache[i];
+        if e.valid
+        and e.mask == mask
+        and e.col_lo == col_lo and e.col_hi == col_hi
+        and e.row_lo == row_lo and e.row_hi == row_hi
+        and e.seam_col == seam_col and e.seam_row == seam_row
+        and e.cell_size == cell_size and e.pad == pad {
+            e.last_use = g_contour_geom_tick;
+            if need_full and !e.shadow_built and e.corner_count > 0 {
+                contour_geom_build_full(e);
+            }
+            return e;
+        }
+    }
+
+    best_i : i64 = 0;
+    best_use : u64 = 0xFFFFFFFFFFFFFFFF;
+    for i in 0..CONTOUR_GEOM_CACHE_SLOTS {
+        if !g_contour_geom_cache[i].valid {
+            best_i = i;
+            break;
+        }
+        if g_contour_geom_cache[i].last_use < best_use {
+            best_use = g_contour_geom_cache[i].last_use;
+            best_i = i;
+        }
+    }
+    e : *ContourGeomEntry = *g_contour_geom_cache[best_i];
+    e.valid = true;
+    e.last_use = g_contour_geom_tick;
+    e.mask = mask;
+    e.col_lo = col_lo;
+    e.col_hi = col_hi;
+    e.row_lo = row_lo;
+    e.row_hi = row_hi;
+    e.seam_col = seam_col;
+    e.seam_row = seam_row;
+    e.cell_size = cell_size;
+    e.pad = pad;
+    e.corner_count = trace_board_corners_into(board, col_lo, col_hi, row_lo, row_hi, *e.corners);
+    e.shadow_built = false;
+    e.velvet.count = 0;
+    if e.corner_count > 0 {
+        cs_slice := e.corners[0..e.corner_count];
+        build_contour_segs(cs_slice, cell_size, seam_col, seam_row,
+            pad, pad, pad, BOARD_FRAME_RADIUS, BOARD_FRAME_RADIUS * 0.55, *e.velvet);
+        if need_full {
+            contour_geom_build_full(e);
+        }
+    }
+    e
+}
+
+private contour_geom_build_full :: (e: *ContourGeomEntry) {
+    cs_slice := e.corners[0..e.corner_count];
+    pad := e.pad;
+    sh_top  : [10]f32 = .[4.6, 3.8, 3.0, 2.2, 1.4, 0.7, 0.0, 0.0, 0.0, 0.0];
+    sh_side : [10]f32 = .[13.0, 11.2, 9.6, 8.1, 6.7, 5.4, 4.2, 3.0, 1.9, 1.0];
+    sh_bot  : [10]f32 = .[21.0, 18.2, 15.6, 13.2, 11.0, 9.0, 7.1, 5.3, 3.5, 1.8];
+    for k in 0..10 {
+        build_contour_segs(cs_slice, e.cell_size, e.seam_col, e.seam_row,
+            pad + sh_top[k], pad + sh_side[k], pad + sh_bot[k],
+            BOARD_FRAME_RADIUS + sh_side[k] * 0.65,
+            math.max(2.0, BOARD_FRAME_RADIUS * 0.55 - sh_side[k] * 0.65),
+            *e.shadow_outer[k]);
+    }
+    build_contour_segs(cs_slice, e.cell_size, e.seam_col, e.seam_row,
+        pad - 0.6, pad - 0.6, pad - 0.6,
+        BOARD_FRAME_RADIUS - 0.6, BOARD_FRAME_RADIUS * 0.55 + 0.6,
+        *e.shadow_inner);
+    build_contour_segs(cs_slice, e.cell_size, e.seam_col, e.seam_row,
+        pad - 0.95, pad - 0.95, pad - 0.95,
+        BOARD_FRAME_RADIUS - 0.95, BOARD_FRAME_RADIUS * 0.55 + 0.95,
+        *e.rim);
+    build_contour_segs(cs_slice, e.cell_size, e.seam_col, e.seam_row,
+        pad - 2.85, pad - 2.85, pad - 2.85,
+        BOARD_FRAME_RADIUS - 2.85, BOARD_FRAME_RADIUS * 0.55 + 2.85,
+        *e.inner);
+    e.shadow_built = true;
 }
 
 private cell_earliest_event :: (rd: *AnimRound, cell_idx: i64) -> ?i64 {
@@ -2112,6 +2618,24 @@ private swift_event_blast_axis_v :: (rd: *AnimRound, ev_idx: i64) -> bool {
         }
     }
     false
+}
+
+private ClearPieceRec :: struct {
+    col: i64;
+    row: i64;
+    gem: Gem;
+    frame: Frame;
+    crack_a: f32 = 0.0;
+    orb_spin: f32 = 0.0;
+    decor: bool = false;
+}
+
+private ClearSpawnRec :: struct {
+    col: i64;
+    row: i64;
+    gem: Gem;
+    frame: Frame;
+    ring_st: ?f32 = null;
 }
 
 private DragPull :: struct {
@@ -2903,8 +3427,19 @@ BoardGridView :: @OpenVariant(View) {
         if alpha <= 0.004 return;
         dim_col := Color{ r = 11, g = 6, b = 24, a = clamp_u8(alpha * 255.0) };
         pad := lay.frame_pad;
+        sx := lay.eff_seam_x();
+        sy := lay.eff_seam_y();
+        dual := sx > 0.5 and sy > 0.5;
         if board_all_active(self.board) {
-            if lay.is_folded() {
+            if dual {
+                ox := lay.origin.x;
+                oy := lay.origin.y;
+                half := 4.0 * lay.cell_size;
+                ctx.addRoundedRect(Frame.make(ox - pad, oy - pad, pad + half, pad + half), dim_col, BOARD_FRAME_RADIUS);
+                ctx.addRoundedRect(Frame.make(ox + half + sx, oy - pad, half + pad, pad + half), dim_col, BOARD_FRAME_RADIUS);
+                ctx.addRoundedRect(Frame.make(ox - pad, oy + half + sy, pad + half, half + pad), dim_col, BOARD_FRAME_RADIUS);
+                ctx.addRoundedRect(Frame.make(ox + half + sx, oy + half + sy, half + pad, half + pad), dim_col, BOARD_FRAME_RADIUS);
+            } else if lay.is_folded() {
                 ctx.addRoundedRect(lay.tray_a_outer_frame(), dim_col, BOARD_FRAME_RADIUS);
                 ctx.addRoundedRect(lay.tray_b_outer_frame(), dim_col, BOARD_FRAME_RADIUS);
             } else {
@@ -2912,30 +3447,34 @@ BoardGridView :: @OpenVariant(View) {
                 ctx.addRoundedRect(container, dim_col, BOARD_FRAME_RADIUS);
             }
         } else if lay.is_folded() {
-            is_v := lay.seam_orient == .vertical;
-            c_a := if is_v then trace_board_corners(self.board, 0, 4, 0, BOARD_ROWS)
-                else trace_board_corners(self.board, 0, BOARD_COLS, 0, 4);
-            defer c_a.deinit();
-            c_b := if is_v then trace_board_corners(self.board, 4, BOARD_COLS, 0, BOARD_ROWS)
-                else trace_board_corners(self.board, 0, BOARD_COLS, 4, BOARD_ROWS);
-            defer c_b.deinit();
-            tm_a := if is_v then TrayPadMask{ origin = lay.origin, seam_col = 4 }
-                else TrayPadMask{ origin = lay.origin, seam_row = 4 };
-            tm_b := if is_v then TrayPadMask{ origin = Point{ x = lay.origin.x + lay.seam_width, y = lay.origin.y }, seam_col = 4 }
-                else TrayPadMask{ origin = Point{ x = lay.origin.x, y = lay.origin.y + lay.seam_width }, seam_row = 4 };
             contour := Path.init();
             defer contour.deinit();
-            append_contour_from_corners_tray(*contour, *c_a, lay, tm_a, pad, pad, pad, BOARD_FRAME_RADIUS, BOARD_FRAME_RADIUS * 0.55);
-            append_contour_from_corners_tray(*contour, *c_b, lay, tm_b, pad, pad, pad, BOARD_FRAME_RADIUS, BOARD_FRAME_RADIUS * 0.55);
+            if dual {
+                g00 := contour_geom_get(self.board, 0, 4, 0, 4, 4, 4, lay.cell_size, pad, false);
+                g10 := contour_geom_get(self.board, 4, BOARD_COLS, 0, 4, 4, 4, lay.cell_size, pad, false);
+                g01 := contour_geom_get(self.board, 0, 4, 4, BOARD_ROWS, 4, 4, lay.cell_size, pad, false);
+                g11 := contour_geom_get(self.board, 4, BOARD_COLS, 4, BOARD_ROWS, 4, 4, lay.cell_size, pad, false);
+                append_cached_contour(*contour, *g00.velvet, lay.origin.x, lay.origin.y);
+                append_cached_contour(*contour, *g10.velvet, lay.origin.x + sx, lay.origin.y);
+                append_cached_contour(*contour, *g01.velvet, lay.origin.x, lay.origin.y + sy);
+                append_cached_contour(*contour, *g11.velvet, lay.origin.x + sx, lay.origin.y + sy);
+            } else {
+                is_v := sx >= sy;
+                g_a := if is_v then contour_geom_get(self.board, 0, 4, 0, BOARD_ROWS, 4, null, lay.cell_size, pad, false)
+                    else contour_geom_get(self.board, 0, BOARD_COLS, 0, 4, null, 4, lay.cell_size, pad, false);
+                g_b := if is_v then contour_geom_get(self.board, 4, BOARD_COLS, 0, BOARD_ROWS, 4, null, lay.cell_size, pad, false)
+                    else contour_geom_get(self.board, 0, BOARD_COLS, 4, BOARD_ROWS, null, 4, lay.cell_size, pad, false);
+                ob_x := if is_v then lay.origin.x + sx else lay.origin.x;
+                ob_y := if is_v then lay.origin.y else lay.origin.y + sy;
+                append_cached_contour(*contour, *g_a.velvet, lay.origin.x, lay.origin.y);
+                append_cached_contour(*contour, *g_b.velvet, ob_x, ob_y);
+            }
             ctx.addFill(*contour, dim_col);
         } else {
-            corners := trace_board_corners(self.board);
-            defer corners.deinit();
+            geom := contour_geom_get(self.board, 0, BOARD_COLS, 0, BOARD_ROWS, null, null, lay.cell_size, pad, false);
             contour := Path.init();
             defer contour.deinit();
-            append_contour_from_corners(*contour, *corners, lay,
-                pad, pad, pad,
-                BOARD_FRAME_RADIUS, BOARD_FRAME_RADIUS * 0.55);
+            append_cached_contour(*contour, *geom.velvet, lay.origin.x, lay.origin.y);
             ctx.addFill(*contour, dim_col);
         }
     }
@@ -2948,19 +3487,24 @@ BoardGridView :: @OpenVariant(View) {
         ctx.pushClip(clip_f);
 
         mv := *self.anim.move;
+        has_tl := mv.timelines.len == mv.rounds.len and mv.total_dur > 0.0;
         match ph.kind {
             case .swap: {
                 self.render_swap(ctx, lay, mv, ph.t, clock);
             }
             case .clear: {
                 rd : *AnimRound = *mv.rounds.items[ph.round];
-                self.render_clear(ctx, lay, mv, rd, ph.local_elapsed, clock);
+                tl : ?*RoundTimeline = if has_tl then *mv.timelines.items[ph.round] else null;
+                self.render_clear(ctx, lay, mv, rd, tl, ph.local_elapsed, clock);
             }
             case .fall: {
                 rd : *AnimRound = *mv.rounds.items[ph.round];
                 self.render_fall(ctx, lay, rd, ph.local_elapsed, clock);
             }
             else: {
+                frames : [BOARD_CELLS]Frame;
+                gems   : [BOARD_CELLS]Gem;
+                drawn  : [BOARD_CELLS]bool;
                 for i in 0..BOARD_CELLS {
                     if self.board != null and !self.board.active[i] continue;
                     g := mv.final[i];
@@ -2972,8 +3516,22 @@ BoardGridView :: @OpenVariant(View) {
                     if gem_is_special(g) {
                         self.draw_special_tile(ctx, lay, (col as f32) + kb.x, (row as f32) + kb.y, g, clock, gem_idle_phase(col, row));
                     }
-                    gf := BoardGridView.gem_scale2_frame_at(lay, col as f32, row as f32, BoardGridView.piece_dim(lay, g), sc, kb);
-                    self.draw_piece(ctx, gf, g);
+                    if !self.can_draw_piece(g) continue;
+                    frames[i] = BoardGridView.gem_scale2_frame_at(lay, col as f32, row as f32, BoardGridView.piece_dim(lay, g), sc, kb);
+                    gems[i] = g;
+                    drawn[i] = true;
+                }
+                for i in 0..BOARD_CELLS {
+                    if !drawn[i] continue;
+                    self.draw_piece_shadow(ctx, frames[i], gems[i], 0.0);
+                }
+                for i in 0..BOARD_CELLS {
+                    if !drawn[i] or !gem_is_normal(gems[i]) continue;
+                    self.draw_piece_sprite(ctx, frames[i], gems[i]);
+                }
+                for i in 0..BOARD_CELLS {
+                    if !drawn[i] or !gem_is_special(gems[i]) continue;
+                    self.draw_piece_sprite(ctx, frames[i], gems[i]);
                 }
             }
         }
@@ -3015,13 +3573,41 @@ BoardGridView :: @OpenVariant(View) {
     render_swap :: (self: *BoardGridView, ctx: *RenderContext, lay: BoardLayout, mv: *AnimMove, t: f32, clock: f32) {
         match mv.action {
             case .activate: |cell_idx| {
+                frames : [BOARD_CELLS]Frame;
+                gems   : [BOARD_CELLS]Gem;
+                drawn  : [BOARD_CELLS]bool;
                 for i in 0..BOARD_CELLS {
+                    if i == cell_idx continue;
                     if self.board != null and !self.board.active[i] continue;
                     g := mv.pre[i];
                     if g == .empty continue;
                     col := i % BOARD_COLS;
                     row := i / BOARD_COLS;
-                    if i == cell_idx {
+                    if gem_is_special(g) {
+                        self.draw_special_tile(ctx, lay, col as f32, row as f32, g, clock, gem_idle_phase(col, row));
+                    }
+                    if !self.can_draw_piece(g) continue;
+                    frames[i] = BoardGridView.piece_frame_at(lay, col as f32, row as f32, g);
+                    gems[i] = g;
+                    drawn[i] = true;
+                }
+                for i in 0..BOARD_CELLS {
+                    if !drawn[i] continue;
+                    self.draw_piece_shadow(ctx, frames[i], gems[i], 0.0);
+                }
+                for i in 0..BOARD_CELLS {
+                    if !drawn[i] or !gem_is_normal(gems[i]) continue;
+                    self.draw_piece_sprite(ctx, frames[i], gems[i]);
+                }
+                for i in 0..BOARD_CELLS {
+                    if !drawn[i] or !gem_is_special(gems[i]) continue;
+                    self.draw_piece_sprite(ctx, frames[i], gems[i]);
+                }
+                if 0 <= cell_idx < BOARD_CELLS and (self.board == null or self.board.active[cell_idx]) {
+                    g := mv.pre[cell_idx];
+                    if g != .empty {
+                        col := cell_idx % BOARD_COLS;
+                        row := cell_idx / BOARD_COLS;
                         swell := 1.0 + 0.18 * math.sin(math.PI * t);
                         gf := BoardGridView.gem_frame_scaled_at(lay, col, row, BoardGridView.piece_dim(lay, g), swell);
                         self.draw_piece(ctx, gf, g);
@@ -3035,11 +3621,6 @@ BoardGridView :: @OpenVariant(View) {
                         ring_p.addCircle(cx, cy, r);
                         ctx.addStroke(*ring_p, Color{ r = 255, g = 224, b = 112, a = clamp_u8(210.0 * (1.0 - t)) },
                             StrokeStyle{ width = math.min(0.04 * cs, math.max(1.0, 0.036 * cs * (1.0 - 0.5 * t))) });
-                    } else {
-                        if gem_is_special(g) {
-                            self.draw_special_tile(ctx, lay, col as f32, row as f32, g, clock, gem_idle_phase(col, row));
-                        }
-                        self.draw_piece(ctx, BoardGridView.piece_frame_at(lay, col as f32, row as f32, g), g);
                     }
                 }
                 return;
@@ -3050,6 +3631,9 @@ BoardGridView :: @OpenVariant(View) {
         ai := Board.idx(mv.a.col, mv.a.row);
         bi := Board.idx(mv.b.col, mv.b.row);
 
+        frames : [BOARD_CELLS]Frame;
+        gems   : [BOARD_CELLS]Gem;
+        drawn  : [BOARD_CELLS]bool;
         for i in 0..BOARD_CELLS {
             if i == ai or i == bi continue;
             if self.board != null and !self.board.active[i] continue;
@@ -3060,7 +3644,22 @@ BoardGridView :: @OpenVariant(View) {
             if gem_is_special(g) {
                 self.draw_special_tile(ctx, lay, col as f32, row as f32, g, clock, gem_idle_phase(col, row));
             }
-            self.draw_piece(ctx, BoardGridView.piece_frame_at(lay, col as f32, row as f32, g), g);
+            if !self.can_draw_piece(g) continue;
+            frames[i] = BoardGridView.piece_frame_at(lay, col as f32, row as f32, g);
+            gems[i] = g;
+            drawn[i] = true;
+        }
+        for i in 0..BOARD_CELLS {
+            if !drawn[i] continue;
+            self.draw_piece_shadow(ctx, frames[i], gems[i], 0.0);
+        }
+        for i in 0..BOARD_CELLS {
+            if !drawn[i] or !gem_is_normal(gems[i]) continue;
+            self.draw_piece_sprite(ctx, frames[i], gems[i]);
+        }
+        for i in 0..BOARD_CELLS {
+            if !drawn[i] or !gem_is_special(gems[i]) continue;
+            self.draw_piece_sprite(ctx, frames[i], gems[i]);
         }
 
         ga := mv.pre[ai];
@@ -3337,9 +3936,9 @@ BoardGridView :: @OpenVariant(View) {
 
     render_clear :: (
         self: *BoardGridView, ctx: *RenderContext, lay: BoardLayout,
-        mv: *AnimMove, rd: *AnimRound, clear_elapsed: f32, clock: f32,
+        mv: *AnimMove, rd: *AnimRound, tl: ?*RoundTimeline, clear_elapsed: f32, clock: f32,
     ) {
-        span := clear_diag_span(*rd.cleared);
+        span := if t := tl { t.clear_span } else { clear_diag_span(*rd.cleared) };
         cs := lay.cell_size;
 
         dim_alpha : f32 = 0.0;
@@ -3366,8 +3965,8 @@ BoardGridView :: @OpenVariant(View) {
         }
 
         for *ev, ei in rd.events, 0.. {
-            t0 := event_start_time(rd, ei);
-            dur := event_duration(rd, ev);
+            t0 := if t := tl { t.event_start.items[ei] } else { event_start_time(rd, ei) };
+            dur := if t := tl { t.event_dur.items[ei] } else { event_duration(rd, ev) };
             el := clear_elapsed - t0;
             if el < 0.0 continue;
 
@@ -3429,12 +4028,21 @@ BoardGridView :: @OpenVariant(View) {
                             orb_scale[ev.origin] = 1.0 + 0.18 * ease_out_cubic(math.clamp(el / 0.160, 0.0, 1.0));
                             orb_spin[ev.origin] = el * 10.0;
                         }
-                        targets : [BOARD_CELLS]i64;
-                        nt := disco_sorted_targets(ev, *targets);
+                        fallback_targets : [BOARD_CELLS]i64;
+                        cached_dt : ?*DiscoEventTargets = if t := tl { t.find_disco_targets(ei) } else { null };
+                        nt : i64 = 0;
+                        t_slice : []i64 = fallback_targets[0..0];
+                        if dt := cached_dt {
+                            nt = dt.count;
+                            t_slice = dt.cells[0..nt];
+                        } else {
+                            nt = disco_sorted_targets(ev, *fallback_targets);
+                            t_slice = fallback_targets[0..nt];
+                        }
                         step := if nt > 1 then math.min(0.028, 0.160 / ((nt - 1) as f32)) else 0.0;
                         shatter_step := disco_shatter_step(nt);
                         for rank in 0..nt {
-                            tc := targets[rank];
+                            tc := t_slice[rank];
                             elevated[tc] = true;
                             launch_t := 0.160 + (rank as f32) * step;
                             arrive_t := launch_t + 0.140;
@@ -3485,7 +4093,9 @@ BoardGridView :: @OpenVariant(View) {
             }
         }
 
-        // Elevated targets draw in pass 1 above the tray dim.
+        // Elevated targets draw in pass 1 above the tray dim; each pass batches by layer/texture.
+        pieces : [BOARD_CELLS]ClearPieceRec;
+        spawns : [BOARD_CELLS]ClearSpawnRec;
         for pass in 0..2 {
             if pass == 1 {
                 if dim_alpha > 0.004 {
@@ -3493,7 +4103,7 @@ BoardGridView :: @OpenVariant(View) {
                 }
                 for *ev, ei in rd.events, 0.. {
                     if ev.kind != .bomb and ev.kind != .mega_bomb continue;
-                    t0 := event_start_time(rd, ei);
+                    t0 := if t := tl { t.event_start.items[ei] } else { event_start_time(rd, ei) };
                     el := clear_elapsed - t0;
                     inhale_d : f32 = if ev.kind == .mega_bomb then 0.180 else 0.110;
                     if el < 0.0 or el >= inhale_d continue;
@@ -3504,8 +4114,35 @@ BoardGridView :: @OpenVariant(View) {
                     ox := opt.x;
                     oy := opt.y;
                     pad := lay.frame_pad;
+                    sx := lay.eff_seam_x();
+                    sy := lay.eff_seam_y();
+                    dual := sx > 0.5 and sy > 0.5;
                     if board_all_active(self.board) {
-                        if lay.is_folded() {
+                        if dual {
+                            gx0 := lay.origin.x;
+                            gy0 := lay.origin.y;
+                            half := 4.0 * cs;
+                            quads : [4]Frame = .[
+                                Frame.make(gx0 - pad, gy0 - pad, pad + half, pad + half),
+                                Frame.make(gx0 + half + sx, gy0 - pad, half + pad, pad + half),
+                                Frame.make(gx0 - pad, gy0 + half + sy, pad + half, half + pad),
+                                Frame.make(gx0 + half + sx, gy0 + half + sy, half + pad, half + pad),
+                            ];
+                            for tr in quads {
+                                bw := math.max(tr.size.width, 1.0);
+                                bh := math.max(tr.size.height, 1.0);
+                                dark := RadialGradient{
+                                    center = .{ x = (ox - tr.origin.x) / bw, y = (oy - tr.origin.y) / bh },
+                                    radius = .{ width = rad / bw, height = rad / bh },
+                                    stops = .[
+                                        GradientStop{ at = 0.0,  color = Color{ r = 18, g = 10, b = 36, a = clamp_u8(0.28 * u * 255.0) } },
+                                        GradientStop{ at = 0.65, color = Color{ r = 18, g = 10, b = 36, a = clamp_u8(0.14 * u * 255.0) } },
+                                        GradientStop{ at = 1.0,  color = Color{ r = 18, g = 10, b = 36, a = 0 } },
+                                    ],
+                                };
+                                ctx.addRoundedRect(tr, dark, BOARD_FRAME_RADIUS);
+                            }
+                        } else if lay.is_folded() {
                             trays : [2]Frame = .[ lay.tray_a_outer_frame(), lay.tray_b_outer_frame() ];
                             for tr in trays {
                                 bw := math.max(tr.size.width, 1.0);
@@ -3537,21 +4174,28 @@ BoardGridView :: @OpenVariant(View) {
                             ctx.addRoundedRect(container, dark, BOARD_FRAME_RADIUS);
                         }
                     } else if lay.is_folded() {
-                        is_v := lay.seam_orient == .vertical;
-                        c_a := if is_v then trace_board_corners(self.board, 0, 4, 0, BOARD_ROWS)
-                            else trace_board_corners(self.board, 0, BOARD_COLS, 0, 4);
-                        defer c_a.deinit();
-                        c_b := if is_v then trace_board_corners(self.board, 4, BOARD_COLS, 0, BOARD_ROWS)
-                            else trace_board_corners(self.board, 0, BOARD_COLS, 4, BOARD_ROWS);
-                        defer c_b.deinit();
-                        tm_a := if is_v then TrayPadMask{ origin = lay.origin, seam_col = 4 }
-                            else TrayPadMask{ origin = lay.origin, seam_row = 4 };
-                        tm_b := if is_v then TrayPadMask{ origin = Point{ x = lay.origin.x + lay.seam_width, y = lay.origin.y }, seam_col = 4 }
-                            else TrayPadMask{ origin = Point{ x = lay.origin.x, y = lay.origin.y + lay.seam_width }, seam_row = 4 };
                         contour := Path.init();
                         defer contour.deinit();
-                        append_contour_from_corners_tray(*contour, *c_a, lay, tm_a, pad, pad, pad, BOARD_FRAME_RADIUS, BOARD_FRAME_RADIUS * 0.55);
-                        append_contour_from_corners_tray(*contour, *c_b, lay, tm_b, pad, pad, pad, BOARD_FRAME_RADIUS, BOARD_FRAME_RADIUS * 0.55);
+                        if dual {
+                            g00 := contour_geom_get(self.board, 0, 4, 0, 4, 4, 4, lay.cell_size, pad, false);
+                            g10 := contour_geom_get(self.board, 4, BOARD_COLS, 0, 4, 4, 4, lay.cell_size, pad, false);
+                            g01 := contour_geom_get(self.board, 0, 4, 4, BOARD_ROWS, 4, 4, lay.cell_size, pad, false);
+                            g11 := contour_geom_get(self.board, 4, BOARD_COLS, 4, BOARD_ROWS, 4, 4, lay.cell_size, pad, false);
+                            append_cached_contour(*contour, *g00.velvet, lay.origin.x, lay.origin.y);
+                            append_cached_contour(*contour, *g10.velvet, lay.origin.x + sx, lay.origin.y);
+                            append_cached_contour(*contour, *g01.velvet, lay.origin.x, lay.origin.y + sy);
+                            append_cached_contour(*contour, *g11.velvet, lay.origin.x + sx, lay.origin.y + sy);
+                        } else {
+                            is_v := sx >= sy;
+                            g_a := if is_v then contour_geom_get(self.board, 0, 4, 0, BOARD_ROWS, 4, null, lay.cell_size, pad, false)
+                                else contour_geom_get(self.board, 0, BOARD_COLS, 0, 4, null, 4, lay.cell_size, pad, false);
+                            g_b := if is_v then contour_geom_get(self.board, 4, BOARD_COLS, 0, BOARD_ROWS, 4, null, lay.cell_size, pad, false)
+                                else contour_geom_get(self.board, 0, BOARD_COLS, 4, BOARD_ROWS, null, 4, lay.cell_size, pad, false);
+                            ob_x := if is_v then lay.origin.x + sx else lay.origin.x;
+                            ob_y := if is_v then lay.origin.y else lay.origin.y + sy;
+                            append_cached_contour(*contour, *g_a.velvet, lay.origin.x, lay.origin.y);
+                            append_cached_contour(*contour, *g_b.velvet, ob_x, ob_y);
+                        }
                         box := contour.bounds() ?? lay.grid_frame().expand(pad);
                         bw := math.max(box.size.width, 1.0);
                         bh := math.max(box.size.height, 1.0);
@@ -3566,13 +4210,10 @@ BoardGridView :: @OpenVariant(View) {
                         };
                         ctx.addFill(*contour, dark);
                     } else {
-                        corners := trace_board_corners(self.board);
-                        defer corners.deinit();
+                        geom := contour_geom_get(self.board, 0, BOARD_COLS, 0, BOARD_ROWS, null, null, lay.cell_size, pad, false);
                         contour := Path.init();
                         defer contour.deinit();
-                        append_contour_from_corners(*contour, *corners, lay,
-                            pad, pad, pad,
-                            BOARD_FRAME_RADIUS, BOARD_FRAME_RADIUS * 0.55);
+                        append_cached_contour(*contour, *geom.velvet, lay.origin.x, lay.origin.y);
                         box := contour.bounds() ?? lay.grid_frame().expand(pad);
                         bw := math.max(box.size.width, 1.0);
                         bh := math.max(box.size.height, 1.0);
@@ -3590,6 +4231,9 @@ BoardGridView :: @OpenVariant(View) {
                 }
             }
 
+            n_pieces : i64 = 0;
+            n_spawns : i64 = 0;
+
             for i in 0..BOARD_CELLS {
                 if self.board != null and !self.board.active[i] continue;
                 is_elev := elevated[i];
@@ -3606,23 +4250,29 @@ BoardGridView :: @OpenVariant(View) {
                 };
 
                 if !rd.cleared[i] and sp != .empty {
-                    if ev_idx := find_finale_convert_event(rd, i) {
+                    fc_ev := if t := tl { t.cell_finale_convert[i] } else { find_finale_convert_event(rd, i) };
+                    if ev_idx := fc_ev {
                         ev : *SpecialEvent = *rd.events.items[ev_idx];
-                        t0 := event_start_time(rd, ev_idx);
-                        dur := event_duration(rd, ev);
+                        t0 := if t := tl { t.event_start.items[ev_idx] } else { event_start_time(rd, ev_idx) };
+                        dur := if t := tl { t.event_dur.items[ev_idx] } else { event_duration(rd, ev) };
                         if clear_elapsed < t0 {
                             if g != .empty {
                                 sc := if self.motion != null then self.motion.land_scale(i) else Scale2{};
                                 gf := BoardGridView.gem_scale2_frame_at(lay, col as f32, row as f32, BoardGridView.piece_dim(lay, g), sc, off);
-                                self.draw_piece(ctx, gf, g);
+                                pieces[n_pieces] = ClearPieceRec{ col = col, row = row, gem = g, frame = gf };
+                                n_pieces += 1;
                             }
                         } else {
                             st := math.clamp((clear_elapsed - t0) / dur, 0.0, 1.0);
                             sc := special_spawn_scale(st);
-                            self.draw_piece(ctx, BoardGridView.gem_frame_scaled_at(lay, col, row, BoardGridView.piece_dim(lay, sp), sc), sp);
+                            gf := BoardGridView.gem_frame_scaled_at(lay, col, row, BoardGridView.piece_dim(lay, sp), sc);
+                            pieces[n_pieces] = ClearPieceRec{ col = col, row = row, gem = sp, frame = gf };
+                            n_pieces += 1;
                         }
                     } else {
-                        self.draw_piece(ctx, BoardGridView.gem_frame_scaled_at(lay, col, row, BoardGridView.piece_dim(lay, sp), 1.0), sp);
+                        gf := BoardGridView.gem_frame_scaled_at(lay, col, row, BoardGridView.piece_dim(lay, sp), 1.0);
+                        pieces[n_pieces] = ClearPieceRec{ col = col, row = row, gem = sp, frame = gf };
+                        n_pieces += 1;
                     }
                     continue;
                 }
@@ -3631,9 +4281,10 @@ BoardGridView :: @OpenVariant(View) {
                     if seeker_hidden[i] continue;
 
                     // Transformed disco-convert targets morph into their converted special when their later event begins.
-                    if later_ei := find_later_origin_event(rd, i) {
+                    later_opt := if t := tl { t.cell_later_origin[i] } else { find_later_origin_event(rd, i) };
+                    if later_ei := later_opt {
                         lev : *SpecialEvent = *rd.events.items[later_ei];
-                        lt0 := event_start_time(rd, later_ei);
+                        lt0 := if t := tl { t.event_start.items[later_ei] } else { event_start_time(rd, later_ei) };
                         if clear_elapsed >= lt0 {
                             if lev.kind == .seeker_flight continue;
                             conv_g : Gem = match lev.kind {
@@ -3651,7 +4302,8 @@ BoardGridView :: @OpenVariant(View) {
                             };
                             if conv_sc > 0.01 {
                                 gf := BoardGridView.piece_frame_scaled_at(lay, (col as f32) + off.x, (row as f32) + off.y, conv_g, conv_sc);
-                                self.draw_piece(ctx, gf, conv_g);
+                                pieces[n_pieces] = ClearPieceRec{ col = col, row = row, gem = conv_g, frame = gf };
+                                n_pieces += 1;
                             }
                             continue;
                         }
@@ -3660,15 +4312,16 @@ BoardGridView :: @OpenVariant(View) {
                     if g != .empty {
                         scale : f32 = 1.0;
                         crack_a : f32 = 0.0;
+                        earliest := if t := tl { t.cell_earliest_event[i] } else { cell_earliest_event(rd, i) };
 
                         if sp != .empty {
                             el_c := clear_elapsed;
                             scale = clear_gem_scale(el_c);
                             crack_a = clear_crack_alpha(el_c);
-                        } else if ev_idx := cell_earliest_event(rd, i) {
+                        } else if ev_idx := earliest {
                             ev : *SpecialEvent = *rd.events.items[ev_idx];
-                            ev_t0 := event_start_time(rd, ev_idx);
-                            ev_dur := event_duration(rd, ev);
+                            ev_t0 := if t := tl { t.event_start.items[ev_idx] } else { event_start_time(rd, ev_idx) };
+                            ev_dur := if t := tl { t.event_dur.items[ev_idx] } else { event_duration(rd, ev) };
                             oc := ev.origin % BOARD_COLS;
                             orow := ev.origin / BOARD_COLS;
 
@@ -3768,7 +4421,7 @@ BoardGridView :: @OpenVariant(View) {
                                 case .disco_beams: {
                                     if i == ev.origin {
                                         scale = if clear_elapsed < ev_t0 + 0.460 then orb_scale[i] else 0.0;
-                                    } else if find_later_origin_event(rd, i) != null {
+                                    } else if later_opt != null {
                                         scale = target_scale[i];
                                     } else {
                                         hit_at := disco_shatter_at[i] ?? (ev_t0 + 0.420);
@@ -3808,32 +4461,23 @@ BoardGridView :: @OpenVariant(View) {
 
                         if scale > 0.005 {
                             gf := BoardGridView.piece_frame_scaled_at(lay, (col as f32) + off.x, (row as f32) + off.y, g, scale);
-                            self.draw_piece(ctx, gf, g);
-                            if crack_a > 0.01 {
-                                draw_gem_crack_hairlines(ctx, gf, cs, col, row, crack_a);
-                            }
-                            if orb_spin[i] > 0.0 {
-                                draw_sharp_glint(ctx, gf.midX(), gf.midY(), 0.46 * cs, orb_spin[i],
-                                    Color{ r = 255, g = 255, b = 255, a = 225 }, true);
-                            }
+                            pieces[n_pieces] = ClearPieceRec{
+                                col = col, row = row, gem = g, frame = gf,
+                                crack_a = crack_a, orb_spin = orb_spin[i],
+                            };
+                            n_pieces += 1;
                         }
                     }
 
                     if sp != .empty and clear_elapsed >= 0.060 {
                         st := math.clamp((clear_elapsed - 0.060) / 0.140, 0.0, 1.0);
                         sc := special_spawn_scale(st);
-                        self.draw_piece(ctx, BoardGridView.gem_frame_scaled_at(lay, col, row, BoardGridView.piece_dim(lay, sp), sc), sp);
-                        if st < 0.95 {
-                            sp_pt := lay.cell_center(col, row);
-                            cx := sp_pt.x;
-                            cy := sp_pt.y;
-                            r := cs * (0.30 + 0.45 * st);
-                            rp := Path.init();
-                            defer rp.deinit();
-                            rp.addCircle(cx, cy, r);
-                            ctx.addStroke(*rp, Color{ r = 255, g = 232, b = 128, a = clamp_u8(215.0 * (1.0 - st)) },
-                                StrokeStyle{ width = math.min(0.04 * cs, math.max(1.0, 0.032 * cs * (1.0 - 0.5 * st))) });
-                        }
+                        gf := BoardGridView.gem_frame_scaled_at(lay, col, row, BoardGridView.piece_dim(lay, sp), sc);
+                        spawns[n_spawns] = ClearSpawnRec{
+                            col = col, row = row, gem = sp, frame = gf,
+                            ring_st = if st < 0.95 then st else null,
+                        };
+                        n_spawns += 1;
                     }
                 } else if g != .empty {
                     sc := if self.motion != null then self.motion.land_scale(i) else Scale2{};
@@ -3841,17 +4485,74 @@ BoardGridView :: @OpenVariant(View) {
                         self.draw_special_tile(ctx, lay, (col as f32) + off.x, (row as f32) + off.y, g, clock, gem_idle_phase(col, row));
                     }
                     gf := BoardGridView.gem_scale2_frame_at(lay, col as f32, row as f32, BoardGridView.piece_dim(lay, g), sc, off);
-                    self.draw_piece(ctx, gf, g);
-                    if gem_is_special(g) {
-                        self.draw_special_decor(ctx, gf, g, col, row, clock);
+                    pieces[n_pieces] = ClearPieceRec{
+                        col = col, row = row, gem = g, frame = gf,
+                        decor = gem_is_special(g),
+                    };
+                    n_pieces += 1;
+                }
+            }
+
+            // Emit batched shadows, normal gems_tex sprites, specials_tex sprites, then cracks/decor.
+            for k in 0..n_pieces {
+                p : *ClearPieceRec = *pieces[k];
+                if !self.can_draw_piece(p.gem) continue;
+                self.draw_piece_shadow(ctx, p.frame, p.gem, 0.0);
+            }
+            for k in 0..n_pieces {
+                p : *ClearPieceRec = *pieces[k];
+                if !gem_is_normal(p.gem) or !self.can_draw_piece(p.gem) continue;
+                self.draw_piece_sprite(ctx, p.frame, p.gem);
+            }
+            for k in 0..n_pieces {
+                p : *ClearPieceRec = *pieces[k];
+                if !gem_is_special(p.gem) or !self.can_draw_piece(p.gem) continue;
+                self.draw_piece_sprite(ctx, p.frame, p.gem);
+            }
+            for k in 0..n_pieces {
+                p : *ClearPieceRec = *pieces[k];
+                if p.crack_a > 0.01 {
+                    draw_gem_crack_hairlines(ctx, p.frame, cs, p.col, p.row, p.crack_a);
+                }
+                if p.orb_spin > 0.0 {
+                    draw_sharp_glint(ctx, p.frame.midX(), p.frame.midY(), 0.46 * cs, p.orb_spin,
+                        Color{ r = 255, g = 255, b = 255, a = 225 }, true);
+                }
+                if p.decor {
+                    self.draw_special_decor(ctx, p.frame, p.gem, p.col, p.row, clock);
+                }
+            }
+
+            if n_spawns > 0 {
+                for k in 0..n_spawns {
+                    s : *ClearSpawnRec = *spawns[k];
+                    if !self.can_draw_piece(s.gem) continue;
+                    self.draw_piece_shadow(ctx, s.frame, s.gem, 0.0);
+                }
+                for k in 0..n_spawns {
+                    s : *ClearSpawnRec = *spawns[k];
+                    if !self.can_draw_piece(s.gem) continue;
+                    self.draw_piece_sprite(ctx, s.frame, s.gem);
+                }
+                rp := Path.init();
+                defer rp.deinit();
+                for k in 0..n_spawns {
+                    s : *ClearSpawnRec = *spawns[k];
+                    if st := s.ring_st {
+                        sp_pt := lay.cell_center(s.col, s.row);
+                        r := cs * (0.30 + 0.45 * st);
+                        rp.reset();
+                        rp.addCircle(sp_pt.x, sp_pt.y, r);
+                        ctx.addStroke(*rp, Color{ r = 255, g = 232, b = 128, a = clamp_u8(215.0 * (1.0 - st)) },
+                            StrokeStyle{ width = math.min(0.04 * cs, math.max(1.0, 0.032 * cs * (1.0 - 0.5 * st))) });
                     }
                 }
             }
         }
 
         for *ev, ei in rd.events, 0.. {
-            t0 := event_start_time(rd, ei);
-            dur := event_duration(rd, ev);
+            t0 := if t := tl { t.event_start.items[ei] } else { event_start_time(rd, ei) };
+            dur := if t := tl { t.event_dur.items[ei] } else { event_duration(rd, ev) };
             el := clear_elapsed - t0;
             if el < 0.0 or el > dur continue;
 
@@ -3908,8 +4609,17 @@ BoardGridView :: @OpenVariant(View) {
                     }
                 }
                 case .disco_beams: {
-                    targets : [BOARD_CELLS]i64;
-                    nt := disco_sorted_targets(ev, *targets);
+                    fallback_targets : [BOARD_CELLS]i64;
+                    cached_dt : ?*DiscoEventTargets = if t := tl { t.find_disco_targets(ei) } else { null };
+                    nt : i64 = 0;
+                    t_slice : []i64 = fallback_targets[0..0];
+                    if dt := cached_dt {
+                        nt = dt.count;
+                        t_slice = dt.cells[0..nt];
+                    } else {
+                        nt = disco_sorted_targets(ev, *fallback_targets);
+                        t_slice = fallback_targets[0..nt];
+                    }
                     step := if nt > 1 then math.min(0.028, 0.160 / ((nt - 1) as f32)) else 0.0;
                     shatter_step := disco_shatter_step(nt);
                     p0 := Point{ x = ox, y = oy };
@@ -3917,7 +4627,7 @@ BoardGridView :: @OpenVariant(View) {
                     defer ring_p.deinit();
 
                     for rank in 0..nt {
-                        tc := targets[rank];
+                        tc := t_slice[rank];
                         launch_t := 0.160 + (rank as f32) * step;
                         if el < launch_t continue;
                         shatter_t := 0.420 + (rank as f32) * shatter_step;
@@ -3956,6 +4666,11 @@ BoardGridView :: @OpenVariant(View) {
     }
 
     render_fall :: (self: *BoardGridView, ctx: *RenderContext, lay: BoardLayout, rd: *AnimRound, fall_elapsed: f32, clock: f32) {
+        frames : [BOARD_CELLS]Frame;
+        gems   : [BOARD_CELLS]Gem;
+        moving_arr : [BOARD_CELLS]bool;
+        drawn  : [BOARD_CELLS]bool;
+
         for i in 0..BOARD_CELLS {
             if self.board != null and !self.board.active[i] continue;
             g := rd.after[i];
@@ -3971,11 +4686,26 @@ BoardGridView :: @OpenVariant(View) {
             if gem_is_special(g) {
                 self.draw_special_tile(ctx, lay, (col as f32) + kb.x, cur_row + kb.y, g, clock, gem_idle_phase(col, drow), 1.0, moving);
             }
-            gf := BoardGridView.gem_scale2_frame_at(lay, col as f32, cur_row, BoardGridView.piece_dim(lay, g), sc, kb);
-            self.draw_piece(ctx, gf, g);
-            if !moving and gem_is_special(g) {
-                self.draw_special_decor(ctx, gf, g, col, drow, clock);
-            }
+            frames[i] = BoardGridView.gem_scale2_frame_at(lay, col as f32, cur_row, BoardGridView.piece_dim(lay, g), sc, kb);
+            gems[i] = g;
+            moving_arr[i] = moving;
+            drawn[i] = true;
+        }
+        for i in 0..BOARD_CELLS {
+            if !drawn[i] or !self.can_draw_piece(gems[i]) continue;
+            self.draw_piece_shadow(ctx, frames[i], gems[i], 0.0);
+        }
+        for i in 0..BOARD_CELLS {
+            if !drawn[i] or !gem_is_normal(gems[i]) or !self.can_draw_piece(gems[i]) continue;
+            self.draw_piece_sprite(ctx, frames[i], gems[i]);
+        }
+        for i in 0..BOARD_CELLS {
+            if !drawn[i] or !gem_is_special(gems[i]) or !self.can_draw_piece(gems[i]) continue;
+            self.draw_piece_sprite(ctx, frames[i], gems[i]);
+        }
+        for i in 0..BOARD_CELLS {
+            if !drawn[i] or moving_arr[i] or !gem_is_special(gems[i]) continue;
+            self.draw_special_decor(ctx, frames[i], gems[i], i % BOARD_COLS, i / BOARD_COLS, clock);
         }
     }
 
@@ -4258,62 +4988,46 @@ BoardGridView :: @OpenVariant(View) {
         col_lo: i64, col_hi: i64, row_lo: i64, row_hi: i64,
         tm: TrayPadMask,
     ) {
-        corners := trace_board_corners(self.board, col_lo, col_hi, row_lo, row_hi);
-        defer corners.deinit();
-        if corners.len == 0 return;
+        geom := contour_geom_get(self.board, col_lo, col_hi, row_lo, row_hi,
+            tm.seam_col, tm.seam_row, disp.cell_size, pad, true);
+        if geom.corner_count == 0 return;
 
-        sh_top  : [10]f32 = .[4.6, 3.8, 3.0, 2.2, 1.4, 0.7, 0.0, 0.0, 0.0, 0.0];
-        sh_side : [10]f32 = .[13.0, 11.2, 9.6, 8.1, 6.7, 5.4, 4.2, 3.0, 1.9, 1.0];
-        sh_bot  : [10]f32 = .[21.0, 18.2, 15.6, 13.2, 11.0, 9.0, 7.1, 5.3, 3.5, 1.8];
-        sh_a    : [10]u8  = .[2, 3, 4, 5, 6, 7, 9, 11, 14, 17];
+        ox := tm.origin.x;
+        oy := tm.origin.y;
+
+        sh_a : [10]u8 = .[2, 3, 4, 5, 6, 7, 9, 11, 14, 17];
         ring := Path.init();
         defer ring.deinit();
         for k in 0..10 {
             ring.reset();
-            append_contour_from_corners_tray(*ring, *corners, disp, tm,
-                pad + sh_top[k],
-                pad + sh_side[k],
-                pad + sh_bot[k],
-                BOARD_FRAME_RADIUS + sh_side[k] * 0.65,
-                math.max(2.0, BOARD_FRAME_RADIUS * 0.55 - sh_side[k] * 0.65));
-            append_contour_from_corners_tray(*ring, *corners, disp, tm,
-                pad - 0.6,
-                pad - 0.6,
-                pad - 0.6,
-                BOARD_FRAME_RADIUS - 0.6,
-                BOARD_FRAME_RADIUS * 0.55 + 0.6);
+            append_cached_contour(*ring, *geom.shadow_outer[k], ox, oy);
+            append_cached_contour(*ring, *geom.shadow_inner, ox, oy);
             rc.addFill(*ring, Color{ r = 18, g = 8, b = 38, a = sh_a[k] }, .evenOdd);
         }
 
         contour := Path.init();
         defer contour.deinit();
-        append_contour_from_corners_tray(*contour, *corners, disp, tm,
-            pad, pad, pad,
-            BOARD_FRAME_RADIUS, BOARD_FRAME_RADIUS * 0.55);
+        append_cached_contour(*contour, *geom.velvet, ox, oy);
         rc.addFill(*contour, velvet);
         rc.addFill(*contour, BOARD_VELVET_SHEEN);
 
         // Inset by half stroke width so outer edge aligns with addStrokedRect.
         rim_path := Path.init();
         defer rim_path.deinit();
-        append_contour_from_corners_tray(*rim_path, *corners, disp, tm,
-            pad - 0.95, pad - 0.95, pad - 0.95,
-            BOARD_FRAME_RADIUS - 0.95, BOARD_FRAME_RADIUS * 0.55 + 0.95);
+        append_cached_contour(*rim_path, *geom.rim, ox, oy);
         rc.addStroke(*rim_path, BOARD_BRONZE_LIP, StrokeStyle{ width = 3.0, cap = .round, join = .round });
         rc.addStroke(*rim_path, BOARD_GOLD_BEVEL, StrokeStyle{ width = 1.9, cap = .round, join = .round });
 
         inner_path := Path.init();
         defer inner_path.deinit();
-        append_contour_from_corners_tray(*inner_path, *corners, disp, tm,
-            pad - 2.85, pad - 2.85, pad - 2.85,
-            BOARD_FRAME_RADIUS - 2.85, BOARD_FRAME_RADIUS * 0.55 + 2.85);
+        append_cached_contour(*inner_path, *geom.inner, ox, oy);
         rc.addStroke(*inner_path, BOARD_PEARL_GLEAM, StrokeStyle{ width = 0.9, cap = .round, join = .round });
 
         if self.fx != null {
             if bgt := self.fx.arch.bezel_gleam_t() {
                 bpts := List(Point){};
                 defer bpts.deinit();
-                append_contour_bezel_pts(*bpts, *corners, disp,
+                append_contour_bezel_pts(*bpts, geom.corners[0..geom.corner_count], disp,
                     pad - 0.95, BOARD_FRAME_RADIUS - 0.95, BOARD_FRAME_RADIUS * 0.55 + 0.95, tm, true);
                 draw_bezel_gleam_polyline(rc, bpts.items[0..bpts.len], bgt);
             }
@@ -4323,25 +5037,45 @@ BoardGridView :: @OpenVariant(View) {
     draw_board_velvet_frame :: (self: *BoardGridView, rc: *RenderContext, disp: BoardLayout, rumble_px: Point) {
         velvet := zone_velvet_grad(self.zone);
         pad := disp.frame_pad;
+        sx := disp.eff_seam_x();
+        sy := disp.eff_seam_y();
+        dual := sx > 0.5 and sy > 0.5;
 
         if board_all_active(self.board) {
-            if disp.is_folded() {
+            if dual {
+                ox := disp.origin.x;
+                oy := disp.origin.y;
+                half := 4.0 * disp.cell_size;
+                self.draw_rect_velvet_tray(rc, Frame.make(ox - pad, oy - pad, pad + half, pad + half), velvet);
+                self.draw_rect_velvet_tray(rc, Frame.make(ox + half + sx, oy - pad, half + pad, pad + half), velvet);
+                self.draw_rect_velvet_tray(rc, Frame.make(ox - pad, oy + half + sy, pad + half, half + pad), velvet);
+                self.draw_rect_velvet_tray(rc, Frame.make(ox + half + sx, oy + half + sy, half + pad, half + pad), velvet);
+            } else if disp.is_folded() {
                 self.draw_rect_velvet_tray(rc, disp.tray_a_outer_frame(), velvet);
                 self.draw_rect_velvet_tray(rc, disp.tray_b_outer_frame(), velvet);
             } else {
                 self.draw_rect_velvet_tray(rc, disp.grid_frame().expand(pad), velvet);
             }
         } else if disp.is_folded() {
-            if disp.seam_orient == .vertical {
+            if dual {
+                self.draw_contour_velvet_tray(rc, disp, velvet, pad, 0, 4, 0, 4,
+                    TrayPadMask{ origin = disp.origin, seam_col = 4, seam_row = 4 });
+                self.draw_contour_velvet_tray(rc, disp, velvet, pad, 4, BOARD_COLS, 0, 4,
+                    TrayPadMask{ origin = Point{ x = disp.origin.x + sx, y = disp.origin.y }, seam_col = 4, seam_row = 4 });
+                self.draw_contour_velvet_tray(rc, disp, velvet, pad, 0, 4, 4, BOARD_ROWS,
+                    TrayPadMask{ origin = Point{ x = disp.origin.x, y = disp.origin.y + sy }, seam_col = 4, seam_row = 4 });
+                self.draw_contour_velvet_tray(rc, disp, velvet, pad, 4, BOARD_COLS, 4, BOARD_ROWS,
+                    TrayPadMask{ origin = Point{ x = disp.origin.x + sx, y = disp.origin.y + sy }, seam_col = 4, seam_row = 4 });
+            } else if sx >= sy {
                 self.draw_contour_velvet_tray(rc, disp, velvet, pad, 0, 4, 0, BOARD_ROWS,
                     TrayPadMask{ origin = disp.origin, seam_col = 4 });
                 self.draw_contour_velvet_tray(rc, disp, velvet, pad, 4, BOARD_COLS, 0, BOARD_ROWS,
-                    TrayPadMask{ origin = Point{ x = disp.origin.x + disp.seam_width, y = disp.origin.y }, seam_col = 4 });
+                    TrayPadMask{ origin = Point{ x = disp.origin.x + sx, y = disp.origin.y }, seam_col = 4 });
             } else {
                 self.draw_contour_velvet_tray(rc, disp, velvet, pad, 0, BOARD_COLS, 0, 4,
                     TrayPadMask{ origin = disp.origin, seam_row = 4 });
                 self.draw_contour_velvet_tray(rc, disp, velvet, pad, 0, BOARD_COLS, 4, BOARD_ROWS,
-                    TrayPadMask{ origin = Point{ x = disp.origin.x, y = disp.origin.y + disp.seam_width }, seam_row = 4 });
+                    TrayPadMask{ origin = Point{ x = disp.origin.x, y = disp.origin.y + sy }, seam_row = 4 });
             }
         } else {
             self.draw_contour_velvet_tray(rc, disp, velvet, pad, 0, BOARD_COLS, 0, BOARD_ROWS,
@@ -4352,7 +5086,7 @@ BoardGridView :: @OpenVariant(View) {
             if sp := self.spec {
                 if h := self.hinge {
                     r_spec := offset_board_spec(sp, rumble_px);
-                    draw_board_hinge_seam(rc, *r_spec, h);
+                    draw_board_hinge_seams_faded(rc, disp, *r_spec, h);
                 }
             }
         }
@@ -4415,9 +5149,117 @@ BoardGridView :: @OpenVariant(View) {
     }
 }
 
-private ActiveSwift :: struct {
-    spec: SwiftFlightSpec;
-    pose: SwiftPose;
+private swift_spec_eq :: (a: SwiftFlightSpec, b: SwiftFlightSpec) -> bool =>
+    a.origin_cell == b.origin_cell
+    and a.target_cell == b.target_cell
+    and a.u == b.u
+    and a.variant == b.variant
+    and a.blast_axis_v == b.blast_axis_v
+    and a.scale_mul == b.scale_mul;
+
+private swift_state_prepare :: (st: *SwiftRenderState, anim: *BoardAnim) -> i64 {
+    anim_active := anim != null and anim.active;
+    anim_gen : u64 = if anim != null then anim.generation else 0;
+    anim_elapsed : f32 = if anim_active then anim.elapsed else 0.0;
+
+    if st.cached_valid
+    and st.cached_anim_ptr == anim
+    and st.cached_anim_gen == anim_gen
+    and st.cached_anim_active == anim_active
+    and st.cached_anim_elapsed == anim_elapsed
+    and st.cached_extra_count == st.extra_count {
+        same := true;
+        for k in 0..st.extra_count {
+            if !swift_spec_eq(st.cached_extra_specs[k], st.extra_specs[k]) {
+                same = false;
+                break;
+            }
+        }
+        if same return st.cached_count;
+    }
+
+    n : i64 = 0;
+    if anim_active {
+        ph := anim.phase();
+        if ph.kind == .clear and ph.round >= 0 and ph.round < anim.move.rounds.len {
+            mv := *anim.move;
+            rd : *AnimRound = *mv.rounds.items[ph.round];
+            has_tl := mv.timelines.len == mv.rounds.len and mv.total_dur > 0.0;
+            tl : ?*RoundTimeline = if has_tl then *mv.timelines.items[ph.round] else null;
+            for *ev, ei in rd.events, 0.. {
+                if ev.kind != .seeker_flight continue;
+                tgt := ev.target ?? continue;
+                t0 := if t := tl { t.event_start.items[ei] } else { event_start_time(rd, ei) };
+                dur := if t := tl { t.event_dur.items[ei] } else { event_duration(rd, ev) };
+                u := (ph.local_elapsed - t0) / dur;
+                if u < 0.0 or u > 1.0 continue;
+                if n >= SWIFT_MAX_SLOTS break;
+
+                variant := swift_event_variant(rd, mv, ei);
+                is_triple := variant == .triple_leader or variant == .triple_wing_l or variant == .triple_wing_r;
+                spec := SwiftFlightSpec{
+                    origin_cell = .{ col = ev.origin % BOARD_COLS, row = ev.origin / BOARD_COLS },
+                    target_cell = .{ col = tgt % BOARD_COLS, row = tgt / BOARD_COLS },
+                    u = u,
+                    variant = variant,
+                    blast_axis_v = swift_event_blast_axis_v(rd, ei),
+                    slot_idx = n,
+                    scale_mul = if is_triple then 0.90 else 1.0,
+                };
+                st.cached_birds[n] = ActiveSwift{ spec = spec, pose = swift_eval_pose(*spec) };
+                n += 1;
+            }
+        }
+    }
+
+    for k in 0..st.extra_count {
+        if n >= SWIFT_MAX_SLOTS break;
+        spec := st.extra_specs[k];
+        spec.slot_idx = n;
+        st.cached_birds[n] = ActiveSwift{ spec = spec, pose = swift_eval_pose(*spec) };
+        n += 1;
+    }
+
+    // Order ascending by altitude so higher birds sort over lower birds.
+    for i in 1..n {
+        cur := st.cached_birds[i];
+        j := i;
+        while j > 0 and st.cached_birds[j - 1].pose.z > cur.pose.z {
+            st.cached_birds[j] = st.cached_birds[j - 1];
+            j -= 1;
+        }
+        st.cached_birds[j] = cur;
+    }
+
+    for i in 0..n {
+        st.cached_birds[i].spec.slot_idx = i;
+        if st.cached_birds[i].pose.visible {
+            swift_fill_bones(*st.cached_birds[i].pose, i, st.palette, true);
+        }
+    }
+
+    st.cached_valid = true;
+    st.cached_anim_ptr = anim;
+    st.cached_anim_gen = anim_gen;
+    st.cached_anim_active = anim_active;
+    st.cached_anim_elapsed = anim_elapsed;
+    st.cached_extra_count = st.extra_count;
+    for k in 0..st.extra_count {
+        st.cached_extra_specs[k] = st.extra_specs[k];
+    }
+    st.cached_count = n;
+    n
+}
+
+private swift_bird_origin :: (disp: BoardLayout, pose: *SwiftPose, cs: f32) -> Point {
+    if disp.is_folded() {
+        folded := disp.grid_pt(pose.gx, pose.gy);
+        return Point{
+            x = disp.origin.x + (folded.x - (disp.origin.x + pose.gx * cs)),
+            y = disp.origin.y + (folded.y - (disp.origin.y + pose.gy * cs)),
+        };
+    }
+    disp.origin
 }
 
 SwiftOverlayLayer :: @OpenVariant(View) {
@@ -4440,84 +5282,36 @@ SwiftOverlayLayer :: @OpenVariant(View) {
         cs := self.grid.cell_size;
         if cs <= 1.0 return;
 
+        n := swift_state_prepare(self.swift_state, self.anim);
+        if n == 0 return;
+
         rumble_px := if self.rumble != null then self.rumble.offset() else Point.zero();
         disp := self.grid.shifted(rumble_px);
         tray_clip := disp.grid_frame().expand(disp.frame_pad);
 
-        birds : [SWIFT_MAX_SLOTS]ActiveSwift;
-        n : i64 = 0;
-
-        if self.anim != null and self.anim.active {
-            ph := self.anim.phase();
-            if ph.kind == .clear and ph.round >= 0 and ph.round < self.anim.move.rounds.len {
-                mv := *self.anim.move;
-                rd : *AnimRound = *mv.rounds.items[ph.round];
-                for *ev, ei in rd.events, 0.. {
-                    if ev.kind != .seeker_flight continue;
-                    tgt := ev.target ?? continue;
-                    t0 := event_start_time(rd, ei);
-                    dur := event_duration(rd, ev);
-                    u := (ph.local_elapsed - t0) / dur;
-                    if u < 0.0 or u > 1.0 continue;
-                    if n >= SWIFT_MAX_SLOTS break;
-
-                    variant := swift_event_variant(rd, mv, ei);
-                    is_triple := variant == .triple_leader or variant == .triple_wing_l or variant == .triple_wing_r;
-                    spec := SwiftFlightSpec{
-                        origin_cell = .{ col = ev.origin % BOARD_COLS, row = ev.origin / BOARD_COLS },
-                        target_cell = .{ col = tgt % BOARD_COLS, row = tgt / BOARD_COLS },
-                        u = u,
-                        variant = variant,
-                        blast_axis_v = swift_event_blast_axis_v(rd, ei),
-                        slot_idx = n,
-                        scale_mul = if is_triple then 0.90 else 1.0,
-                    };
-                    birds[n] = ActiveSwift{ spec = spec, pose = swift_eval_pose(*spec) };
-                    n += 1;
-                }
-            }
-        }
-
-        for k in 0..self.swift_state.extra_count {
-            if n >= SWIFT_MAX_SLOTS break;
-            spec := self.swift_state.extra_specs[k];
-            spec.slot_idx = n;
-            birds[n] = ActiveSwift{ spec = spec, pose = swift_eval_pose(*spec) };
-            n += 1;
-        }
-
-        if n == 0 return;
-
-        // Order ascending by altitude so higher birds sort over lower birds.
-        for i in 1..n {
-            cur := birds[i];
-            j := i;
-            while j > 0 and birds[j - 1].pose.z > cur.pose.z {
-                birds[j] = birds[j - 1];
-                j -= 1;
-            }
-            birds[j] = cur;
-        }
-
-        for i in 0..n {
-            birds[i].spec.slot_idx = i;
-        }
-
         if self.pass == .ground {
+            has_shadow := false;
             for i in 0..n {
-                b : *ActiveSwift = *birds[i];
-                if b.pose.visible {
-                    bird_origin := if disp.is_folded() {
-                        folded := disp.grid_pt(b.pose.gx, b.pose.gy);
-                        Point{
-                            x = disp.origin.x + (folded.x - (disp.origin.x + b.pose.gx * cs)),
-                            y = disp.origin.y + (folded.y - (disp.origin.y + b.pose.gy * cs)),
-                        }
-                    } else {
-                        disp.origin
-                    };
-                    swift_draw_shadow(rc, bird_origin, cs, *b.pose, b.spec.scale_mul, tray_clip);
+                b : *ActiveSwift = *self.swift_state.cached_birds[i];
+                if b.pose.visible and 0.50 * math.clamp(1.0 - b.pose.z / 9.0, 0.0, 1.0) > 0.005 {
+                    has_shadow = true;
+                    break;
                 }
+            }
+            if has_shadow {
+                rc.pushClip(tray_clip, 0.0);
+                for i in 0..n {
+                    b : *ActiveSwift = *self.swift_state.cached_birds[i];
+                    if !b.pose.visible continue;
+                    base := i * SWIFT_BONES_PER_BIRD;
+                    bird_bones := self.swift_state.palette.*[base..base + SWIFT_BONES_PER_BIRD];
+                    bird_origin := swift_bird_origin(disp, *b.pose, cs);
+                    swift_draw_shadow_from_bones(rc, bird_origin, cs, *b.pose, bird_bones, b.spec.scale_mul, null, SWIFT_SHADOW_BOARD);
+                }
+                rc.popClip();
+            }
+            for i in 0..n {
+                b : *ActiveSwift = *self.swift_state.cached_birds[i];
                 ret_origin := if disp.is_folded() {
                     tc := b.spec.target_cell;
                     tgt_pt := disp.cell_center(tc.col, tc.row);
@@ -4535,48 +5329,75 @@ SwiftOverlayLayer :: @OpenVariant(View) {
 
         view_w := math.max(1.0, frame.size.width);
         view_h := math.max(1.0, frame.size.height);
+        self.swift_state.trails.begin_frame();
+
+        bird_origins : [SWIFT_MAX_SLOTS]Point;
+        pps : [SWIFT_MAX_SLOTS]SwiftProjParams;
+        durs : [SWIFT_MAX_SLOTS]f32;
+        active_flag : [SWIFT_MAX_SLOTS]bool;
+        has_dissolve := false;
+        has_post := false;
+
+        for i in 0..n {
+            b : *ActiveSwift = *self.swift_state.cached_birds[i];
+            if !b.pose.visible and b.spec.u >= 0.98 continue;
+            active_flag[i] = true;
+            durs[i] = swift_flight_duration(b.spec.variant);
+            bird_origins[i] = swift_bird_origin(disp, *b.pose, cs);
+            pps[i] = swift_proj_params(bird_origins[i], cs, view_w, view_h, *b.pose, b.spec.scale_mul, i);
+            if b.pose.visible {
+                if swift_sprite_dissolve_alpha(b.spec.u, durs[i]) > 0.0 { has_dissolve = true; }
+                if swift_breast_glint_t(b.spec.u, durs[i]) != null or self.swift_state.annotate_swift {
+                    has_post = true;
+                }
+            }
+        }
+
+        // Emit all 3D skinned meshes contiguously (depth-buffered by per-slot slabs), then 2D overlays.
         visible_slots : i64 = 0;
         for i in 0..n {
-            b : *ActiveSwift = *birds[i];
-            if !b.pose.visible and b.spec.u >= 0.98 continue;
-            dur := swift_flight_duration(b.spec.variant);
-
-            bird_origin := if disp.is_folded() {
-                folded := disp.grid_pt(b.pose.gx, b.pose.gy);
-                Point{
-                    x = disp.origin.x + (folded.x - (disp.origin.x + b.pose.gx * cs)),
-                    y = disp.origin.y + (folded.y - (disp.origin.y + b.pose.gy * cs)),
-                }
-            } else {
-                disp.origin
-            };
-
+            if !active_flag[i] continue;
+            b : *ActiveSwift = *self.swift_state.cached_birds[i];
+            if !b.pose.visible continue;
             base := i * SWIFT_BONES_PER_BIRD;
-            if b.pose.visible {
-                swift_fill_bones(*b.pose, i, self.swift_state.palette, true);
-            }
             bird_bones := self.swift_state.palette.*[base..base + SWIFT_BONES_PER_BIRD];
-            pp := swift_proj_params(bird_origin, cs, view_w, view_h, *b.pose, b.spec.scale_mul, i);
+            swift_draw_mesh(rc, self.swift_state.bank, bird_bones, pps[i], i, b.spec.variant, self.swift_state.gpu_ready);
+            visible_slots += 1;
+        }
 
-            if b.pose.visible {
-                swift_draw_mesh(rc, self.swift_state.bank, bird_bones, pp, i, b.spec.variant, self.swift_state.gpu_ready);
-                visible_slots += 1;
+        for i in 0..n {
+            if !active_flag[i] continue;
+            b : *ActiveSwift = *self.swift_state.cached_birds[i];
+            base := i * SWIFT_BONES_PER_BIRD;
+            bird_bones := self.swift_state.palette.*[base..base + SWIFT_BONES_PER_BIRD];
+            swift_draw_overlays(rc, bird_origins[i], cs, view_w, view_h, *b.spec, *b.pose, bird_bones, pps[i], *self.swift_state.trails);
+        }
+
+        if has_dissolve {
+            for i in 0..n {
+                if !active_flag[i] continue;
+                b : *ActiveSwift = *self.swift_state.cached_birds[i];
+                if !b.pose.visible continue;
+                sp_cx := bird_origins[i].x + cs * b.pose.gx;
+                sp_cy := bird_origins[i].y + cs * (b.pose.gy - 0.42 * b.pose.z);
+                draw_swift_dissolve_sprite(rc, self.assets, sp_cx, sp_cy, cs, b.spec.scale_mul, b.spec.u, durs[i]);
             }
+        }
 
-            swift_draw_overlays(rc, bird_origin, cs, view_w, view_h, *b.spec, *b.pose, bird_bones, pp);
+        if has_post {
+            for i in 0..n {
+                if !active_flag[i] continue;
+                b : *ActiveSwift = *self.swift_state.cached_birds[i];
+                if !b.pose.visible continue;
+                base := i * SWIFT_BONES_PER_BIRD;
+                bird_bones := self.swift_state.palette.*[base..base + SWIFT_BONES_PER_BIRD];
 
-            if b.pose.visible {
-                sp_cx := bird_origin.x + cs * b.pose.gx;
-                sp_cy := bird_origin.y + cs * (b.pose.gy - 0.42 * b.pose.z);
-                draw_swift_dissolve_sprite(rc, self.assets, sp_cx, sp_cy, cs, b.spec.scale_mul, b.spec.u, dur);
-
-                if swift_breast_glint_t(b.spec.u, dur) != null {
-                    lm := swift_compute_landmarks(bird_bones, pp);
-                    draw_swift_breast_glint(rc, lm.breast_pos, cs, b.spec.scale_mul, b.spec.u, dur);
+                if swift_breast_glint_t(b.spec.u, durs[i]) != null {
+                    draw_swift_breast_glint(rc, swift_breast_pos(bird_bones, pps[i]), cs, b.spec.scale_mul, b.spec.u, durs[i]);
                 }
 
                 if self.swift_state.annotate_swift {
-                    m := swift_frame_metrics(bird_origin, cs, *b.pose);
+                    m := swift_frame_metrics(bird_origins[i], cs, *b.pose);
                     ap := Path.init();
                     defer ap.deinit();
                     ap.moveTo(m.bird_pt.x, m.bird_pt.y);
@@ -4673,11 +5494,71 @@ private draw_ogee_crest_tag :: (
     draw_styled_text(rc, cx, cy + crown * 0.20, text, font_sz, paint_amber(), font, false, 0.0, .center, alpha);
 }
 
+private draw_board_hinge_seams_faded :: (
+    rc: *RenderContext,
+    disp: BoardLayout,
+    base_spec: *BoardLayoutSpec,
+    hinge: *HingeState,
+) {
+    if hinge.status == .unknown return;
+    sx := disp.eff_seam_x();
+    sy := disp.eff_seam_y();
+    alpha_x := math.clamp(sx / 24.0, 0.0, 1.0);
+    alpha_y := math.clamp(sy / 24.0, 0.0, 1.0);
+    cs := disp.cell_size;
+    pad := disp.frame_pad;
+
+    if alpha_x > 0.004 {
+        if alpha_x >= 0.996 and alpha_y <= 0.004 and base_spec.form == .open_box {
+            draw_board_hinge_seam(rc, base_spec, hinge);
+        } else {
+            v_spec := base_spec.*;
+            v_spec.form = .open_box;
+            v_spec.seam_width = sx;
+            v_spec.seam_rect = Frame.make(
+                disp.origin.x + 4.0 * cs,
+                disp.origin.y - pad,
+                sx,
+                cs * (BOARD_ROWS as f32) + sy + 2.0 * pad,
+            );
+            masked := alpha_x < 0.996;
+            if masked {
+                rc.pushMask(v_spec.seam_rect.expand(6.0), Color{ r = 255, g = 255, b = 255, a = clamp_u8(alpha_x * 255.0) });
+            }
+            draw_board_hinge_seam(rc, *v_spec, hinge);
+            if masked { rc.popMask(); }
+        }
+    }
+
+    if alpha_y > 0.004 {
+        if alpha_y >= 0.996 and alpha_x <= 0.004 and base_spec.form == .split_stack {
+            draw_board_hinge_seam(rc, base_spec, hinge);
+        } else {
+            h_spec := base_spec.*;
+            h_spec.form = .split_stack;
+            h_spec.seam_width = sy;
+            h_spec.seam_rect = Frame.make(
+                disp.origin.x - pad,
+                disp.origin.y + 4.0 * cs,
+                cs * (BOARD_COLS as f32) + sx + 2.0 * pad,
+                sy,
+            );
+            masked := alpha_y < 0.996;
+            if masked {
+                rc.pushMask(h_spec.seam_rect.expand(6.0), Color{ r = 255, g = 255, b = 255, a = clamp_u8(alpha_y * 255.0) });
+            }
+            draw_board_hinge_seam(rc, *h_spec, hinge);
+            if masked { rc.popMask(); }
+        }
+    }
+}
+
 BoardPopupOverlay :: @OpenVariant(View) {
     fx: *BoardFx = null;
     grid: BoardLayout = .{};
     hud: Frame = .zero();
     spec: ?BoardLayoutSpec = null;
+    metrics: ?BoardRenderMetrics = null;
 
     fit :: (self: *BoardPopupOverlay, proposal: ProposedSize) -> Size =>
         Size{ width = proposal.width ?? 0.0, height = proposal.height ?? 0.0 };
@@ -4688,10 +5569,20 @@ BoardPopupOverlay :: @OpenVariant(View) {
         if self.fx == null return;
         cs := self.grid.cell_size;
         if cs <= 1.0 return;
+        prev_scaling := rc.scalingText;
+        rc.scalingText = true;
+        defer { rc.scalingText = prev_scaling; }
+
+        m_val : BoardRenderMetrics;
+        m_ptr : ?*BoardRenderMetrics = null;
+        if m := self.metrics {
+            m_val = m;
+            m_ptr = *m_val;
+        }
 
         if self.fx.motes.len > 0 {
             target_pt := if sp := self.spec {
-                board_spec_arch_fill_head(*sp, *self.fx.arch)
+                board_spec_arch_fill_head(*sp, *self.fx.arch, m_ptr)
             } else {
                 board_arch_fill_head(self.grid, self.hud, *self.fx.arch)
             };
@@ -4718,7 +5609,7 @@ BoardPopupOverlay :: @OpenVariant(View) {
         if p1 != null or p2 != null {
             s := guide_scale(frame);
             mrect := if sp := self.spec {
-                board_spec_moves_rect(*sp)
+                board_spec_moves_rect(*sp, m_ptr)
             } else {
                 board_moves_counter_rect(self.grid, self.hud)
             };
@@ -5273,15 +6164,15 @@ private draw_landscape_score_thread :: (
     }
 }
 
-private board_spec_horiz_arch :: (spec: *BoardLayoutSpec) -> ScoreArch {
+private board_spec_horiz_arch :: (spec: *BoardLayoutSpec, metrics: ?*BoardRenderMetrics = null) -> ScoreArch {
     gr := spec.gauge_rect;
     x0 := gr.origin.x + 0.05 * gr.size.width;
     x2 := gr.origin.x + 0.95 * gr.size.width;
     xc := (x0 + x2) * 0.5;
     rise := spec.gauge_rise;
-    score_em := tier_score_em(spec.tier);
-    target_em := tier_target_em(spec.tier);
-    star_d := tier_gauge_star_diam(spec.tier);
+    score_em := if m := metrics { m.score_em } else { tier_score_em(spec.tier) };
+    target_em := if m := metrics { m.target_em } else { tier_target_em(spec.tier) };
+    star_d := if m := metrics { m.star_diam } else { tier_gauge_star_diam(spec.tier) };
     score_cap := rendered_cap_height_em(score_em, font_display());
     target_cap := rendered_cap_height_em(target_em, font_hud());
 
@@ -5303,10 +6194,10 @@ private board_spec_horiz_arch :: (spec: *BoardLayoutSpec) -> ScoreArch {
     }
 }
 
-private board_spec_vert_arch :: (spec: *BoardLayoutSpec) -> ScoreArch {
+private board_spec_vert_arch :: (spec: *BoardLayoutSpec, metrics: ?*BoardRenderMetrics = null) -> ScoreArch {
     vg := spec.rail_gauge_rect;
-    star_d := tier_gauge_star_diam(spec.tier);
-    bow := tier_vert_gauge_bow(spec.tier);
+    star_d := if m := metrics { m.star_diam } else { tier_gauge_star_diam(spec.tier) };
+    bow := if m := metrics { m.vert_bow } else { tier_vert_gauge_bow(spec.tier) };
     pad_y := math.max(12.0, star_d * 0.45);
     y_bot := vg.maxY() - pad_y;
     y_top := vg.origin.y + pad_y;
@@ -5359,24 +6250,28 @@ private build_varch_segment_path :: (
     }
 }
 
-board_spec_arch_fill_head :: (spec: *BoardLayoutSpec, state: *ArchPulseState) -> Point {
+board_spec_arch_fill_head :: (
+    spec: *BoardLayoutSpec,
+    state: *ArchPulseState,
+    metrics: ?*BoardRenderMetrics = null,
+) -> Point {
     p := math.clamp(state.display_progress, 0.0, 1.0);
     if spec.has_rail() {
-        arch := board_spec_vert_arch(spec);
+        arch := board_spec_vert_arch(spec, metrics);
         outward : f32 = if spec.rail_on_left then -1.0 else 1.0;
         return varch_sample_pt(arch, state, outward, p);
     }
-    arch := board_spec_horiz_arch(spec);
+    arch := board_spec_horiz_arch(spec, metrics);
     arch_sample_pt(arch, state, p)
 }
 
 private draw_spec_horizontal_gauge :: (
-    rc: *RenderContext, spec: *BoardLayoutSpec, board: *Board,
-    session: *Session, fx: *BoardFx, chrome_tex: u32,
+    rc: *RenderContext, spec: *BoardLayoutSpec, metrics: *BoardRenderMetrics,
+    board: *Board, session: *Session, fx: *BoardFx, chrome_tex: u32,
 ) {
     gr := spec.gauge_rect;
     if gr.size.width <= 30.0 or gr.size.height <= 24.0 return;
-    arch := board_spec_horiz_arch(spec);
+    arch := board_spec_horiz_arch(spec, metrics);
 
     t1 := board.target_score;
     t2 := board.target_2;
@@ -5460,7 +6355,7 @@ private draw_spec_horizontal_gauge :: (
     }
 
     ticks : [3]f32 = .[ARCH_TICK_T1, ARCH_TICK_T2, ARCH_TICK_T3];
-    star_d := tier_gauge_star_diam(spec.tier);
+    star_d := metrics.star_diam;
     targets : [3]i64 = .[t1, t2, t3];
     prev_stars := session.save.stars[math.clamp(session.level - 1, 0, LEVEL_COUNT - 1)];
 
@@ -5476,15 +6371,22 @@ private draw_spec_horizontal_gauge :: (
         }
     }
 
-    score_em := tier_score_em(spec.tier);
+    score_em := metrics.score_em;
     score_cap := rendered_cap_height_em(score_em, font_display());
     score_cy := gr.maxY() - 0.25 * score_em - 0.5 * score_cap;
+    score_cx := if spec.has_top_hud_open_box and spec.fold.orientation == .vertical
+        then (gr.origin.x + (spec.fold.pos - spec.fold.band_half)) * 0.5
+        else arch.apex.x;
     sbuf : [32]u8 = ---;
     score_txt := fmt_score_buf(*sbuf, state.display_score);
-    draw_arch_score_numeral_em(rc, arch.apex.x, score_cy, score_txt, score_em * state.score_scale(), state.roll_gold_alpha());
+    sc_scale := state.score_scale();
+    prev_sc_text := rc.scalingText;
+    if math.abs(sc_scale - 1.0) > 0.005 { rc.scalingText = true; }
+    draw_arch_score_numeral_em(rc, score_cx, score_cy, score_txt, score_em * sc_scale, state.roll_gold_alpha());
+    rc.scalingText = prev_sc_text;
 
     if ni := next_idx {
-        target_em := tier_target_em(spec.tier);
+        target_em := metrics.target_em;
         target_cap := rendered_cap_height_em(target_em, font_hud());
         pt := arch_sample_pt(arch, state, ticks[ni]);
         tbuf : [32]u8 = ---;
@@ -5501,12 +6403,12 @@ private draw_spec_horizontal_gauge :: (
 }
 
 private draw_spec_vertical_gauge :: (
-    rc: *RenderContext, spec: *BoardLayoutSpec, board: *Board,
-    session: *Session, fx: *BoardFx, chrome_tex: u32,
+    rc: *RenderContext, spec: *BoardLayoutSpec, metrics: *BoardRenderMetrics,
+    board: *Board, session: *Session, fx: *BoardFx, chrome_tex: u32,
 ) {
     vg := spec.rail_gauge_rect;
     if vg.size.height <= 24.0 or vg.size.width <= 24.0 return;
-    arch := board_spec_vert_arch(spec);
+    arch := board_spec_vert_arch(spec, metrics);
     outward : f32 = if spec.rail_on_left then -1.0 else 1.0;
 
     t1 := board.target_score;
@@ -5591,7 +6493,7 @@ private draw_spec_vertical_gauge :: (
     }
 
     ticks : [3]f32 = .[ARCH_TICK_T1, ARCH_TICK_T2, ARCH_TICK_T3];
-    star_d := tier_gauge_star_diam(spec.tier);
+    star_d := metrics.star_diam;
     targets : [3]i64 = .[t1, t2, t3];
     prev_stars := session.save.stars[math.clamp(session.level - 1, 0, LEVEL_COUNT - 1)];
 
@@ -5608,7 +6510,7 @@ private draw_spec_vertical_gauge :: (
     }
 
     if ni := next_idx {
-        target_em := tier_target_em(spec.tier);
+        target_em := metrics.target_em;
         pt := varch_sample_pt(arch, state, outward, ticks[ni]);
         tbuf : [32]u8 = ---;
         ntxt := fmt_score_buf(*tbuf, targets[ni]);
@@ -5898,6 +6800,7 @@ BoardHudView :: @OpenVariant(View) {
     clock: f32 = 0.0;
     ui_scale: f32 = 1.0;
     spec: ?BoardLayoutSpec = null;
+    metrics: ?BoardRenderMetrics = null;
     render_alpha: f32 = 1.0;
 
     fit :: (self: *BoardHudView, proposal: ProposedSize) -> Size =>
@@ -5965,10 +6868,11 @@ BoardHudView :: @OpenVariant(View) {
         s := if self.ui_scale > 0.0 then self.ui_scale else 1.0;
 
         if sp := self.spec {
-            base_moves_em := tier_moves_em(sp.tier);
+            m := self.metrics ?? BoardRenderMetrics.from_spec(*sp);
+            base_moves_em := m.moves_em;
             moves_em := base_moves_em * total_sc;
             mfont_px := em_to_font_size(moves_em, font_display());
-            icon_w := tier_moves_icon_w(sp.tier) * total_sc;
+            icon_w := 0.55 * base_moves_em * total_sc;
             gap := 0.2 * base_moves_em;
             mw := measure_styled_em(moves_txt, moves_em, font_display(), true, -0.015);
             if commit_active {
@@ -5981,15 +6885,28 @@ BoardHudView :: @OpenVariant(View) {
             gsize := icon_w * 1.5;
 
             if sp.has_rail() {
-                rr := sp.rail_rect;
-                rc.addRoundedRect(rr, RAIL_CARD_FILL, RAIL_CARD_RADIUS);
-                rc.addStrokedRect(rr, COLOR_TRANSPARENT, RAIL_CARD_BORDER, 1.5, RAIL_CARD_RADIUS);
+                if sp.has_split_rail {
+                    ur := sp.rail_upper_rect;
+                    lr := sp.rail_lower_rect;
+                    if ur.size.width > 1.0 and ur.size.height > 1.0 {
+                        rc.addRoundedRect(ur, RAIL_CARD_FILL, RAIL_CARD_RADIUS);
+                        rc.addStrokedRect(ur, COLOR_TRANSPARENT, RAIL_CARD_BORDER, 1.5, RAIL_CARD_RADIUS);
+                    }
+                    if lr.size.width > 1.0 and lr.size.height > 1.0 {
+                        rc.addRoundedRect(lr, RAIL_CARD_FILL, RAIL_CARD_RADIUS);
+                        rc.addStrokedRect(lr, COLOR_TRANSPARENT, RAIL_CARD_BORDER, 1.5, RAIL_CARD_RADIUS);
+                    }
+                } else {
+                    rr := sp.rail_rect;
+                    rc.addRoundedRect(rr, RAIL_CARD_FILL, RAIL_CARD_RADIUS);
+                    rc.addStrokedRect(rr, COLOR_TRANSPARENT, RAIL_CARD_BORDER, 1.5, RAIL_CARD_RADIUS);
+                }
 
                 hr := sp.rail_header_rect;
-                rem_x0 := hr.origin.x + 6.0 + tier_back_diam(sp.tier);
+                rem_x0 := if sp.rail_on_left then hr.origin.x + 6.0 + m.back_diam else hr.origin.x + 6.0;
                 rem_x1 := hr.maxX() - 6.0;
                 rem_w := math.max(0.0, rem_x1 - rem_x0);
-                draw_chapter_numeral_em(rc, (rem_x0 + rem_x1) * 0.5, hr.midY(), lv.id, tier_chapter_em(sp.tier), rem_w);
+                draw_chapter_numeral_em(rc, (rem_x0 + rem_x1) * 0.5, hr.midY(), lv.id, m.chapter_em, rem_w);
 
                 mr := sp.rail_moves_rect;
                 total_w := icon_w + gap + mw;
@@ -6002,7 +6919,7 @@ BoardHudView :: @OpenVariant(View) {
                 clip_bot := mr.midY() + moves_digit_clip_h(mfont_px) * 0.5;
                 draw_moves_pips(rc, digits_x + mw * 0.5, clip_bot, preview_q, commit_active, pip2_waiting, s);
 
-                draw_spec_vertical_gauge(rc, *sp, self.board, self.session, self.fx, chrome_tex);
+                draw_spec_vertical_gauge(rc, *sp, *m, self.board, self.session, self.fx, chrome_tex);
 
                 sr := sp.rail_score_rect;
                 tmp_arch : ArchPulseState;
@@ -6012,14 +6929,25 @@ BoardHudView :: @OpenVariant(View) {
                 };
                 sbuf : [32]u8 = ---;
                 score_txt := fmt_score_buf(*sbuf, state.display_score);
-                score_em := tier_score_em(sp.tier) * state.score_scale();
+                score_em := m.score_em * state.score_scale();
                 draw_arch_score_numeral_em(rc, sr.midX(), sr.midY(), score_txt, score_em, state.roll_gold_alpha());
                 return;
             }
 
             tb := sp.top_bar_rect;
             top_y := tb.midY();
-            draw_chapter_numeral_em(rc, tb.midX(), top_y, lv.id, tier_chapter_em(sp.tier), tb.size.width * 0.45);
+            chap_cx := tb.midX();
+            chap_max_w := tb.size.width * 0.45;
+            if sp.has_top_hud_open_box and sp.fold.orientation == .vertical {
+                bc := sp.back_chip_frame();
+                left_x0 := bc.maxX() + 8.0;
+                left_x1 := sp.fold.pos - sp.fold.band_half - 8.0;
+                if left_x1 > left_x0 + 32.0 {
+                    chap_cx = (left_x0 + left_x1) * 0.5;
+                    chap_max_w = left_x1 - left_x0;
+                }
+            }
+            draw_chapter_numeral_em(rc, chap_cx, top_y, lv.id, m.chapter_em, chap_max_w);
 
             moves_right := tb.maxX() - 6.0 + shake_x;
             draw_moves_counter_digits_em(
@@ -6030,7 +6958,7 @@ BoardHudView :: @OpenVariant(View) {
             clip_bot := top_y + moves_digit_clip_h(mfont_px) * 0.5;
             draw_moves_pips(rc, moves_right - mw * 0.5, clip_bot, preview_q, commit_active, pip2_waiting, s);
 
-            draw_spec_horizontal_gauge(rc, *sp, self.board, self.session, self.fx, chrome_tex);
+            draw_spec_horizontal_gauge(rc, *sp, *m, self.board, self.session, self.fx, chrome_tex);
             return;
         }
 
@@ -6090,6 +7018,7 @@ BoardGuideOverlay :: @OpenVariant(View) {
     hud: Frame = .zero();
     rumble: *RumbleState = null;
     spec: ?BoardLayoutSpec = null;
+    metrics: ?BoardRenderMetrics = null;
 
     fit :: (self: *BoardGuideOverlay, proposal: ProposedSize) -> Size =>
         Size{ width = proposal.width ?? 0.0, height = proposal.height ?? 0.0 };
@@ -6101,8 +7030,14 @@ BoardGuideOverlay :: @OpenVariant(View) {
         rumble_px := if self.rumble != null then self.rumble.offset() else Point.zero();
         disp := self.grid.shifted(rumble_px);
         grid_f := disp.grid_frame();
+        m_val : BoardRenderMetrics;
+        m_ptr : ?*BoardRenderMetrics = null;
+        if m := self.metrics {
+            m_val = m;
+            m_ptr = *m_val;
+        }
         moves_rect := if sp := self.spec {
-            board_spec_moves_rect(*sp)
+            board_spec_moves_rect(*sp, m_ptr)
         } else {
             board_moves_counter_rect(disp, self.hud)
         };
@@ -6151,6 +7086,7 @@ BoardBannerView :: @OpenVariant(View) {
     banner_age: f32 = 2.0;
     safe: EdgeInsets = .{};
     spec: ?BoardLayoutSpec = null;
+    metrics: ?BoardRenderMetrics = null;
 
     fit :: (self: *BoardBannerView, proposal: ProposedSize) -> Size =>
         Size{ width = proposal.width ?? 0.0, height = proposal.height ?? 0.0 };
@@ -6299,9 +7235,10 @@ BoardBannerView :: @OpenVariant(View) {
                 rc.addRoundedRect(hcap_frame(gx0, bead_x, gauge_y, 1.4), Color{ r = 255, g = 254, b = 246, a = 185 }, 0.7);
             }
             draw_gauge_bead(rc, bead_x, gauge_y, 8.0);
-            draw_chrome_star(rc, star_x, gauge_y, tier_gauge_star_diam(sp.tier) * 0.85, false, self.chrome_tex, false);
+            bm := self.metrics ?? BoardRenderMetrics.from_spec(*sp);
+            draw_chrome_star(rc, star_x, gauge_y, bm.star_diam * 0.85, false, self.chrome_tex, false);
 
-            lbl_em := tier_target_em(sp.tier);
+            lbl_em := bm.target_em;
             sbuf : [32]u8 = ---;
             score_txt := fmt_score_buf(*sbuf, self.board.score);
             sc_w := measure_styled_em(score_txt, lbl_em, font_hud(), true, 0.01);
@@ -6584,6 +7521,7 @@ SwiftTurntableView :: @OpenVariant(View) {
     render :: (self: *SwiftTurntableView, rc: *RenderContext, frame: Frame) {
         if self.swift_state == null or self.swift_state.bank == null or self.swift_state.palette == null return;
         self.swift_state.active_slots = 0;
+        self.swift_state.cached_valid = false;
 
         avail := frame.inset(self.safe).expand(-10.0);
         rc.addRoundedRect(avail, VELVET_AMETHYST, BOARD_FRAME_RADIUS);
@@ -6638,6 +7576,7 @@ SwiftRealSizeView :: @OpenVariant(View) {
     render :: (self: *SwiftRealSizeView, rc: *RenderContext, frame: Frame) {
         if self.swift_state == null or self.swift_state.bank == null or self.swift_state.palette == null return;
         self.swift_state.active_slots = 0;
+        self.swift_state.cached_valid = false;
 
         bd := BoardBackdrop{ assets = self.assets, zone = .amethyst_grove };
         bd.render(rc, frame);
@@ -6674,7 +7613,7 @@ SwiftRealSizeView :: @OpenVariant(View) {
             tail_spread = 8.0 * math.DEG2RAD, tail_steer = 0.0, tail_lift = 0.0,
             visible = true,
         };
-        swift_draw_shadow(rc, self.lay.origin, cs, *apex_pose, 1.0, tray);
+        swift_draw_shadow(rc, self.lay.origin, cs, *apex_pose, 1.0, tray, SWIFT_SHADOW_BOARD);
         swift_draw_turntable(rc, self.swift_state.bank, self.swift_state.palette,
             c1, frame.size.width, frame.size.height,
             0.0, -SWIFT_BOARD_TILT_DEG * math.DEG2RAD, 0.0,
@@ -6752,6 +7691,7 @@ SwiftSwapCompareView :: @OpenVariant(View) {
     render :: (self: *SwiftSwapCompareView, rc: *RenderContext, frame: Frame) {
         if self.swift_state == null or self.swift_state.bank == null or self.swift_state.palette == null return;
         self.swift_state.active_slots = 0;
+        self.swift_state.cached_valid = false;
 
         avail := frame.inset(self.safe).expand(-14.0);
         rc.addRoundedRect(avail, VELVET_AMETHYST, BOARD_FRAME_RADIUS);
@@ -6879,18 +7819,21 @@ build_board_screen :: (
     lay : BoardLayout;
     back_chip : Frame;
     hud_frame : Frame;
+    metrics : BoardRenderMetrics;
     if tr := trans {
         tr.sync_clock(frame, safe, fold, clock, reduce_motion, hinge);
         spec = tr.disp_spec;
         lay = tr.disp_layout;
         back_chip = tr.disp_chip;
         hud_frame = tr.disp_hud;
+        metrics = tr.disp_metrics;
     } else {
         local_spec := solve_board_layout(frame.size.width, frame.size.height, safe, fold);
         spec = offset_board_spec(local_spec, frame.origin);
         lay.compute_from_spec(*spec);
         back_chip = board_spec_back_chip(*spec);
         hud_frame = board_spec_hud_frame(*spec);
+        metrics = BoardRenderMetrics.from_spec(*spec);
     }
     if orient != null {
         orient.disp_layout = lay;
@@ -6906,6 +7849,13 @@ build_board_screen :: (
     cur_alpha : f32 = 1.0;
     prev_spec := spec;
     prev_lay := lay;
+    prev_metrics := metrics;
+    hud_fading := false;
+    hud_out_alpha : f32 = 0.0;
+    hud_in_alpha : f32 = 1.0;
+    hud_out_spec := spec;
+    hud_out_lay := lay;
+    hud_out_metrics := metrics;
     if tr := trans {
         if tr.crossfade_active {
             crossfading = true;
@@ -6913,6 +7863,21 @@ build_board_screen :: (
             prev_alpha = 1.0 - cur_alpha;
             prev_spec = offset_board_spec(tr.prev_spec, frame.origin);
             prev_lay = tr.prev_layout.shifted(frame.origin);
+            prev_metrics = BoardRenderMetrics.from_spec(*prev_spec);
+            hud_in_alpha = cur_alpha;
+        } else if tr.hud_fade_active {
+            hud_fading = true;
+            e := ease_out_cubic(math.clamp(tr.hud_fade_t, 0.0, 1.0));
+            hud_in_alpha = e;
+            hud_out_alpha = 1.0 - e;
+            rail_dx : f32 = if tr.out_hud_spec.rail_on_left then -10.0 else 10.0;
+            drift := if tr.out_hud_spec.has_rail()
+                then Point{ x = rail_dx * e, y = 0.0 }
+                else Point{ x = 0.0, y = -10.0 * e };
+            out_off := frame.origin.add(drift);
+            hud_out_spec = offset_board_spec(tr.out_hud_spec, out_off);
+            hud_out_lay = tr.out_hud_layout.shifted(out_off);
+            hud_out_metrics = tr.out_hud_metrics;
         }
     }
 
@@ -6920,7 +7885,7 @@ build_board_screen :: (
     is_banner := banner_up(board, anim);
     lv := level(session.level);
     chrome_tex : u32 = if assets != null then assets.chrome_tex else 0;
-    back_diam := tier_back_diam(spec.tier);
+    back_diam := if back_chip.size.width > 0.0 then back_chip.size.width else tier_back_diam(spec.tier);
 
     zstack(ALIGN_TOP_LEADING) {
         at(BoardBackdrop{ assets = assets, zone = lv.zone }, frame);
@@ -6960,7 +7925,23 @@ build_board_screen :: (
                 clock = clock,
                 ui_scale = guide_scale(frame),
                 spec = prev_spec,
+                metrics = prev_metrics,
                 render_alpha = prev_alpha,
+            }, frame);
+        } else if hud_fading and hud_out_alpha > 0.004 {
+            at(BoardHudView{
+                board = board,
+                session = session,
+                assets = assets,
+                fx = fx,
+                tactical = tactical,
+                guide = guide,
+                grid = hud_out_lay,
+                clock = clock,
+                ui_scale = guide_scale(frame),
+                spec = hud_out_spec,
+                metrics = hud_out_metrics,
+                render_alpha = hud_out_alpha,
             }, frame);
         }
         at(BoardHudView{
@@ -6974,7 +7955,8 @@ build_board_screen :: (
             clock = clock,
             ui_scale = guide_scale(frame),
             spec = spec,
-            render_alpha = cur_alpha,
+            metrics = metrics,
+            render_alpha = hud_in_alpha,
         }, frame);
 
         chip_id := elementId();
@@ -7001,6 +7983,7 @@ build_board_screen :: (
             grid = lay,
             hud = hud_frame,
             spec = spec,
+            metrics = metrics,
         }, frame);
 
         at(SwiftOverlayLayer{
@@ -7019,6 +8002,7 @@ build_board_screen :: (
                 hud = hud_frame,
                 rumble = rumble,
                 spec = spec,
+                metrics = metrics,
             }, frame);
         }
 
@@ -7036,6 +8020,7 @@ build_board_screen :: (
                 banner_age = banner_age,
                 safe = safe,
                 spec = spec,
+                metrics = metrics,
             }, frame);
 
             if is_win {

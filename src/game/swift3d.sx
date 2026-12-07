@@ -8,8 +8,10 @@
 @import "board.sx";
 
 SWIFT_MAX_SLOTS      :: 8;
+SWIFT_MAP_SLOT       :: 8;
+SWIFT_BANK_SLOTS     :: 9;
 SWIFT_BONES_PER_BIRD :: 8;
-SWIFT_TOTAL_BONES    :: SWIFT_MAX_SLOTS * SWIFT_BONES_PER_BIRD;
+SWIFT_TOTAL_BONES    :: SWIFT_BANK_SLOTS * SWIFT_BONES_PER_BIRD;
 
 SWIFT_BONE_BODY       :: 0;
 SWIFT_BONE_HEAD       :: 1;
@@ -29,7 +31,7 @@ SWIFT_MAT_COUNT    :: 5;
 
 SWIFT_TRIS       :: 192;
 SWIFT_VERTS      :: SWIFT_TRIS * 3;
-SWIFT_BANK_VERTS :: SWIFT_VERTS * SWIFT_MAX_SLOTS;
+SWIFT_BANK_VERTS :: SWIFT_VERTS * SWIFT_BANK_SLOTS;
 
 SWIFT_OUTLINE_POINTS :: 38;
 SWIFT_FEATHER_COUNT  :: 14;
@@ -134,6 +136,41 @@ SwiftProjParams :: struct {
     slab_center: f32;
     view_w: f32;
     view_h: f32;
+}
+
+SwiftShadowStyle :: struct {
+    ink: Color = Color.rgb(0x0B, 0x06, 0x18);
+    alpha: f32 = 0.50;
+    caustic: bool = true;
+}
+
+SWIFT_SHADOW_BOARD :: SwiftShadowStyle{
+    ink = Color.rgb(0x0B, 0x06, 0x18),
+    alpha = 0.50,
+    caustic = true,
+};
+
+SWIFT_SHADOW_MAP :: SwiftShadowStyle{
+    ink = Color.rgb(44, 18, 78),
+    alpha = 0.24,
+    caustic = false,
+};
+
+SwiftStrokePose :: struct {
+    wing_in_flap: f32;
+    wing_in_sweep: f32;
+    wing_in_twist: f32;
+    wing_out_flap: f32;
+    wing_out_sweep: f32;
+    tail_spread: f32;
+    heave: f32;
+}
+
+SwiftTipPoints :: struct {
+    wingtip_l: Point;
+    wingtip_r: Point;
+    tailtip_l: Point;
+    tailtip_r: Point;
 }
 
 SwiftLandmarks :: struct {
@@ -633,7 +670,7 @@ swift_upload_mesh :: (bank: *SwiftMeshBank, renderer: *UIRenderer) -> bool {
     indices := context.allocator.alloc(u32, SWIFT_BANK_VERTS);
     defer context.allocator.free(indices);
 
-    for slot in 0..SWIFT_MAX_SLOTS {
+    for slot in 0..SWIFT_BANK_SLOTS {
         base_v := slot * SWIFT_VERTS;
         base_b := slot * SWIFT_BONES_PER_BIRD;
         for i in 0..SWIFT_VERTS {
@@ -689,23 +726,52 @@ private cell_center_pt :: (c: Cell) -> Point =>
 private pt_lerp :: (a: Point, b: Point, t: f32) -> Point =>
     Point{ x = a.x + (b.x - a.x) * t, y = a.y + (b.y - a.y) * t };
 
-private catmull_rom_centripetal :: (p0: Point, p1: Point, p2: Point, p3: Point, s: f32) -> Point {
+private CatmullSeg :: struct {
+    p0: Point;
+    p1: Point;
+    p2: Point;
+    p3: Point;
+    t1: f32;
+    t2: f32;
+    t3: f32;
+}
+
+private FlightCurve :: struct {
+    origin: Point;
+    target: Point;
+    knots: [5]Point;
+    segs: [4]CatmullSeg;
+    turn_sign: f32;
+    is_triple: bool;
+    variant: SwiftVariant;
+    blast_axis_v: bool;
+    dur: f32;
+    hub: Point;
+    phase: f32;
+    peel_start: f32;
+    p_peel: Point;
+    peel_c1: Point;
+    peel_c2: Point;
+}
+
+private catmull_seg_init :: (p0: Point, p1: Point, p2: Point, p3: Point) -> CatmullSeg {
     d01 := math.max(p0.distance(p1), 0.0001);
     d12 := math.max(p1.distance(p2), 0.0001);
     d23 := math.max(p2.distance(p3), 0.0001);
-
-    t0 : f32 = 0.0;
-    t1 := t0 + math.sqrt(d01);
+    t1 := math.sqrt(d01);
     t2 := t1 + math.sqrt(d12);
     t3 := t2 + math.sqrt(d23);
-    t := t1 + (t2 - t1) * math.clamp(s, 0.0, 1.0);
+    CatmullSeg{ p0 = p0, p1 = p1, p2 = p2, p3 = p3, t1 = t1, t2 = t2, t3 = t3 }
+}
 
-    a1 := pt_lerp(p0, p1, (t - t0) / (t1 - t0));
-    a2 := pt_lerp(p1, p2, (t - t1) / (t2 - t1));
-    a3 := pt_lerp(p2, p3, (t - t2) / (t3 - t2));
-    b1 := pt_lerp(a1, a2, (t - t0) / (t2 - t0));
-    b2 := pt_lerp(a2, a3, (t - t1) / (t3 - t1));
-    pt_lerp(b1, b2, (t - t1) / (t2 - t1))
+private catmull_seg_eval :: (seg: *CatmullSeg, s: f32) -> Point {
+    t := seg.t1 + (seg.t2 - seg.t1) * math.clamp(s, 0.0, 1.0);
+    a1 := pt_lerp(seg.p0, seg.p1, t / seg.t1);
+    a2 := pt_lerp(seg.p1, seg.p2, (t - seg.t1) / (seg.t2 - seg.t1));
+    a3 := pt_lerp(seg.p2, seg.p3, (t - seg.t2) / (seg.t3 - seg.t2));
+    b1 := pt_lerp(a1, a2, t / seg.t2);
+    b2 := pt_lerp(a2, a3, (t - seg.t1) / (seg.t3 - seg.t1));
+    pt_lerp(b1, b2, (t - seg.t1) / (seg.t2 - seg.t1))
 }
 
 private FlightBasis :: struct {
@@ -743,22 +809,6 @@ private flight_basis :: (origin_cell: Cell, target_cell: Cell) -> FlightBasis {
     FlightBasis{ o = o, g = g, nx = nx, ny = ny, px = px, py = py }
 }
 
-private curve_turn_sign :: (origin_cell: Cell, target_cell: Cell) -> f32 {
-    b := flight_basis(origin_cell, target_cell);
-    // Screen Y-down cross n x p: negative when arc curves right (CW on screen).
-    if b.nx * b.py - b.ny * b.px >= 0.0 then -1.0 else 1.0
-}
-
-private flight_knots :: (origin_cell: Cell, target_cell: Cell) -> [5]Point {
-    b := flight_basis(origin_cell, target_cell);
-    k0 := b.o;
-    k1 := Point{ x = b.o.x - 0.45 * b.nx + 0.55 * b.px, y = b.o.y - 0.45 * b.ny + 0.55 * b.py };
-    k2 := Point{ x = math.lerp(b.o.x, b.g.x, 0.35) + 1.35 * b.px, y = math.lerp(b.o.y, b.g.y, 0.35) + 1.35 * b.py };
-    k3 := Point{ x = math.lerp(b.o.x, b.g.x, 0.70) + 0.75 * b.px, y = math.lerp(b.o.y, b.g.y, 0.70) + 0.75 * b.py };
-    k4 := b.g;
-    .[ k0, k1, k2, k3, k4 ]
-}
-
 private TRIPLE_ORBIT_R    :f32: 1.2;
 private TRIPLE_ORBIT_RATE :f32: math.TAU * 0.72;
 
@@ -776,18 +826,14 @@ private triple_peel_start_u :: (variant: SwiftVariant) -> f32 => match variant {
     else:                0.55;
 };
 
-private triple_formation_hub :: (origin_cell: Cell) -> Point {
-    o := cell_center_pt(origin_cell);
+private triple_formation_hub_pt :: (o: Point) -> Point =>
     Point{
         x = math.clamp(math.lerp(o.x, 4.0, 0.55), 2.3, 5.7),
         y = math.clamp(math.lerp(o.y, 3.6, 0.55), 2.3, 5.2),
-    }
-}
+    };
 
-private triple_circle_pos :: (origin_cell: Cell, variant: SwiftVariant, u: f32) -> Point {
-    o := cell_center_pt(origin_cell);
-    hub := triple_formation_hub(origin_cell);
-    ang := triple_phase(variant) + (u - 0.07) * TRIPLE_ORBIT_RATE;
+private triple_circle_pos_pre :: (o: Point, hub: Point, phase: f32, u: f32) -> Point {
+    ang := phase + (u - 0.07) * TRIPLE_ORBIT_RATE;
     if u < 0.44 {
         t := math.clamp((u - 0.07) / 0.37, 0.0, 1.0);
         ct := ease_out_quad(t);
@@ -799,29 +845,70 @@ private triple_circle_pos :: (origin_cell: Cell, variant: SwiftVariant, u: f32) 
     Point{ x = hub.x + math.cos(ang) * TRIPLE_ORBIT_R, y = hub.y + math.sin(ang) * TRIPLE_ORBIT_R }
 }
 
-swift_ground_pos :: (spec: *SwiftFlightSpec, u: f32) -> Point {
-    knots := flight_knots(spec.origin_cell, spec.target_cell);
-    if u <= 0.07 return knots[0];
-    if u >= 0.92 return knots[4];
+private flight_curve_build :: (spec: *SwiftFlightSpec) -> FlightCurve {
+    b := flight_basis(spec.origin_cell, spec.target_cell);
+    k0 := b.o;
+    k1 := Point{ x = b.o.x - 0.45 * b.nx + 0.55 * b.px, y = b.o.y - 0.45 * b.ny + 0.55 * b.py };
+    k2 := Point{ x = math.lerp(b.o.x, b.g.x, 0.35) + 1.35 * b.px, y = math.lerp(b.o.y, b.g.y, 0.35) + 1.35 * b.py };
+    k3 := Point{ x = math.lerp(b.o.x, b.g.x, 0.70) + 0.75 * b.px, y = math.lerp(b.o.y, b.g.y, 0.70) + 0.75 * b.py };
+    k4 := b.g;
+    knots : [5]Point = .[ k0, k1, k2, k3, k4 ];
 
+    // Screen Y-down cross n x p: negative when arc curves right (CW on screen).
+    turn_sign : f32 = if b.nx * b.py - b.ny * b.px >= 0.0 then -1.0 else 1.0;
     is_triple := spec.variant == .triple_leader or spec.variant == .triple_wing_l or spec.variant == .triple_wing_r;
+
+    c := FlightCurve{
+        origin = b.o,
+        target = b.g,
+        knots = knots,
+        turn_sign = turn_sign,
+        is_triple = is_triple,
+        variant = spec.variant,
+        blast_axis_v = spec.blast_axis_v,
+        dur = swift_flight_duration(spec.variant),
+    };
+
     if is_triple {
-        peel_start := triple_peel_start_u(spec.variant);
-        if u <= peel_start return triple_circle_pos(spec.origin_cell, spec.variant, u);
-        peel_u := math.clamp((u - peel_start) / (0.92 - peel_start), 0.0, 1.0);
-        p_peel := triple_circle_pos(spec.origin_cell, spec.variant, peel_start);
-        ang := triple_phase(spec.variant) + (peel_start - 0.07) * TRIPLE_ORBIT_RATE;
+        c.hub = triple_formation_hub_pt(b.o);
+        c.phase = triple_phase(spec.variant);
+        c.peel_start = triple_peel_start_u(spec.variant);
+        c.p_peel = triple_circle_pos_pre(b.o, c.hub, c.phase, c.peel_start);
+        ang := c.phase + (c.peel_start - 0.07) * TRIPLE_ORBIT_RATE;
         tx := -math.sin(ang);
         ty := math.cos(ang);
-        g := knots[4];
         // C1-matched cubic handle: |dP/du| at peel_start equals orbit radius times angular rate.
-        lead := (TRIPLE_ORBIT_R * TRIPLE_ORBIT_RATE) * (0.92 - peel_start) / 3.0;
-        c1 := Point{ x = p_peel.x + tx * lead, y = p_peel.y + ty * lead };
-        c2 := Point{ x = math.lerp(p_peel.x, g.x, 0.72), y = math.lerp(p_peel.y, g.y, 0.72) };
+        lead := (TRIPLE_ORBIT_R * TRIPLE_ORBIT_RATE) * (0.92 - c.peel_start) / 3.0;
+        c.peel_c1 = Point{ x = c.p_peel.x + tx * lead, y = c.p_peel.y + ty * lead };
+        c.peel_c2 = Point{ x = math.lerp(c.p_peel.x, b.g.x, 0.72), y = math.lerp(c.p_peel.y, b.g.y, 0.72) };
+    } else {
+        for seg in 0..4 {
+            p1 := knots[seg];
+            p2 := knots[seg + 1];
+            p0 := if seg == 0
+                then Point{ x = 2.0 * knots[0].x - knots[1].x, y = 2.0 * knots[0].y - knots[1].y }
+                else knots[seg - 1];
+            p3 := if seg == 3
+                then Point{ x = 2.0 * knots[4].x - knots[3].x, y = 2.0 * knots[4].y - knots[3].y }
+                else knots[seg + 2];
+            c.segs[seg] = catmull_seg_init(p0, p1, p2, p3);
+        }
+    }
+    c
+}
+
+private swift_ground_pos_curve :: (c: *FlightCurve, u: f32) -> Point {
+    if u <= 0.07 return c.knots[0];
+    if u >= 0.92 return c.knots[4];
+
+    if c.is_triple {
+        if u <= c.peel_start return triple_circle_pos_pre(c.origin, c.hub, c.phase, u);
+        peel_u := math.clamp((u - c.peel_start) / (0.92 - c.peel_start), 0.0, 1.0);
         iu := 1.0 - peel_u;
+        g := c.knots[4];
         return Point{
-            x = iu * iu * iu * p_peel.x + 3.0 * iu * iu * peel_u * c1.x + 3.0 * iu * peel_u * peel_u * c2.x + peel_u * peel_u * peel_u * g.x,
-            y = iu * iu * iu * p_peel.y + 3.0 * iu * iu * peel_u * c1.y + 3.0 * iu * peel_u * peel_u * c2.y + peel_u * peel_u * peel_u * g.y,
+            x = iu * iu * iu * c.p_peel.x + 3.0 * iu * iu * peel_u * c.peel_c1.x + 3.0 * iu * peel_u * peel_u * c.peel_c2.x + peel_u * peel_u * peel_u * g.x,
+            y = iu * iu * iu * c.p_peel.y + 3.0 * iu * iu * peel_u * c.peel_c1.y + 3.0 * iu * peel_u * peel_u * c.peel_c2.y + peel_u * peel_u * peel_u * g.y,
         };
     }
 
@@ -831,17 +918,12 @@ swift_ground_pos :: (spec: *SwiftFlightSpec, u: f32) -> Point {
         seg += 1;
     }
     s := (u - uk[seg]) / (uk[seg + 1] - uk[seg]);
+    catmull_seg_eval(*c.segs[seg], s)
+}
 
-    p1 := knots[seg];
-    p2 := knots[seg + 1];
-    p0 := if seg == 0
-        then Point{ x = 2.0 * knots[0].x - knots[1].x, y = 2.0 * knots[0].y - knots[1].y }
-        else knots[seg - 1];
-    p3 := if seg == 3
-        then Point{ x = 2.0 * knots[4].x - knots[3].x, y = 2.0 * knots[4].y - knots[3].y }
-        else knots[seg + 2];
-
-    catmull_rom_centripetal(p0, p1, p2, p3, s)
+swift_ground_pos :: (spec: *SwiftFlightSpec, u: f32) -> Point {
+    c := flight_curve_build(spec);
+    swift_ground_pos_curve(*c, u)
 }
 
 swift_altitude :: (variant: SwiftVariant, u: f32) -> f32 {
@@ -857,36 +939,36 @@ swift_altitude :: (variant: SwiftVariant, u: f32) -> f32 {
     (peak - 0.5) * (1.0 - math.pow(b, 2.2))
 }
 
-private raw_flight_yaw :: (spec: *SwiftFlightSpec, u: f32) -> f32 {
+private raw_flight_yaw_curve :: (c: *FlightCurve, u: f32) -> f32 {
     uc := math.clamp(u, 0.072, 0.918);
     du : f32 = 0.002;
-    p0 := swift_ground_pos(spec, math.max(0.07, uc - du));
-    p1 := swift_ground_pos(spec, math.min(0.92, uc + du));
+    p0 := swift_ground_pos_curve(c, math.max(0.07, uc - du));
+    p1 := swift_ground_pos_curve(c, math.min(0.92, uc + du));
     vx := p1.x - p0.x;
     vy := -(p1.y - p0.y);
     if math.hypot(vx, vy) < 0.00001 return -45.0 * math.DEG2RAD;
     math.atan2(-vx, vy)
 }
 
-private smoothed_yaw_rate_deg :: (spec: *SwiftFlightSpec, u: f32, dur: f32) -> f32 {
+private smoothed_yaw_rate_deg_curve :: (c: *FlightCurve, u: f32) -> f32 {
     // 5-tap Gaussian average spanning 60 ms so roll is deterministic when scrubbing time directly.
-    win_u := 0.030 / dur;
+    win_u := 0.030 / c.dur;
     du : f32 = 0.003;
     offsets : [5]f32 = .[ -1.0, -0.5, 0.0, 0.5, 1.0 ];
     weights : [5]f32 = .[ 0.10, 0.22, 0.36, 0.22, 0.10 ];
     sum : f32 = 0.0;
     for i in 0..5 {
         ui := math.clamp(u + offsets[i] * win_u, 0.076, 0.914);
-        y0 := raw_flight_yaw(spec, ui - du);
-        y1 := raw_flight_yaw(spec, ui + du);
+        y0 := raw_flight_yaw_curve(c, ui - du);
+        y1 := raw_flight_yaw_curve(c, ui + du);
         dy := wrap_pi(y1 - y0);
-        rate_rad := dy / (2.0 * du * dur);
+        rate_rad := dy / (2.0 * du * c.dur);
         sum += weights[i] * (rate_rad * math.RAD2DEG);
     }
     sum
 }
 
-private asym_flap :: (ph: f32) -> f32 {
+swift_asym_flap :: (ph: f32) -> f32 {
     p := wrap01(ph);
     if p < 0.40 {
         return math.cos(math.PI * (p / 0.40));
@@ -894,83 +976,106 @@ private asym_flap :: (ph: f32) -> f32 {
     -math.cos(math.PI * ((p - 0.40) / 0.60))
 }
 
-swift_eval_pose :: (spec: *SwiftFlightSpec) -> SwiftPose {
-    dur := swift_flight_duration(spec.variant);
-    u := math.clamp(spec.u, 0.0, 1.0);
+swift_eval_climb_stroke :: (elapsed_s: f32, amp_mul: f32 = 1.0, decay: bool = true, heave_amp: f32 = 0.06) -> SwiftStrokePose {
+    cyc := elapsed_s * 8.4;
+    ph := wrap01(cyc);
+    ph_out := wrap01(ph - 0.15);
+    stroke_amp := (if decay then math.clamp(1.0 - 0.16 * cyc, 0.55, 1.0) else 1.0) * amp_mul;
+    f_in := swift_asym_flap(ph);
+    f_out := swift_asym_flap(ph_out);
+    up_sweep : f32 = 0.0;
+    if ph_out >= 0.40 {
+        up_sweep = 20.0 * math.sin(math.PI * ((ph_out - 0.40) / 0.60)) * stroke_amp;
+    }
+    twist_deg : f32 = if ph < 0.40 then -10.0 else 14.0;
+    heave : f32 = if ph < 0.40 then heave_amp * math.sin(math.PI * (ph / 0.40)) else 0.0;
+    SwiftStrokePose{
+        wing_in_flap = (12.5 + 42.5 * f_in) * stroke_amp * math.DEG2RAD,
+        wing_in_sweep = 5.0 * math.DEG2RAD,
+        wing_in_twist = twist_deg * stroke_amp * math.DEG2RAD,
+        wing_out_flap = (-2.5 + 32.5 * f_out) * stroke_amp * math.DEG2RAD,
+        wing_out_sweep = up_sweep * math.DEG2RAD,
+        tail_spread = 14.0 * math.DEG2RAD,
+        heave = heave,
+    }
+}
+
+private swift_eval_pose_curve :: (c: *FlightCurve, u_raw: f32) -> SwiftPose {
+    dur := c.dur;
+    u := math.clamp(u_raw, 0.0, 1.0);
     t_sec := u * dur;
-    amp_mul : f32 = if spec.variant == .guided_bomb then 1.20 else 1.0;
-    is_triple := spec.variant == .triple_leader or spec.variant == .triple_wing_l or spec.variant == .triple_wing_r;
+    amp_mul : f32 = if c.variant == .guided_bomb then 1.20 else 1.0;
+    is_triple := c.is_triple;
 
-    gp := swift_ground_pos(spec, u);
-    z_base := swift_altitude(spec.variant, u);
+    gp := swift_ground_pos_curve(c, u);
+    z_base := swift_altitude(c.variant, u);
 
-    flight_yaw := raw_flight_yaw(spec, math.max(u, 0.075));
-    // Hold sprite heading through the 90 ms dissolve (u <= 0.07) before pivoting onto the climb tangent.
-    yaw := if u <= 0.065
-        then SWIFT_U0_YAW
-        else if u < 0.16
+    yaw := SWIFT_U0_YAW;
+    flight_yaw := SWIFT_U0_YAW;
+    if u > 0.065 {
+        flight_yaw = raw_flight_yaw_curve(c, math.max(u, 0.075));
+        // Hold sprite heading through the 90 ms dissolve (u <= 0.07) before pivoting onto the climb tangent.
+        yaw = if u < 0.16
             then lerp_angle(SWIFT_U0_YAW, flight_yaw, smoothstep(0.065, 0.16, u))
             else flight_yaw;
+    }
 
-    if spec.variant == .guided_rocket and u > 0.60 {
-        axis_a : f32 = if spec.blast_axis_v then 0.0 else -90.0 * math.DEG2RAD;
-        axis_b : f32 = if spec.blast_axis_v then math.PI else 90.0 * math.DEG2RAD;
+    if c.variant == .guided_rocket and u > 0.60 {
+        axis_a : f32 = if c.blast_axis_v then 0.0 else -90.0 * math.DEG2RAD;
+        axis_b : f32 = if c.blast_axis_v then math.PI else 90.0 * math.DEG2RAD;
         target_axis := if math.abs(wrap_pi(axis_a - flight_yaw)) <= math.abs(wrap_pi(axis_b - flight_yaw))
             then axis_a else axis_b;
         yaw = lerp_angle(yaw, target_axis, smoothstep(0.60, 0.72, u));
     }
 
-    du : f32 = 0.002;
-    u0 := math.max(0.07, math.min(0.916, u - du));
-    u1 := math.min(0.92, math.max(0.074, u + du));
-    dt := (u1 - u0) * dur;
-    gp0 := swift_ground_pos(spec, u0);
-    gp1 := swift_ground_pos(spec, u1);
-    ground_speed := math.hypot(gp1.x - gp0.x, gp1.y - gp0.y) / math.max(dt, 0.0001);
-    vz := (swift_altitude(spec.variant, u1) - swift_altitude(spec.variant, u0)) / math.max(dt, 0.0001);
+    pitch : f32 = SWIFT_U0_PITCH;
+    if u > 0.07 {
+        du : f32 = 0.002;
+        u0 := math.max(0.07, math.min(0.916, u - du));
+        u1 := math.min(0.92, math.max(0.074, u + du));
+        dt := (u1 - u0) * dur;
+        gp0 := swift_ground_pos_curve(c, u0);
+        gp1 := swift_ground_pos_curve(c, u1);
+        ground_speed := math.hypot(gp1.x - gp0.x, gp1.y - gp0.y) / math.max(dt, 0.0001);
+        vz := (swift_altitude(c.variant, u1) - swift_altitude(c.variant, u0)) / math.max(dt, 0.0001);
 
-    raw_pitch := math.clamp(0.85 * math.atan2(vz, math.max(ground_speed, 0.25)),
-        -70.0 * math.DEG2RAD, 50.0 * math.DEG2RAD);
-    pitch : f32 = 0.0;
-    if u <= 0.07 {
-        pitch = SWIFT_U0_PITCH;
-    } else if u < 0.15 {
-        pitch = math.lerp(SWIFT_U0_PITCH, raw_pitch, smoothstep(0.07, 0.15, u));
-    } else {
-        pitch = raw_pitch;
-    }
-    if u > 0.58 and u < 0.68 {
-        pitch = math.lerp(pitch, -48.0 * math.DEG2RAD, smoothstep(0.58, 0.64, u) * (1.0 - smoothstep(0.64, 0.68, u)));
-    }
-    if u > 0.86 and u <= 0.92 {
-        pitch = math.lerp(pitch, -26.0 * math.DEG2RAD, smoothstep(0.86, 0.92, u));
+        raw_pitch := math.clamp(0.85 * math.atan2(vz, math.max(ground_speed, 0.25)),
+            -70.0 * math.DEG2RAD, 50.0 * math.DEG2RAD);
+        pitch = if u < 0.15
+            then math.lerp(SWIFT_U0_PITCH, raw_pitch, smoothstep(0.07, 0.15, u))
+            else raw_pitch;
+        if u > 0.58 and u < 0.68 {
+            pitch = math.lerp(pitch, -48.0 * math.DEG2RAD, smoothstep(0.58, 0.64, u) * (1.0 - smoothstep(0.64, 0.68, u)));
+        }
+        if u > 0.86 and u <= 0.92 {
+            pitch = math.lerp(pitch, -26.0 * math.DEG2RAD, smoothstep(0.86, 0.92, u));
+        }
     }
 
-    // Keep the dorsal silhouette legible: +-40 deg climb, +-20 deg hero/apex hold, +-60 deg dive.
-    roll_hold_end : f32 = if is_triple then triple_peel_start_u(spec.variant) else 0.54;
-    max_bank_deg := 20.0
-        + 20.0 * (1.0 - smoothstep(0.40, 0.44, u))
-        + 40.0 * smoothstep(roll_hold_end, roll_hold_end + 0.04, u);
+    bank_roll : f32 = 0.0;
+    roll : f32 = SWIFT_U0_ROLL;
+    if u > 0.07 {
+        // Keep the dorsal silhouette legible: +-40 deg climb, +-20 deg hero/apex hold, +-60 deg dive.
+        roll_hold_end : f32 = if is_triple then c.peel_start else 0.54;
+        max_bank_deg := 20.0
+            + 20.0 * (1.0 - smoothstep(0.40, 0.44, u))
+            + 40.0 * smoothstep(roll_hold_end, roll_hold_end + 0.04, u);
 
-    yaw_rate_deg := smoothed_yaw_rate_deg(spec, u, dur);
-    bank_roll := math.clamp(-0.07 * yaw_rate_deg, -max_bank_deg, max_bank_deg) * math.DEG2RAD;
-    turn_sign := curve_turn_sign(spec.origin_cell, spec.target_cell);
-
-    roll : f32 = bank_roll;
-    if u <= 0.07 {
-        roll = SWIFT_U0_ROLL;
-    } else if u < 0.15 {
-        roll = math.lerp(SWIFT_U0_ROLL, bank_roll, smoothstep(0.07, 0.15, u));
-    }
-    // Wing-over bank flowing monotonically into the 180 deg dive corkscrew (0.66..0.86).
-    wo_start : f32 = if is_triple then roll_hold_end else 0.56;
-    if u > wo_start {
-        wo_hold := smoothstep(wo_start, math.max(wo_start + 0.06, 0.64), u) * (1.0 - smoothstep(0.66, 0.86, u));
-        roll = math.lerp(roll, turn_sign * 70.0 * math.DEG2RAD, wo_hold);
-    }
-    if u >= 0.66 {
-        cs_t := math.clamp((u - 0.66) / 0.20, 0.0, 1.0);
-        roll += turn_sign * math.PI * ease_in_out_quad(cs_t);
+        yaw_rate_deg := smoothed_yaw_rate_deg_curve(c, u);
+        bank_roll = math.clamp(-0.07 * yaw_rate_deg, -max_bank_deg, max_bank_deg) * math.DEG2RAD;
+        roll = if u < 0.15
+            then math.lerp(SWIFT_U0_ROLL, bank_roll, smoothstep(0.07, 0.15, u))
+            else bank_roll;
+        // Wing-over bank flowing monotonically into the 180 deg dive corkscrew (0.66..0.86).
+        wo_start : f32 = if is_triple then roll_hold_end else 0.56;
+        if u > wo_start {
+            wo_hold := smoothstep(wo_start, math.max(wo_start + 0.06, 0.64), u) * (1.0 - smoothstep(0.66, 0.86, u));
+            roll = math.lerp(roll, c.turn_sign * 70.0 * math.DEG2RAD, wo_hold);
+        }
+        if u >= 0.66 {
+            cs_t := math.clamp((u - 0.66) / 0.20, 0.0, 1.0);
+            roll += c.turn_sign * math.PI * ease_in_out_quad(cs_t);
+        }
     }
 
     off_fade := if u <= 0.065 then 1.0 else if u < 0.14 then (1.0 - smoothstep(0.065, 0.14, u)) else 0.0;
@@ -992,36 +1097,24 @@ swift_eval_pose :: (spec: *SwiftFlightSpec) -> SwiftPose {
 
     if u <= 0.07 {
         // Crouch coil stays silhouette-locked during the sprite dissolve before launching on u = 0.07.
-        c := u / 0.07;
+        cc := u / 0.07;
         sc := smoothstep(0.03, 0.07, u);
-        body_scale_y = 1.0 - 0.10 * math.sin(math.PI * math.min(c * 1.10, 1.0));
+        body_scale_y = 1.0 - 0.10 * math.sin(math.PI * math.min(cc * 1.10, 1.0));
         win_flap = math.lerp(SWIFT_U0_WING_IN_FLAP, 16.0 * math.DEG2RAD, sc);
         wout_flap = math.lerp(SWIFT_U0_WING_OUT_FLAP, 12.0 * math.DEG2RAD, sc);
         win_sweep = math.lerp(SWIFT_U0_WING_IN_SWEEP, 12.0 * math.DEG2RAD, sc);
         wout_sweep = math.lerp(SWIFT_U0_WING_OUT_SWEEP, 2.0 * math.DEG2RAD, sc);
         tail_spread = math.lerp(SWIFT_U0_TAIL_SPREAD, 9.0 * math.DEG2RAD, sc);
     } else if u <= 0.34 {
-        cyc := (u - 0.07) * dur * 8.4;
-        ph := wrap01(cyc);
-        ph_out := wrap01(ph - 0.15);
-        stroke_amp := math.clamp(1.0 - 0.16 * cyc, 0.55, 1.0) * amp_mul;
-        f_in := asym_flap(ph);
-        f_out := asym_flap(ph_out);
-        win_flap = (12.5 + 42.5 * f_in) * stroke_amp * math.DEG2RAD;
-        wout_flap = (-2.5 + 32.5 * f_out) * stroke_amp * math.DEG2RAD;
-        up_sweep : f32 = 0.0;
-        if ph_out >= 0.40 {
-            up_sweep = 20.0 * math.sin(math.PI * ((ph_out - 0.40) / 0.60)) * stroke_amp;
-        }
-        win_sweep = 5.0 * math.DEG2RAD;
-        wout_sweep = up_sweep * math.DEG2RAD;
-        twist_deg : f32 = if ph < 0.40 then -10.0 else 14.0;
-        win_twist = twist_deg * stroke_amp * math.DEG2RAD;
-        if ph < 0.40 {
-            edge_env := smoothstep(0.07, 0.10, u) * (1.0 - smoothstep(0.30, 0.34, u));
-            heave = 0.06 * math.sin(math.PI * (ph / 0.40)) * edge_env;
-        }
-        tail_spread = 14.0 * math.DEG2RAD;
+        st := swift_eval_climb_stroke((u - 0.07) * dur, amp_mul, true, 0.06);
+        win_flap = st.wing_in_flap;
+        win_sweep = st.wing_in_sweep;
+        win_twist = st.wing_in_twist;
+        wout_flap = st.wing_out_flap;
+        wout_sweep = st.wing_out_sweep;
+        edge_env := smoothstep(0.07, 0.10, u) * (1.0 - smoothstep(0.30, 0.34, u));
+        heave = st.heave * edge_env;
+        tail_spread = st.tail_spread;
     } else if u <= 0.64 {
         flutter := 2.0 * math.sin(math.TAU * 14.0 * t_sec);
         hb_env := smoothstep(0.40, 0.44, u) * (1.0 - smoothstep(0.54, 0.58, u));
@@ -1059,7 +1152,7 @@ swift_eval_pose :: (spec: *SwiftFlightSpec) -> SwiftPose {
     }
 
     if u >= 0.42 and u <= 0.76 {
-        g := cell_center_pt(spec.target_cell);
+        g := c.target;
         tx := g.x - gp.x;
         ty := -(g.y - gp.y);
         if math.hypot(tx, ty) > 0.05 {
@@ -1090,10 +1183,15 @@ swift_eval_pose :: (spec: *SwiftFlightSpec) -> SwiftPose {
         tail_spread = tail_spread,
         tail_steer = tail_steer,
         tail_lift = tail_lift,
-        visible = spec.u <= 0.92,
+        visible = u_raw <= 0.92,
         off_x_cs = off_x_cs,
         off_y_cs = off_y_cs,
     }
+}
+
+swift_eval_pose :: (spec: *SwiftFlightSpec) -> SwiftPose {
+    c := flight_curve_build(spec);
+    swift_eval_pose_curve(*c, spec.u)
 }
 
 private pivot_rot :: (parent: math.Mat4, pivot: math.Vec3, rot: math.Mat4) -> math.Mat4 {
@@ -1102,10 +1200,7 @@ private pivot_rot :: (parent: math.Mat4, pivot: math.Vec3, rot: math.Mat4) -> ma
     parent.mul(t_to).mul(rot).mul(t_from)
 }
 
-swift_fill_bones :: (pose: *SwiftPose, slot_idx: i64, palette: *[GPU_MAX_BONES]BoneMatrix, include_board_tilt: bool = true) {
-    slot := math.clamp(slot_idx, 0, SWIFT_MAX_SLOTS - 1);
-    base := slot * SWIFT_BONES_PER_BIRD;
-
+swift_fill_bones_local :: (pose: *SwiftPose, out: *[SWIFT_BONES_PER_BIRD]BoneMatrix, include_board_tilt: bool = true) {
     cam := if include_board_tilt then math.Mat4.rotateX(-SWIFT_BOARD_TILT_DEG * math.DEG2RAD) else math.Mat4.identity();
     m_body := cam
         .mul(math.Mat4.rotateZ(pose.yaw))
@@ -1139,14 +1234,24 @@ swift_fill_bones :: (pose: *SwiftPose, slot_idx: i64, palette: *[GPU_MAX_BONES]B
         math.Mat4.rotateZ(pose.tail_spread + pose.tail_steer)
             .mul(math.Mat4.rotateX(-pose.tail_lift)));
 
-    palette[base + SWIFT_BONE_BODY]       = mat4_to_bone(m_body);
-    palette[base + SWIFT_BONE_HEAD]       = mat4_to_bone(m_head);
-    palette[base + SWIFT_BONE_WING_IN_L]  = mat4_to_bone(m_win_l);
-    palette[base + SWIFT_BONE_WING_OUT_L] = mat4_to_bone(m_wout_l);
-    palette[base + SWIFT_BONE_WING_IN_R]  = mat4_to_bone(m_win_r);
-    palette[base + SWIFT_BONE_WING_OUT_R] = mat4_to_bone(m_wout_r);
-    palette[base + SWIFT_BONE_TAIL_L]     = mat4_to_bone(m_tail_l);
-    palette[base + SWIFT_BONE_TAIL_R]     = mat4_to_bone(m_tail_r);
+    out.*[SWIFT_BONE_BODY]       = mat4_to_bone(m_body);
+    out.*[SWIFT_BONE_HEAD]       = mat4_to_bone(m_head);
+    out.*[SWIFT_BONE_WING_IN_L]  = mat4_to_bone(m_win_l);
+    out.*[SWIFT_BONE_WING_OUT_L] = mat4_to_bone(m_wout_l);
+    out.*[SWIFT_BONE_WING_IN_R]  = mat4_to_bone(m_win_r);
+    out.*[SWIFT_BONE_WING_OUT_R] = mat4_to_bone(m_wout_r);
+    out.*[SWIFT_BONE_TAIL_L]     = mat4_to_bone(m_tail_l);
+    out.*[SWIFT_BONE_TAIL_R]     = mat4_to_bone(m_tail_r);
+}
+
+swift_fill_bones :: (pose: *SwiftPose, slot_idx: i64, palette: *[GPU_MAX_BONES]BoneMatrix, include_board_tilt: bool = true) {
+    slot := math.clamp(slot_idx, 0, SWIFT_BANK_SLOTS - 1);
+    base := slot * SWIFT_BONES_PER_BIRD;
+    local : [SWIFT_BONES_PER_BIRD]BoneMatrix = ---;
+    swift_fill_bones_local(pose, *local, include_board_tilt);
+    for i in 0..SWIFT_BONES_PER_BIRD {
+        palette[base + i] = local[i];
+    }
 }
 
 swift_fill_bind_bones :: (yaw: f32, pitch: f32, roll: f32, slot_idx: i64, palette: *[GPU_MAX_BONES]BoneMatrix) {
@@ -1187,8 +1292,8 @@ swift_proj_params :: (board_origin: Point, cs: f32, view_w: f32, view_h: f32,
     ax := board_origin.x + cs * (pose.gx + pose.off_x_cs * scale_mul);
     ay := board_origin.y + cs * (pose.gy + pose.off_y_cs * scale_mul - 0.42 * pose.z);
     sc := SWIFT_BASE_SCALE * cs * (1.0 + 0.26 * pose.z) * scale_mul;
-    // Disjoint per-slot depth slabs (>2x mesh depth) inside [0.05, 0.95] for Metal and GLES3 parity.
-    slab := math.clamp(0.89 - (slot_idx as f32) * 0.105, 0.12, 0.89);
+    // Disjoint per-slot depth slabs inside (0.05, 0.95) for 9 slots (8 board + 1 map).
+    slab := math.clamp(0.89 - (slot_idx as f32) * 0.0975, 0.11, 0.89);
     SwiftProjParams{
         ax = ax,
         ay = ay,
@@ -1290,6 +1395,9 @@ private OUTLINE_SPEC : [SWIFT_OUTLINE_POINTS]OutlineLandmark : .[
     .{ pos = .{ x = -0.110, y =  0.300, z =  0.012  }, bone = SWIFT_BONE_BODY },
     .{ pos = .{ x = -0.090, y =  0.385, z =  0.050  }, bone = SWIFT_BONE_HEAD },
 ];
+
+swift_breast_pos :: (bones: []BoneMatrix, p: SwiftProjParams) -> Point =>
+    swift_project_point(p, swift_bone_transform_pos(bones[SWIFT_BONE_BODY], v3(0.0, 0.14, 0.02)));
 
 swift_compute_landmarks :: (bones: []BoneMatrix, p: SwiftProjParams) -> SwiftLandmarks {
     lm : SwiftLandmarks = ---;
@@ -1404,7 +1512,7 @@ swift_draw_mesh :: (ctx: *RenderContext, bank: *SwiftMeshBank, bones: []BoneMatr
         swift_draw_cpu_fallback(ctx, bank, bones, proj_params, variant);
         return;
     }
-    slot := math.clamp(slot_idx, 0, SWIFT_MAX_SLOTS - 1);
+    slot := math.clamp(slot_idx, 0, SWIFT_BANK_SLOTS - 1);
     base_idx : i32 = (slot * SWIFT_VERTS) as i32;
     proj := swift_build_proj(proj_params);
     for m in 0..SWIFT_MAT_COUNT {
@@ -1413,17 +1521,64 @@ swift_draw_mesh :: (ctx: *RenderContext, bank: *SwiftMeshBank, bones: []BoneMatr
     }
 }
 
-swift_draw_shadow :: (ctx: *RenderContext, board_origin: Point, cs: f32,
-                      pose: *SwiftPose, scale_mul: f32, tray_clip: ?Frame = null) {
+swift_draw_shadow_from_bones :: (ctx: *RenderContext, board_origin: Point, cs: f32,
+                                 pose: *SwiftPose, tilted_bones: []BoneMatrix,
+                                 scale_mul: f32, tray_clip: ?Frame = null,
+                                 style: SwiftShadowStyle = SWIFT_SHADOW_BOARD,
+                                 shift: Point = .{ x = 0.0, y = 0.0 }) {
     if !pose.visible return;
-    alpha_f := 0.50 * math.clamp(1.0 - pose.z / 9.0, 0.0, 1.0);
+    alpha_f := style.alpha * math.clamp(1.0 - pose.z / 9.0, 0.0, 1.0);
     if alpha_f <= 0.005 return;
 
-    world_palette : [GPU_MAX_BONES]BoneMatrix = ---;
-    swift_fill_bones(pose, 0, *world_palette, false);
+    cx := board_origin.x + cs * (pose.gx + pose.off_x_cs * scale_mul + 0.30 * pose.z) + shift.x;
+    cy := board_origin.y + cs * (pose.gy + pose.off_y_cs * scale_mul + 0.42 * pose.z) + shift.y;
+    sh_sc := SWIFT_BASE_SCALE * cs * scale_mul * (1.0 + 0.08 * pose.z);
 
-    cx := board_origin.x + cs * (pose.gx + pose.off_x_cs * scale_mul + 0.30 * pose.z);
-    cy := board_origin.y + cs * (pose.gy + pose.off_y_cs * scale_mul + 0.42 * pose.z);
+    tilt_rad : f32 = SWIFT_BOARD_TILT_DEG * math.DEG2RAD;
+    ct := math.cos(tilt_rad);
+    st := math.sin(tilt_rad);
+
+    if clip := tray_clip {
+        ctx.pushClip(clip, 0.0);
+    }
+    path := Path.init();
+    defer path.deinit();
+    for i in 0..SWIFT_OUTLINE_POINTS {
+        spec := OUTLINE_SPEC[i];
+        tp := swift_bone_transform_pos(tilted_bones[spec.bone], spec.pos);
+        wx := tp.x;
+        wy := tp.y * ct - tp.z * st;
+        sx := cx + wx * sh_sc;
+        sy := cy - wy * sh_sc;
+        if i == 0 then path.moveTo(sx, sy) else path.lineTo(sx, sy);
+    }
+    path.close();
+    ctx.addFill(*path, Color.rgba(style.ink.r, style.ink.g, style.ink.b, clamp_u8(alpha_f * 255.0)));
+    if style.caustic {
+        caustic_a := 0.40 * smoothstep(0.0, 0.05, pose.z);
+        if caustic_a > 0.005 {
+            ctx.addStroke(*path, Color.rgba(0x9F, 0xF7, 0xEA, clamp_u8(caustic_a * 255.0)),
+                StrokeStyle{ width = math.max(0.8, 0.02 * cs), cap = .round, join = .round });
+        }
+    }
+    if tray_clip != null {
+        ctx.popClip();
+    }
+}
+
+swift_draw_shadow :: (ctx: *RenderContext, board_origin: Point, cs: f32,
+                      pose: *SwiftPose, scale_mul: f32, tray_clip: ?Frame = null,
+                      style: SwiftShadowStyle = SWIFT_SHADOW_BOARD,
+                      shift: Point = .{ x = 0.0, y = 0.0 }) {
+    if !pose.visible return;
+    alpha_f := style.alpha * math.clamp(1.0 - pose.z / 9.0, 0.0, 1.0);
+    if alpha_f <= 0.005 return;
+
+    world_bones : [SWIFT_BONES_PER_BIRD]BoneMatrix = ---;
+    swift_fill_bones_local(pose, *world_bones, false);
+
+    cx := board_origin.x + cs * (pose.gx + pose.off_x_cs * scale_mul + 0.30 * pose.z) + shift.x;
+    cy := board_origin.y + cs * (pose.gy + pose.off_y_cs * scale_mul + 0.42 * pose.z) + shift.y;
     sh_sc := SWIFT_BASE_SCALE * cs * scale_mul * (1.0 + 0.08 * pose.z);
 
     if clip := tray_clip {
@@ -1433,24 +1588,26 @@ swift_draw_shadow :: (ctx: *RenderContext, board_origin: Point, cs: f32,
     defer path.deinit();
     for i in 0..SWIFT_OUTLINE_POINTS {
         spec := OUTLINE_SPEC[i];
-        wp := swift_bone_transform_pos(world_palette[spec.bone], spec.pos);
+        wp := swift_bone_transform_pos(world_bones[spec.bone], spec.pos);
         sx := cx + wp.x * sh_sc;
         sy := cy - wp.y * sh_sc;
         if i == 0 then path.moveTo(sx, sy) else path.lineTo(sx, sy);
     }
     path.close();
-    ctx.addFill(*path, Color.rgba(0x0B, 0x06, 0x18, clamp_u8(alpha_f * 255.0)));
-    caustic_a := 0.40 * smoothstep(0.0, 0.05, pose.z);
-    if caustic_a > 0.005 {
-        ctx.addStroke(*path, Color.rgba(0x9F, 0xF7, 0xEA, clamp_u8(caustic_a * 255.0)),
-            StrokeStyle{ width = math.max(0.8, 0.02 * cs), cap = .round, join = .round });
+    ctx.addFill(*path, Color.rgba(style.ink.r, style.ink.g, style.ink.b, clamp_u8(alpha_f * 255.0)));
+    if style.caustic {
+        caustic_a := 0.40 * smoothstep(0.0, 0.05, pose.z);
+        if caustic_a > 0.005 {
+            ctx.addStroke(*path, Color.rgba(0x9F, 0xF7, 0xEA, clamp_u8(caustic_a * 255.0)),
+                StrokeStyle{ width = math.max(0.8, 0.02 * cs), cap = .round, join = .round });
+        }
     }
     if tray_clip != null {
         ctx.popClip();
     }
 }
 
-private append_star_glint :: (path: *Path, cx: f32, cy: f32, r: f32, rot: f32, waist: f32) {
+swift_append_star_glint :: (path: *Path, cx: f32, cy: f32, r: f32, rot: f32, waist: f32) {
     inner := r * waist;
     for i in 0..8 {
         ang := rot + (i as f32) * (math.PI * 0.25);
@@ -1462,11 +1619,11 @@ private append_star_glint :: (path: *Path, cx: f32, cy: f32, r: f32, rot: f32, w
     path.close();
 }
 
-private draw_star_glint :: (ctx: *RenderContext, cx: f32, cy: f32, r: f32, color: Color, rot: f32 = 0.0) {
+swift_draw_star_glint :: (ctx: *RenderContext, cx: f32, cy: f32, r: f32, color: Color, rot: f32 = 0.0) {
     if r <= 0.5 or color.a == 0 return;
     path := Path.init();
     defer path.deinit();
-    append_star_glint(*path, cx, cy, r, rot, 0.22);
+    swift_append_star_glint(*path, cx, cy, r, rot, 0.22);
     ctx.addFill(*path, color);
 }
 
@@ -1547,7 +1704,7 @@ swift_draw_reticle :: (ctx: *RenderContext, board_origin: Point, cs: f32, spec: 
     // Shrink centre glint on approach so the diving bird reads clearly.
     shrink_t := smoothstep(0.80, 0.90, spec.u);
     glint_r := math.lerp(0.30, 0.12, shrink_t) * cs * math.min(1.0, dt_lock / 0.060 + 0.25);
-    draw_star_glint(ctx, cx, cy, glint_r, Color.rgba(255, 252, 240, clamp_u8(0.88 * fade * 255.0)), rot * 0.5);
+    swift_draw_star_glint(ctx, cx, cy, glint_r, Color.rgba(255, 252, 240, clamp_u8(0.88 * fade * 255.0)), rot * 0.5);
 
     if spec.variant == .guided_rocket {
         reach := 1.0 * cs;
@@ -1593,8 +1750,8 @@ private ribbon_normal_at :: (pts: []Point, i: i64) -> Point {
     Point{ x = -dy / len, y = dx / len }
 }
 
-private draw_tapered_ribbon :: (ctx: *RenderContext, pts: []Point, w0: f32,
-                                col_head: Color, col_tail: Color, a0: f32) {
+swift_draw_tapered_ribbon :: (ctx: *RenderContext, pts: []Point, w0: f32,
+                              col_head: Color, col_tail: Color, a0: f32) {
     if pts.len < 2 return;
     path := Path.init();
     defer path.deinit();
@@ -1626,8 +1783,20 @@ private draw_tapered_ribbon :: (ctx: *RenderContext, pts: []Point, w0: f32,
     }
 }
 
-private draw_bird_chrome :: (ctx: *RenderContext, cs: f32, lm: *SwiftLandmarks, variant: SwiftVariant,
-                             rim_alpha: f32 = 0.70, hold_rim_full: bool = false) {
+swift_draw_contour :: (ctx: *RenderContext, lm: *SwiftLandmarks, color: Color, width: f32) {
+    if color.a == 0 or width <= 0.1 return;
+    path := Path.init();
+    defer path.deinit();
+    for i in 0..SWIFT_OUTLINE_POINTS {
+        pt := lm.outline[i];
+        if i == 0 then path.moveTo(pt.x, pt.y) else path.lineTo(pt.x, pt.y);
+    }
+    path.close();
+    ctx.addStroke(*path, color, StrokeStyle{ width = width, cap = .round, join = .round });
+}
+
+swift_draw_chrome :: (ctx: *RenderContext, cs: f32, lm: *SwiftLandmarks, variant: SwiftVariant,
+                      rim_alpha: f32 = 0.70, hold_rim_full: bool = false) {
     path := Path.init();
     defer path.deinit();
 
@@ -1688,7 +1857,7 @@ private draw_bird_chrome :: (ctx: *RenderContext, cs: f32, lm: *SwiftLandmarks, 
             ctx.addFill(*path, Color.rgba(0xF5, 0xF0, 0xFF, 240));
             ctx.addStroke(*path, Color.rgba(0xB7, 0x9C, 0xFF, 240),
                 StrokeStyle{ width = math.max(1.0, 0.018 * cs), join = .miter });
-            draw_star_glint(ctx, tip_x, tip_y, 0.14 * cs, Color.rgba(255, 248, 255, 235));
+            swift_draw_star_glint(ctx, tip_x, tip_y, 0.14 * cs, Color.rgba(255, 248, 255, 235));
         }
     } else if variant == .guided_bomb {
         r := 0.15 * cs;
@@ -1716,8 +1885,329 @@ private draw_bird_chrome :: (ctx: *RenderContext, cs: f32, lm: *SwiftLandmarks, 
     }
 }
 
+SWIFT_TRAIL_CAP :: 48;
+
+SwiftTrailSample :: struct {
+    u: f32 = 0.0;
+    wl: Point;
+    wr: Point;
+    tl: Point;
+    tr: Point;
+}
+
+SwiftTrailSlot :: struct {
+    active: bool = false;
+    origin_cell: Cell;
+    target_cell: Cell;
+    variant: SwiftVariant = .standard;
+    blast_axis_v: bool = false;
+    scale_mul: f32 = 1.0;
+    last_u: f32 = 0.0;
+    last_used_frame: u64 = 0;
+    samples: [SWIFT_TRAIL_CAP]SwiftTrailSample;
+    head: i64 = 0;
+    count: i64 = 0;
+}
+
+SwiftTrailCache :: struct {
+    slots: [SWIFT_MAX_SLOTS]SwiftTrailSlot;
+    frame_seq: u64 = 0;
+
+    reset :: (self: *SwiftTrailCache) {
+        self.* = .{};
+    }
+
+    begin_frame :: (self: *SwiftTrailCache) {
+        self.frame_seq += 1;
+    }
+}
+
+private v3_rot_x :: (p: math.Vec3, c: f32, s: f32) -> math.Vec3 =>
+    math.Vec3{ x = p.x, y = p.y * c - p.z * s, z = p.y * s + p.z * c };
+
+private v3_rot_y :: (p: math.Vec3, c: f32, s: f32) -> math.Vec3 =>
+    math.Vec3{ x = p.x * c + p.z * s, y = p.y, z = -p.x * s + p.z * c };
+
+private v3_rot_z :: (p: math.Vec3, c: f32, s: f32) -> math.Vec3 =>
+    math.Vec3{ x = p.x * c - p.y * s, y = p.x * s + p.y * c, z = p.z };
+
+private trail_project_cell :: (pose: *SwiftPose, scale_mul: f32, wp: math.Vec3) -> Point {
+    inv_w := 1.0 / (1.0 - wp.z * PROJ_PERSP_K);
+    sc_cs := SWIFT_BASE_SCALE * (1.0 + 0.26 * pose.z) * scale_mul;
+    ax_cs := pose.gx + pose.off_x_cs * scale_mul;
+    ay_cs := pose.gy + pose.off_y_cs * scale_mul - 0.42 * pose.z;
+    Point{
+        x = ax_cs + wp.x * sc_cs * inv_w,
+        y = ay_cs - wp.y * sc_cs * inv_w,
+    }
+}
+
+private trail_sample_from_bones :: (u: f32, pose: *SwiftPose, bones: []BoneMatrix, scale_mul: f32) -> SwiftTrailSample {
+    wl_w := swift_bone_transform_pos(bones[SWIFT_BONE_WING_OUT_L], v3(-1.00, -0.300, 0.005));
+    wr_w := swift_bone_transform_pos(bones[SWIFT_BONE_WING_OUT_R], v3(1.00, -0.300, 0.005));
+    tl_w := swift_bone_transform_pos(bones[SWIFT_BONE_TAIL_L], v3(-0.195, -0.800, 0.000));
+    tr_w := swift_bone_transform_pos(bones[SWIFT_BONE_TAIL_R], v3(0.195, -0.800, 0.000));
+    SwiftTrailSample{
+        u = u,
+        wl = trail_project_cell(pose, scale_mul, wl_w),
+        wr = trail_project_cell(pose, scale_mul, wr_w),
+        tl = trail_project_cell(pose, scale_mul, tl_w),
+        tr = trail_project_cell(pose, scale_mul, tr_w),
+    }
+}
+
+private trail_sample_from_pose :: (u: f32, pose: *SwiftPose, scale_mul: f32) -> SwiftTrailSample {
+    c_roll := math.cos(pose.roll);   s_roll := math.sin(pose.roll);
+    c_pit  := math.cos(pose.pitch);  s_pit  := math.sin(pose.pitch);
+    c_yaw  := math.cos(pose.yaw);    s_yaw  := math.sin(pose.yaw);
+    tilt   : f32 = -SWIFT_BOARD_TILT_DEG * math.DEG2RAD;
+    c_cam  := math.cos(tilt);        s_cam  := math.sin(tilt);
+
+    c_wof := math.cos(pose.wing_out_flap);  s_wof := math.sin(pose.wing_out_flap);
+    c_wos := math.cos(pose.wing_out_sweep); s_wos := math.sin(pose.wing_out_sweep);
+    c_wit := math.cos(pose.wing_in_twist);  s_wit := math.sin(pose.wing_in_twist);
+    c_wif := math.cos(pose.wing_in_flap);   s_wif := math.sin(pose.wing_in_flap);
+    c_wis := math.cos(pose.wing_in_sweep);  s_wis := math.sin(pose.wing_in_sweep);
+
+    // Left wingtip: local (-1.0, -0.3, 0.005) through outer pivot (-0.43, 0.12, 0.04) and inner pivot (-0.11, 0.12, 0.05).
+    pl := v3(-1.00 - (-0.43), -0.300 - 0.12, 0.005 - 0.04);
+    pl = v3_rot_z(v3_rot_y(pl, c_wof, s_wof), c_wos, s_wos);
+    pl = v3(pl.x + (-0.43) - (-0.11), pl.y + 0.12 - 0.12, pl.z + 0.04 - 0.05);
+    pl = v3_rot_z(v3_rot_y(v3_rot_x(pl, c_wit, s_wit), c_wif, s_wif), c_wis, s_wis);
+    pl = v3(pl.x - 0.11, (pl.y + 0.12) * pose.body_scale_y, pl.z + 0.05);
+    pl = v3_rot_x(v3_rot_z(v3_rot_x(v3_rot_y(pl, c_roll, s_roll), c_pit, s_pit), c_yaw, s_yaw), c_cam, s_cam);
+
+    // Right wingtip: mirrored X pivots and negated flap/sweep signs.
+    pr := v3(1.00 - 0.43, -0.300 - 0.12, 0.005 - 0.04);
+    pr = v3_rot_z(v3_rot_y(pr, c_wof, -s_wof), c_wos, -s_wos);
+    pr = v3(pr.x + 0.43 - 0.11, pr.y, pr.z + 0.04 - 0.05);
+    pr = v3_rot_z(v3_rot_y(v3_rot_x(pr, c_wit, s_wit), c_wif, -s_wif), c_wis, -s_wis);
+    pr = v3(pr.x + 0.11, (pr.y + 0.12) * pose.body_scale_y, pr.z + 0.05);
+    pr = v3_rot_x(v3_rot_z(v3_rot_x(v3_rot_y(pr, c_roll, s_roll), c_pit, s_pit), c_yaw, s_yaw), c_cam, s_cam);
+
+    c_tl := math.cos(-pose.tail_lift); s_tl := math.sin(-pose.tail_lift);
+    ang_tl := -pose.tail_spread + pose.tail_steer;
+    c_tzl := math.cos(ang_tl); s_tzl := math.sin(ang_tl);
+    tl := v3(-0.195 - (-0.04), -0.800 - (-0.34), 0.000 - 0.01);
+    tl = v3_rot_z(v3_rot_x(tl, c_tl, s_tl), c_tzl, s_tzl);
+    tl = v3(tl.x - 0.04, (tl.y - 0.34) * pose.body_scale_y, tl.z + 0.01);
+    tl = v3_rot_x(v3_rot_z(v3_rot_x(v3_rot_y(tl, c_roll, s_roll), c_pit, s_pit), c_yaw, s_yaw), c_cam, s_cam);
+
+    ang_tr := pose.tail_spread + pose.tail_steer;
+    c_tzr := math.cos(ang_tr); s_tzr := math.sin(ang_tr);
+    tr := v3(0.195 - 0.04, -0.800 - (-0.34), 0.000 - 0.01);
+    tr = v3_rot_z(v3_rot_x(tr, c_tl, s_tl), c_tzr, s_tzr);
+    tr = v3(tr.x + 0.04, (tr.y - 0.34) * pose.body_scale_y, tr.z + 0.01);
+    tr = v3_rot_x(v3_rot_z(v3_rot_x(v3_rot_y(tr, c_roll, s_roll), c_pit, s_pit), c_yaw, s_yaw), c_cam, s_cam);
+
+    SwiftTrailSample{
+        u = u,
+        wl = trail_project_cell(pose, scale_mul, pl),
+        wr = trail_project_cell(pose, scale_mul, pr),
+        tl = trail_project_cell(pose, scale_mul, tl),
+        tr = trail_project_cell(pose, scale_mul, tr),
+    }
+}
+
+swift_pose_tip_points :: (board_origin: Point, cs: f32, pose: *SwiftPose, scale_mul: f32 = 1.0) -> SwiftTipPoints {
+    smp := trail_sample_from_pose(0.0, pose, scale_mul);
+    SwiftTipPoints{
+        wingtip_l = Point{ x = board_origin.x + cs * smp.wl.x, y = board_origin.y + cs * smp.wl.y },
+        wingtip_r = Point{ x = board_origin.x + cs * smp.wr.x, y = board_origin.y + cs * smp.wr.y },
+        tailtip_l = Point{ x = board_origin.x + cs * smp.tl.x, y = board_origin.y + cs * smp.tl.y },
+        tailtip_r = Point{ x = board_origin.x + cs * smp.tr.x, y = board_origin.y + cs * smp.tr.y },
+    }
+}
+
+private trail_slot_at :: (slot: *SwiftTrailSlot, idx: i64) -> *SwiftTrailSample =>
+    *slot.samples[(slot.head + idx) % SWIFT_TRAIL_CAP];
+
+private trail_slot_push :: (slot: *SwiftTrailSlot, s: SwiftTrailSample) {
+    if slot.count < SWIFT_TRAIL_CAP {
+        slot.samples[(slot.head + slot.count) % SWIFT_TRAIL_CAP] = s;
+        slot.count += 1;
+        return;
+    }
+    slot.samples[slot.head] = s;
+    slot.head = (slot.head + 1) % SWIFT_TRAIL_CAP;
+}
+
+private trail_slot_match :: (cache: *SwiftTrailCache, spec: *SwiftFlightSpec) -> *SwiftTrailSlot {
+    for i in 0..SWIFT_MAX_SLOTS {
+        sl : *SwiftTrailSlot = *cache.slots[i];
+        if !sl.active continue;
+        if sl.last_used_frame == cache.frame_seq continue;
+        if sl.origin_cell == spec.origin_cell
+        and sl.target_cell == spec.target_cell
+        and sl.variant == spec.variant
+        and sl.blast_axis_v == spec.blast_axis_v
+        and sl.scale_mul == spec.scale_mul
+        and spec.u >= sl.last_u - 0.0001
+        and spec.u <= sl.last_u + 0.065 {
+            return sl;
+        }
+    }
+    best_i : i64 = 0;
+    best_frame : u64 = 0xFFFFFFFFFFFFFFFF;
+    for i in 0..SWIFT_MAX_SLOTS {
+        sl : *SwiftTrailSlot = *cache.slots[i];
+        if !sl.active {
+            best_i = i;
+            break;
+        }
+        if sl.last_used_frame == cache.frame_seq continue;
+        if sl.last_used_frame < best_frame {
+            best_frame = sl.last_used_frame;
+            best_i = i;
+        }
+    }
+    sl : *SwiftTrailSlot = *cache.slots[best_i];
+    sl.active = true;
+    sl.origin_cell = spec.origin_cell;
+    sl.target_cell = spec.target_cell;
+    sl.variant = spec.variant;
+    sl.blast_axis_v = spec.blast_axis_v;
+    sl.scale_mul = spec.scale_mul;
+    sl.last_u = spec.u;
+    sl.head = 0;
+    sl.count = 0;
+    sl
+}
+
+private trail_eval_direct :: (
+    spec: *SwiftFlightSpec, pose: *SwiftPose, bones: []BoneMatrix,
+    board_origin: Point, cs: f32, look_u: f32, samples: i64,
+    wl: *[22]Point, wr: *[22]Point, tl: *[22]Point, tr: *[22]Point,
+    slot_out: ?*SwiftTrailSlot = null,
+) -> i64 {
+    curve := flight_curve_build(spec);
+    raw : [22]SwiftTrailSample = ---;
+    count : i64 = 0;
+    for s in 0..samples {
+        frac := (s as f32) / ((samples - 1) as f32);
+        us := spec.u - frac * look_u;
+        if us < 0.07 break;
+        if us > 0.92 { us = 0.92; }
+        smp : SwiftTrailSample = if s == 0 and spec.u <= 0.92 and pose.visible
+            then trail_sample_from_bones(us, pose, bones, spec.scale_mul)
+            else {
+                ps := swift_eval_pose_curve(*curve, us);
+                trail_sample_from_pose(us, *ps, spec.scale_mul)
+            };
+        raw[count] = smp;
+        wl[count] = Point{ x = board_origin.x + cs * smp.wl.x, y = board_origin.y + cs * smp.wl.y };
+        wr[count] = Point{ x = board_origin.x + cs * smp.wr.x, y = board_origin.y + cs * smp.wr.y };
+        tl[count] = Point{ x = board_origin.x + cs * smp.tl.x, y = board_origin.y + cs * smp.tl.y };
+        tr[count] = Point{ x = board_origin.x + cs * smp.tr.x, y = board_origin.y + cs * smp.tr.y };
+        count += 1;
+    }
+    if sl := slot_out {
+        sl.head = 0;
+        sl.count = 0;
+        if count > 0 and spec.u - look_u <= 0.07 and raw[count - 1].u > 0.0705 {
+            p07 := swift_eval_pose_curve(*curve, 0.07);
+            trail_slot_push(sl, trail_sample_from_pose(0.07, *p07, spec.scale_mul));
+        }
+        for k in 0..count {
+            rev := count - 1 - k;
+            if sl.count == 0 or raw[rev].u > trail_slot_at(sl, sl.count - 1).u + 0.00001 {
+                trail_slot_push(sl, raw[rev]);
+            }
+        }
+        sl.last_u = spec.u;
+    }
+    count
+}
+
+private trail_sample_ring :: (
+    sl: *SwiftTrailSlot, spec: *SwiftFlightSpec, pose: *SwiftPose, bones: []BoneMatrix,
+    board_origin: Point, cs: f32, dur: f32, look_u: f32, samples: i64,
+    wl: *[22]Point, wr: *[22]Point, tl: *[22]Point, tr: *[22]Point,
+) -> i64 {
+    u_cur := math.min(spec.u, 0.92);
+    u_tail := math.max(0.07, spec.u - look_u);
+
+    // Cold slot, backward scrub, large jump, or expanded lookback beyond oldest sample: exact backfill.
+    if sl.count == 0
+    or spec.u < sl.last_u - 0.0001
+    or spec.u - sl.last_u > 0.065
+    or trail_slot_at(sl, 0).u > u_tail + 0.004 {
+        return trail_eval_direct(spec, pose, bones, board_origin, cs, look_u, samples, wl, wr, tl, tr, sl);
+    }
+
+    newest_u := trail_slot_at(sl, sl.count - 1).u;
+    if u_cur > newest_u + 0.0001 {
+        step_u := 0.010 / dur;
+        du := u_cur - newest_u;
+        if du > step_u * 1.15 {
+            n_mid := math.clamp(math.floor(du / step_u) as i64, 1, 4);
+            curve := flight_curve_build(spec);
+            for m in 1..=n_mid {
+                um := newest_u + du * ((m as f32) / ((n_mid + 1) as f32));
+                ps := swift_eval_pose_curve(*curve, um);
+                trail_slot_push(sl, trail_sample_from_pose(um, *ps, spec.scale_mul));
+            }
+        }
+        cur_smp : SwiftTrailSample = if spec.u <= 0.92 and pose.visible
+            then trail_sample_from_bones(u_cur, pose, bones, spec.scale_mul)
+            else {
+                curve := flight_curve_build(spec);
+                ps := swift_eval_pose_curve(*curve, u_cur);
+                trail_sample_from_pose(u_cur, *ps, spec.scale_mul)
+            };
+        trail_slot_push(sl, cur_smp);
+    }
+
+    // Keep slightly more than the 220 ms dive window so cruise->dive transition stays cached.
+    keep_min := spec.u - (0.240 / dur) - 0.015;
+    while sl.count > 2 and trail_slot_at(sl, 1).u < keep_min {
+        sl.head = (sl.head + 1) % SWIFT_TRAIL_CAP;
+        sl.count -= 1;
+    }
+    sl.last_u = spec.u;
+
+    // Sample the monotonic decreasing u query sequence in a single backward scan.
+    count : i64 = 0;
+    hi_idx := sl.count - 1;
+    for s in 0..samples {
+        frac := (s as f32) / ((samples - 1) as f32);
+        us := spec.u - frac * look_u;
+        if us < 0.07 break;
+        if us > 0.92 { us = 0.92; }
+
+        while hi_idx > 1 and trail_slot_at(sl, hi_idx - 1).u > us {
+            hi_idx -= 1;
+        }
+        s_hi := trail_slot_at(sl, hi_idx);
+        smp_wl : Point = s_hi.wl;
+        smp_wr : Point = s_hi.wr;
+        smp_tl : Point = s_hi.tl;
+        smp_tr : Point = s_hi.tr;
+        if hi_idx > 0 {
+            s_lo := trail_slot_at(sl, hi_idx - 1);
+            span := s_hi.u - s_lo.u;
+            if span > 0.000001 and us < s_hi.u {
+                t := math.clamp((us - s_lo.u) / span, 0.0, 1.0);
+                smp_wl = pt_lerp(s_lo.wl, s_hi.wl, t);
+                smp_wr = pt_lerp(s_lo.wr, s_hi.wr, t);
+                smp_tl = pt_lerp(s_lo.tl, s_hi.tl, t);
+                smp_tr = pt_lerp(s_lo.tr, s_hi.tr, t);
+            }
+        }
+        wl[count] = Point{ x = board_origin.x + cs * smp_wl.x, y = board_origin.y + cs * smp_wl.y };
+        wr[count] = Point{ x = board_origin.x + cs * smp_wr.x, y = board_origin.y + cs * smp_wr.y };
+        tl[count] = Point{ x = board_origin.x + cs * smp_tl.x, y = board_origin.y + cs * smp_tl.y };
+        tr[count] = Point{ x = board_origin.x + cs * smp_tr.x, y = board_origin.y + cs * smp_tr.y };
+        count += 1;
+    }
+    count
+}
+
 swift_draw_overlays :: (ctx: *RenderContext, board_origin: Point, cs: f32, view_w: f32, view_h: f32,
-                        spec: *SwiftFlightSpec, pose: *SwiftPose, bones: []BoneMatrix, proj_params: SwiftProjParams) {
+                        spec: *SwiftFlightSpec, pose: *SwiftPose, bones: []BoneMatrix, proj_params: SwiftProjParams,
+                        trail_cache: ?*SwiftTrailCache = null) {
+    _ = view_w;
+    _ = view_h;
     dur := swift_flight_duration(spec.variant);
 
     if spec.u >= 0.0 and spec.u < 0.16 {
@@ -1733,7 +2223,7 @@ swift_draw_overlays :: (ctx: *RenderContext, board_origin: Point, cs: f32, view_
             defer mote_p.deinit();
             for i in 0..6 {
                 a := (i as f32) * (math.TAU / 6.0) + mt * 0.45;
-                append_star_glint(*mote_p, ox + math.cos(a) * dist, oy + math.sin(a) * dist, mr, a, 0.10);
+                swift_append_star_glint(*mote_p, ox + math.cos(a) * dist, oy + math.sin(a) * dist, mr, a, 0.10);
             }
             ctx.addFill(*mote_p, Color.rgba(0xFF, 0xC7, 0x5C, clamp_u8(230.0 * mf)));
         }
@@ -1766,33 +2256,23 @@ swift_draw_overlays :: (ctx: *RenderContext, board_origin: Point, cs: f32, view_
         tl : [22]Point = ---;
         tr : [22]Point = ---;
         count : i64 = 0;
-        tmp_pal : [GPU_MAX_BONES]BoneMatrix = ---;
-        for s in 0..samples {
-            frac := (s as f32) / ((samples - 1) as f32);
-            us := spec.u - frac * look_u;
-            if us < 0.07 break;
-            if us > 0.92 { us = 0.92; }
-            sp := spec.*;
-            sp.u = us;
-            ps := swift_eval_pose(*sp);
-            swift_fill_bones(*ps, 0, *tmp_pal, true);
-            pp := swift_proj_params(board_origin, cs, view_w, view_h, *ps, spec.scale_mul, spec.slot_idx);
-            wl[count] = swift_project_point(pp, swift_bone_transform_pos(tmp_pal[SWIFT_BONE_WING_OUT_L], v3(-1.00, -0.300, 0.005)));
-            wr[count] = swift_project_point(pp, swift_bone_transform_pos(tmp_pal[SWIFT_BONE_WING_OUT_R], v3(1.00, -0.300, 0.005)));
-            tl[count] = swift_project_point(pp, swift_bone_transform_pos(tmp_pal[SWIFT_BONE_TAIL_L], v3(-0.195, -0.800, 0.000)));
-            tr[count] = swift_project_point(pp, swift_bone_transform_pos(tmp_pal[SWIFT_BONE_TAIL_R], v3(0.195, -0.800, 0.000)));
-            count += 1;
+        if tc := trail_cache {
+            sl := trail_slot_match(tc, spec);
+            sl.last_used_frame = tc.frame_seq;
+            count = trail_sample_ring(sl, spec, pose, bones, board_origin, cs, dur, look_u, samples, *wl, *wr, *tl, *tr);
+        } else {
+            count = trail_eval_direct(spec, pose, bones, board_origin, cs, look_u, samples, *wl, *wr, *tl, *tr);
         }
         trail_fade : f32 = if spec.u <= 0.92 then 1.0 else math.clamp(1.0 - (spec.u - 0.92) / 0.06, 0.0, 1.0);
         if count >= 2 and trail_fade > 0.01 {
             head_c := Color.rgb(255, 255, 255);
             tail_c := Color.rgb(0x8F, 0xF5, 0xE6);
-            draw_tapered_ribbon(ctx, wl[0..count], 0.035 * cs, head_c, tail_c, 0.55 * trail_fade);
-            draw_tapered_ribbon(ctx, wr[0..count], 0.035 * cs, head_c, tail_c, 0.55 * trail_fade);
+            swift_draw_tapered_ribbon(ctx, wl[0..count], 0.035 * cs, head_c, tail_c, 0.55 * trail_fade);
+            swift_draw_tapered_ribbon(ctx, wr[0..count], 0.035 * cs, head_c, tail_c, 0.55 * trail_fade);
             if in_dive {
                 gold := Color.rgb(0xFF, 0xC7, 0x5C);
-                draw_tapered_ribbon(ctx, tl[0..count], 0.020 * cs, gold, gold, 0.75 * trail_fade);
-                draw_tapered_ribbon(ctx, tr[0..count], 0.020 * cs, gold, gold, 0.75 * trail_fade);
+                swift_draw_tapered_ribbon(ctx, tl[0..count], 0.020 * cs, gold, gold, 0.75 * trail_fade);
+                swift_draw_tapered_ribbon(ctx, tr[0..count], 0.020 * cs, gold, gold, 0.75 * trail_fade);
             }
         }
     }
@@ -1800,7 +2280,7 @@ swift_draw_overlays :: (ctx: *RenderContext, board_origin: Point, cs: f32, view_
     if pose.visible {
         lm := swift_compute_landmarks(bones, proj_params);
         in_dissolve := swift_sprite_dissolve_alpha(spec.u, dur) > 0.0;
-        draw_bird_chrome(ctx, cs, *lm, spec.variant, if in_dissolve then 1.0 else 0.70, in_dissolve);
+        swift_draw_chrome(ctx, cs, *lm, spec.variant, if in_dissolve then 1.0 else 0.70, in_dissolve);
 
         half_w := 0.050 / dur;
         gleam_beats : [3]f32 = .[ 0.18, 0.44, 0.80 ];
@@ -1809,7 +2289,7 @@ swift_draw_overlays :: (ctx: *RenderContext, board_origin: Point, cs: f32, view_
             if dist < half_w {
                 gt := 1.0 - dist / half_w;
                 r := math.lerp(0.10, 0.16, gt) * cs;
-                draw_star_glint(ctx, lm.crest_tip.x, lm.crest_tip.y, r,
+                swift_draw_star_glint(ctx, lm.crest_tip.x, lm.crest_tip.y, r,
                     Color.rgba(255, 248, 224, clamp_u8(240.0 * math.sin(math.PI * 0.5 * gt))), spec.u * 4.0);
             }
         }
@@ -1822,7 +2302,7 @@ swift_draw_turntable :: (ctx: *RenderContext, bank: *SwiftMeshBank, palette: *[G
                          slot_idx: i64, variant: SwiftVariant, use_gpu: bool,
                          show_overlays: bool = true, crouch_u0: bool = false,
                          scale_override: ?f32 = null) {
-    slot := math.clamp(slot_idx, 0, SWIFT_MAX_SLOTS - 1);
+    slot := math.clamp(slot_idx, 0, SWIFT_BANK_SLOTS - 1);
     base := slot * SWIFT_BONES_PER_BIRD;
 
     if crouch_u0 {
@@ -1856,6 +2336,6 @@ swift_draw_turntable :: (ctx: *RenderContext, bank: *SwiftMeshBank, palette: *[G
 
     if show_overlays {
         lm := swift_compute_landmarks(bird_bones, pp);
-        draw_bird_chrome(ctx, cs_equiv, *lm, variant, if crouch_u0 then 1.0 else 0.70, crouch_u0);
+        swift_draw_chrome(ctx, cs_equiv, *lm, variant, if crouch_u0 then 1.0 else 0.70, crouch_u0);
     }
 }

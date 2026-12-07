@@ -40,6 +40,8 @@ inline match @host.os {
         @import "src/audio/audio_android.sx";
         @import "src/audio/audio_mixer.sx";
         private g_android_pause_reset : atomic.Atomic(i64) = .{ value = 0 };
+        private g_android_density_x1000 : atomic.Atomic(i64) = .{ value = 2625 };
+        private g_android_rotation : atomic.Atomic(i64) = .{ value = 0 };
         private g_android_scene : ?string = null;
         private g_android_time : ?f32 = null;
         private g_android_t_ms : ?f32 = null;
@@ -70,6 +72,24 @@ inline match @host.os {
             getInsetsController   :: (self: *Self) -> *EdgeInsetsController;
         }
 
+        private JConfiguration :: @JniClass("android/content/res/Configuration") @extern() { }
+
+        private android_update_display_density :: (env: *void, a: *ActivityClass) {
+            dens := sxAndroidDensity(env, a);
+            if math.isFinite(dens) and dens >= 0.5 and dens <= 8.0 {
+                scaled := math.round(dens * 1000.0) as i64;
+                if scaled >= 500 and scaled <= 8000 {
+                    g_android_density_x1000.store(scaled, .release);
+                }
+            }
+        }
+
+        private android_display_density :: () -> f32 {
+            raw := g_android_density_x1000.load(.acquire);
+            if raw >= 500 and raw <= 8000 return (raw as f32) / 1000.0;
+            2.625
+        }
+
         private RotDisplay :: @JniClass("android/view/Display") @extern() {
             getRotation :: (self: *Self) -> i32;
         }
@@ -83,6 +103,7 @@ inline match @host.os {
                 disp := wm.getDefaultDisplay();
                 if disp == null return;
                 rot := ((disp as *void) as *RotDisplay).getRotation();
+                g_android_rotation.store(rot as i64, .release);
                 gyro_set_android_rotation(rot);
             }
         }
@@ -138,6 +159,7 @@ inline match @host.os {
 @import "src/game/guide.sx";
 @import "src/game/globes.sx";
 @import "src/game/medallions.sx";
+@import "src/game/map_swift.sx";
 @import "src/save/save.sx";
 @import "src/game/session.sx";
 @import "src/views/candy.sx";
@@ -210,12 +232,13 @@ private g_swift_state     : *SwiftRenderState = null;
 
 private g_map_state : *MapState = null;
 private g_map_seeded : bool = false;
+private g_prev_map_scroll_y : ?f32 = null;
 private g_initial_map_focus : i64 = 1;
 
 private g_anim_prev_active : bool = false;
 private g_round_sfx_fired : i64 = 0;
 private g_sfx_wave_round : ?i64 = null;
-private g_sfx_wave_last : i64 = 0;
+private g_wave_sfx_fired : [64]bool;
 private g_pair_hitstop_fired : bool = false;
 private g_event_fx_round : ?i64 = null;
 private g_event_impact_fired : [64]bool;
@@ -278,6 +301,7 @@ private g_trans_dir : SlideDir = .idle;
 private g_trans_t0 : f32 = 0.0;
 private g_prev_in_menu : bool = true;
 private g_pending_unlock_level : ?i64 = null;
+private g_pending_star_improve : ?StarImprove = null;
 
 private g_hinge : HingeState = .{};
 private g_hinge_audio : HingeAudioController = .{};
@@ -291,7 +315,6 @@ private g_fold : FoldInfo = .{};
 private g_board_trans : *BoardTransitionState = null;
 private g_reduce_motion : bool = false;
 private g_hinge_attached : bool = false;
-private g_prev_fold_cover : bool = false;
 
 private g_hinge_script_seeded : bool = false;
 private g_hinge_log_last_total : i64 = 0;
@@ -430,8 +453,10 @@ private opt_frame_eq :: (a: ?Frame, b: ?Frame) -> bool {
 private maybe_print_duo_metrics :: (w: f32, h: f32, safe: EdgeInsets, fold: FoldInfo) {
     if !g_print_duo_metrics return;
     sample := HingeSample{ status = g_hinge.status, angle = g_hinge.theta };
-    inline if @host.os == .ios {
-        sample = hinge_ios_sample();
+    inline match @host.os {
+        case .ios:     { sample = hinge_ios_sample(); }
+        case .android: { sample = hinge_android_sample(); }
+        else: {}
     }
     div_rect := hinge_ios_last_division_rect();
     angle_deg := math.round((sample.angle as f64) * (180.0 / math.PI)) as i64;
@@ -473,7 +498,7 @@ private maybe_print_duo_metrics :: (w: f32, h: f32, safe: EdgeInsets, fold: Fold
 private reset_move_trackers :: () {
     g_round_sfx_fired = 0;
     g_sfx_wave_round = null;
-    g_sfx_wave_last = 0;
+    mem.fill(g_wave_sfx_fired, false);
     g_pair_hitstop_fired = false;
     g_event_fx_round = null;
     mem.fill(g_event_impact_fired, false);
@@ -515,8 +540,12 @@ private fire_round_special_sfx :: (rd: *AnimRound, wave: i64) {
     f_seeker := false;
     f_disco := false;
     f_finale := false;
+    col_sum : f32 = 0.0;
+    col_n : i64 = 0;
     for *ev in rd.events {
         if ev.wave != wave continue;
+        col_sum += (ev.origin % BOARD_COLS) as f32;
+        col_n += 1;
         match ev.kind {
             case .rocket_h:       { f_rocket = true; }
             case .rocket_v:       { f_rocket = true; }
@@ -530,11 +559,16 @@ private fire_round_special_sfx :: (rd: *AnimRound, wave: i64) {
             case .finale_convert: { f_finale = true; }
         }
     }
-    if f_rocket { sfx_rocket(); }
-    if f_bomb   { sfx_bomb(); }
-    if f_seeker { sfx_seeker(); }
-    if f_disco  { sfx_disco(); }
-    if f_finale { sfx_special_create(); }
+    pan : f32 = if col_n > 0
+        then math.clamp((((col_sum / (col_n as f32)) - 3.5) / 3.5) * 0.28, -0.30 as f32, 0.30 as f32)
+        else 0.0;
+    if g_audio != null {
+        if f_rocket { g_audio.play_scaled(.rocket, 1.0, pan); }
+        if f_bomb   { g_audio.play_scaled(.bomb, 1.0, pan); }
+        if f_seeker { g_audio.play_scaled(.seeker, 1.0, pan); }
+        if f_disco  { g_audio.play_scaled(.disco, 1.0, pan); }
+        if f_finale { g_audio.play_scaled(.special_create, 1.0, pan); }
+    }
     if wave > 0 and (f_rocket or f_bomb or f_seeker or f_disco) {
         haptic_match();
     }
@@ -547,22 +581,29 @@ private round_has_finale_convert :: (rd: *AnimRound) -> bool {
     false
 }
 
-private round_max_wave :: (rd: *AnimRound) -> i64 {
-    max_w : i64 = 0;
-    for *ev in rd.events {
-        if ev.wave > max_w { max_w = ev.wave; }
-    }
-    max_w
-}
-
-private round_max_ready_wave :: (rd: *AnimRound, clear_elapsed: f32) -> i64 {
-    max_w : i64 = 0;
+// Evaluates each wave independently by its earliest event start; null clear_elapsed flushes all unfired waves.
+private fire_ready_round_waves :: (rd: *AnimRound, clear_elapsed: ?f32) {
+    wave_earliest : [64]?f32;
     for *ev, ei in rd.events, 0.. {
-        if ev.wave > max_w and clear_elapsed >= event_start_time(rd, ei) {
-            max_w = ev.wave;
+        w := ev.wave;
+        if w < 0 or w >= 64 or g_wave_sfx_fired[w] continue;
+        t0 := event_start_time(rd, ei);
+        if prev := wave_earliest[w] {
+            if t0 < prev { wave_earliest[w] = t0; }
+        } else {
+            wave_earliest[w] = t0;
         }
     }
-    max_w
+    for w in 0..64 {
+        if g_wave_sfx_fired[w] continue;
+        t0 := wave_earliest[w] ?? continue;
+        ready := true;
+        if ce := clear_elapsed { ready = ce >= t0; }
+        if ready {
+            g_wave_sfx_fired[w] = true;
+            fire_round_special_sfx(rd, w);
+        }
+    }
 }
 
 private step_board_simulation :: (real_dt: f32, play_audio: bool) {
@@ -678,6 +719,7 @@ private step_board_simulation :: (real_dt: f32, play_audio: bool) {
                 }
 
                 if play_audio and g_link_sfx_round == k {
+                    emitted_combo : [COMBO_CLIPS]bool;
                     for *ls, li in rd.link_scores, 0.. {
                         if li >= 64 break;
                         if g_link_sfx_fired[li] continue;
@@ -685,7 +727,11 @@ private step_board_simulation :: (real_dt: f32, play_audio: bool) {
                         if clear_e >= wt {
                             g_link_sfx_fired[li] = true;
                             if ls.link >= 2 and !rd.is_finale {
-                                sfx_cascade(ls.link - 1);
+                                ci := cascade_cue_index(ls.link - 1);
+                                if !emitted_combo[ci] {
+                                    emitted_combo[ci] = true;
+                                    sfx_cascade(ls.link - 1);
+                                }
                             }
                         }
                     }
@@ -825,7 +871,7 @@ private fire_med_pluck :: (p: MedPluckEvent) {
     gain := 0.72 + 0.28 * math.clamp(p.tau, 0.0, 1.0);
     match p.kind {
         case .pull_stretch: sfx_med_pluck(gain);
-        case .release_snap: sfx_med_snap(gain);
+        case .release_snap: {}
     }
 }
 
@@ -1055,7 +1101,7 @@ private build_app :: (root_frame: Frame) -> AppSlide {
         pages.append(SlidePage{
             view = build_menu(g_session, g_map_state, g_assets, g_safe_insets, menu_frame, clock,
                 !sliding and g_session.in_menu, g_ripples, g_guide,
-                g_fold, hinge_ptr, g_along, g_across, g_reduce_motion),
+                g_fold, hinge_ptr, g_along, g_across, g_reduce_motion, g_swift_state),
             clip = if sliding then menu_clip else if g_display_override != null then root_frame else null,
         });
     }
@@ -1751,8 +1797,11 @@ private emit_g3_layout_dump :: (root_frame: Frame, dpi: f32) {
 }
 
 private render_scene :: (proj_w: f32, proj_h: f32) {
-    if g_swift_gpu_ready and g_swift_state != null and g_swift_state.active_slots > 0 {
-        g_renderer.setBonePalette(g_swift_palette[0..SWIFT_TOTAL_BONES]);
+    if g_swift_state != null {
+        if g_swift_gpu_ready and (g_swift_state.active_slots > 0 or g_swift_state.map_live) {
+            g_renderer.setBonePalette(g_swift_palette[0..SWIFT_TOTAL_BONES]);
+        }
+        g_swift_state.map_live = false;
     }
     g_renderer.begin(proj_w, proj_h, g_glyphs.textureId());
     g_renderer.process(*g_root.snapshot.scene);
@@ -1771,10 +1820,9 @@ private frame :: () {
             want := if ov := g_display_override {
                 ov.width
             } else {
-                mn := math.min(pw, ph) as f32;
-                (pw as f32) * 414.0 / mn
+                (pw as f32) / android_display_density()
             };
-            if gAndroidPlat.logicalW != want {
+            if math.abs(gAndroidPlat.logicalW - want) > 0.01 {
                 gAndroidPlat.logicalW = want;
                 sxAndroidRecomputeScale(gAndroidPlat);
             }
@@ -1785,6 +1833,10 @@ private frame :: () {
     g_delta_time = math.clamp(fc.deltaTime, 0.0, 0.1);
     raw_vp_w := fc.viewportW;
     raw_vp_h := fc.viewportH;
+
+    inline if @host.os == .android {
+        hinge_android_poll();
+    }
 
     inline if @host.os == .ios {
         if gUikitPlat != null {
@@ -1824,35 +1876,42 @@ private frame :: () {
         g_viewport_w = fc.viewportW;
         g_viewport_h = fc.viewportH;
         g_safe_insets = plat.safeInsets();
-        inline if @host.os == .ios {
-            view_opt : ?*void = null;
-            if gUikitPlat != null {
-                if view := gUikitPlat.glView { view_opt = view as *void; }
-            }
-            g_fold = hinge_ios_poll_division_region(view_opt, g_viewport_w, g_viewport_h);
-            // Fallback for frame 1 on Duo simulator before UIKit delivers the initial hinge callback.
-            if g_hinge_script != null and g_fold.orientation == .none and !g_fold.is_cover {
-                long_s := math.max(g_viewport_w, g_viewport_h);
-                short_s := math.min(g_viewport_w, g_viewport_h);
-                if 900.0 <= long_s and long_s <= 980.0 and 640.0 <= short_s and short_s <= 700.0 {
-                    if g_viewport_w >= g_viewport_h {
-                        g_fold = FoldInfo{ orientation = .vertical, pos = g_viewport_w * 0.5, band_half = 12.0 };
-                    } else {
-                        g_fold = FoldInfo{ orientation = .horizontal, pos = g_viewport_h * 0.5, band_half = 12.0 };
+        inline match @host.os {
+            case .ios: {
+                view_opt : ?*void = null;
+                if gUikitPlat != null {
+                    if view := gUikitPlat.glView { view_opt = view as *void; }
+                }
+                g_fold = hinge_ios_poll_division_region(view_opt, g_viewport_w, g_viewport_h);
+                // Fallback for frame 1 on Duo simulator before UIKit delivers the initial hinge callback.
+                if g_hinge_script != null and g_fold.orientation == .none and !g_fold.is_cover {
+                    long_s := math.max(g_viewport_w, g_viewport_h);
+                    short_s := math.min(g_viewport_w, g_viewport_h);
+                    if 900.0 <= long_s and long_s <= 980.0 and 640.0 <= short_s and short_s <= 700.0 {
+                        if g_viewport_w >= g_viewport_h {
+                            g_fold = FoldInfo{ orientation = .vertical, pos = g_viewport_w * 0.5, band_half = 12.0 };
+                        } else {
+                            g_fold = FoldInfo{ orientation = .horizontal, pos = g_viewport_h * 0.5, band_half = 12.0 };
+                        }
+                    } else if 450.0 <= g_viewport_w and g_viewport_w <= 480.0 and 660.0 <= g_viewport_h and g_viewport_h <= 700.0 {
+                        g_fold = FoldInfo{
+                            orientation = .none,
+                            pos = 0.0,
+                            band_half = 12.0,
+                            is_cover = true,
+                            corner_r_spine = 8.0,
+                            corner_r_outer = 59.0,
+                        };
                     }
-                } else if 450.0 <= g_viewport_w and g_viewport_w <= 480.0 and 660.0 <= g_viewport_h and g_viewport_h <= 700.0 {
-                    g_fold = FoldInfo{
-                        orientation = .none,
-                        pos = 0.0,
-                        band_half = 12.0,
-                        is_cover = true,
-                        corner_r_spine = 8.0,
-                        corner_r_outer = 59.0,
-                    };
                 }
             }
-        } else {
-            g_fold = .{};
+            case .android: {
+                android_rot := g_android_rotation.load(.acquire) as i32;
+                g_fold = hinge_android_fold_info(g_viewport_w, g_viewport_h, android_rot, hinge_android_available());
+            }
+            else: {
+                g_fold = .{};
+            }
         }
     }
 
@@ -1885,6 +1944,9 @@ private frame :: () {
     if g_renderer.dpiScale != proj_dpi {
         g_renderer.dpiScale = proj_dpi;
     }
+    if g_glyphs != null and math.abs(proj_dpi - g_glyphs.dpiScale) > 0.01 {
+        g_glyphs.setDpiScale(proj_dpi);
+    }
 
     root_frame := Frame{
         origin = Point.zero(),
@@ -1911,13 +1973,9 @@ private frame :: () {
             g_map_state.globes.configure_map_hud(seed_spec.globe_right_x, seed_spec.globe_diam, seed_spec.globe_k, root_frame);
         }
         seed_bench_layout(root_frame);
+        g_prev_map_scroll_y = g_map_state.scroll_y;
         g_map_seeded = true;
     }
-
-    if g_prev_fold_cover and !g_fold.is_cover and g_fold.orientation != .none {
-        g_map_state.notify_display_swap(g_reduce_motion);
-    }
-    g_prev_fold_cover = g_fold.is_cover;
 
     if g_onboarding_scene and g_guide != null and g_fold.orientation != g_onboarding_fold_orient {
         g_onboarding_fold_orient = g_fold.orientation;
@@ -1970,11 +2028,18 @@ private frame :: () {
             }
         }
     } else {
-        inline if @host.os == .ios {
-            s := hinge_ios_sample();
-            g_hinge.update(s.status, s.angle, g_delta_time, g_reduce_motion);
-        } else {
-            g_hinge.update(.unknown, HINGE_PI, g_delta_time, g_reduce_motion);
+        inline match @host.os {
+            case .ios: {
+                s := hinge_ios_sample();
+                g_hinge.update(s.status, s.angle, g_delta_time, g_reduce_motion);
+            }
+            case .android: {
+                s := hinge_android_sample();
+                g_hinge.update(s.status, s.angle, g_delta_time, g_reduce_motion);
+            }
+            else: {
+                g_hinge.update(.unknown, HINGE_PI, g_delta_time, g_reduce_motion);
+            }
         }
         g_hinge_audio.step(
             g_delta_time, g_hinge.theta, g_hinge.omega, g_hinge.energy,
@@ -2042,12 +2107,14 @@ private frame :: () {
                 sfx_stop_tac_tension();
                 audio_on_background();
                 gyro_on_background();
+                hinge_android_on_background();
                 if g_session != null and !g_capture { g_session.flush_save(); }
             }
             case .foreground: {
                 g_in_background = false;
                 audio_on_foreground();
                 gyro_on_foreground();
+                hinge_android_on_foreground();
             }
             case .input: |ie| {
                 input_ev := if need_ev_scale then scale_input_event(ie, ev_scale_x, ev_scale_y) else ie;
@@ -2099,8 +2166,6 @@ private frame :: () {
                                         // Verso clicks target the docked preview crest and Play medallion.
                                     } else if g_map_state.globes.on_pointer_down(d.pointer.value, d.position, map_clock, root_frame) {
                                         push_to_ui = false;
-                                    } else if g_map_state.dragging {
-                                        push_to_ui = false;
                                     } else {
                                         mask := map_mask_bounds(root_frame, g_safe_insets);
                                         plate_l := root_frame.origin.x + map_spec.plate_rect.origin.x;
@@ -2118,31 +2183,34 @@ private frame :: () {
                                                 g_session.unlocked(), med_s);
                                             match down_out {
                                                 case .caught_scroll: {
-                                                    g_map_state.on_catch_scroll_down(d.pointer.value, d.position.y);
+                                                    if !g_map_state.dragging {
+                                                        g_map_state.on_catch_scroll_down(d.pointer.value, d.position.y);
+                                                    }
                                                     push_to_ui = false;
                                                 }
                                                 case .claimed_press: {
                                                     if !g_map_state.dragging {
                                                         g_map_state.auto_scroll_target = null;
+                                                        g_map_state.auto_scroll_level = null;
                                                         g_map_state.scroll_vel = 0.0;
                                                     }
                                                     push_to_ui = false;
                                                 }
                                                 case .not_medallion: {
-                                                    if g_map_state.medallions.phase == .idle or g_map_state.medallions.phase == .pull {
-                                                        g_map_state.on_pointer_down(d.pointer.value, d.position.y);
+                                                    if !g_map_state.dragging and g_map_state.medallions.can_background_scroll() {
+                                                        g_map_state.on_pointer_down(d.pointer.value, d.position.y, d.position.x);
                                                     } else {
                                                         push_to_ui = false;
                                                     }
                                                 }
                                             }
                                         } else {
-                                            can_scroll := g_map_state.medallions.phase == .idle or g_map_state.medallions.phase == .pull;
+                                            can_scroll := !g_map_state.dragging and g_map_state.medallions.can_background_scroll();
                                             if can_scroll and math.abs(g_map_state.scroll_vel) > MED_CATCH_VEL * med_s {
                                                 g_map_state.on_catch_scroll_down(d.pointer.value, d.position.y);
                                                 push_to_ui = false;
                                             } else if can_scroll {
-                                                g_map_state.on_pointer_down(d.pointer.value, d.position.y);
+                                                g_map_state.on_pointer_down(d.pointer.value, d.position.y, d.position.x);
                                             } else {
                                                 push_to_ui = false;
                                             }
@@ -2152,7 +2220,7 @@ private frame :: () {
                                 case .pointerMove: |d| {
                                     if g_map_state.globes.on_pointer_move(d.pointer.value, d.position, map_clock) {
                                         push_to_ui = false;
-                                    } else if g_map_state.medallions.active_pointer == d.pointer.value {
+                                    } else if g_map_state.medallions.captures_pointer(d.pointer.value) {
                                         mov := g_map_state.medallions.on_pointer_move(
                                             d.pointer.value, d.position, g_map_state.scroll_y, 0.0, med_s);
                                         if pl := mov.pluck { fire_med_pluck(pl); }
@@ -2162,15 +2230,17 @@ private frame :: () {
                                                 g_map_state.map_scroll_to_medallion_handoff(
                                                     d.pointer.value, d.position.y, mov.total_dy,
                                                     g_delta_time, mov.press_elapsed);
+                                                g_map_state.medallions.sync_pull_scroll(g_map_state.scroll_y, med_s);
                                             }
                                             case .scroll_active: {
-                                                g_map_state.on_pointer_move(d.pointer.value, d.position.y, g_delta_time);
+                                                g_map_state.on_pointer_move(d.pointer.value, d.position.y, g_delta_time, d.position.x);
+                                                g_map_state.medallions.sync_pull_scroll(g_map_state.scroll_y, med_s);
                                             }
                                             else: {}
                                         }
                                         push_to_ui = false;
                                     } else {
-                                        g_map_state.on_pointer_move(d.pointer.value, d.position.y, g_delta_time);
+                                        g_map_state.on_pointer_move(d.pointer.value, d.position.y, g_delta_time, d.position.x);
                                         if g_map_state.dragging and g_map_state.pointer == d.pointer.value {
                                             g_map_state.medallions.sync_pull_scroll(g_map_state.scroll_y, med_s);
                                         }
@@ -2195,18 +2265,28 @@ private frame :: () {
                                         case .catch_release: { push_to_ui = false; }
                                         case .drag_release:  { push_to_ui = false; }
                                         case .none: {
-                                            if g_map_state.medallions.active_pointer == d.pointer.value {
+                                            if g_map_state.medallions.captures_pointer(d.pointer.value) {
                                                 was_scroll_owner := g_map_state.pointer == d.pointer.value;
+                                                unlocked_lv := g_session.unlocked();
                                                 uout := g_map_state.medallions.on_pointer_up(
-                                                    d.pointer.value, g_session.unlocked(), med_s);
+                                                    d.pointer.value, unlocked_lv, med_s);
                                                 if was_scroll_owner {
                                                     _ = g_map_state.on_pointer_up(d.pointer.value);
                                                 }
+                                                if note := map_note_for_up_outcome(uout, unlocked_lv, *g_map_state.medallions) {
+                                                    audio_play_map_note(note.level_idx, note.instrument, note.unlocked, note.pull_strength);
+                                                }
                                                 match uout {
                                                     case .open_crest: |lv| {
-                                                        g_map_state.stop_all_pointers(med_s);
+                                                        if !map_spec.crest_is_docked {
+                                                            g_map_state.stop_all_pointers(med_s);
+                                                        }
                                                         if !g_capture { haptic_tap(); }
-                                                        sfx_ui_tap();
+                                                        if lv == g_session.frontier() {
+                                                            fl_busy := g_map_state.unlock_anim_level != null;
+                                                            pl_busy := g_map_state.star_improve != null;
+                                                            _ = g_map_state.swift.trigger_flutter(map_clock, false, fl_busy, pl_busy);
+                                                        }
                                                         g_session.selected_preview_level = lv;
                                                         if g_guide != null {
                                                             if g_guide.on_crest_opened(
@@ -2218,16 +2298,20 @@ private frame :: () {
                                                         }
                                                     }
                                                     case .locked_shake: {
-                                                        if !g_capture { haptic_error(); }
-                                                        sfx_bad_swap();
+                                                        if !g_capture { haptic_soft(0.35); }
                                                     }
                                                     case .pull_released: {}
                                                     case .none: {}
                                                 }
                                                 push_to_ui = false;
-                                            } else if g_map_state.on_pointer_up(d.pointer.value) {
-                                                g_root.queue.push(.pointerCancel(d));
-                                                push_to_ui = false;
+                                            } else {
+                                                was_map_drag := g_map_state.dragging and g_map_state.pointer == d.pointer.value;
+                                                if g_map_state.on_pointer_up(d.pointer.value) {
+                                                    g_root.queue.push(.pointerCancel(d));
+                                                    push_to_ui = false;
+                                                } else if was_map_drag and g_map_state.try_bird_tap(d.position, map_clock, med_s) {
+                                                    push_to_ui = false;
+                                                }
                                             }
                                         }
                                     }
@@ -2235,7 +2319,7 @@ private frame :: () {
                                 case .pointerCancel: |d| {
                                     if g_map_state.globes.on_pointer_cancel(d.pointer.value) {
                                         push_to_ui = false;
-                                    } else if g_map_state.medallions.active_pointer == d.pointer.value {
+                                    } else if g_map_state.medallions.captures_pointer(d.pointer.value) {
                                         g_map_state.medallions.on_pointer_cancel(d.pointer.value, med_s);
                                         g_map_state.on_pointer_cancel(d.pointer.value);
                                         push_to_ui = false;
@@ -2252,7 +2336,7 @@ private frame :: () {
                             }
                         } else if g_map_state.dragging
                             or g_map_state.globes.has_active_pointer()
-                            or g_map_state.medallions.active_pointer != null
+                            or g_map_state.medallions.has_active_pointer()
                         {
                             g_map_state.stop_all_pointers(med_s);
                         }
@@ -2343,11 +2427,7 @@ private frame :: () {
                 if prev_r := g_sfx_wave_round {
                     if prev_r < g_anim.move.rounds.len {
                         prev_rd : *AnimRound = *g_anim.move.rounds.items[prev_r];
-                        prev_max := round_max_wave(prev_rd);
-                        while g_sfx_wave_last < prev_max {
-                            g_sfx_wave_last += 1;
-                            fire_round_special_sfx(prev_rd, g_sfx_wave_last);
-                        }
+                        fire_ready_round_waves(prev_rd, null);
                     }
                 }
                 ridx := g_round_sfx_fired;
@@ -2363,22 +2443,22 @@ private frame :: () {
                     }
                     if has_spawn { sfx_special_create(); }
                 }
-                fire_round_special_sfx(rd, 0);
                 g_sfx_wave_round = ridx;
-                g_sfx_wave_last = 0;
+                mem.fill(g_wave_sfx_fired, false);
+                g_wave_sfx_fired[0] = true;
+                fire_round_special_sfx(rd, 0);
             }
             if wr := g_sfx_wave_round {
                 if wr < g_anim.move.rounds.len {
                     rd : *AnimRound = *g_anim.move.rounds.items[wr];
                     clear_e := g_anim.elapsed - round_start_time(*g_anim.move, wr);
-                    ready := if !g_anim.active then round_max_wave(rd) else round_max_ready_wave(rd, clear_e);
-                    while g_sfx_wave_last < ready {
-                        g_sfx_wave_last += 1;
-                        fire_round_special_sfx(rd, g_sfx_wave_last);
-                    }
+                    fire_ready_round_waves(rd, if !g_anim.active then null else clear_e);
                 }
             }
-            if !g_anim.active { g_sfx_wave_round = null; }
+            if !g_anim.active {
+                g_sfx_wave_round = null;
+                mem.fill(g_wave_sfx_fired, false);
+            }
         }
 
         if g_anim != null {
@@ -2419,11 +2499,20 @@ private frame :: () {
                 g_pending_unlock_level = u;
                 g_map_state.arm_pending_unlock(u);
                 g_session.just_unlocked_level = null;
+                g_session.just_improved = null;
+            } else if si := g_session.just_improved {
+                g_pending_star_improve = si;
+                g_map_state.arm_pending_star_improve(si);
+                g_session.just_improved = null;
             }
             g_map_state.focus_level(g_session.level, root_frame, true, g_safe_insets, g_fold, g_session);
+            g_prev_map_scroll_y = g_map_state.scroll_y;
             if g_guide != null { g_guide.on_map_entered(); }
         } else {
             g_pending_unlock_level = null;
+            g_pending_star_improve = null;
+            g_map_state.clear_star_improve();
+            g_map_state.swift.reset_events();
             if g_orient != null { g_orient.seeded = false; }
             if g_board_trans != null {
                 g_board_trans.reset();
@@ -2449,6 +2538,10 @@ private frame :: () {
             g_map_state.start_pending_unlock(clock, root_frame, g_safe_insets, g_fold);
             sfx_unlock();
             if !g_capture { haptic_success(); }
+        }
+        if g_pending_star_improve != null {
+            g_pending_star_improve = null;
+            g_map_state.start_pending_star_improve(clock);
         }
     }
 
@@ -2486,12 +2579,19 @@ private frame :: () {
     }
 
     if g_session.in_menu or g_trans_dir != .idle {
-        if !is_m3_globe_regression_scene() and g_bench_mode == .none {
-            g_map_state.globes.configure_map_hud(
-                map_spec_now.globe_right_x, map_spec_now.globe_diam, map_spec_now.globe_k, root_frame);
-        }
         if !pinned {
             g_map_state.tick(g_delta_time, root_frame, clock, g_safe_insets, g_fold, g_reduce_motion, g_session);
+            map_spec_now = g_map_state.cached_layout;
+            if !is_m3_globe_regression_scene() and g_bench_mode == .none {
+                g_map_state.globes.configure_map_hud(
+                    map_spec_now.globe_right_x, map_spec_now.globe_diam, map_spec_now.globe_k, root_frame);
+            }
+            scroll_dy : f32 = 0.0;
+            if prev_sy := g_prev_map_scroll_y {
+                scroll_dy = g_map_state.scroll_y - prev_sy;
+            }
+            g_prev_map_scroll_y = g_map_state.scroll_y;
+            g_map_state.globes.apply_map_scroll(0.0, if g_reduce_motion then 0.0 else -scroll_dy, g_delta_time);
             if g_hinge.is_active() and g_fold.orientation != .none {
                 g_map_state.globes.step_hinge(g_delta_time, *g_hinge, motion_s.g2.x, -motion_s.g2.y, -1.0, g_reduce_motion);
             }
@@ -2506,6 +2606,10 @@ private frame :: () {
                 sfx_globe_edge();
                 if !g_capture { haptic_soft(0.3); }
             }
+            if gl := gev.glass {
+                sfx_globe_clink(gl.speed * 0.55);
+                if !g_capture { haptic_soft(0.25); }
+            }
             if g_bench_mode == .map_active and g_map_state.globes.is_asleep() {
                 s := g_map_state.globes.scale;
                 g_map_state.globes.globes[GLOBE_SFX].vel = Point{ x = 420.0 * s, y = 40.0 * s };
@@ -2517,6 +2621,30 @@ private frame :: () {
             mev := g_map_state.medallions.tick(g_delta_time, med_s, g_map_state.scroll_y);
             for k in 0..mev.pluck_count { fire_med_pluck(mev.plucks[k]); }
             for k in 0..mev.haptic_count { fire_med_haptic(mev.haptics[k]); }
+
+            sev := g_map_state.tick_swift(g_delta_time, root_frame, clock, g_safe_insets, g_fold, g_reduce_motion, g_session, g_guide);
+            if sev.arrived and !g_capture { haptic_soft(0.35); }
+            if sev.gem_pass and !g_capture { haptic_medium_at(0.6); }
+            for k in 0..sev.star_lit_count {
+                sidx := math.clamp(sev.star_lits[k] - 1, 0, 2);
+                sfx_star(sidx);
+                if !g_capture {
+                    if sidx == 0 { haptic_tap(); }
+                    else if sidx == 1 { haptic_match(); }
+                    else { haptic_success(); }
+                }
+            }
+            if sev.perfect {
+                sfx_special_create();
+                if !g_capture { haptic_medium_at(0.8); }
+            }
+            if sev.flutter {
+                sfx_select();
+                if !g_capture { haptic_soft(0.3); }
+            }
+        } else if !is_m3_globe_regression_scene() and g_bench_mode == .none {
+            g_map_state.globes.configure_map_hud(
+                map_spec_now.globe_right_x, map_spec_now.globe_diam, map_spec_now.globe_k, root_frame);
         }
     }
 
@@ -2891,18 +3019,30 @@ inline if @host.os == .android {
             holder.addCallback(self as *SurfaceHolderCallback);
             a.setContentView(view as *JView);
             android_configure_edge_to_edge(context.jni, a);
+            android_update_display_density(context.jni, a);
+            android_update_display_rotation(context.jni, a);
+        }
+
+        onConfigurationChanged :: (self: *Self, newConfig: *JConfiguration) {
+            super.onConfigurationChanged(newConfig);
+            a := self as *ActivityClass;
+            android_update_display_density(context.jni, a);
             android_update_display_rotation(context.jni, a);
         }
 
         onResume  :: (self: *Self) {
             super.onResume();
-            android_update_display_rotation(context.jni, self as *ActivityClass);
+            a := self as *ActivityClass;
+            android_update_display_density(context.jni, a);
+            android_update_display_rotation(context.jni, a);
+            hinge_android_on_foreground();
             gyro_on_foreground();
             audio_on_foreground();
         }
 
         onPause   :: (self: *Self) {
             g_android_pause_reset.store(1, .release);
+            hinge_android_on_background();
             gyro_on_background();
             mixer_clear_voices();
             audio_on_background();
@@ -2920,7 +3060,12 @@ inline if @host.os == .android {
             sxAndroidStartRenderThread(gAndroidPlat, main);
         }
         surfaceChanged :: (self: *Self, holder: *SurfaceHolder, fmt: i32, w: i32, h: i32) {
-            android_update_display_rotation(context.jni, self as *ActivityClass);
+            a := self as *ActivityClass;
+            android_update_display_density(context.jni, a);
+            android_update_display_rotation(context.jni, a);
+            if gAndroidPlat != null and g_display_override == null and w > 0 {
+                gAndroidPlat.logicalW = (w as f32) / android_display_density();
+            }
             sxAndroidSetViewport(gAndroidPlat, w, h);
         }
         surfaceDestroyed :: (self: *Self, holder: *SurfaceHolder) {
@@ -3577,6 +3722,67 @@ private apply_verification_scene :: (
         return;
     }
 
+    if scene == "swift_hover" {
+        sess.in_menu = true;
+        sess.selected_preview_level = null;
+        if !env_is_set("M3TE_MAP_FOCUS") { g_initial_map_focus = sess.frontier(); }
+        g_motion.clock = (t_ms ?? 0.0) / 1000.0;
+        g_deferred_scene = .globes_rest;
+        return;
+    }
+    if scene == "swift_flight" {
+        if !env_is_set("M3TE_DEMO_PROGRESS") { apply_demo_progress(sess, 1); }
+        if to := tips_override { sess.save.seen_tips = to; }
+        sess.in_menu = true;
+        sess.selected_preview_level = null;
+        ulv := math.clamp(sess.frontier(), 2, LEVEL_COUNT);
+        if !env_is_set("M3TE_MAP_FOCUS") { g_initial_map_focus = ulv; }
+        age := (t_ms ?? 280.0) / 1000.0;
+        g_motion.clock = age;
+        g_map_state.unlock_anim_level = ulv;
+        g_map_state.unlock_anim_pending = false;
+        g_map_state.unlock_anim_since = 0.0;
+        g_deferred_scene = .globes_rest;
+        return;
+    }
+    if scene == "swift_summit" {
+        apply_demo_progress(sess, LEVEL_COUNT);
+        if to := tips_override { sess.save.seen_tips = to; }
+        sess.in_menu = true;
+        sess.selected_preview_level = null;
+        g_initial_map_focus = LEVEL_COUNT;
+        g_motion.clock = (t_ms ?? 0.0) / 1000.0;
+        g_deferred_scene = .globes_rest;
+        return;
+    }
+    if scene == "swift_cross" {
+        apply_demo_progress(sess, 3);
+        if to := tips_override { sess.save.seen_tips = to; }
+        sess.in_menu = true;
+        sess.selected_preview_level = null;
+        if !env_is_set("M3TE_MAP_FOCUS") { g_initial_map_focus = 4; }
+        age := (t_ms ?? 160.0) / 1000.0;
+        g_motion.clock = age;
+        g_map_state.unlock_anim_level = 4;
+        g_map_state.unlock_anim_pending = false;
+        g_map_state.unlock_anim_since = 0.0;
+        g_deferred_scene = .globes_rest;
+        return;
+    }
+    if scene == "swift_polish" {
+        apply_demo_progress(sess, 2);
+        sess.save.stars[1] = 3;
+        if to := tips_override { sess.save.seen_tips = to; }
+        sess.in_menu = true;
+        sess.selected_preview_level = null;
+        if !env_is_set("M3TE_MAP_FOCUS") { g_initial_map_focus = 2; }
+        age := (t_ms ?? 850.0) / 1000.0;
+        g_motion.clock = age;
+        g_map_state.begin_star_improve(StarImprove{ level = 2, old_stars = 1, new_stars = 3 }, 0.0);
+        g_deferred_scene = .globes_rest;
+        return;
+    }
+
     if scene == "F1" {
         sess.level = 8;
         sess.in_menu = false;
@@ -3995,7 +4201,7 @@ private shutdown_globals :: () {
     g_hinge = .{};
     g_hinge_audio.reset();
     g_fold = .{};
-    g_prev_fold_cover = false;
+    g_prev_map_scroll_y = null;
     g_reduce_motion = false;
     g_reduce_motion_override = false;
     g_print_duo_metrics = false;
@@ -4274,8 +4480,11 @@ main :: () {
     if !g_glyphs.addFace(FONT_DISPLAY_PATH, FONT_DISPLAY_FAMILY, WEIGHT_BOLD) {
         print("WARNING: could not load font: {}\n", FONT_DISPLAY_PATH);
     }
-    if !g_glyphs.addFace(FONT_FACET_PATH, FONT_FACET_FAMILY, WEIGHT_REGULAR) {
-        print("WARNING: could not load font: {}\n", FONT_FACET_PATH);
+    if !g_glyphs.addFace(FONT_FACET_LIGHT_PATH, FONT_FACET_LIGHT_FAMILY, WEIGHT_BOLD) {
+        print("WARNING: could not load font: {}\n", FONT_FACET_LIGHT_PATH);
+    }
+    if !g_glyphs.addFace(FONT_FACET_DARK_PATH, FONT_FACET_DARK_FAMILY, WEIGHT_BOLD) {
+        print("WARNING: could not load font: {}\n", FONT_FACET_DARK_PATH);
     }
     g_glyphs.setDpiScale(fc.dpiScale);
     setGlobalFont(g_glyphs);
@@ -4418,6 +4627,7 @@ main :: () {
     g_audio.init();
     audio_apply_settings(sess.save.sfx_on and !g_capture, sess.save.music_on and !g_capture);
     gyro_init();
+    hinge_android_init();
     if mo := android_hook.motion {
         gyro_set_script(mo);
     }

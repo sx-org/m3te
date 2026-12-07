@@ -1,5 +1,5 @@
-// 2D elastic-cord ornament globes (SFX and Music) with slingshot, screen-edge
-// bounces, globe-to-globe collisions, torsion wobble, and vector rendering.
+// 3D cuboid-bounded elastic-cord ornament globes (SFX and Music) with glass-surface
+// rolling contact, slingshot, edge/clink collisions, torsion wobble, and vector rendering.
 
 @import "modules/std.sx";
 @import "modules/std/math.sx";
@@ -56,6 +56,22 @@ GLOBE_HAPTIC_CD_S   :f32: 0.090;
 GLOBE_GLINT_LIFE_S  :f32: 0.180;
 GLOBE_LIMB_LIFE_S   :f32: 0.120;
 GLOBE_EDGE_LIFE_S   :f32: 0.160;
+
+// Shallow 3D cuboid depth above the map glass (z = 0 glass surface, z_anchor bezel plane, z_max front wall).
+GLOBE_CUBOID_ANCHOR_Z :f32: 20.0;
+GLOBE_CUBOID_DEPTH    :f32: 36.0;
+GLOBE_G_Z             :f32: 2400.0;
+GLOBE_GLASS_RESTIT    :f32: 0.36;
+GLOBE_CEIL_RESTIT     :f32: 0.45;
+GLOBE_GLASS_HIT_MIN   :f32: 45.0;
+GLOBE_GLASS_CD_S      :f32: 0.080;
+GLOBE_GLASS_FX_LIFE_S :f32: 0.240;
+GLOBE_GLASS_MU        :f32: 0.65;
+GLOBE_ROLL_DRAG       :f32: 1.8;
+GLOBE_GLASS_SETTLE_DRAG :f32: 0.85;
+GLOBE_AIR_SPIN_DRAG   :f32: 2.2;
+GLOBE_RIGHTING_TAU_S  :f32: 0.45;
+GLOBE_SLEEP_OMEGA     :f32: 0.08;
 
 GLOBE_WOBBLE_OMEGA  :f32: 6.0 * math.PI;
 GLOBE_WOBBLE_ZETA   :f32: 0.5;
@@ -191,6 +207,13 @@ globe_clink_glint_scale :: (age: f32) -> f32 {
     rem * rem
 }
 
+// Perspective depth scale: 1.0 at anchor height, subtly recessed on glass, slightly larger near front wall.
+globe_depth_scale :: (sim: *GlobeSim, g: *Globe) -> f32 {
+    z_anc := math.max(1.0, GLOBE_CUBOID_ANCHOR_Z * sim.scale);
+    h_ratio := g.z / z_anc;
+    math.clamp(1.0 + (h_ratio - 1.0) * 0.06, 0.93, 1.06)
+}
+
 // Unit axis vector from globe center toward its gold cap and eyelet.
 globe_axis :: (g: *Globe) -> Point =>
     Point{ x = -math.sin(g.wobble_angle), y = -math.cos(g.wobble_angle) };
@@ -199,7 +222,7 @@ globe_axis :: (g: *Globe) -> Point =>
 globe_eyelet_pos :: (sim: *GlobeSim, idx: i64) -> Point {
     g := sim.globes[math.clamp(idx, 0, GLOBE_COUNT - 1)];
     a_hat := globe_axis(*g);
-    d := GLOBE_EYELET_DIST * sim.visual_scale();
+    d := GLOBE_EYELET_DIST * sim.visual_scale() * globe_depth_scale(sim, *g);
     Point{
         x = g.pos.x + d * a_hat.x,
         y = g.pos.y + d * a_hat.y,
@@ -339,9 +362,16 @@ GlobeEdgeEvent :: struct {
     contact: Point = .{ x = 0.0, y = 0.0 };
 }
 
+GlobeGlassEvent :: struct {
+    globe: i64 = 0;
+    speed: f32 = 0.0;
+    contact: Point = .{ x = 0.0, y = 0.0 };
+}
+
 GlobeStepEvents :: struct {
     clink: ?GlobeClinkEvent = null;
     edge: ?GlobeEdgeEvent = null;
+    glass: ?GlobeGlassEvent = null;
 }
 
 GlobeClinkFx :: struct {
@@ -360,10 +390,30 @@ GlobeEdgeFx :: struct {
     active: bool = false;
 }
 
+GlobeGlassFx :: struct {
+    contact: Point = .{ x = 0.0, y = 0.0 };
+    size: f32 = 0.0;
+    age: f32 = 0.0;
+    globe: i64 = 0;
+    active: bool = false;
+}
+
 Globe :: struct {
     anchor: Point = .{ x = 0.0, y = 0.0 };
     pos: Point = .{ x = 0.0, y = 0.0 };
     vel: Point = .{ x = 0.0, y = 0.0 };
+    z: f32 = GLOBE_CUBOID_ANCHOR_Z;
+    vz: f32 = 0.0;
+    on_glass: bool = false;
+    glass_normal: f32 = 0.0;
+    glass_cd: f32 = 0.0;
+    qx: f32 = 0.0;
+    qy: f32 = 0.0;
+    qz: f32 = 0.0;
+    qw: f32 = 1.0;
+    wx: f32 = 0.0;
+    wy: f32 = 0.0;
+    wz: f32 = 0.0;
     rest_len: f32 = 100.0;
     wobble_angle: f32 = 0.0;
     wobble_vel: f32 = 0.0;
@@ -386,10 +436,14 @@ GlobeSim :: struct {
     last_g_eff: Point = .{ x = 0.0, y = GLOBE_G };
     prev_motion: MotionSample = .{};
     sleep_g2: Point = .{ x = 0.0, y = 1.0 };
+    sleep_gz: f32 = 0.0;
+    glass_vel: Point = .{ x = 0.0, y = 0.0 };
     clinks: [GLOBE_FX_SLOTS]GlobeClinkFx;
     edges: [GLOBE_FX_SLOTS]GlobeEdgeFx;
+    glass_fx: [GLOBE_FX_SLOTS]GlobeGlassFx;
     clink_next: i64 = 0;
     edge_next: i64 = 0;
+    glass_fx_next: i64 = 0;
     hinge_pendulum: GlobeHingePendulum = .{};
     hud_configured: bool = false;
     hud_right_x: f32 = 0.0;
@@ -436,15 +490,20 @@ GlobeSim :: struct {
         self.last_g_eff = Point{ x = 0.0, y = GLOBE_G * s };
         self.prev_motion = .{};
         self.sleep_g2 = Point{ x = 0.0, y = 1.0 };
+        self.sleep_gz = 0.0;
+        self.glass_vel = Point.zero();
         self.hinge_pendulum = .{};
         for k in 0..GLOBE_FX_SLOTS {
             self.clinks[k] = .{};
             self.edges[k] = .{};
+            self.glass_fx[k] = .{};
         }
         self.clink_next = 0;
         self.edge_next = 0;
+        self.glass_fx_next = 0;
 
         e_eq := globe_rest_stretch(GLOBE_G) * s;
+        z_anc := GLOBE_CUBOID_ANCHOR_Z * s;
         for i in 0..GLOBE_COUNT {
             anc := Point{
                 x = norm.maxX() - GLOBE_ANCHOR_X_OFF[i] * s,
@@ -456,6 +515,18 @@ GlobeSim :: struct {
                 anchor = anc,
                 pos = p0,
                 vel = Point.zero(),
+                z = z_anc,
+                vz = 0.0,
+                on_glass = false,
+                glass_normal = 0.0,
+                glass_cd = 0.0,
+                qx = 0.0,
+                qy = 0.0,
+                qz = 0.0,
+                qw = 1.0,
+                wx = 0.0,
+                wy = 0.0,
+                wz = 0.0,
                 rest_len = l0,
                 wobble_angle = 0.0,
                 wobble_vel = 0.0,
@@ -468,7 +539,14 @@ GlobeSim :: struct {
         }
     }
 
-    configure_map_hud :: (self: *GlobeSim, right_x: f32, globe_diam: f32, k: f32, bounds: ?Frame = null) {
+    configure_map_hud :: (
+        self: *GlobeSim,
+        right_x: f32,
+        globe_diam: f32,
+        k: f32,
+        bounds: ?Frame = null,
+        snap_sleeping: bool = false,
+    ) {
         norm := if b := bounds {
             Frame.make(0.0, 0.0, b.size.width, b.size.height)
         } else if self.initialized {
@@ -496,6 +574,8 @@ GlobeSim :: struct {
         new_s := globe_screen_scale(norm);
         r_s := self.globe_radius();
         e_eq := globe_rest_stretch(GLOBE_G) * new_s;
+        z_anc := GLOBE_CUBOID_ANCHOR_Z * new_s;
+        z_max := GLOBE_CUBOID_DEPTH * new_s;
 
         if !self.initialized {
             self.bounds = norm;
@@ -508,13 +588,17 @@ GlobeSim :: struct {
             self.last_g_eff = Point{ x = 0.0, y = GLOBE_G * new_s };
             self.prev_motion = .{};
             self.sleep_g2 = Point{ x = 0.0, y = 1.0 };
+            self.sleep_gz = 0.0;
+            self.glass_vel = Point.zero();
             self.hinge_pendulum = .{};
             for fx in 0..GLOBE_FX_SLOTS {
                 self.clinks[fx] = .{};
                 self.edges[fx] = .{};
+                self.glass_fx[fx] = .{};
             }
             self.clink_next = 0;
             self.edge_next = 0;
+            self.glass_fx_next = 0;
 
             for i in 0..GLOBE_COUNT {
                 anc := Point{ x = self.anchor_x_for(i, norm, new_s), y = norm.origin.y };
@@ -524,6 +608,18 @@ GlobeSim :: struct {
                     anchor = anc,
                     pos = p0,
                     vel = Point.zero(),
+                    z = z_anc,
+                    vz = 0.0,
+                    on_glass = false,
+                    glass_normal = 0.0,
+                    glass_cd = 0.0,
+                    qx = 0.0,
+                    qy = 0.0,
+                    qz = 0.0,
+                    qw = 1.0,
+                    wx = 0.0,
+                    wy = 0.0,
+                    wz = 0.0,
                     rest_len = l0,
                     wobble_angle = 0.0,
                     wobble_vel = 0.0,
@@ -543,13 +639,36 @@ GlobeSim :: struct {
             g : *Globe = *self.globes[i];
             new_anc := Point{ x = self.anchor_x_for(i, norm, new_s), y = norm.origin.y };
             new_l0 := self.rest_len_for(i, new_s);
-            if !was_hud and g.asleep and g.drag == null {
+            shifted := math.abs(new_anc.x - g.anchor.x) > 0.05 or math.abs(new_l0 - g.rest_len) > 0.05;
+            if (!was_hud or snap_sleeping) and g.asleep and g.drag == null {
                 g.anchor = new_anc;
                 g.rest_len = new_l0;
                 g.pos = clamp_to_bounds_r(Point{ x = new_anc.x, y = new_anc.y + new_l0 + e_eq }, norm, r_s, new_s);
                 g.vel = Point.zero();
+                g.z = z_anc;
+                g.vz = 0.0;
+                g.on_glass = false;
+                g.glass_normal = 0.0;
                 g.wobble_angle = 0.0;
                 g.wobble_vel = 0.0;
+                g.qx = 0.0;
+                g.qy = 0.0;
+                g.qz = 0.0;
+                g.qw = 1.0;
+                g.wx = 0.0;
+                g.wy = 0.0;
+                g.wz = 0.0;
+            } else if was_hud {
+                g.anchor = new_anc;
+                g.rest_len = new_l0;
+                g.pos = clamp_to_bounds_r(g.pos, norm, r_s, new_s);
+                g.vel = g.vel.scale(ratio);
+                g.z = math.clamp(g.z * ratio, 0.0, z_max);
+                g.vz *= ratio;
+                if shifted or !g.asleep {
+                    g.asleep = false;
+                    g.quiet_s = 0.0;
+                }
             } else {
                 len_ratio := if g.rest_len > 1.0 then new_l0 / g.rest_len else ratio;
                 rel := g.pos.sub(g.anchor).scale(len_ratio);
@@ -557,12 +676,10 @@ GlobeSim :: struct {
                 g.rest_len = new_l0;
                 g.pos = clamp_to_bounds_r(new_anc.add(rel), norm, r_s, new_s);
                 g.vel = g.vel.scale(ratio);
-                if g.asleep and g.drag == null {
-                    g.pos = clamp_to_bounds_r(Point{ x = new_anc.x, y = new_anc.y + new_l0 + e_eq }, norm, r_s, new_s);
-                } else {
-                    g.asleep = false;
-                    g.quiet_s = 0.0;
-                }
+                g.z = math.clamp(g.z * ratio, 0.0, z_max);
+                g.vz *= ratio;
+                g.asleep = false;
+                g.quiet_s = 0.0;
             }
         }
         self.bounds = norm;
@@ -629,7 +746,7 @@ GlobeSim :: struct {
         }
     }
 
-    ensure_layout :: (self: *GlobeSim, bounds: Frame) {
+    ensure_layout :: (self: *GlobeSim, bounds: Frame, snap_sleeping: bool = false) {
         norm := Frame.make(0.0, 0.0, bounds.size.width, bounds.size.height);
         if !self.initialized {
             self.reset(norm);
@@ -646,6 +763,8 @@ GlobeSim :: struct {
         ratio := if old_s > 1e-4 then new_s / old_s else 1.0;
         r_s := if self.hud_configured then self.hud_diam * 0.5 else GLOBE_RADIUS * new_s;
         e_eq := globe_rest_stretch(GLOBE_G) * new_s;
+        z_anc := GLOBE_CUBOID_ANCHOR_Z * new_s;
+        z_max := GLOBE_CUBOID_DEPTH * new_s;
 
         for i in 0..GLOBE_COUNT {
             g : *Globe = *self.globes[i];
@@ -654,32 +773,52 @@ GlobeSim :: struct {
                 y = norm.origin.y,
             };
             new_l0 := self.rest_len_for(i, new_s);
-            if self.hud_configured {
-                rel := g.pos.sub(g.anchor);
+            shifted := math.abs(new_anc.x - g.anchor.x) > 0.05 or math.abs(new_l0 - g.rest_len) > 0.05;
+            if snap_sleeping and g.asleep and g.drag == null {
                 g.anchor = new_anc;
                 g.rest_len = new_l0;
-                if g.asleep and g.drag == null {
-                    g.pos = clamp_to_bounds_r(Point{ x = new_anc.x, y = new_anc.y + new_l0 + e_eq }, norm, r_s, new_s);
-                    g.vel = Point.zero();
-                } else {
-                    g.pos = clamp_to_bounds_r(new_anc.add(rel), norm, r_s, new_s);
-                    g.vel = g.vel.scale(ratio);
+                g.pos = clamp_to_bounds_r(Point{ x = new_anc.x, y = new_anc.y + new_l0 + e_eq }, norm, r_s, new_s);
+                g.vel = Point.zero();
+                g.z = z_anc;
+                g.vz = 0.0;
+                g.on_glass = false;
+                g.glass_normal = 0.0;
+            } else {
+                g.anchor = new_anc;
+                g.rest_len = new_l0;
+                g.pos = clamp_to_bounds_r(g.pos, norm, r_s, new_s);
+                g.vel = g.vel.scale(ratio);
+                g.z = math.clamp(g.z * ratio, 0.0, z_max);
+                g.vz *= ratio;
+                if shifted or !g.asleep {
                     g.asleep = false;
                     g.quiet_s = 0.0;
                 }
-            } else {
-                rel := g.pos.sub(g.anchor).scale(ratio);
-                g.anchor = new_anc;
-                g.rest_len = new_l0;
-                g.pos = clamp_to_bounds_r(new_anc.add(rel), norm, r_s, new_s);
-                g.vel = g.vel.scale(ratio);
-                g.asleep = false;
-                g.quiet_s = 0.0;
             }
         }
         self.bounds = norm;
         self.scale = new_s;
         self.last_g_eff = self.last_g_eff.scale(ratio);
+    }
+
+    set_glass_velocity :: (self: *GlobeSim, vx: f32, vy: f32) {
+        self.glass_vel = Point{ x = vx, y = vy };
+        if math.hypot(vx, vy) > 2.0 * self.scale {
+            for i in 0..GLOBE_COUNT {
+                if self.globes[i].on_glass {
+                    self.globes[i].asleep = false;
+                    self.globes[i].quiet_s = 0.0;
+                }
+            }
+        }
+    }
+
+    apply_map_scroll :: (self: *GlobeSim, delta_screen_x: f32, delta_screen_y: f32, dt: f32) {
+        if dt > 1e-5 {
+            self.set_glass_velocity(delta_screen_x / dt, delta_screen_y / dt);
+        } else {
+            self.set_glass_velocity(0.0, 0.0);
+        }
     }
 
     wake :: (self: *GlobeSim) {
@@ -805,7 +944,8 @@ GlobeSim :: struct {
 
                 vf := drag_mean_velocity(*d, now_s);
                 chord := g.pos.sub(g.anchor);
-                l := math.hypot(chord.x, chord.y);
+                dz := g.z - GLOBE_CUBOID_ANCHOR_Z * s;
+                l := math.sqrt(chord.x * chord.x + chord.y * chord.y + dz * dz);
                 e := l - g.rest_len;
                 v_out := if e > 0.0 then vf.scale(0.35) else vf;
                 g.vel = clamp_vec(v_out, vmax);
@@ -829,16 +969,27 @@ GlobeSim :: struct {
         false
     }
 
-    step_fixed :: (self: *GlobeSim, motion: MotionSample, reduce_motion: bool = false) -> GlobeStepEvents {
+    step_fixed :: (
+        self: *GlobeSim,
+        motion: MotionSample,
+        reduce_motion: bool = false,
+        glass_vel: ?Point = null,
+    ) -> GlobeStepEvents {
         h := GLOBE_FIXED_DT;
         s := self.scale;
         g_s := GLOBE_G * s;
+        g_z_s := GLOBE_G_Z * s;
         k3_s := GLOBE_K3 / (s * s);
         ca := if reduce_motion then GLOBE_CA_REDUCED else GLOBE_CA;
         cq_s := GLOBE_CQ / s;
         vmax := GLOBE_VMAX * s;
         r_s := self.globe_radius();
         hit_min := GLOBE_HIT_MIN_SPEED * s;
+        glass_hit_min := GLOBE_GLASS_HIT_MIN * s;
+        z_anc := GLOBE_CUBOID_ANCHOR_Z * s;
+        z_max := GLOBE_CUBOID_DEPTH * s;
+        v_glass := glass_vel ?? self.glass_vel;
+        v_glass_mag := math.hypot(v_glass.x, v_glass.y);
 
         self.sim_time += h;
 
@@ -851,32 +1002,54 @@ GlobeSim :: struct {
                 self.edges[k].age += h;
                 if self.edges[k].age >= GLOBE_EDGE_LIFE_S { self.edges[k].active = false; }
             }
+            if self.glass_fx[k].active {
+                self.glass_fx[k].age += h;
+                if self.glass_fx[k].age >= GLOBE_GLASS_FX_LIFE_S { self.glass_fx[k].active = false; }
+            }
         }
 
         for i in 0..GLOBE_COUNT {
             if self.globes[i].edge_cd > 0.0 {
                 self.globes[i].edge_cd = math.max(0.0, self.globes[i].edge_cd - h);
             }
+            if self.globes[i].glass_cd > 0.0 {
+                self.globes[i].glass_cd = math.max(0.0, self.globes[i].glass_cd - h);
+            }
         }
 
         m_g := math.hypot(motion.g2.x, motion.g2.y);
-        g_mix := smoothstep(0.15, 0.35, m_g);
+        z_flat := smoothstep(0.35, 0.85, math.abs(motion.gz));
+        g_mix := math.max(smoothstep(0.15, 0.35, m_g), z_flat);
         g_eff := Point{
             x = g_s * math.lerp(0.0, motion.g2.x, g_mix),
             y = g_s * math.lerp(0.35, motion.g2.y, g_mix),
         };
+        g_eff_z := -g_z_s * motion.gz;
         self.last_g_eff = g_eff;
 
-        a_true := clamp_vec(motion.a_true, MOTION_ACCEL_CLAMP);
+        a_raw3_mag := math.sqrt(
+            motion.a_true.x * motion.a_true.x
+            + motion.a_true.y * motion.a_true.y
+            + motion.a_true_z * motion.a_true_z);
+        a_scale : f32 = if a_raw3_mag > MOTION_ACCEL_CLAMP and a_raw3_mag > 1e-6
+            then MOTION_ACCEL_CLAMP / a_raw3_mag
+            else 1.0;
+        a_true := Point{ x = motion.a_true.x * a_scale, y = motion.a_true.y * a_scale };
+        a_true_z := motion.a_true_z * a_scale;
         a_inertia := Point{
             x = -1.6 * g_s * a_true.x,
             y = -1.6 * g_s * a_true.y,
         };
+        a_inertia_z := 1.6 * g_z_s * a_true_z;
 
         any_asleep := self.globes[0].asleep or self.globes[1].asleep;
         ref_g2 := if any_asleep then self.sleep_g2 else self.prev_motion.g2;
-        g_delta := math.hypot(motion.g2.x - ref_g2.x, motion.g2.y - ref_g2.y);
-        a_mag := math.hypot(a_true.x, a_true.y);
+        ref_gz := if any_asleep then self.sleep_gz else self.prev_motion.gz;
+        dgx := motion.g2.x - ref_g2.x;
+        dgy := motion.g2.y - ref_g2.y;
+        dgz := motion.gz - ref_gz;
+        g_delta := math.sqrt(dgx * dgx + dgy * dgy + dgz * dgz);
+        a_mag := math.sqrt(a_true.x * a_true.x + a_true.y * a_true.y + a_true_z * a_true_z);
         w_mag := math.abs(motion.omega_x) + math.abs(motion.omega_y) + math.abs(motion.omega_z);
         sensor_busy := g_delta > 0.015 or a_mag > 0.04 or w_mag > 0.08;
         self.prev_motion = motion;
@@ -884,11 +1057,22 @@ GlobeSim :: struct {
         if sensor_busy {
             self.wake();
             self.sleep_g2 = motion.g2;
+            self.sleep_gz = motion.gz;
+        }
+        if v_glass_mag > 2.0 * s {
+            for i in 0..GLOBE_COUNT {
+                if self.globes[i].on_glass {
+                    self.globes[i].asleep = false;
+                    self.globes[i].quiet_s = 0.0;
+                }
+            }
         }
 
         g_mag := math.hypot(g_eff.x, g_eff.y);
+        g3_mag := math.sqrt(g_eff.x * g_eff.x + g_eff.y * g_eff.y + g_eff_z * g_eff_z);
         g_unit := if g_mag > 1e-4 then g_eff.scale(1.0 / g_mag) else Point{ x = 0.0, y = 1.0 };
-        e_eq_s := globe_rest_stretch(g_mag / s) * s;
+        g_unit_z : f32 = if g3_mag > 1e-4 then g_eff_z / g3_mag else 0.0;
+        e_eq_s := globe_rest_stretch(g3_mag / s) * s;
 
         events := GlobeStepEvents{};
 
@@ -901,8 +1085,13 @@ GlobeSim :: struct {
         if max_y < min_y { mid := self.bounds.midY(); min_y = mid; max_y = mid; }
 
         acc : [GLOBE_COUNT]Point = .[ Point.zero(), Point.zero() ];
+        acc_z : [GLOBE_COUNT]f32 = .[ 0.0, 0.0 ];
         hit_wall_x : [GLOBE_COUNT]i64 = .[ 0, 0 ];
         hit_wall_y : [GLOBE_COUNT]i64 = .[ 0, 0 ];
+        roll_damp := math.exp(-GLOBE_ROLL_DRAG * h);
+        air_spin_damp := math.exp(-GLOBE_AIR_SPIN_DRAG * h);
+        glass_settle_damp := math.exp(-GLOBE_GLASS_SETTLE_DRAG * h);
+        right_alpha := 1.0 - math.exp(-h / GLOBE_RIGHTING_TAU_S);
 
         for i in 0..GLOBE_COUNT {
             g : *Globe = *self.globes[i];
@@ -922,43 +1111,144 @@ GlobeSim :: struct {
                     y = math.clamp(target.y, min_y, max_y),
                 };
                 prev_p := g.pos;
+                prev_z := g.z;
                 g.pos = Point{
                     x = g.pos.x + (target.x - g.pos.x) * drag_alpha,
                     y = g.pos.y + (target.y - g.pos.y) * drag_alpha,
                 };
+                g.z = g.z + (z_anc - g.z) * drag_alpha;
                 g.vel = clamp_vec(g.pos.sub(prev_p).scale(1.0 / h), vmax);
+                g.vz = math.clamp((g.z - prev_z) / h, -vmax, vmax);
+                g.on_glass = false;
+                g.glass_normal = 0.0;
+                g.wx *= air_spin_damp;
+                g.wy *= air_spin_damp;
+                g.wz *= air_spin_damp;
+                quat_step(g, h);
+                quat_right_toward_identity(g, right_alpha);
                 g.asleep = false;
                 g.quiet_s = 0.0;
             } else if !g.asleep {
                 chord := g.pos.sub(g.anchor);
-                l := math.hypot(chord.x, chord.y);
+                dz := g.z - z_anc;
+                l3 := math.sqrt(chord.x * chord.x + chord.y * chord.y + dz * dz);
                 nx : f32 = 0.0;
                 ny : f32 = 1.0;
-                if l > 1e-5 {
-                    nx = chord.x / l;
-                    ny = chord.y / l;
+                nz : f32 = 0.0;
+                if l3 > 1e-5 {
+                    inv_l3 := 1.0 / l3;
+                    nx = chord.x * inv_l3;
+                    ny = chord.y * inv_l3;
+                    nz = dz * inv_l3;
                 }
-                e := l - g.rest_len;
+                e := l3 - g.rest_len;
                 tension : f32 = 0.0;
                 if e > 0.0 {
-                    vn_cord := g.vel.x * nx + g.vel.y * ny;
+                    vn_cord := g.vel.x * nx + g.vel.y * ny + g.vz * nz;
                     tension = math.max(0.0, GLOBE_K * e + k3_s * e * e * e + GLOBE_CS * vn_cord);
                 }
 
                 ag_x := -6.0 * motion.omega_z * (-chord.y) + 2.0 * g.rest_len * motion.omega_y;
                 ag_y := -6.0 * motion.omega_z * chord.x + 2.0 * g.rest_len * motion.omega_x;
 
-                vmag := math.hypot(g.vel.x, g.vel.y);
-                drag_c := ca + cq_s * vmag;
+                vmag3 := math.sqrt(g.vel.x * g.vel.x + g.vel.y * g.vel.y + g.vz * g.vz);
+                drag_c := ca + cq_s * vmag3;
                 ax := g_eff.x + a_inertia.x + ag_x - tension * nx - drag_c * g.vel.x;
                 ay := g_eff.y + a_inertia.y + ag_y - tension * ny - drag_c * g.vel.y;
+                az := g_eff_z + a_inertia_z - tension * nz - drag_c * g.vz;
                 acc[i] = Point{ x = ax, y = ay };
+                acc_z[i] = az;
 
                 g.vel.x += ax * h;
                 g.vel.y += ay * h;
                 g.vel = clamp_vec(g.vel, vmax);
+                g.vz = math.clamp(g.vz + az * h, -vmax, vmax);
                 g.pos.x += g.vel.x * h;
                 g.pos.y += g.vel.y * h;
+                g.z += g.vz * h;
+
+                // Shallow cuboid Z floor (screen glass at z = 0) and front wall (z = z_max).
+                normal_imp : f32 = 0.0;
+                if g.z <= 0.0 {
+                    imp := -g.vz;
+                    g.z = 0.0;
+                    if imp > glass_hit_min {
+                        g.vz = imp * GLOBE_GLASS_RESTIT;
+                        g.on_glass = false;
+                        g.glass_normal = 0.0;
+                        normal_imp = imp * (1.0 + GLOBE_GLASS_RESTIT);
+                        record_glass_hit(self, i, imp, g.pos, *events);
+                    } else {
+                        if g.vz < 0.0 { g.vz = 0.0; }
+                        if az < 0.0 {
+                            normal_imp = (-az) * h;
+                            g.on_glass = true;
+                            g.glass_normal = math.clamp((-az) / math.max(g_z_s, 1.0), 0.0, 1.0);
+                        } else {
+                            g.on_glass = false;
+                            g.glass_normal = 0.0;
+                        }
+                    }
+                } else if g.z > z_max {
+                    imp := g.vz;
+                    g.z = z_max;
+                    if g.vz > 0.0 { g.vz = -g.vz * GLOBE_CEIL_RESTIT; }
+                    g.on_glass = false;
+                    g.glass_normal = 0.0;
+                    if imp > glass_hit_min {
+                        w_sgn : f32 = if g.vel.x >= 0.0 then 1.0 else -1.0;
+                        g.wobble_vel += w_sgn * math.clamp(imp / (160.0 * s), 1.0, 5.0);
+                    }
+                } else if g.z <= 0.5 * s and g.vz <= 5.0 * s and az < -10.0 * s {
+                    normal_imp = (-az) * h;
+                    g.on_glass = true;
+                    g.glass_normal = math.clamp((-az) / math.max(g_z_s, 1.0), 0.0, 1.0);
+                } else {
+                    g.on_glass = false;
+                    g.glass_normal = 0.0;
+                }
+
+                // No-slip / Coulomb rolling contact between sphere bottom (0, 0, +r_s) and moving glass.
+                if normal_imp > 0.0 and !reduce_motion {
+                    v_slip_x := g.vel.x + r_s * g.wy - v_glass.x;
+                    v_slip_y := g.vel.y - r_s * g.wx - v_glass.y;
+                    v_slip_mag := math.hypot(v_slip_x, v_slip_y);
+                    if v_slip_mag > 1e-4 {
+                        m_eff : f32 = 2.0 / 7.0;
+                        jx := -m_eff * v_slip_x;
+                        jy := -m_eff * v_slip_y;
+                        j_mag := m_eff * v_slip_mag;
+                        j_max := GLOBE_GLASS_MU * normal_imp;
+                        if j_mag > j_max and j_mag > 1e-6 {
+                            sc := j_max / j_mag;
+                            jx *= sc;
+                            jy *= sc;
+                        }
+                        g.vel.x += jx;
+                        g.vel.y += jy;
+                        g.vel = clamp_vec(g.vel, vmax);
+                        g.wx -= (2.5 / r_s) * jy;
+                        g.wy += (2.5 / r_s) * jx;
+                    }
+                    if g.on_glass {
+                        g.wx *= roll_damp;
+                        g.wy *= roll_damp;
+                        g.wz *= math.exp(-3.0 * h);
+                        if v_glass_mag < 2.0 * s {
+                            g.vel.x *= glass_settle_damp;
+                            g.vel.y *= glass_settle_damp;
+                        }
+                    }
+                } else if !g.on_glass {
+                    if g.wx != 0.0 or g.wy != 0.0 or g.wz != 0.0 {
+                        g.wx *= air_spin_damp;
+                        g.wy *= air_spin_damp;
+                        g.wz *= air_spin_damp;
+                        if math.abs(g.wx) < 1e-4 { g.wx = 0.0; }
+                        if math.abs(g.wy) < 1e-4 { g.wy = 0.0; }
+                        if math.abs(g.wz) < 1e-4 { g.wz = 0.0; }
+                    }
+                }
 
                 if g.pos.x < min_x {
                     hit_wall_x[i] = -1;
@@ -969,6 +1259,7 @@ GlobeSim :: struct {
                     if imp > hit_min {
                         record_edge_hit(self, i, imp, Point{ x = self.bounds.origin.x + GLOBE_WALL_MARGIN * s, y = g.pos.y }, *events);
                         g.wobble_vel += math.clamp(imp / (140.0 * s), 1.5, 9.0);
+                        if g.on_glass { g.wz -= math.clamp(g.vel.y / (8.0 * r_s), -5.0, 5.0); }
                     }
                 } else if g.pos.x > max_x {
                     hit_wall_x[i] = 1;
@@ -979,6 +1270,7 @@ GlobeSim :: struct {
                     if imp > hit_min {
                         record_edge_hit(self, i, imp, Point{ x = self.bounds.maxX() - GLOBE_WALL_MARGIN * s, y = g.pos.y }, *events);
                         g.wobble_vel -= math.clamp(imp / (140.0 * s), 1.5, 9.0);
+                        if g.on_glass { g.wz += math.clamp(g.vel.y / (8.0 * r_s), -5.0, 5.0); }
                     }
                 }
 
@@ -992,6 +1284,7 @@ GlobeSim :: struct {
                         record_edge_hit(self, i, imp, Point{ x = g.pos.x, y = self.bounds.origin.y + GLOBE_WALL_MARGIN * s }, *events);
                         w_sgn : f32 = if g.vel.x >= 0.0 then 1.0 else -1.0;
                         g.wobble_vel += w_sgn * math.clamp(imp / (160.0 * s), 1.2, 7.0);
+                        if g.on_glass { g.wz += math.clamp(g.vel.x / (8.0 * r_s), -5.0, 5.0); }
                     }
                 } else if g.pos.y > max_y {
                     hit_wall_y[i] = 1;
@@ -1003,6 +1296,21 @@ GlobeSim :: struct {
                         record_edge_hit(self, i, imp, Point{ x = g.pos.x, y = self.bounds.maxY() - GLOBE_WALL_MARGIN * s }, *events);
                         w_sgn : f32 = if g.vel.x >= 0.0 then 1.0 else -1.0;
                         g.wobble_vel -= w_sgn * math.clamp(imp / (160.0 * s), 1.2, 7.0);
+                        if g.on_glass { g.wz -= math.clamp(g.vel.x / (8.0 * r_s), -5.0, 5.0); }
+                    }
+                }
+
+                quat_step(g, h);
+                if reduce_motion {
+                    g.wx = 0.0;
+                    g.wy = 0.0;
+                    g.wz = 0.0;
+                    quat_right_toward_identity(g, right_alpha * 2.0);
+                } else if !g.on_glass or v_glass_mag < 4.0 * s {
+                    w_len := math.sqrt(g.wx * g.wx + g.wy * g.wy + g.wz * g.wz);
+                    right_w := smoothstep(1.2, 0.2, w_len);
+                    if right_w > 0.0 and 1.0 - math.abs(g.qw) > 1e-6 {
+                        quat_right_toward_identity(g, right_alpha * right_w);
                     }
                 }
             }
@@ -1044,6 +1352,7 @@ GlobeSim :: struct {
                     dx := math.sqrt(math.max(0.0, l_eq * l_eq - dy * dy));
                     p_rest.x = math.clamp(g.anchor.x + (if g_unit.x >= 0.0 then dx else -dx), min_x, max_x);
                 }
+                z_eq := math.clamp(z_anc + g_unit_z * l_eq, 0.0, z_max);
 
                 vmag := math.hypot(g.vel.x, g.vel.y);
                 dp := g.pos.distance(p_rest);
@@ -1067,16 +1376,48 @@ GlobeSim :: struct {
                         and math.abs(acc[i].x) < 12.0 * s
                 else false;
 
-                if (vmag < sleep_v and dp < sleep_d) or wall_quiet {
+                on_ceil := g.z >= z_max - wall_eps and acc_z[i] > 0.0;
+                w_len := math.sqrt(g.wx * g.wx + g.wy * g.wy + g.wz * g.wz);
+                spin_quiet := w_len < GLOBE_SLEEP_OMEGA and (1.0 - math.abs(g.qw)) < 0.005;
+                z_quiet := math.abs(g.vz) < sleep_v;
+                acc_xy_mag := math.hypot(acc[i].x, acc[i].y);
+
+                glass_quiet := g.on_glass
+                    and v_glass_mag <= 2.0 * s
+                    and vmag < sleep_v
+                    and z_quiet
+                    and spin_quiet
+                    and (acc_xy_mag < 12.0 * s or wall_quiet);
+                ceil_quiet := on_ceil
+                    and vmag < sleep_v
+                    and z_quiet
+                    and spin_quiet
+                    and (acc_xy_mag < 12.0 * s or wall_quiet);
+                free_quiet := !g.on_glass and !on_ceil
+                    and z_quiet
+                    and spin_quiet
+                    and ((vmag < sleep_v and dp < sleep_d and math.abs(g.z - z_eq) < sleep_d) or wall_quiet);
+
+                if free_quiet or glass_quiet or ceil_quiet {
                     g.quiet_s += h;
                     if g.quiet_s >= GLOBE_SLEEP_HOLD_S {
                         g.asleep = true;
-                        if !on_wall and !clamped_x and !clamped_y {
+                        if free_quiet and !on_wall and !clamped_x and !clamped_y {
                             g.pos = p_rest;
+                            g.z = z_eq;
                         }
                         g.vel = Point.zero();
+                        g.vz = 0.0;
+                        g.wx = 0.0;
+                        g.wy = 0.0;
+                        g.wz = 0.0;
+                        g.qx = 0.0;
+                        g.qy = 0.0;
+                        g.qz = 0.0;
+                        g.qw = 1.0;
                         g.wobble_vel = 0.0;
                         self.sleep_g2 = motion.g2;
+                        self.sleep_gz = motion.gz;
                     }
                 } else {
                     g.quiet_s = 0.0;
@@ -1092,6 +1433,7 @@ GlobeSim :: struct {
         r_s := self.globe_radius();
         vmax := GLOBE_VMAX * s;
         hit_min := GLOBE_HIT_MIN_SPEED * s;
+        z_max := GLOBE_CUBOID_DEPTH * s;
         min_x := self.bounds.origin.x + r_s + GLOBE_WALL_MARGIN * s;
         max_x := self.bounds.maxX() - r_s - GLOBE_WALL_MARGIN * s;
         min_y := self.bounds.origin.y + r_s + GLOBE_WALL_MARGIN * s;
@@ -1101,8 +1443,10 @@ GlobeSim :: struct {
 
         g0 : *Globe = *self.globes[0];
         g1 : *Globe = *self.globes[1];
-        sep_vec := g1.pos.sub(g0.pos);
-        dist := math.hypot(sep_vec.x, sep_vec.y);
+        dx := g1.pos.x - g0.pos.x;
+        dy := g1.pos.y - g0.pos.y;
+        dz := g1.z - g0.z;
+        dist := math.sqrt(dx * dx + dy * dy + dz * dz);
         min_dist := 2.0 * r_s;
         if dist >= min_dist return;
 
@@ -1111,11 +1455,19 @@ GlobeSim :: struct {
         g1.asleep = false;
         g1.quiet_s = 0.0;
 
-        nc := if dist > 1e-5 then sep_vec.scale(1.0 / dist) else Point{ x = 1.0, y = 0.0 };
-        tx := -nc.y;
-        ty := nc.x;
-        rv := g1.vel.sub(g0.vel);
-        vn := rv.x * nc.x + rv.y * nc.y;
+        nx : f32 = 1.0;
+        ny : f32 = 0.0;
+        nz : f32 = 0.0;
+        if dist > 1e-5 {
+            inv_d := 1.0 / dist;
+            nx = dx * inv_d;
+            ny = dy * inv_d;
+            nz = dz * inv_d;
+        }
+        rvx := g1.vel.x - g0.vel.x;
+        rvy := g1.vel.y - g0.vel.y;
+        rvz := g1.vz - g0.vz;
+        vn := rvx * nx + rvy * ny + rvz * nz;
 
         d0 := g0.drag != null;
         d1 := g1.drag != null;
@@ -1123,32 +1475,81 @@ GlobeSim :: struct {
         if vn < 0.0 {
             impact := -vn;
             restit := math.lerp(0.30, 0.86, smoothstep(20.0 * s, 60.0 * s, impact));
-            vt := rv.x * tx + rv.y * ty;
+            vtx := rvx - vn * nx;
+            vty := rvy - vn * ny;
+            vtz := rvz - vn * nz;
+            vt_mag := math.sqrt(vtx * vtx + vty * vty + vtz * vtz);
+
+            j : f32 = 0.0;
+            jtx : f32 = 0.0;
+            jty : f32 = 0.0;
+            jtz : f32 = 0.0;
 
             if !d0 and !d1 {
-                j := -(1.0 + restit) * vn * 0.5;
-                jt := math.clamp(-vt * 0.5, -0.08 * j, 0.08 * j);
-                g0.vel.x -= j * nc.x + jt * tx;
-                g0.vel.y -= j * nc.y + jt * ty;
-                g1.vel.x += j * nc.x + jt * tx;
-                g1.vel.y += j * nc.y + jt * ty;
+                j = -(1.0 + restit) * vn * 0.5;
+                if vt_mag > 1e-5 {
+                    jt_s := math.min(vt_mag * 0.5, 0.08 * j) / vt_mag;
+                    jtx = -vtx * jt_s;
+                    jty = -vty * jt_s;
+                    jtz = -vtz * jt_s;
+                }
+                g0.vel.x -= j * nx + jtx;
+                g0.vel.y -= j * ny + jty;
+                g0.vz -= j * nz + jtz;
+                g1.vel.x += j * nx + jtx;
+                g1.vel.y += j * ny + jty;
+                g1.vz += j * nz + jtz;
             } else if d0 and !d1 {
-                j := -(1.0 + restit) * vn;
-                jt := math.clamp(-vt, -0.08 * j, 0.08 * j);
-                g1.vel.x += j * nc.x + jt * tx;
-                g1.vel.y += j * nc.y + jt * ty;
+                j = -(1.0 + restit) * vn;
+                if vt_mag > 1e-5 {
+                    jt_s := math.min(vt_mag, 0.08 * j) / vt_mag;
+                    jtx = -vtx * jt_s;
+                    jty = -vty * jt_s;
+                    jtz = -vtz * jt_s;
+                }
+                g1.vel.x += j * nx + jtx;
+                g1.vel.y += j * ny + jty;
+                g1.vz += j * nz + jtz;
             } else if !d0 and d1 {
-                j := -(1.0 + restit) * vn;
-                jt := math.clamp(-vt, -0.08 * j, 0.08 * j);
-                g0.vel.x -= j * nc.x + jt * tx;
-                g0.vel.y -= j * nc.y + jt * ty;
+                j = -(1.0 + restit) * vn;
+                if vt_mag > 1e-5 {
+                    jt_s := math.min(vt_mag, 0.08 * j) / vt_mag;
+                    jtx = -vtx * jt_s;
+                    jty = -vty * jt_s;
+                    jtz = -vtz * jt_s;
+                }
+                g0.vel.x -= j * nx + jtx;
+                g0.vel.y -= j * ny + jty;
+                g0.vz -= j * nz + jtz;
+            }
+
+            if (g0.on_glass or g1.on_glass) and (jtx != 0.0 or jty != 0.0 or jtz != 0.0) {
+                // Convert height +z into right-handed screen +Z_in = -z for cross product torque.
+                nz_in := -nz;
+                jtz_in := -jtz;
+                cx := ny * jtz_in - nz_in * jty;
+                cy := nz_in * jtx - nx * jtz_in;
+                cz := nx * jty - ny * jtx;
+                spin_k := -2.5 / r_s;
+                if !d0 {
+                    g0.wx += spin_k * cx;
+                    g0.wy += spin_k * cy;
+                    g0.wz += spin_k * cz;
+                }
+                if !d1 {
+                    g1.wx += spin_k * cx;
+                    g1.wy += spin_k * cy;
+                    g1.wz += spin_k * cz;
+                }
             }
 
             g0.vel = clamp_vec(g0.vel, vmax);
             g1.vel = clamp_vec(g1.vel, vmax);
+            g0.vz = math.clamp(g0.vz, -vmax, vmax);
+            g1.vz = math.clamp(g1.vz, -vmax, vmax);
 
             kick := math.clamp(impact / (65.0 * s), 1.5, 13.0);
-            dir_sign : f32 = if nc.x >= 0.0 then 1.0 else -1.0;
+            dir_sign : f32 = if nx >= 0.0 then 1.0 else -1.0;
             g0.wobble_vel -= kick * dir_sign;
             g1.wobble_vel += kick * dir_sign;
 
@@ -1159,7 +1560,7 @@ GlobeSim :: struct {
                 }
                 if can_clink {
                     self.last_clink_time = self.sim_time;
-                    contact := Point{ x = g0.pos.x + r_s * nc.x, y = g0.pos.y + r_s * nc.y };
+                    contact := Point{ x = g0.pos.x + r_s * nx, y = g0.pos.y + r_s * ny };
                     impact_ref := impact / s;
                     glint_span := globe_clink_glint_span(impact_ref) * s;
 
@@ -1169,8 +1570,8 @@ GlobeSim :: struct {
                         contact = contact,
                         size = glint_span,
                         age = 0.0,
-                        ang0 = math.atan2(nc.y, nc.x),
-                        ang1 = math.atan2(-nc.y, -nc.x),
+                        ang0 = math.atan2(ny, nx),
+                        ang1 = math.atan2(-ny, -nx),
                         active = true,
                     };
 
@@ -1198,25 +1599,38 @@ GlobeSim :: struct {
         overlap := min_dist - dist;
         if !d0 and !d1 {
             half := overlap * 0.5;
-            g0.pos.x -= half * nc.x;
-            g0.pos.y -= half * nc.y;
-            g1.pos.x += half * nc.x;
-            g1.pos.y += half * nc.y;
+            g0.pos.x -= half * nx;
+            g0.pos.y -= half * ny;
+            g0.z -= half * nz;
+            g1.pos.x += half * nx;
+            g1.pos.y += half * ny;
+            g1.z += half * nz;
         } else if d0 and !d1 {
-            g1.pos.x += overlap * nc.x;
-            g1.pos.y += overlap * nc.y;
+            g1.pos.x += overlap * nx;
+            g1.pos.y += overlap * ny;
+            g1.z += overlap * nz;
         } else if !d0 and d1 {
-            g0.pos.x -= overlap * nc.x;
-            g0.pos.y -= overlap * nc.y;
+            g0.pos.x -= overlap * nx;
+            g0.pos.y -= overlap * ny;
+            g0.z -= overlap * nz;
         }
 
         g0.pos.x = math.clamp(g0.pos.x, min_x, max_x);
         g0.pos.y = math.clamp(g0.pos.y, min_y, max_y);
+        g0.z = math.clamp(g0.z, 0.0, z_max);
         g1.pos.x = math.clamp(g1.pos.x, min_x, max_x);
         g1.pos.y = math.clamp(g1.pos.y, min_y, max_y);
+        g1.z = math.clamp(g1.z, 0.0, z_max);
     }
 
-    step :: (self: *GlobeSim, dt: f32, bounds: Frame, motion: MotionSample, reduce_motion: bool = false) -> GlobeStepEvents {
+    step :: (
+        self: *GlobeSim,
+        dt: f32,
+        bounds: Frame,
+        motion: MotionSample,
+        reduce_motion: bool = false,
+        glass_vel: ?Point = null,
+    ) -> GlobeStepEvents {
         self.ensure_layout(bounds);
         out := GlobeStepEvents{};
         if dt <= 0.0 return out;
@@ -1227,7 +1641,7 @@ GlobeSim :: struct {
         steps := 0;
         while self.accum >= GLOBE_FIXED_DT and steps < GLOBE_MAX_SUBSTEPS {
             self.accum -= GLOBE_FIXED_DT;
-            ev := self.step_fixed(motion, reduce_motion);
+            ev := self.step_fixed(motion, reduce_motion, glass_vel);
             if c := ev.clink {
                 if cur := out.clink {
                     if c.speed > cur.speed { out.clink = c; }
@@ -1240,6 +1654,13 @@ GlobeSim :: struct {
                     if e.speed > cur.speed { out.edge = e; }
                 } else {
                     out.edge = e;
+                }
+            }
+            if gl := ev.glass {
+                if cur := out.glass {
+                    if gl.speed > cur.speed { out.glass = gl; }
+                } else {
+                    out.glass = gl;
                 }
             }
             steps += 1;
@@ -1290,6 +1711,128 @@ private record_edge_hit :: (self: *GlobeSim, idx: i64, impact_speed: f32, contac
     }
 }
 
+private record_glass_hit :: (self: *GlobeSim, idx: i64, impact_speed: f32, contact: Point, events: *GlobeStepEvents) {
+    if self.globes[idx].glass_cd > 0.0 return;
+    self.globes[idx].glass_cd = GLOBE_GLASS_CD_S;
+    s := self.scale;
+    speed_ref := impact_speed / s;
+    slot := self.glass_fx_next % GLOBE_FX_SLOTS;
+    self.glass_fx_next = (slot + 1) % GLOBE_FX_SLOTS;
+    self.glass_fx[slot] = GlobeGlassFx{
+        contact = contact,
+        size = math.clamp(speed_ref / 240.0, 0.65, 1.35),
+        age = 0.0,
+        globe = idx,
+        active = true,
+    };
+    ev := GlobeGlassEvent{ globe = idx, speed = speed_ref, contact = contact };
+    if cur := events.glass {
+        if ev.speed > cur.speed { events.glass = ev; }
+    } else {
+        events.glass = ev;
+    }
+}
+
+private quat_step :: (g: *Globe, h: f32) {
+    wx := g.wx;
+    wy := g.wy;
+    wz := g.wz;
+    if wx == 0.0 and wy == 0.0 and wz == 0.0 return;
+    qx := g.qx;
+    qy := g.qy;
+    qz := g.qz;
+    qw := g.qw;
+    hh := 0.5 * h;
+    nx := qx + hh * ( wx * qw + wy * qz - wz * qy);
+    ny := qy + hh * ( wy * qw + wz * qx - wx * qz);
+    nz := qz + hh * ( wz * qw + wx * qy - wy * qx);
+    nw := qw + hh * (-wx * qx - wy * qy - wz * qz);
+    mag := math.sqrt(nx * nx + ny * ny + nz * nz + nw * nw);
+    if mag > 1e-6 {
+        inv := 1.0 / mag;
+        g.qx = nx * inv;
+        g.qy = ny * inv;
+        g.qz = nz * inv;
+        g.qw = nw * inv;
+    } else {
+        g.qx = 0.0;
+        g.qy = 0.0;
+        g.qz = 0.0;
+        g.qw = 1.0;
+    }
+}
+
+private quat_right_toward_identity :: (g: *Globe, rate: f32) {
+    if rate <= 0.0 return;
+    sgn : f32 = if g.qw < 0.0 then -1.0 else 1.0;
+    qx := g.qx * sgn;
+    qy := g.qy * sgn;
+    qz := g.qz * sgn;
+    qw := g.qw * sgn;
+    if 1.0 - qw < 1e-6 {
+        g.qx = 0.0;
+        g.qy = 0.0;
+        g.qz = 0.0;
+        g.qw = 1.0;
+        return;
+    }
+    t := math.clamp(rate, 0.0, 1.0);
+    nx := qx * (1.0 - t);
+    ny := qy * (1.0 - t);
+    nz := qz * (1.0 - t);
+    nw := qw + (1.0 - qw) * t;
+    inv := 1.0 / math.sqrt(nx * nx + ny * ny + nz * nz + nw * nw);
+    g.qx = nx * inv;
+    g.qy = ny * inv;
+    g.qz = nz * inv;
+    g.qw = nw * inv;
+}
+
+private Mat3 :: struct {
+    m00: f32;
+    m01: f32;
+    m02: f32;
+    m10: f32;
+    m11: f32;
+    m12: f32;
+    m20: f32;
+    m21: f32;
+    m22: f32;
+}
+
+private quat_to_mat3 :: (g: *Globe) -> Mat3 {
+    x := g.qx;
+    y := g.qy;
+    z := g.qz;
+    w := g.qw;
+    qx2 := x * x;
+    qy2 := y * y;
+    qz2 := z * z;
+    qxy := x * y;
+    qxz := x * z;
+    qyz := y * z;
+    qwx := w * x;
+    qwy := w * y;
+    qwz := w * z;
+    Mat3{
+        m00 = 1.0 - 2.0 * (qy2 + qz2),
+        m01 = 2.0 * (qxy - qwz),
+        m02 = 2.0 * (qxz + qwy),
+        m10 = 2.0 * (qxy + qwz),
+        m11 = 1.0 - 2.0 * (qx2 + qz2),
+        m12 = 2.0 * (qyz - qwx),
+        m20 = 2.0 * (qxz - qwy),
+        m21 = 2.0 * (qyz + qwx),
+        m22 = 1.0 - 2.0 * (qx2 + qy2),
+    }
+}
+
+private globe_cord_len3 :: (sim: *GlobeSim, g: *Globe) -> f32 {
+    chord := g.pos.sub(g.anchor);
+    dz := g.z - GLOBE_CUBOID_ANCHOR_Z * sim.scale;
+    math.sqrt(chord.x * chord.x + chord.y * chord.y + dz * dz)
+}
+
 private clamp_to_bounds_r :: (p: Point, bounds: Frame, r_s: f32, s: f32) -> Point {
     pad := r_s + GLOBE_WALL_MARGIN * s;
     min_x := bounds.origin.x + pad;
@@ -1306,8 +1849,7 @@ private clamp_to_bounds :: (p: Point, bounds: Frame, s: f32) -> Point =>
     clamp_to_bounds_r(p, bounds, GLOBE_RADIUS * s, s);
 
 private globe_slack_ctrl :: (sim: *GlobeSim, g: *Globe, end_pt: Point) -> Point {
-    chord := g.pos.sub(g.anchor);
-    l := math.hypot(chord.x, chord.y);
+    l := globe_cord_len3(sim, g);
     sag := 0.41 * math.sqrt(math.max(0.0, g.rest_len * g.rest_len - l * l));
     gv := Point{
         x = sim.last_g_eff.x - 0.02 * g.vel.x,
@@ -1327,43 +1869,168 @@ private globe_slack_ctrl :: (sim: *GlobeSim, g: *Globe, end_pt: Point) -> Point 
 
 private globe_target_cap_angle :: (sim: *GlobeSim, g: *Globe) -> f32 {
     chord := g.pos.sub(g.anchor);
-    l := math.hypot(chord.x, chord.y);
-    if l >= g.rest_len {
-        return if l > 1e-3 then math.atan2(chord.x, chord.y) else g.wobble_angle;
+    l2 := math.hypot(chord.x, chord.y);
+    l3 := globe_cord_len3(sim, g);
+    if l3 >= g.rest_len {
+        return if l2 > 1e-3 then math.atan2(chord.x, chord.y) else g.wobble_angle;
     }
     ctrl := globe_slack_ctrl(sim, g, g.pos);
     to_ctrl := ctrl.sub(g.pos);
     if math.hypot(to_ctrl.x, to_ctrl.y) > 1e-3 {
         return math.atan2(-to_ctrl.x, -to_ctrl.y);
     }
-    if l > 1e-3 then math.atan2(chord.x, chord.y) else g.wobble_angle
+    if l2 > 1e-3 then math.atan2(chord.x, chord.y) else g.wobble_angle
 }
 
-private globe_transform :: (g: *Globe, s: f32, off: Point) -> Affine {
-    chord := g.pos.sub(g.anchor);
-    l := math.hypot(chord.x, chord.y);
-    e := l - g.rest_len;
+private globe_transform :: (sim: *GlobeSim, g: *Globe, s: f32, off: Point) -> Affine {
+    l3 := globe_cord_len3(sim, g);
+    e := l3 - g.rest_len;
     sy := 1.0 + math.clamp(0.5 * e / math.max(g.rest_len, 1.0), -0.06, 0.10);
     sx := 1.0 / math.sqrt(sy);
+    ds := s * globe_depth_scale(sim, g);
     // Negate wobble_angle: Affine.rotation maps (0, +1) to (-sin, cos), whereas cord angle +X is positive.
-    Affine.scaling(s * sx, s * sy)
+    Affine.scaling(ds * sx, ds * sy)
         .then(Affine.rotation(-g.wobble_angle))
         .then(Affine.translation(g.pos.x + off.x, g.pos.y + off.y))
 }
 
 // Rigid cap transform keeps the eyelet ring centered at E = p + (r + 4) * a_hat without squash/stretch drift.
-private globe_cap_transform :: (g: *Globe, s: f32, off: Point) -> Affine =>
-    Affine.scaling(s, s)
+private globe_cap_transform :: (sim: *GlobeSim, g: *Globe, s: f32, off: Point) -> Affine {
+    ds := s * globe_depth_scale(sim, g);
+    Affine.scaling(ds, ds)
         .then(Affine.rotation(-g.wobble_angle))
-        .then(Affine.translation(g.pos.x + off.x, g.pos.y + off.y));
+        .then(Affine.translation(g.pos.x + off.x, g.pos.y + off.y))
+}
+
+private globe_shadow_offset :: (sim: *GlobeSim, g: *Globe, vis_s: f32) -> Point {
+    z_anc := math.max(1.0, GLOBE_CUBOID_ANCHOR_Z * sim.scale);
+    h_ratio := math.clamp(g.z / z_anc, 0.0, GLOBE_CUBOID_DEPTH / GLOBE_CUBOID_ANCHOR_Z);
+    Point{
+        x = 0.9 * h_ratio * vis_s,
+        y = (0.9 + 2.4 * h_ratio) * vis_s,
+    }
+}
+
+private draw_globe_glass_shadow :: (
+    rc: *RenderContext, sim: *GlobeSim, idx: i64, g: *Globe, vis_s: f32, off: Point, on: bool,
+) {
+    z_anc := math.max(1.0, GLOBE_CUBOID_ANCHOR_Z * sim.scale);
+    h_ratio := math.clamp(g.z / z_anc, 0.0, GLOBE_CUBOID_DEPTH / GLOBE_CUBOID_ANCHOR_Z);
+    contact_t := 1.0 - smoothstep(0.0, 0.45, h_ratio);
+    sh_off := globe_shadow_offset(sim, g, vis_s);
+    cx := g.pos.x + off.x;
+    cy := g.pos.y + off.y;
+    ds := vis_s * globe_depth_scale(sim, g);
+
+    sh_r := GLOBE_RADIUS * (0.94 + 0.14 * h_ratio) * ds;
+    base_a : f32 = if g.drag != null then 44.0 else math.lerp(72.0, 56.0, math.clamp(h_ratio * 0.75, 0.0, 1.0));
+    sh := Path.init();
+    defer sh.deinit();
+    sh.addCircle(cx + sh_off.x, cy + sh_off.y, sh_r);
+    sh_grad := RadialGradient{
+        center = Point{ x = 0.5, y = 0.5 },
+        radius = Size{ width = 0.5, height = 0.5 },
+        stops = .[
+            GradientStop{ at = 0.0,  color = Color{ r = 46, g = 20, b = 80, a = math.clamp(base_a, 0.0, 255.0) as u8 } },
+            GradientStop{ at = 0.68, color = Color{ r = 46, g = 20, b = 80, a = math.clamp(base_a * 0.72, 0.0, 255.0) as u8 } },
+            GradientStop{ at = 1.0,  color = Color{ r = 46, g = 20, b = 80, a = 0 } },
+        ],
+    };
+    rc.addFill(*sh, sh_grad, .nonZero);
+
+    if contact_t > 0.01 {
+        occ_r := GLOBE_RADIUS * 0.84 * ds;
+        occ := Path.init();
+        defer occ.deinit();
+        occ.addCircle(cx, cy + 0.9 * ds, occ_r);
+        occ_a := math.clamp(contact_t * 108.0 + 0.5, 0.0, 255.0) as u8;
+        occ_grad := RadialGradient{
+            center = Point{ x = 0.5, y = 0.5 },
+            radius = Size{ width = 0.5, height = 0.5 },
+            stops = .[
+                GradientStop{ at = 0.0,  color = Color{ r = 28, g = 10, b = 52, a = occ_a } },
+                GradientStop{ at = 0.62, color = Color{ r = 36, g = 14, b = 64, a = (occ_a / 2) } },
+                GradientStop{ at = 1.0,  color = Color{ r = 36, g = 14, b = 64, a = 0 } },
+            ],
+        };
+        rc.addFill(*occ, occ_grad, .nonZero);
+
+        hi := if idx == GLOBE_SFX then SFX_HI else MUS_HI;
+        caust_col := if on then hi else Color{ r = 246, g = 240, b = 255, a = 255 };
+        caust_a := math.clamp(contact_t * (if on then 120.0 else 72.0) + 0.5, 0.0, 255.0) as u8;
+        caust := Path.init();
+        defer caust.deinit();
+        caust.addCircle(cx + 4.4 * ds, cy + 5.2 * ds, 6.4 * ds);
+        caust_grad := RadialGradient{
+            center = Point{ x = 0.45, y = 0.45 },
+            radius = Size{ width = 0.5, height = 0.5 },
+            stops = .[
+                GradientStop{ at = 0.0, color = Color{ r = 255, g = 255, b = 255, a = caust_a } },
+                GradientStop{ at = 0.45, color = caust_col.withAlpha((caust_a * 3) / 4) },
+                GradientStop{ at = 1.0, color = caust_col.withAlpha(0) },
+            ],
+        };
+        rc.addFill(*caust, caust_grad, .nonZero);
+    }
+}
+
+private draw_globe_cord_shadow :: (rc: *RenderContext, sim: *GlobeSim, idx: i64, s: f32, vis_s: f32, off: Point) {
+    g : *Globe = *sim.globes[idx];
+    anc_sh := g.anchor.add(off).add(Point{ x = 0.9 * vis_s, y = 3.3 * vis_s });
+    eyelet_sim := globe_cord_end_pos(sim, idx);
+    sh_off := globe_shadow_offset(sim, g, vis_s);
+    eyelet_sh := eyelet_sim.add(off).add(sh_off);
+    l3 := globe_cord_len3(sim, g);
+    base_w := (if sim.hud_configured then GLOBE_HUD_CORD_W else 1.6 * s) * 1.45;
+
+    cord_sh := Path.init();
+    defer cord_sh.deinit();
+    if l3 >= g.rest_len {
+        cord_sh.moveTo(anc_sh.x, anc_sh.y);
+        cord_sh.lineTo(eyelet_sh.x, eyelet_sh.y);
+    } else {
+        ctrl := globe_slack_ctrl(sim, g, eyelet_sim).add(off);
+        mid_off := Point{ x = (0.9 * vis_s + sh_off.x) * 0.5, y = (3.3 * vis_s + sh_off.y) * 0.5 };
+        cord_sh.moveTo(anc_sh.x, anc_sh.y);
+        cord_sh.quadTo(ctrl.x + mid_off.x, ctrl.y + mid_off.y, eyelet_sh.x, eyelet_sh.y);
+    }
+    rc.addStroke(*cord_sh, Color{ r = 42, g = 18, b = 74, a = 26 }, StrokeStyle{ width = base_w, cap = .round });
+}
+
+private draw_globe_glass_fx :: (rc: *RenderContext, sim: *GlobeSim, s: f32, off: Point) {
+    r_s := sim.globe_radius();
+    for k in 0..GLOBE_FX_SLOTS {
+        fx := sim.glass_fx[k];
+        if !fx.active or fx.age >= GLOBE_GLASS_FX_LIFE_S continue;
+        t := fx.age / GLOBE_GLASS_FX_LIFE_S;
+        ease := 1.0 - (1.0 - t) * (1.0 - t);
+        fade := (1.0 - t) * (1.0 - t);
+        rad := r_s * (0.82 + 0.85 * ease * fx.size);
+        c := fx.contact.add(off);
+        hi := if fx.globe == GLOBE_SFX then SFX_HI else MUS_HI;
+
+        ring_a := math.clamp(fade * 170.0 + 0.5, 0.0, 255.0) as u8;
+        if ring_a > 2 {
+            ring := Path.init();
+            defer ring.deinit();
+            ring.addCircle(c.x, c.y, rad);
+            rc.addStroke(*ring, hi.withAlpha(ring_a), StrokeStyle{ width = (1.6 - 0.8 * t) * s });
+
+            inner := Path.init();
+            defer inner.deinit();
+            inner.addCircle(c.x, c.y, rad * 0.86);
+            rc.addStroke(*inner, Color{ r = 255, g = 255, b = 255, a = (ring_a * 2) / 3 },
+                StrokeStyle{ width = (0.9 - 0.4 * t) * s });
+        }
+    }
+}
 
 private draw_globe_cord :: (rc: *RenderContext, sim: *GlobeSim, idx: i64, s: f32, off: Point) {
     g : *Globe = *sim.globes[idx];
     anc := g.anchor.add(off);
     eyelet_sim := globe_cord_end_pos(sim, idx);
     eyelet := eyelet_sim.add(off);
-    chord := g.pos.sub(g.anchor);
-    l := math.hypot(chord.x, chord.y);
+    l := globe_cord_len3(sim, g);
     e := l - g.rest_len;
 
     cord := Path.init();
@@ -1399,8 +2066,157 @@ private draw_globe_cord :: (rc: *RenderContext, sim: *GlobeSim, idx: i64, s: f32
     }
 }
 
+private draw_globe_3d_crystal :: (
+    rc: *RenderContext, idx: i64, R: Mat3, xf: Affine, on: bool, rot_blend: f32,
+) {
+    hi := if idx == GLOBE_SFX then SFX_HI else MUS_HI;
+    r_oct : f32 = 10.6;
+
+    // 6 octahedron vertices in right-handed orb coordinates (+X right, +Y down, +Z into screen).
+    vx : [6]f32 = .[ 0.0,    0.0,   r_oct, -r_oct,  0.0,    0.0 ];
+    vy : [6]f32 = .[ -r_oct, r_oct, 0.0,    0.0,    0.0,    0.0 ];
+    vz : [6]f32 = .[ 0.0,    0.0,   0.0,    0.0,   -r_oct,  r_oct ];
+
+    px : [6]f32;
+    py : [6]f32;
+    pz : [6]f32;
+    for k in 0..6 {
+        px[k] = R.m00 * vx[k] + R.m01 * vy[k] + R.m02 * vz[k];
+        py[k] = R.m10 * vx[k] + R.m11 * vy[k] + R.m12 * vz[k];
+        pz[k] = R.m20 * vx[k] + R.m21 * vy[k] + R.m22 * vz[k];
+    }
+
+    edge_a : [12]i64 = .[ 0, 0, 0, 0, 1, 1, 1, 1, 2, 4, 3, 5 ];
+    edge_b : [12]i64 = .[ 2, 3, 4, 5, 2, 3, 4, 5, 4, 3, 5, 2 ];
+
+    back_edges := Path.init();
+    defer back_edges.deinit();
+    front_edges := Path.init();
+    defer front_edges.deinit();
+    has_back := false;
+    has_front := false;
+    for e in 0..12 {
+        a := edge_a[e];
+        b := edge_b[e];
+        avg_z := 0.5 * (pz[a] + pz[b]);
+        if avg_z > 0.0 {
+            back_edges.moveTo(px[a], py[a]);
+            back_edges.lineTo(px[b], py[b]);
+            has_back = true;
+        } else {
+            front_edges.moveTo(px[a], py[a]);
+            front_edges.lineTo(px[b], py[b]);
+            has_front = true;
+        }
+    }
+
+    if has_back {
+        ba := math.clamp(rot_blend * (if on then 34.0 else 24.0) + 0.5, 0.0, 255.0) as u8;
+        if ba > 1 {
+            rc.addStroke(*back_edges, Color{ r = 255, g = 255, b = 255, a = ba },
+                StrokeStyle{ width = 0.55, cap = .round }, xf);
+        }
+    }
+
+    r_eq : f32 = 11.4;
+    eq_back := Path.init();
+    defer eq_back.deinit();
+    eq_front := Path.init();
+    defer eq_front.deinit();
+    has_eq_back := false;
+    has_eq_front := false;
+    N_EQ :: 16;
+    for k in 0..N_EQ {
+        t0 := (k as f32) * (math.TAU / (N_EQ as f32));
+        t1 := ((k + 1) as f32) * (math.TAU / (N_EQ as f32));
+        x0 := r_eq * math.cos(t0);
+        z0 := r_eq * math.sin(t0);
+        x1 := r_eq * math.cos(t1);
+        z1 := r_eq * math.sin(t1);
+        rx0 := R.m00 * x0 + R.m02 * z0;
+        ry0 := R.m10 * x0 + R.m12 * z0;
+        rz0 := R.m20 * x0 + R.m22 * z0;
+        rx1 := R.m00 * x1 + R.m02 * z1;
+        ry1 := R.m10 * x1 + R.m12 * z1;
+        rz1 := R.m20 * x1 + R.m22 * z1;
+        if 0.5 * (rz0 + rz1) > 0.0 {
+            eq_back.moveTo(rx0, ry0);
+            eq_back.lineTo(rx1, ry1);
+            has_eq_back = true;
+        } else {
+            eq_front.moveTo(rx0, ry0);
+            eq_front.lineTo(rx1, ry1);
+            has_eq_front = true;
+        }
+    }
+    if has_eq_back {
+        eba := math.clamp(rot_blend * (if on then 30.0 else 20.0) + 0.5, 0.0, 255.0) as u8;
+        if eba > 1 {
+            rc.addStroke(*eq_back, hi.withAlpha(eba), StrokeStyle{ width = 0.65, cap = .round }, xf);
+        }
+    }
+
+    face_a : [8]i64 = .[ 0, 0, 0, 0, 1, 1, 1, 1 ];
+    face_b : [8]i64 = .[ 2, 4, 3, 5, 4, 3, 5, 2 ];
+    face_c : [8]i64 = .[ 4, 3, 5, 2, 2, 4, 3, 5 ];
+    for f in 0..8 {
+        a := face_a[f];
+        b := face_b[f];
+        c := face_c[f];
+        cz := (pz[a] + pz[b] + pz[c]) / 3.0;
+        if cz < 0.0 {
+            view_cos := math.clamp(-cz / (r_oct / 3.0), 0.0, 1.0);
+            fa := math.clamp(rot_blend * (if on then 14.0 + 36.0 * view_cos else 10.0 + 22.0 * view_cos) + 0.5, 0.0, 255.0) as u8;
+            if fa > 1 {
+                tri := Path.init();
+                defer tri.deinit();
+                tri.moveTo(px[a], py[a]);
+                tri.lineTo(px[b], py[b]);
+                tri.lineTo(px[c], py[c]);
+                tri.close();
+                f_col := if on then hi.withAlpha(fa) else Color{ r = 255, g = 252, b = 255, a = fa };
+                rc.addFill(*tri, f_col, .nonZero, xf);
+            }
+        }
+    }
+
+    if has_eq_front {
+        efa := math.clamp(rot_blend * (if on then 78.0 else 48.0) + 0.5, 0.0, 255.0) as u8;
+        if efa > 1 {
+            rc.addStroke(*eq_front, Color{ r = 255, g = 255, b = 255, a = efa },
+                StrokeStyle{ width = 0.78, cap = .round }, xf);
+        }
+    }
+
+    if has_front {
+        fa := math.clamp(rot_blend * (if on then 86.0 else 56.0) + 0.5, 0.0, 255.0) as u8;
+        if fa > 1 {
+            rc.addStroke(*front_edges, Color{ r = 255, g = 255, b = 255, a = fa },
+                StrokeStyle{ width = 0.72, join = .round, cap = .round }, xf);
+        }
+    }
+
+    fx_l : [3]f32 = .[ -4.6,  5.4,  1.8 ];
+    fy_l : [3]f32 = .[ -4.8,  3.4, -4.6 ];
+    fz_l : [3]f32 = .[ -6.2, -6.0,  7.2 ];
+    for k in 0..3 {
+        rx := R.m00 * fx_l[k] + R.m01 * fy_l[k] + R.m02 * fz_l[k];
+        ry := R.m10 * fx_l[k] + R.m11 * fy_l[k] + R.m12 * fz_l[k];
+        rz := R.m20 * fx_l[k] + R.m21 * fy_l[k] + R.m22 * fz_l[k];
+        front_t := math.clamp(0.5 - rz / 18.0, 0.15, 1.0);
+        fl_r := math.lerp(0.85, 1.45, front_t);
+        fl_a := math.clamp(rot_blend * front_t * (if on then 190.0 else 115.0) + 0.5, 0.0, 255.0) as u8;
+        if fl_a > 2 {
+            fleck := Path.init();
+            defer fleck.deinit();
+            fleck.addCircle(rx, ry, fl_r);
+            rc.addFill(*fleck, Color{ r = 255, g = 255, b = 255, a = fl_a }, .nonZero, xf);
+        }
+    }
+}
+
 private draw_globe_body :: (
-    rc: *RenderContext, idx: i64, g: *Globe, xf: Affine, cap_xf: Affine, s: f32, on: bool, clock: f32,
+    rc: *RenderContext, idx: i64, g: *Globe, xf: Affine, cap_xf: Affine, on: bool, clock: f32,
 ) {
     hi  := if idx == GLOBE_SFX then SFX_HI  else MUS_HI;
     mid := if idx == GLOBE_SFX then SFX_MID else MUS_MID;
@@ -1409,9 +2225,6 @@ private draw_globe_body :: (
     body := Path.init();
     defer body.deinit();
     body.addCircle(0.0, 0.0, GLOBE_RADIUS);
-
-    sh_xf := xf.then(Affine.translation(0.0, 3.2 * s));
-    rc.addFill(*body, Color{ r = 48, g = 22, b = 82, a = if g.drag != null then 46 else 64 }, .nonZero, sh_xf);
 
     if on {
         aura := Path.init();
@@ -1487,17 +2300,30 @@ private draw_globe_body :: (
     shade_col := if on then lo.withAlpha(92) else Color{ r = 104, g = 88, b = 144, a = 58 };
     rc.addFill(*shade, shade_col, .nonZero, xf);
 
-    kite := Path.init();
-    defer kite.deinit();
-    kite.moveTo(0.0, -10.2);
-    kite.lineTo(6.4, 0.4);
-    kite.lineTo(0.0, 10.6);
-    kite.lineTo(-6.4, 0.4);
-    kite.close();
-    kite_fill := if on then hi.withAlpha(42) else Color{ r = 255, g = 252, b = 255, a = 28 };
-    rc.addFill(*kite, kite_fill, .nonZero, xf);
-    rc.addStroke(*kite, Color{ r = 255, g = 255, b = 255, a = if on then 68 else 46 },
-        StrokeStyle{ width = 0.65, join = .round }, xf);
+    R := quat_to_mat3(g);
+    rot_rad := 2.0 * math.acos(math.clamp(math.abs(g.qw), 0.0, 1.0));
+    rot_blend := smoothstep(0.02, 0.16, rot_rad);
+
+    if rot_blend < 0.99 {
+        k_inv := 1.0 - rot_blend;
+        kite := Path.init();
+        defer kite.deinit();
+        kite.moveTo(0.0, -10.2);
+        kite.lineTo(6.4, 0.4);
+        kite.lineTo(0.0, 10.6);
+        kite.lineTo(-6.4, 0.4);
+        kite.close();
+        kf_a := math.clamp((if on then 42.0 else 28.0) * k_inv + 0.5, 0.0, 255.0) as u8;
+        ks_a := math.clamp((if on then 68.0 else 46.0) * k_inv + 0.5, 0.0, 255.0) as u8;
+        kite_fill := if on then hi.withAlpha(kf_a) else Color{ r = 255, g = 252, b = 255, a = kf_a };
+        rc.addFill(*kite, kite_fill, .nonZero, xf);
+        rc.addStroke(*kite, Color{ r = 255, g = 255, b = 255, a = ks_a },
+            StrokeStyle{ width = 0.65, join = .round }, xf);
+    }
+
+    if rot_blend > 0.01 {
+        draw_globe_3d_crystal(rc, idx, R, xf, on, rot_blend);
+    }
 
     caustic := Path.init();
     defer caustic.deinit();
@@ -1575,12 +2401,46 @@ private draw_globe_body :: (
     cap_hi.cubicTo(-4.0, -15.0, -2.2, -16.2, -0.5, -16.5);
     rc.addStroke(*cap_hi, Color{ r = 255, g = 252, b = 232, a = 195 }, StrokeStyle{ width = 1.0, cap = .round }, cap_xf);
 
-    glyph_col := if on then PEARL_INK else PLUM_INK.withAlpha(192);
+    // 3D spherically foreshortened icon with translucent back-hemisphere refraction.
+    base_glyph_col := if on then PEARL_INK else PLUM_INK.withAlpha(192);
     glyph_sz : f32 = 14.0;
-    if idx == GLOBE_SFX {
-        draw_glyph_speaker(rc, 0.0, 0.8, glyph_sz, on, glyph_col, xf);
+    if rot_rad < 0.004 {
+        if idx == GLOBE_SFX {
+            draw_glyph_speaker(rc, 0.0, 0.8, glyph_sz, on, base_glyph_col, xf);
+        } else {
+            draw_glyph_music(rc, 0.0, 0.8, glyph_sz, on, base_glyph_col, xf);
+        }
     } else {
-        draw_glyph_music(rc, 0.0, 0.8, glyph_sz, on, glyph_col, xf);
+        front_z := R.m22;
+        abs_fz := math.abs(front_z);
+        if abs_fz >= 0.08 {
+            alpha_mult : f32 = if front_z > 0.0
+                then smoothstep(0.08, 0.25, front_z) * math.lerp(0.55, 1.0, math.sqrt(front_z))
+                else smoothstep(0.08, 0.30, abs_fz) * 0.26;
+            ga := math.clamp((base_glyph_col.a as f32) * alpha_mult + 0.5, 0.0, 255.0) as u8;
+            if ga > 4 {
+                s_tilt := math.hypot(R.m20, R.m21);
+                rot_2d := if s_tilt > 1e-4 {
+                    beta := math.atan2(R.m21, R.m20);
+                    alpha := math.atan2(-R.m12, -R.m02);
+                    Affine.rotation(-beta)
+                        .then(Affine.scaling(abs_fz, 1.0))
+                        .then(Affine.rotation(alpha))
+                } else {
+                    Affine.rotation(math.atan2(R.m10, R.m00))
+                };
+                r_icon : f32 = 7.2;
+                ox := -R.m02 * r_icon;
+                oy := -R.m12 * r_icon + 0.8 * math.max(0.0, front_z);
+                icon_xf := rot_2d.then(Affine.translation(ox, oy)).then(xf);
+                glyph_col := base_glyph_col.withAlpha(ga);
+                if idx == GLOBE_SFX {
+                    draw_glyph_speaker(rc, 0.0, 0.0, glyph_sz, on, glyph_col, icon_xf);
+                } else {
+                    draw_glyph_music(rc, 0.0, 0.0, glyph_sz, on, glyph_col, icon_xf);
+                }
+            }
+        }
     }
 }
 
@@ -1718,16 +2578,25 @@ draw_globes_overlay :: (
     xfs : [GLOBE_COUNT]Affine;
     cap_xfs : [GLOBE_COUNT]Affine;
     for i in 0..GLOBE_COUNT {
-        xfs[i] = globe_transform(*sim.globes[i], vis_s, off);
-        cap_xfs[i] = globe_cap_transform(*sim.globes[i], vis_s, off);
+        xfs[i] = globe_transform(sim, *sim.globes[i], vis_s, off);
+        cap_xfs[i] = globe_cap_transform(sim, *sim.globes[i], vis_s, off);
     }
 
-    for i in 0..GLOBE_COUNT {
-        draw_globe_cord(rc, sim, i, s, off);
+    order : [GLOBE_COUNT]i64 = if sim.globes[0].z <= sim.globes[1].z then .[ 0, 1 ] else .[ 1, 0 ];
+
+    for idx in order {
+        on := if idx == GLOBE_SFX then sfx_on else music_on;
+        draw_globe_cord_shadow(rc, sim, idx, s, vis_s, off);
+        draw_globe_glass_shadow(rc, sim, idx, *sim.globes[idx], vis_s, off, on);
     }
-    for i in 0..GLOBE_COUNT {
-        on := if i == GLOBE_SFX then sfx_on else music_on;
-        draw_globe_body(rc, i, *sim.globes[i], xfs[i], cap_xfs[i], vis_s, on, clock);
+    draw_globe_glass_fx(rc, sim, s, off);
+
+    for idx in order {
+        draw_globe_cord(rc, sim, idx, s, off);
+    }
+    for idx in order {
+        on := if idx == GLOBE_SFX then sfx_on else music_on;
+        draw_globe_body(rc, idx, *sim.globes[idx], xfs[idx], cap_xfs[idx], on, clock);
     }
     draw_globe_fx(rc, sim, s, off);
 }

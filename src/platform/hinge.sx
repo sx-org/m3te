@@ -1,4 +1,5 @@
 @import "modules/std.sx";
+@import "modules/std/atomic.sx";
 @import "modules/std/math.sx";
 @import "modules/std/strconv.sx";
 @import "modules/ui/types.sx";
@@ -628,6 +629,48 @@ parse_display_override :: (spec: string) -> ?DisplayOverride {
             is_duo = true,
         };
     }
+    if raw == "fold_cover" {
+        return DisplayOverride{
+            width = 337.0,
+            height = 841.0,
+            safe = .{ top = 36.0, left = 0.0, bottom = 24.0, right = 0.0 },
+            fold = .{
+                orientation = .none,
+                pos = 0.0,
+                band_half = 12.0,
+                is_cover = true,
+            },
+            is_duo = false,
+        };
+    }
+    if raw == "fold_inner_portrait" {
+        return DisplayOverride{
+            width = 674.0,
+            height = 841.0,
+            safe = .{ top = 36.0, left = 0.0, bottom = 24.0, right = 0.0 },
+            fold = .{
+                orientation = .vertical,
+                pos = 337.0,
+                band_half = 12.0,
+                is_cover = false,
+            },
+            is_duo = false,
+        };
+    }
+    if raw == "fold_inner_landscape" {
+        return DisplayOverride{
+            width = 841.0,
+            height = 674.0,
+            safe = .{ top = 24.0, left = 0.0, bottom = 24.0, right = 0.0 },
+            fold = .{
+                orientation = .horizontal,
+                pos = 337.0,
+                band_half = 12.0,
+                is_cover = false,
+            },
+            is_duo = false,
+        };
+    }
 
     sep : ?i64 = null;
     for k in 0..raw.len {
@@ -987,6 +1030,156 @@ hinge_ios_poll_division_region :: (view: ?*void, w: f32, h: f32) -> FoldInfo {
         _ = h;
         return .{};
     }
+}
+
+hinge_android_fold_info :: (w: f32, h: f32, rot: i32, has_hinge_sensor: bool) -> FoldInfo {
+    if !has_hinge_sensor or !math.isFinite(w) or !math.isFinite(h) or w <= 0.0 or h <= 0.0 {
+        return .{};
+    }
+    short_side := math.min(w, h);
+    if short_side >= 520.0 {
+        is_vert := rot == 0 or rot == 2;
+        return FoldInfo{
+            orientation = if is_vert then .vertical else .horizontal,
+            pos = (if is_vert then w else h) * 0.5,
+            band_half = 12.0,
+            is_cover = false,
+        };
+    }
+    FoldInfo{
+        orientation = .none,
+        pos = 0.0,
+        band_half = 12.0,
+        is_cover = true,
+    }
+}
+
+inline if @host.os == .android {
+    private ASENSOR_TYPE_HINGE_ANGLE            :i32: 36;
+    private ALOOPER_PREPARE_ALLOW_NON_CALLBACKS :i32: 1;
+    private ANDROID_HINGE_QUEUE_IDENT           :i32: 2;
+
+    // Matches NDK <android/sensor.h> ASensorEvent (104 bytes on aarch64).
+    private AndroidHingeSensorEvent :: struct {
+        version:   i32;
+        sensor:    i32;
+        type:      i32;
+        reserved0: i32;
+        timestamp: i64;
+        data:      [16]f32;
+        flags:     u32;
+        reserved1: [3]i32;
+    }
+
+    private ALooper_prepare :: (opts: i32) -> ?*void @extern();
+    private ASensorManager_getInstanceForPackage :: (pkg: [*:0]u8) -> ?*void @extern();
+    private ASensorManager_getDefaultSensor :: (mgr: *void, sensor_type: i32) -> ?*void @extern();
+    private ASensorManager_createEventQueue :: (mgr: *void, looper: *void, ident: i32, cb: ?*void, data: ?*void) -> ?*void @extern();
+    private ASensorEventQueue_registerSensor :: (q: *void, sensor: *void, sampling_period_us: i32, max_batch_report_latency_us: i64) -> i32 @extern();
+    private ASensorEventQueue_disableSensor :: (q: *void, sensor: *void) -> i32 @extern();
+    private ASensorEventQueue_getEvents :: (q: *void, events: *void, count: usize) -> isize @extern();
+
+    private g_and_hinge_mgr       : ?*void = null;
+    private g_and_hinge_queue     : ?*void = null;
+    private g_and_hinge_sensor    : ?*void = null;
+    private g_and_hinge_running   : bool = false;
+    private g_and_hinge_fg        : atomic.Atomic(i64) = .{ value = 1 };
+    private g_and_hinge_angle_rad : f32 = HINGE_PI;
+
+    private android_hinge_flush :: (q: *void) {
+        evs : [16]AndroidHingeSensorEvent;
+        for _ in 0..4096 {
+            if ASensorEventQueue_getEvents(q, *evs[0] as *void, 16) <= 0 break;
+        }
+    }
+
+    private android_hinge_sync :: () {
+        q := g_and_hinge_queue ?? return;
+        s := g_and_hinge_sensor ?? return;
+        want := g_and_hinge_fg.load(.acquire) != 0;
+        if want and !g_and_hinge_running {
+            android_hinge_flush(q);
+            // Sampling period 0 requests immediate on-change delivery for TYPE_HINGE_ANGLE.
+            _ = ASensorEventQueue_registerSensor(q, s, 0, 0);
+            g_and_hinge_running = true;
+        } else if !want and g_and_hinge_running {
+            _ = ASensorEventQueue_disableSensor(q, s);
+            android_hinge_flush(q);
+            g_and_hinge_running = false;
+        }
+    }
+}
+
+hinge_android_init :: () {
+    inline if @host.os == .android {
+        if g_and_hinge_queue != null return;
+        looper := ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS) ?? return;
+        pkg : [*:0]u8 = "co.swipelab.m3te";
+        mgr := ASensorManager_getInstanceForPackage(pkg) ?? return;
+        sensor := ASensorManager_getDefaultSensor(mgr, ASENSOR_TYPE_HINGE_ANGLE) ?? return;
+        q := ASensorManager_createEventQueue(mgr, looper, ANDROID_HINGE_QUEUE_IDENT, null, null) ?? return;
+        g_and_hinge_mgr = mgr;
+        g_and_hinge_sensor = sensor;
+        g_and_hinge_queue = q;
+        android_hinge_sync();
+    }
+}
+
+hinge_android_on_background :: () {
+    inline if @host.os == .android {
+        g_and_hinge_fg.store(0, .release);
+    }
+}
+
+hinge_android_on_foreground :: () {
+    inline if @host.os == .android {
+        g_and_hinge_fg.store(1, .release);
+    }
+}
+
+hinge_android_poll :: () {
+    inline if @host.os == .android {
+        android_hinge_sync();
+        if !g_and_hinge_running return;
+        q := g_and_hinge_queue ?? return;
+        evs : [16]AndroidHingeSensorEvent;
+        // ASensorEventQueue uses SOCK_SEQPACKET, so drain until <= 0 each frame.
+        for _ in 0..4096 {
+            n := ASensorEventQueue_getEvents(q, *evs[0] as *void, 16);
+            if n <= 0 break;
+            for i in 0..n {
+                ev := evs[i];
+                if ev.type == ASENSOR_TYPE_HINGE_ANGLE and math.isFinite(ev.data[0]) {
+                    g_and_hinge_angle_rad = math.clamp(ev.data[0], 0.0, 180.0) * (math.DEG2RAD as f32);
+                }
+            }
+        }
+    }
+}
+
+hinge_android_available :: () -> bool {
+    inline if @host.os == .android {
+        return g_and_hinge_sensor != null;
+    }
+    false
+}
+
+hinge_android_angle_rad :: () -> f32 {
+    inline if @host.os == .android {
+        return g_and_hinge_angle_rad;
+    }
+    HINGE_PI
+}
+
+hinge_android_sample :: () -> HingeSample {
+    inline if @host.os == .android {
+        if g_and_hinge_sensor == null return .{};
+        return HingeSample{
+            status = hinge_status_from_angle(g_and_hinge_angle_rad),
+            angle = g_and_hinge_angle_rad,
+        };
+    }
+    .{}
 }
 
 private draw_tray_sheen_band :: (

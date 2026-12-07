@@ -227,6 +227,7 @@ synth_render_globe_clink :: (vn_abs: f32, sfx_on: bool, detune_seed: ?u64 = null
 }
 
 HINGE_MAX_VOICES          :: 6;
+PCM_MAX_VOICES            :: 12;
 HINGE_TINE_PARTIAL_RATIOS : [4]f64 : .[ 1.00, 2.00, 3.01, 5.40 ];
 HINGE_TINE_PARTIAL_AMPS   : [4]f64 : .[ 1.00, 0.28, 0.10, 0.04 ];
 HINGE_TINE_ATTACK_S       :f64: 0.004;
@@ -437,4 +438,441 @@ synth_render_page_breath_chunk :: (theta: f32, omega_abs: f32, state: *PageBreat
     state.y2 = y2;
     state.env = env;
     out.len
+}
+
+MapNoteInstrument :: enum {
+    piano;
+    guitar;
+}
+
+impl Default for MapNoteInstrument {
+    default :: (self: *MapNoteInstrument) { self.* = .piano; }
+}
+
+MAP_NOTE_COUNT    :: 15;
+MAP_NOTE_FREQS_HZ : [MAP_NOTE_COUNT]f32 : .[
+    196.00, 220.00, 246.94, 261.63, 293.66, 329.63, 369.99,
+    392.00, 440.00, 493.88, 523.25, 587.33, 659.25, 739.99, 783.99,
+];
+
+MAP_PIANO_DUR_UNLOCKED_S  :f64: 0.85;
+MAP_PIANO_DUR_LOCKED_S    :f64: 0.58;
+MAP_PIANO_PEAK_UNLOCKED   :f64: 0.32;
+MAP_PIANO_PEAK_LOCKED     :f64: 0.24;
+MAP_GUITAR_DUR_UNLOCKED_S :f64: 1.05;
+MAP_GUITAR_DUR_LOCKED_S   :f64: 0.72;
+
+private MAP_PIANO_PARTIALS        :: 6;
+private MAP_PIANO_INHARMONICITY_B :f64: 0.00024;
+private MAP_PIANO_UNISON_CENTS    :f64: 1.5;
+private MAP_PIANO_ATTACK_S        :f64: 0.0025;
+private MAP_PIANO_HAMMER_DUR_S    :f64: 0.006;
+private MAP_PIANO_HAMMER_TAIL_S   :f64: 0.024;
+private MAP_PIANO_TAU1_UNLOCKED_S :f64: 0.34;
+private MAP_PIANO_TAU1_LOCKED_S   :f64: 0.24;
+private MAP_PIANO_AMPS_UNLOCKED   : [MAP_PIANO_PARTIALS]f64 : .[ 1.00, 0.68, 0.38, 0.20, 0.11, 0.06 ];
+private MAP_PIANO_AMPS_LOCKED     : [MAP_PIANO_PARTIALS]f64 : .[ 1.00, 0.52, 0.24, 0.10, 0.04, 0.02 ];
+private MAP_NOTE_TAIL_FADE_S      :f64: 0.015;
+private MAP_NOTE_DC_CUT_HZ        :f64: 25.0;
+private MAP_GUITAR_RING_CAP       :: 512;
+private MAP_GUITAR_RING_MASK      :: MAP_GUITAR_RING_CAP - 1;
+private MAP_GUITAR_ATTACK_S       :f64: 0.002;
+private MAP_GUITAR_PEAK_UNLOCKED  :f64: 0.38;
+private MAP_GUITAR_PEAK_LOCKED    :f64: 0.28;
+private MAP_PIANO_SEED_MIX        :u64: 0x517CC1B727220A95;
+private MAP_GUITAR_SEED_MIX       :u64: 0x9E3779B97F4A7C15;
+
+private PeakingBiquad :: struct {
+    b0: f64;
+    b1: f64;
+    b2: f64;
+    a1: f64;
+    a2: f64;
+    x1: f64;
+    x2: f64;
+    y1: f64;
+    y2: f64;
+}
+
+private peaking_biquad_init :: (fc: f64, q: f64, gain_db: f64, sr: f64) -> PeakingBiquad {
+    if fc <= 0.0 or fc >= 0.45 * sr or q <= 0.0 {
+        return PeakingBiquad{ b0 = 1.0 };
+    }
+    amp := math.pow(10.0, gain_db / 40.0);
+    w0 := math.TAU * fc / sr;
+    alpha := math.sin(w0) / (2.0 * q);
+    cos_w0 := math.cos(w0);
+    a0 := 1.0 + alpha / amp;
+    PeakingBiquad{
+        b0 = (1.0 + alpha * amp) / a0,
+        b1 = (-2.0 * cos_w0) / a0,
+        b2 = (1.0 - alpha * amp) / a0,
+        a1 = (-2.0 * cos_w0) / a0,
+        a2 = (1.0 - alpha / amp) / a0,
+    }
+}
+
+private peaking_biquad_step :: (f: *PeakingBiquad, x0: f64) -> f64 {
+    y0 := f.b0 * x0 + f.b1 * f.x1 + f.b2 * f.x2 - f.a1 * f.y1 - f.a2 * f.y2;
+    f.x2 = f.x1;
+    f.x1 = x0;
+    f.y2 = f.y1;
+    f.y1 = y0;
+    y0
+}
+
+private finalize_map_note :: (out: []f32, frames: i64, total_frames: i64, sample_rate: i64, target_peak: f64) {
+    sr := sample_rate as f64;
+    dc_r := math.clamp(1.0 - math.TAU * MAP_NOTE_DC_CUT_HZ / sr, 0.9, 0.9999);
+    dc_x1 : f64 = 0.0;
+    dc_y1 : f64 = 0.0;
+
+    fade_n := math.min(total_frames, math.max(1 as i64, math.round(MAP_NOTE_TAIL_FADE_S * sr) as i64));
+    fade_start := total_frames - fade_n;
+    raw_peak : f64 = 0.0;
+
+    for i in 0..frames {
+        x := out[i] as f64;
+        y := x - dc_x1 + dc_r * dc_y1;
+        dc_x1 = x;
+        dc_y1 = y;
+        if i >= fade_start {
+            k := (i - fade_start + 1) as f64;
+            y *= 0.5 * (1.0 + math.cos(math.PI * k / (fade_n as f64)));
+        }
+        out[i] = y as f32;
+        ay := math.abs(y);
+        if ay > raw_peak { raw_peak = ay; }
+    }
+
+    scale := if raw_peak > 0.0 then target_peak / raw_peak else 0.0;
+    for i in 0..frames {
+        out[i] = ((out[i] as f64) * scale) as f32;
+    }
+}
+
+synth_map_note_hz :: (level_idx: i64) -> f32 {
+    idx := math.clamp(level_idx, 0 as i64, (MAP_NOTE_COUNT - 1) as i64);
+    MAP_NOTE_FREQS_HZ[idx]
+}
+
+synth_map_piano_frames :: (unlocked: bool, sample_rate: i64) -> i64 {
+    if sample_rate <= 0 return 0;
+    dur := if unlocked then MAP_PIANO_DUR_UNLOCKED_S else MAP_PIANO_DUR_LOCKED_S;
+    math.round(dur * (sample_rate as f64)) as i64
+}
+
+synth_render_map_piano :: (freq_hz: f32, unlocked: bool = true, sample_rate: i64, out: []f32) -> i64 {
+    for *s in out { s.* = 0.0; }
+    if sample_rate <= 0 or out.len == 0 or freq_hz <= 0.0 return 0;
+
+    total_frames := synth_map_piano_frames(unlocked, sample_rate);
+    frames := math.min(out.len, total_frames);
+    sr := sample_rate as f64;
+    f0 := freq_hz as f64;
+    nyquist_lim := 0.495 * sr;
+
+    tau1_base := if unlocked then MAP_PIANO_TAU1_UNLOCKED_S else MAP_PIANO_TAU1_LOCKED_S;
+    tau1 := tau1_base * math.pow(392.0 / math.clamp(f0, 120.0, 1600.0), 0.22);
+
+    cw        : [MAP_PIANO_PARTIALS]f64;
+    sw        : [MAP_PIANO_PARTIALS]f64;
+    ps        : [MAP_PIANO_PARTIALS]f64;
+    pc        : [MAP_PIANO_PARTIALS]f64;
+    active    : [MAP_PIANO_PARTIALS]bool;
+    decay_mul : [MAP_PIANO_PARTIALS]f64;
+    env       : [MAP_PIANO_PARTIALS]f64;
+
+    det_hi := math.exp2(MAP_PIANO_UNISON_CENTS / 1200.0);
+    det_lo := math.exp2(-MAP_PIANO_UNISON_CENTS / 1200.0);
+    cw_hi : [2]f64;
+    sw_hi : [2]f64;
+    ps_hi : [2]f64;
+    pc_hi : [2]f64;
+    cw_lo : [2]f64;
+    sw_lo : [2]f64;
+    ps_lo : [2]f64;
+    pc_lo : [2]f64;
+
+    for p in 0..MAP_PIANO_PARTIALS {
+        kf := (p + 1) as f64;
+        fk := kf * f0 * math.sqrt(1.0 + MAP_PIANO_INHARMONICITY_B * kf * kf);
+        active[p] = fk < nyquist_lim;
+        w := math.TAU * fk / sr;
+        cw[p] = math.cos(w);
+        sw[p] = math.sin(w);
+        ps[p] = 0.0;
+        pc[p] = 1.0;
+        tau_k := tau1 / (1.0 + 0.65 * (p as f64));
+        decay_mul[p] = math.exp(-1.0 / (tau_k * sr));
+        env[p] = if unlocked then MAP_PIANO_AMPS_UNLOCKED[p] else MAP_PIANO_AMPS_LOCKED[p];
+        if p < 2 {
+            wh := math.TAU * (fk * det_hi) / sr;
+            wl := math.TAU * (fk * det_lo) / sr;
+            cw_hi[p] = math.cos(wh);
+            sw_hi[p] = math.sin(wh);
+            ps_hi[p] = 0.0;
+            pc_hi[p] = 1.0;
+            cw_lo[p] = math.cos(wl);
+            sw_lo[p] = math.sin(wl);
+            ps_lo[p] = 0.0;
+            pc_lo[p] = 1.0;
+        }
+    }
+
+    atk_n := math.max(1 as i64, math.round(MAP_PIANO_ATTACK_S * sr) as i64);
+    inv_atk := 1.0 / (atk_n as f64);
+    tonal_peak : f64 = 0.0;
+
+    for i in 0..frames {
+        atk := if i < atk_n then 0.5 * (1.0 - math.cos(math.PI * (i as f64) * inv_atk)) else 1.0;
+        s : f64 = 0.0;
+        for p in 0..MAP_PIANO_PARTIALS {
+            a := env[p];
+            if active[p] {
+                osc := ps[p];
+                if p < 2 {
+                    osc = 0.60 * osc + 0.20 * ps_hi[p] + 0.20 * ps_lo[p];
+                    nh_s := ps_hi[p] * cw_hi[p] + pc_hi[p] * sw_hi[p];
+                    nh_c := pc_hi[p] * cw_hi[p] - ps_hi[p] * sw_hi[p];
+                    ps_hi[p] = nh_s;
+                    pc_hi[p] = nh_c;
+                    nl_s := ps_lo[p] * cw_lo[p] + pc_lo[p] * sw_lo[p];
+                    nl_c := pc_lo[p] * cw_lo[p] - ps_lo[p] * sw_lo[p];
+                    ps_lo[p] = nl_s;
+                    pc_lo[p] = nl_c;
+                }
+                s += a * osc;
+                ns := ps[p] * cw[p] + pc[p] * sw[p];
+                nc := pc[p] * cw[p] - ps[p] * sw[p];
+                ps[p] = ns;
+                pc[p] = nc;
+            }
+            env[p] = a * decay_mul[p];
+        }
+        v := s * atk;
+        av := math.abs(v);
+        if av > tonal_peak { tonal_peak = av; }
+        out[i] = v as f32;
+    }
+
+    // 6-ms felt-hammer thump (540 Hz) and key-strike sheen (2600 Hz) bandpass transients.
+    if tonal_peak > 0.0 and 540.0 < 0.45 * sr {
+        w_lo := math.TAU * 540.0 / sr;
+        al_lo := math.sin(w_lo) / (2.0 * 1.4);
+        a0_lo := 1.0 + al_lo;
+        b0_lo := al_lo / a0_lo;
+        b2_lo := -al_lo / a0_lo;
+        a1_lo := (-2.0 * math.cos(w_lo)) / a0_lo;
+        a2_lo := (1.0 - al_lo) / a0_lo;
+
+        use_sheen := 2600.0 < 0.45 * sr;
+        w_hi := math.TAU * 2600.0 / sr;
+        al_hi := math.sin(w_hi) / (2.0 * 2.0);
+        a0_hi := 1.0 + al_hi;
+        b0_hi := al_hi / a0_hi;
+        b2_hi := -al_hi / a0_hi;
+        a1_hi := (-2.0 * math.cos(w_hi)) / a0_hi;
+        a2_hi := (1.0 - al_hi) / a0_hi;
+        sheen_mix := if unlocked then 0.42 else 0.18;
+
+        n_ham := math.max(1 as i64, math.round(MAP_PIANO_HAMMER_DUR_S * sr) as i64);
+        n_run := math.min(frames, n_ham + (math.round(MAP_PIANO_HAMMER_TAIL_S * sr) as i64));
+        inv_ham := 1.0 / (n_ham as f64);
+        hseed := (math.round(f0 * 100.0) as u64) ^ MAP_PIANO_SEED_MIX;
+
+        ham_peak : f64 = 0.0;
+        st := hseed;
+        lx1 : f64 = 0.0; lx2 : f64 = 0.0; ly1 : f64 = 0.0; ly2 : f64 = 0.0;
+        hx1 : f64 = 0.0; hx2 : f64 = 0.0; hy1 : f64 = 0.0; hy2 : f64 = 0.0;
+        for i in 0..n_run {
+            x0 : f64 = 0.0;
+            if i < n_ham {
+                x0 = rng_bipolar(*st) * math.sin(math.PI * (i as f64) * inv_ham);
+            }
+            yl := b0_lo * x0 + b2_lo * lx2 - a1_lo * ly1 - a2_lo * ly2;
+            lx2 = lx1; lx1 = x0; ly2 = ly1; ly1 = yl;
+            yh : f64 = 0.0;
+            if use_sheen {
+                yh = b0_hi * x0 + b2_hi * hx2 - a1_hi * hy1 - a2_hi * hy2;
+                hx2 = hx1; hx1 = x0; hy2 = hy1; hy1 = yh;
+            }
+            ah := math.abs(yl + sheen_mix * yh);
+            if ah > ham_peak { ham_peak = ah; }
+        }
+
+        if ham_peak > 0.0 {
+            ham_ratio := if unlocked then 0.12 else 0.07;
+            ham_scale := (tonal_peak * ham_ratio) / ham_peak;
+            st = hseed;
+            lx1 = 0.0; lx2 = 0.0; ly1 = 0.0; ly2 = 0.0;
+            hx1 = 0.0; hx2 = 0.0; hy1 = 0.0; hy2 = 0.0;
+            for i in 0..n_run {
+                x0 : f64 = 0.0;
+                if i < n_ham {
+                    x0 = rng_bipolar(*st) * math.sin(math.PI * (i as f64) * inv_ham);
+                }
+                yl := b0_lo * x0 + b2_lo * lx2 - a1_lo * ly1 - a2_lo * ly2;
+                lx2 = lx1; lx1 = x0; ly2 = ly1; ly1 = yl;
+                yh : f64 = 0.0;
+                if use_sheen {
+                    yh = b0_hi * x0 + b2_hi * hx2 - a1_hi * hy1 - a2_hi * hy2;
+                    hx2 = hx1; hx1 = x0; hy2 = hy1; hy1 = yh;
+                }
+                out[i] = ((out[i] as f64) + (yl + sheen_mix * yh) * ham_scale) as f32;
+            }
+        }
+    }
+
+    target_peak := if unlocked then MAP_PIANO_PEAK_UNLOCKED else MAP_PIANO_PEAK_LOCKED;
+    finalize_map_note(out, frames, total_frames, sample_rate, target_peak);
+    frames
+}
+
+synth_map_guitar_frames :: (unlocked: bool, sample_rate: i64) -> i64 {
+    if sample_rate <= 0 return 0;
+    dur := if unlocked then MAP_GUITAR_DUR_UNLOCKED_S else MAP_GUITAR_DUR_LOCKED_S;
+    math.round(dur * (sample_rate as f64)) as i64
+}
+
+synth_render_map_guitar :: (freq_hz: f32, pull_strength: f32 = 0.75, unlocked: bool = true, sample_rate: i64, out: []f32) -> i64 {
+    for *s in out { s.* = 0.0; }
+    if sample_rate <= 0 or out.len == 0 or freq_hz <= 0.0 return 0;
+
+    total_frames := synth_map_guitar_frames(unlocked, sample_rate);
+    frames := math.min(out.len, total_frames);
+    sr := sample_rate as f64;
+    f0 := freq_hz as f64;
+    pull := math.clamp(pull_strength as f64, 0.0, 1.0);
+
+    w0 := math.TAU * f0 / sr;
+    lp_b := if unlocked then (0.46 - 0.18 * pull) else 0.50;
+    delay_lp := if w0 > 1e-9 then math.atan2(lp_b * math.sin(w0), (1.0 - lp_b) + lp_b * math.cos(w0)) / w0 else lp_b;
+
+    d_delay := math.clamp((sr / f0) - delay_lp, 2.2, (MAP_GUITAR_RING_CAP - 4) as f64);
+    // Keep allpass fractional delay in [0.2, 1.2) so pole magnitude stays <= 0.67.
+    m := math.max(2 as i64, math.floor(d_delay - 0.2) as i64);
+    delta := d_delay - (m as f64);
+    ap_denom := math.sin(0.5 * (1.0 + delta) * w0);
+    ap_c := if math.abs(ap_denom) > 1e-12
+        then math.sin(0.5 * (1.0 - delta) * w0) / ap_denom
+        else (1.0 - delta) / (1.0 + delta);
+    ap_c = math.clamp(ap_c, -0.85, 0.85);
+
+    base_tau := if unlocked then (0.50 + 0.12 * pull) else (0.28 + 0.06 * pull);
+    note_tau := base_tau * math.pow(392.0 / math.clamp(f0, 120.0, 1600.0), 0.28);
+    lp_mag0 := math.sqrt(math.max(0.01, 1.0 - 2.0 * lp_b * (1.0 - lp_b) * (1.0 - math.cos(w0))));
+    loop_gain := math.clamp(math.exp(-1.0 / (f0 * note_tau)) / lp_mag0, 0.982, 0.9988);
+
+    exc  : [MAP_GUITAR_RING_CAP]f64;
+    ring : [MAP_GUITAR_RING_CAP]f64;
+
+    rng := (math.round(f0 * 100.0) as u64) ^ MAP_GUITAR_SEED_MIX;
+    exc_cut := if unlocked then (2000.0 + 4800.0 * pull) else (1000.0 + 1600.0 * pull);
+    exc_alpha := 1.0 - math.exp(-math.TAU * math.min(exc_cut, 0.45 * sr) / sr);
+    exc_lp : f64 = 0.0;
+    for _ in 0..16 {
+        exc_lp += exc_alpha * (rng_bipolar(*rng) - exc_lp);
+    }
+
+    pluck_beta := 0.34 - 0.18 * pull;
+    comb_p := math.clamp(math.round(pluck_beta * (m as f64)) as i64, 1, m - 1);
+    for i in 0..m {
+        exc_lp += exc_alpha * (rng_bipolar(*rng) - exc_lp);
+        exc[i] = exc_lp;
+    }
+
+    // Comb-filter pluck noise at pick position and blend with triangular string displacement.
+    noise_mix := 0.30 + 0.45 * pull;
+    inv_p := 1.0 / (comb_p as f64);
+    inv_mp := 1.0 / ((m - comb_p) as f64);
+    mean : f64 = 0.0;
+    for i in 0..m {
+        src_prev := (i + m - comb_p) % m;
+        comb_n := exc[i] - exc[src_prev];
+        tri := (if i < comb_p then (i as f64) * inv_p else ((m - i) as f64) * inv_mp) - 0.5;
+        v := tri + noise_mix * comb_n;
+        ring[i] = v;
+        mean += v;
+    }
+    mean /= (m as f64);
+    sq_sum : f64 = 0.0;
+    for i in 0..m {
+        v := ring[i] - mean;
+        ring[i] = v;
+        sq_sum += v * v;
+    }
+    rms := math.sqrt(sq_sum / (m as f64));
+    if rms > 0.0 {
+        inv_rms := 1.0 / rms;
+        for i in 0..m { ring[i] *= inv_rms; }
+    }
+
+    body1 := peaking_biquad_init(215.0, 2.2, if unlocked then 4.0 else 3.0, sr);
+    body2 := peaking_biquad_init(440.0, 2.0, if unlocked then 3.0 else 2.0, sr);
+
+    atk_n := math.max(1 as i64, math.round(MAP_GUITAR_ATTACK_S * sr) as i64);
+    inv_atk := 1.0 / (atk_n as f64);
+
+    wr := m;
+    ap_x1 : f64 = 0.0;
+    ap_y1 : f64 = 0.0;
+    for i in 0..frames {
+        x_cur := ring[(wr - m) & MAP_GUITAR_RING_MASK];
+        x_prev := ring[(wr - m - 1) & MAP_GUITAR_RING_MASK];
+        lp_out := loop_gain * ((1.0 - lp_b) * x_cur + lp_b * x_prev);
+        ap_out := ap_c * (lp_out - ap_y1) + ap_x1;
+        ap_x1 = lp_out;
+        ap_y1 = ap_out;
+        ring[wr & MAP_GUITAR_RING_MASK] = ap_out;
+        wr += 1;
+
+        y := peaking_biquad_step(*body2, peaking_biquad_step(*body1, ap_out));
+        if i < atk_n {
+            y *= 0.5 * (1.0 - math.cos(math.PI * (i as f64) * inv_atk));
+        }
+        out[i] = y as f32;
+    }
+
+    peak_base := if unlocked then MAP_GUITAR_PEAK_UNLOCKED else MAP_GUITAR_PEAK_LOCKED;
+    rms_base := if unlocked then 0.085 else 0.060;
+    dyn := 0.65 + 0.35 * pull;
+    peak_cap := peak_base * dyn;
+    target_rms := rms_base * dyn;
+
+    dc_r := math.clamp(1.0 - math.TAU * MAP_NOTE_DC_CUT_HZ / sr, 0.9, 0.9999);
+    dc_x1 : f64 = 0.0;
+    dc_y1 : f64 = 0.0;
+    fade_n := math.min(total_frames, math.max(1 as i64, math.round(MAP_NOTE_TAIL_FADE_S * sr) as i64));
+    fade_start := total_frames - fade_n;
+
+    sum_sq : f64 = 0.0;
+    for i in 0..frames {
+        x := out[i] as f64;
+        y := x - dc_x1 + dc_r * dc_y1;
+        dc_x1 = x;
+        dc_y1 = y;
+        if i >= fade_start {
+            k := (i - fade_start + 1) as f64;
+            y *= 0.5 * (1.0 + math.cos(math.PI * k / (fade_n as f64)));
+        }
+        out[i] = y as f32;
+        sum_sq += y * y;
+    }
+
+    raw_rms := math.sqrt(sum_sq / (frames as f64));
+    scale := if raw_rms > 0.0 then target_rms / raw_rms else 0.0;
+    knee := 0.80 * peak_cap;
+    head := 0.20 * peak_cap;
+    for i in 0..frames {
+        v := (out[i] as f64) * scale;
+        av := math.abs(v);
+        if av > knee {
+            ex := av - knee;
+            mag := knee + (head * ex) / (head + ex);
+            v = if v < 0.0 then -mag else mag;
+        }
+        out[i] = v as f32;
+    }
+    frames
 }

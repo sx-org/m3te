@@ -1,0 +1,393 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/test.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/glyph_cache.sx";
+@import "modules/ui/font.sx";
+@import "vendors/kb_text_shape/kb_text_shape.sx";
+@import "src/game/board.sx";
+@import "src/game/layout_tier.sx";
+@import "src/game/board_layout.sx";
+@import "src/platform/hinge.sx";
+@import "src/views/candy.sx";
+
+foldResizeTest :: scope {
+    ZFOLD_PORT_SAFE :: EdgeInsets{ top = 36.0, left = 0.0, bottom = 24.0, right = 0.0 };
+    ZFOLD_LAND_SAFE :: EdgeInsets{ top = 24.0, left = 0.0, bottom = 24.0, right = 0.0 };
+
+    frame_inside_eps :: (outer: Frame, inner: Frame, eps: f32 = 0.05) -> bool =>
+        inner.origin.x >= outer.origin.x - eps
+            and inner.origin.y >= outer.origin.y - eps
+            and inner.maxX() <= outer.maxX() + eps
+            and inner.maxY() <= outer.maxY() + eps;
+
+    frames_disjoint_eps :: (a: Frame, b: Frame, eps: f32 = 0.05) -> bool =>
+        a.maxX() <= b.origin.x + eps
+            or b.maxX() <= a.origin.x + eps
+            or a.maxY() <= b.origin.y + eps
+            or b.maxY() <= a.origin.y + eps;
+}
+
+@test("critically damped layout springs approach monotonically without overshoot and preserve C1 velocity") {
+    dt : f32 = 1.0 / 120.0;
+
+    up := LayoutScalarSpring.pixel(0.0);
+    prev_up : f32 = 0.0;
+    steps_topo : i64 = 0;
+    while up.step(200.0, dt, LAYOUT_SPRING_W0_TOPOLOGY) {
+        try test.expect(up.val >= prev_up - 1e-4);
+        try test.expect(up.val <= 200.0 + 1e-4);
+        prev_up = up.val;
+        steps_topo += 1;
+        try test.expect(steps_topo < 240);
+    }
+    try test.expect(up.settled(200.0));
+    try test.expectEqual(up.val, 200.0 as f32);
+    try test.expectEqual(up.vel, 0.0 as f32);
+
+    down := LayoutScalarSpring.pixel(200.0);
+    prev_down : f32 = 200.0;
+    for _ in 0..240 {
+        moving := down.step(0.0, dt, LAYOUT_SPRING_W0_TOPOLOGY);
+        try test.expect(down.val <= prev_down + 1e-4);
+        try test.expect(down.val >= -1e-4);
+        prev_down = down.val;
+        if !moving break;
+    }
+    try test.expect(down.settled(0.0));
+
+    fast := LayoutScalarSpring.pixel(0.0);
+    steps_resize : i64 = 0;
+    while fast.step(200.0, dt, LAYOUT_SPRING_W0_RESIZE) {
+        try test.expect(fast.val <= 200.0 + 1e-4);
+        steps_resize += 1;
+        try test.expect(steps_resize < 240);
+    }
+    try test.expect(fast.settled(200.0));
+    try test.expect(steps_resize < steps_topo);
+
+    mid := LayoutScalarSpring.pixel(0.0);
+    for k in 0..10 {
+        _ = k;
+        _ = mid.step(300.0, dt, LAYOUT_SPRING_W0_TOPOLOGY);
+    }
+    val_before := mid.val;
+    vel_before := mid.vel;
+    try test.expect(vel_before > 100.0);
+    _ = mid.step(0.0, dt, LAYOUT_SPRING_W0_TOPOLOGY);
+    try test.expect(math.abs(mid.val - val_before) < vel_before * dt * 1.5);
+    try test.expect(mid.vel < vel_before);
+    try test.expect(mid.vel > 0.0);
+    for _ in 0..180 {
+        if !mid.step(0.0, dt, LAYOUT_SPRING_W0_TOPOLOGY) break;
+    }
+    try test.expect(mid.settled(0.0));
+
+    px_sp := LayoutScalarSpring.pixel(0.0);
+    try test.expect(px_sp.settled(0.01));
+    try test.expect(!px_sp.step(0.01, dt, LAYOUT_SPRING_W0_TOPOLOGY));
+    try test.expectEqual(px_sp.val, 0.01 as f32);
+
+    unit_sp := LayoutScalarSpring.unit(0.0);
+    try test.expect(!unit_sp.settled(0.01));
+    try test.expect(unit_sp.step(0.01, dt, LAYOUT_SPRING_W0_TOPOLOGY));
+    try test.expect(unit_sp.val > 0.0 and unit_sp.val < 0.01);
+    for _ in 0..240 {
+        if !unit_sp.step(0.01, dt, LAYOUT_SPRING_W0_TOPOLOGY) break;
+    }
+    try test.expect(unit_sp.settled(0.01));
+    try test.expectEqual(unit_sp.val, 0.01 as f32);
+
+    rs := LayoutRectSpring{};
+    start_f := Frame.make(20.0, 40.0, 300.0, 300.0);
+    end_f := Frame.make(100.0, 120.0, 560.0, 584.0);
+    rs.snap(start_f);
+    try test.expect(rs.settled(start_f));
+    for _ in 0..240 {
+        moving := rs.step(end_f, dt, LAYOUT_SPRING_W0_RESIZE);
+        cur := rs.frame();
+        try test.expect(cur.origin.x >= start_f.origin.x - 1e-4 and cur.origin.x <= end_f.origin.x + 1e-4);
+        try test.expect(cur.origin.y >= start_f.origin.y - 1e-4 and cur.origin.y <= end_f.origin.y + 1e-4);
+        try test.expect(cur.size.width >= start_f.size.width - 1e-4 and cur.size.width <= end_f.size.width + 1e-4);
+        try test.expect(cur.size.height >= start_f.size.height - 1e-4 and cur.size.height <= end_f.size.height + 1e-4);
+        if !moving break;
+    }
+    try test.expect(rs.settled(end_f));
+}
+
+@test("board layout dual orthogonal seams invert cell frames and glide across fold orientation swap") {
+    origin := Point{ x = 44.0, y = 120.0 };
+    cs : f32 = 60.0;
+    pad : f32 = 15.0;
+    sx : f32 = 14.0;
+    sy : f32 = 10.0;
+
+    lay := BoardLayout.make_folded_dual_seam(origin, cs, pad, sx, sy);
+    try test.expect(lay.is_folded());
+    try test.expect(lay.has_dual_seam());
+    gf := lay.grid_frame();
+    try test.expectApproxEqual(gf.size.width, 8.0 * cs + sx, 1e-4 as f32);
+    try test.expectApproxEqual(gf.size.height, 8.0 * cs + sy, 1e-4 as f32);
+
+    offsets : [5]Point = .[
+        .{ x = 0.5, y = 0.5 },
+        .{ x = 0.02, y = 0.02 },
+        .{ x = 0.98, y = 0.02 },
+        .{ x = 0.02, y = 0.98 },
+        .{ x = 0.98, y = 0.98 },
+    ];
+    for row in 0..BOARD_ROWS {
+        for col in 0..BOARD_COLS {
+            cf := lay.cell_frame(col, row);
+            want_x := origin.x + (col as f32) * cs + (if col >= 4 then sx else 0.0);
+            want_y := origin.y + (row as f32) * cs + (if row >= 4 then sy else 0.0);
+            try test.expectApproxEqual(cf.origin.x, want_x, 1e-4 as f32);
+            try test.expectApproxEqual(cf.origin.y, want_y, 1e-4 as f32);
+            for off in offsets {
+                pt := Point{ x = cf.origin.x + off.x * cs, y = cf.origin.y + off.y * cs };
+                hit := try test.expectNonNull(lay.point_to_cell(pt));
+                try test.expectEqual(hit.col, col);
+                try test.expectEqual(hit.row, row);
+            }
+        }
+    }
+
+    v_gap_x := origin.x + 4.0 * cs + sx * 0.5;
+    h_gap_y := origin.y + 4.0 * cs + sy * 0.5;
+    try test.expectNull(lay.point_to_cell(Point{ x = v_gap_x, y = origin.y + 1.5 * cs }));
+    try test.expectNull(lay.point_to_cell(Point{ x = origin.x + 1.5 * cs, y = h_gap_y }));
+    try test.expectNull(lay.point_to_cell(Point{ x = v_gap_x, y = h_gap_y }));
+
+    single := BoardLayout{
+        cell_size = cs,
+        origin = origin,
+        seam_orient = .horizontal,
+        seam_width = 24.0,
+        frame_pad = pad,
+    };
+    try test.expect(single.is_folded());
+    try test.expect(!single.has_dual_seam());
+    try test.expectApproxEqual(single.cell_frame(5, 4).origin.x, origin.x + 5.0 * cs, 1e-4 as f32);
+    try test.expectApproxEqual(single.cell_frame(5, 4).origin.y, origin.y + 4.0 * cs + 24.0, 1e-4 as f32);
+
+    sp_x := LayoutScalarSpring.pixel(24.0);
+    sp_y := LayoutScalarSpring.pixel(0.0);
+    dt : f32 = 1.0 / 120.0;
+    prev_c77 := BoardLayout.make_folded_dual_seam(origin, cs, pad, 24.0, 0.0).cell_center(7, 7);
+    saw_dual := false;
+    for _ in 0..180 {
+        mx := sp_x.step(0.0, dt, LAYOUT_SPRING_W0_TOPOLOGY);
+        my := sp_y.step(24.0, dt, LAYOUT_SPRING_W0_TOPOLOGY);
+        cur := BoardLayout.make_folded_dual_seam(origin, cs, pad, sp_x.val, sp_y.val);
+        if cur.has_dual_seam() { saw_dual = true; }
+        c77 := cur.cell_center(7, 7);
+        try test.expect(c77.distance(prev_c77) < 3.0);
+        hit := try test.expectNonNull(cur.point_to_cell(c77));
+        try test.expectEqual(hit.col, 7);
+        try test.expectEqual(hit.row, 7);
+        prev_c77 = c77;
+        if !mx and !my break;
+    }
+    try test.expect(saw_dual);
+    try test.expect(sp_x.settled(0.0) and sp_y.settled(24.0));
+}
+
+@test("Android hinge fold info and Galaxy Z Fold display presets classify cover, portrait, and tabletop") {
+    no_sensor := hinge_android_fold_info(673.5, 841.1, 0, false);
+    try test.expectEqual(no_sensor.orientation, FoldOrientation.none);
+    try test.expect(!no_sensor.is_cover);
+
+    inner_p := hinge_android_fold_info(673.5, 841.1, 0, true);
+    try test.expectEqual(inner_p.orientation, FoldOrientation.vertical);
+    try test.expectApproxEqual(inner_p.pos, 336.75 as f32, 0.01 as f32);
+    try test.expectApproxEqual(inner_p.band_half, 12.0 as f32, 0.01 as f32);
+    try test.expect(!inner_p.is_cover);
+
+    inner_p_180 := hinge_android_fold_info(673.5, 841.1, 2, true);
+    try test.expectEqual(inner_p_180.orientation, FoldOrientation.vertical);
+    try test.expectApproxEqual(inner_p_180.pos, 336.75 as f32, 0.01 as f32);
+
+    tabletop := hinge_android_fold_info(841.1, 673.5, 1, true);
+    try test.expectEqual(tabletop.orientation, FoldOrientation.horizontal);
+    try test.expectApproxEqual(tabletop.pos, 336.75 as f32, 0.01 as f32);
+    try test.expectApproxEqual(tabletop.band_half, 12.0 as f32, 0.01 as f32);
+    try test.expect(!tabletop.is_cover);
+
+    cover := hinge_android_fold_info(336.8, 841.1, 0, true);
+    try test.expectEqual(cover.orientation, FoldOrientation.none);
+    try test.expect(cover.is_cover);
+
+    ov_cov := try test.expectNonNull(parse_display_override("fold_cover"));
+    try test.expectApproxEqual(ov_cov.width, 337.0 as f32, 0.01 as f32);
+    try test.expectApproxEqual(ov_cov.height, 841.0 as f32, 0.01 as f32);
+    try test.expect(ov_cov.fold.is_cover);
+    try test.expectEqual(ov_cov.fold.orientation, FoldOrientation.none);
+
+    ov_port := try test.expectNonNull(parse_display_override("fold_inner_portrait"));
+    try test.expectApproxEqual(ov_port.width, 674.0 as f32, 0.01 as f32);
+    try test.expectApproxEqual(ov_port.height, 841.0 as f32, 0.01 as f32);
+    try test.expectEqual(ov_port.fold.orientation, FoldOrientation.vertical);
+    try test.expectApproxEqual(ov_port.fold.pos, 337.0 as f32, 0.01 as f32);
+
+    ov_land := try test.expectNonNull(parse_display_override("fold_inner_landscape"));
+    try test.expectApproxEqual(ov_land.width, 841.0 as f32, 0.01 as f32);
+    try test.expectApproxEqual(ov_land.height, 674.0 as f32, 0.01 as f32);
+    try test.expectEqual(ov_land.fold.orientation, FoldOrientation.horizontal);
+    try test.expectApproxEqual(ov_land.fold.pos, 337.0 as f32, 0.01 as f32);
+}
+
+@test("Galaxy Z Fold board layouts maximize pitch, clear the crease, and keep back button top-left") {
+    fold_p := hinge_android_fold_info(673.5, 841.1, 0, true);
+    bp := solve_board_layout(673.5, 841.1, foldResizeTest.ZFOLD_PORT_SAFE, fold_p);
+    try test.expectEqual(bp.form, BoardForm.open_box);
+    try test.expect(bp.has_top_hud_open_box);
+    try test.expect(bp.is_folded());
+    try test.expect(!bp.has_rail());
+    try test.expect(bp.pitch >= 60.0);
+    try test.expect(foldResizeTest.frame_inside_eps(bp.safe_rect, bp.board_rect));
+    try test.expect(foldResizeTest.frame_inside_eps(bp.safe_rect, bp.top_bar_rect));
+    try test.expect(foldResizeTest.frame_inside_eps(bp.safe_rect, bp.gauge_rect));
+    try test.expect(foldResizeTest.frame_inside_eps(bp.safe_rect, bp.back_chip_rect));
+    try test.expect(foldResizeTest.frame_inside_eps(bp.safe_rect, bp.win_crest_rect));
+    try test.expect(foldResizeTest.frames_disjoint_eps(bp.top_bar_rect, bp.gauge_rect));
+    try test.expect(foldResizeTest.frames_disjoint_eps(bp.gauge_rect, bp.board_rect));
+    try test.expect(bp.back_chip_rect.maxX() <= fold_p.pos - fold_p.band_half);
+    try test.expect(foldResizeTest.frames_disjoint_eps(bp.win_crest_rect, Frame.make(fold_p.pos - 12.0, 0.0, 24.0, 841.1)));
+    for row in 0..BOARD_ROWS {
+        for col in 0..BOARD_COLS {
+            cf := bp.cell_frame(col, row);
+            clear := cf.maxX() <= fold_p.pos - 12.0 + 0.001 or cf.origin.x >= fold_p.pos + 12.0 - 0.001;
+            try test.expect(clear);
+        }
+    }
+
+    fold_l := hinge_android_fold_info(841.1, 673.5, 1, true);
+    bl := solve_board_layout(841.1, 673.5, foldResizeTest.ZFOLD_LAND_SAFE, fold_l);
+    try test.expectEqual(bl.form, BoardForm.split_stack);
+    try test.expect(bl.has_split_rail);
+    try test.expect(bl.is_folded());
+    try test.expect(bl.has_rail());
+    try test.expect(bl.rail_on_left);
+    try test.expect(bl.pitch >= 60.0);
+    try test.expect(foldResizeTest.frame_inside_eps(bl.safe_rect, bl.board_rect));
+    try test.expect(foldResizeTest.frame_inside_eps(bl.safe_rect, bl.rail_upper_rect));
+    try test.expect(foldResizeTest.frame_inside_eps(bl.safe_rect, bl.rail_lower_rect));
+    try test.expect(foldResizeTest.frame_inside_eps(bl.safe_rect, bl.back_chip_rect));
+    try test.expect(foldResizeTest.frames_disjoint_eps(bl.rail_rect, bl.board_rect));
+    try test.expect(bl.rail_upper_rect.maxY() <= fold_l.pos - fold_l.band_half + 0.01);
+    try test.expect(bl.rail_header_rect.maxY() <= fold_l.pos - fold_l.band_half + 0.01);
+    try test.expect(bl.rail_moves_rect.maxY() <= fold_l.pos - fold_l.band_half + 0.01);
+    try test.expect(bl.back_chip_rect.maxY() <= fold_l.pos - fold_l.band_half + 0.01);
+    try test.expect(bl.rail_lower_rect.origin.y >= fold_l.pos + fold_l.band_half - 0.01);
+    try test.expect(bl.rail_gauge_rect.origin.y >= fold_l.pos + fold_l.band_half - 0.01);
+    try test.expect(bl.rail_score_rect.origin.y >= fold_l.pos + fold_l.band_half - 0.01);
+    try test.expect(bl.rail_gauge_rect.size.height > 48.0);
+    try test.expect(foldResizeTest.frames_disjoint_eps(bl.rail_header_rect, bl.rail_moves_rect));
+    try test.expect(foldResizeTest.frames_disjoint_eps(bl.rail_gauge_rect, bl.rail_score_rect));
+    for row in 0..BOARD_ROWS {
+        for col in 0..BOARD_COLS {
+            cf := bl.cell_frame(col, row);
+            clear := cf.maxY() <= fold_l.pos - 12.0 + 0.001 or cf.origin.y >= fold_l.pos + 12.0 - 0.001;
+            try test.expect(clear);
+        }
+    }
+
+    fold_c := hinge_android_fold_info(336.8, 841.1, 0, true);
+    bc := solve_board_layout(336.8, 841.1, foldResizeTest.ZFOLD_PORT_SAFE, fold_c);
+    try test.expectEqual(bc.form, BoardForm.stack);
+    try test.expect(!bc.is_folded());
+    try test.expect(!bc.has_rail());
+    try test.expect(bc.pitch >= 32.0);
+    try test.expect(foldResizeTest.frame_inside_eps(bc.safe_rect, bc.board_rect));
+    try test.expect(foldResizeTest.frame_inside_eps(bc.safe_rect, bc.back_chip_rect));
+
+    duo_flip_fold := FoldInfo{ orientation = .vertical, pos = 475.5, band_half = 12.0 };
+    duo_flip := solve_board_layout(951.0, 669.0, .{ top = 0.0, left = 84.0, bottom = 34.0, right = 0.0 }, duo_flip_fold);
+    try test.expect(!duo_flip.rail_on_left);
+    try test.expectApproxEqual(duo_flip.pitch, 64.0 as f32, 0.1 as f32);
+    try test.expect(foldResizeTest.frame_inside_eps(duo_flip.safe_rect, duo_flip.back_chip_rect));
+    try test.expect(duo_flip.back_chip_rect.maxX() <= duo_flip.board_rect.origin.x + 0.05);
+    try test.expect(foldResizeTest.frames_disjoint_eps(duo_flip.back_chip_rect, duo_flip.board_rect));
+    try test.expect(foldResizeTest.frames_disjoint_eps(duo_flip.back_chip_rect, duo_flip.rail_rect));
+    try test.expect(duo_flip.back_chip_rect.midX() < duo_flip_fold.pos - duo_flip_fold.band_half);
+
+    all_forms : [6]BoardLayoutSpec = .[
+        solve_board_layout(402.0, 874.0, .{ top = 62.0, bottom = 34.0 }, .{}),
+        solve_board_layout(1133.0, 744.0, .{ top = 24.0, bottom = 20.0 }, .{}),
+        duo_flip,
+        bp,
+        bl,
+        bc,
+    ];
+    for sp in all_forms {
+        chip := sp.back_chip_frame();
+        try test.expect(chip.size.width >= 48.0 and chip.size.height >= 48.0);
+        try test.expect(foldResizeTest.frame_inside_eps(sp.safe_rect, chip));
+        try test.expect(foldResizeTest.frames_disjoint_eps(chip, sp.board_rect));
+        try test.expect(chip.midX() < sp.window.size.width * 0.5);
+    }
+}
+
+@test("Galaxy Z Fold map crests fit narrow verso typography and clear horizontal fold overhang") {
+    arena := mem.Arena.init(2 * 1024 * 1024);
+    defer arena.deinit();
+
+    push .{ allocator = arena } {
+        gc := GlyphCache{ parentAllocator = arena, dpiScale = 1.0, invDpi = 1.0 };
+        defer {
+            for f in gc.faces {
+                if f.shapeCtx != null {
+                    kb_text_shape.kbts_DestroyShapeContext(f.shapeCtx);
+                }
+            }
+            setGlobalFont(null);
+        }
+        try test.expect(gc.addFace(FONT_HUD_PATH, FONT_HUD_FAMILY, WEIGHT_SEMIBOLD));
+        try test.expect(gc.addFace(FONT_DISPLAY_PATH, FONT_DISPLAY_FAMILY, WEIGHT_BOLD));
+        setGlobalFont(*gc);
+
+        fold_p := hinge_android_fold_info(673.5, 841.1, 0, true);
+        mp := solve_map_layout(673.5, 841.1, foldResizeTest.ZFOLD_PORT_SAFE, fold_p);
+        try test.expectEqual(mp.form, MapForm.spread);
+        try test.expect(mp.crest_is_docked);
+        try test.expect(foldResizeTest.frame_inside_eps(mp.safe_rect, mp.crest_rect));
+        try test.expect(mp.crest_rect.maxX() <= fold_p.pos - fold_p.band_half + 0.05);
+        try test.expect(mp.crest_rect.size.width > 280.0);
+        try test.expect(map_crest_font_scale(*mp) < 1.0);
+        try test.expectApproxEqual(mp.crest_stat_em, tier_crest_stat_em(mp.tier) * mp.crest_font_scale, 1e-4 as f32);
+        try test.expectApproxEqual(mp.crest_level_em, tier_crest_level_em(mp.tier) * mp.crest_font_scale, 1e-4 as f32);
+
+        cs := mp.crest_rect.size.width / 301.0;
+        pad_x := 12.0 * cs;
+        col_w := (mp.crest_rect.size.width - 2.0 * pad_x) / 3.0;
+        stat_w := measure_styled_em("25,000", mp.crest_stat_em, font_hud(), true, 0.0);
+        try test.expect(stat_w + 0.25 * mp.crest_stat_em <= col_w);
+
+        duo_l_fold := FoldInfo{ orientation = .vertical, pos = 475.5, band_half = 12.0 };
+        duo_l := solve_map_layout(951.0, 669.0, .{ top = 0.0, left = 0.0, bottom = 34.0, right = 84.0 }, duo_l_fold);
+        try test.expectApproxEqual(duo_l.crest_rect.size.width, 400.0 as f32, 0.05 as f32);
+        try test.expectApproxEqual(map_crest_font_scale(*duo_l), 1.0 as f32, 1e-4 as f32);
+
+        fold_l := hinge_android_fold_info(841.1, 673.5, 1, true);
+        ml := solve_map_layout(841.1, 673.5, foldResizeTest.ZFOLD_LAND_SAFE, fold_l);
+        try test.expectEqual(ml.form, MapForm.scroll);
+        try test.expect(!ml.crest_is_docked);
+        try test.expect(ml.crest_play_diam >= 64.0);
+
+        fin_d_l := 56.0 * (ml.crest_rect.size.width / 301.0);
+        fin_top_l := ml.crest_rect.origin.y - fin_d_l * 0.5;
+        play_bot_l := ml.crest_rect.maxY() + ml.crest_play_diam * 0.5;
+        try test.expect(fin_top_l >= fold_l.pos + fold_l.band_half + 3.5);
+        try test.expect(play_bot_l <= 673.5 - foldResizeTest.ZFOLD_LAND_SAFE.bottom - 3.5);
+
+        duo_p_fold := FoldInfo{ orientation = .horizontal, pos = 475.5, band_half = 12.0 };
+        duo_p_safe := EdgeInsets{ top = 82.0, left = 0.0, bottom = 34.0, right = 0.0 };
+        mdp := solve_map_layout(669.0, 951.0, duo_p_safe, duo_p_fold);
+        fin_d_dp := 56.0 * (mdp.crest_rect.size.width / 301.0);
+        fin_top_dp := mdp.crest_rect.origin.y - fin_d_dp * 0.5;
+        play_bot_dp := mdp.crest_rect.maxY() + mdp.crest_play_diam * 0.5;
+        try test.expect(fin_top_dp >= duo_p_fold.pos + duo_p_fold.band_half + 3.5);
+        try test.expect(play_bot_dp <= 951.0 - duo_p_safe.bottom - 3.5);
+    }
+}

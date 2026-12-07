@@ -1,0 +1,291 @@
+@import "modules/std.sx";
+@import "board.sx";
+
+ForesightKind :: enum {
+    foresight;
+    resonance;
+}
+
+impl Default for ForesightKind {
+    default :: (self: *ForesightKind) { self.* = .foresight; }
+}
+
+ForesightCharge :: struct {
+    cells: [2]i64;
+}
+
+ForesightPayoff :: struct {
+    kind:   ForesightKind = .foresight;
+    focal:  i64 = 0;
+    forged: ?Gem = null;
+    pair:   ?PairComboKind = null;
+}
+
+ForesightGhost :: struct {
+    next:   Swap;
+    payoff: ForesightPayoff;
+    group:  [BOARD_CELLS]bool;
+}
+
+FORESIGHT_LINK_OFFSET :: 1;
+TACTICAL_MIN_MOVES    :: 2;
+
+swap_is_tactical_pair :: (board: *Board, a: Cell, b: Cell, allow: bool = true) -> bool {
+    if !allow return false;
+    if !board.is_active_cell(a.col, a.row) or !board.is_active_cell(b.col, b.row) return false;
+    if !adjacent(a, b) return false;
+    ga := board.at(a.col, a.row);
+    gb := board.at(b.col, b.row);
+    if ga == .empty or gb == .empty return false;
+    if gem_is_special(ga) and gem_is_special(gb) return false;
+    if !gem_is_special(ga) and !gem_is_special(gb) {
+        if ga == gb return false;
+        return !swap_legal(board, a, b);
+    }
+    sim := board.*;
+    swap(*sim, a, b);
+    find_matches(*sim).count() == 0
+}
+
+swap_is_tactical_candidate :: (board: *Board, a: Cell, b: Cell, allow: bool = true) -> bool {
+    if board.moves_remaining() < TACTICAL_MIN_MOVES return false;
+    swap_is_tactical_pair(board, a, b, allow)
+}
+
+commit_tactical_swap :: (board: *Board, sw: Swap, allow: bool = true) -> MoveReport {
+    if !swap_is_tactical_candidate(board, sw.a, sw.b, allow) return empty_report(board);
+    ga := board.at(sw.a.col, sw.a.row);
+    gb := board.at(sw.b.col, sw.b.row);
+    carried : ?Gem = if gem_is_special(ga) then ga else if gem_is_special(gb) then gb else null;
+    ia := Board.idx(sw.a.col, sw.a.row);
+    ib := Board.idx(sw.b.col, sw.b.row);
+
+    report := empty_report(board);
+    report.legal = true;
+    report.tactical = true;
+    report.carried = carried;
+    swap(board, sw.a, sw.b);
+    board.moves_made += 1;
+    board.foresight = ForesightCharge{ cells = .[ia, ib] };
+    report.reshuffled = reshuffle_if_deadlocked(board);
+    report.awarded = 0;
+    report.moves_remaining = board.moves_remaining();
+    report.stars = board.stars_earned();
+    report
+}
+
+private charge_has_cell :: (charge: ForesightCharge, cell: i64) -> bool =>
+    cell == charge.cells[0] or cell == charge.cells[1];
+
+private forged_special_rank :: (g: Gem) -> i64 => match g {
+    case .disco:    4;
+    case .bomb:     3;
+    case .rocket_h: 2;
+    case .rocket_v: 2;
+    case .seeker:   1;
+    else:           0;
+};
+
+private foresight_group_mask :: (
+    board: *Board,
+    matched: *[BOARD_CELLS]bool,
+    seed: i64,
+    out: *[BOARD_CELLS]bool,
+) -> i64 {
+    mem.fill(out.*, false);
+    if seed < 0 or seed >= BOARD_CELLS or !matched[seed] return 0;
+    color := board.cells[seed];
+    if !gem_is_normal(color) return 0;
+    queue : [BOARD_CELLS]i64 = ---;
+    qh : i64 = 0;
+    qt : i64 = 0;
+    queue[qt] = seed;
+    qt += 1;
+    out[seed] = true;
+    while qh < qt {
+        cur := queue[qh];
+        qh += 1;
+        cc := cur % BOARD_COLS;
+        cr := cur / BOARD_COLS;
+        if cc > 0 {
+            nb := cur - 1;
+            if matched[nb] and !out[nb] and board.cells[nb] == color {
+                out[nb] = true;
+                queue[qt] = nb;
+                qt += 1;
+            }
+        }
+        if cc + 1 < BOARD_COLS {
+            nb := cur + 1;
+            if matched[nb] and !out[nb] and board.cells[nb] == color {
+                out[nb] = true;
+                queue[qt] = nb;
+                qt += 1;
+            }
+        }
+        if cr > 0 {
+            nb := cur - BOARD_COLS;
+            if matched[nb] and !out[nb] and board.cells[nb] == color {
+                out[nb] = true;
+                queue[qt] = nb;
+                qt += 1;
+            }
+        }
+        if cr + 1 < BOARD_ROWS {
+            nb := cur + BOARD_COLS;
+            if matched[nb] and !out[nb] and board.cells[nb] == color {
+                out[nb] = true;
+                queue[qt] = nb;
+                qt += 1;
+            }
+        }
+    }
+    qt
+}
+
+// `board` already holds the post-swap cells; `pre` maps each cell back to its pre-swap location.
+foresight_payoff :: (board: *Board, act: MoveAction, plan: *MatchResolution) -> ?ForesightPayoff {
+    charge := board.foresight ?? return null;
+    sw : Swap = match act {
+        case .swap: |s| s;
+        case .activate: return null;
+    };
+    ia := Board.idx(sw.a.col, sw.a.row);
+    ib := Board.idx(sw.b.col, sw.b.row);
+    ga := board.cells[ia];
+    gb := board.cells[ib];
+
+    if gem_is_special(ga) and gem_is_special(gb) {
+        if !charge_has_cell(charge, ia) and !charge_has_cell(charge, ib) return null;
+        pair := classify_pair(ga, gb) ?? return null;
+        return ForesightPayoff{
+            kind = .resonance,
+            focal = ib,
+            forged = null,
+            pair = pair,
+        };
+    }
+    if gem_is_special(ga) or gem_is_special(gb) return null;
+    if plan.spawn_count <= 0 return null;
+
+    best : ?ForesightPayoff = null;
+    best_rank : i64 = 0;
+    best_len : i64 = 0;
+    grp : [BOARD_CELLS]bool;
+
+    for k in 0..plan.spawn_count {
+        sp := plan.spawns[k];
+        if !gem_is_special(sp.piece) continue;
+        grp_len := foresight_group_mask(board, *plan.matched, sp.cell, *grp);
+        if grp_len <= 0 continue;
+
+        touches_charge := false;
+        for c in 0..BOARD_CELLS {
+            if !grp[c] continue;
+            pre_c := if c == ia then ib else if c == ib then ia else c;
+            if charge_has_cell(charge, pre_c) {
+                touches_charge = true;
+                break;
+            }
+        }
+        if !touches_charge continue;
+
+        rank := forged_special_rank(sp.piece);
+        if best == null or rank > best_rank or (rank == best_rank and grp_len > best_len) {
+            best = ForesightPayoff{
+                kind = .foresight,
+                focal = sp.cell,
+                forged = sp.piece,
+                pair = null,
+            };
+            best_rank = rank;
+            best_len = grp_len;
+        }
+    }
+
+    best
+}
+
+private preview_rank :: (p: *ForesightPayoff, grp_count: i64) -> i64 => match p.kind {
+    case .resonance: 100000 + (if pk := p.pair { pair_bonus(pk) } else { 0 });
+    case .foresight: forged_special_rank(p.forged ?? .empty) * 1000 + grp_count;
+};
+
+foresight_preview :: (board: *Board, sw: Swap) -> ?ForesightGhost {
+    if !swap_is_tactical_candidate(board, sw.a, sw.b, true) return null;
+    sim := board.*;
+    ia := Board.idx(sw.a.col, sw.a.row);
+    ib := Board.idx(sw.b.col, sw.b.row);
+    swap(*sim, sw.a, sw.b);
+    charge := ForesightCharge{ cells = .[ia, ib] };
+    sim.foresight = charge;
+
+    best : ?ForesightGhost = null;
+    best_rank : i64 = 0;
+    empty_mr := MatchResolution{};
+
+    for row in 0..BOARD_ROWS {
+        for col in 0..BOARD_COLS {
+            if !sim.is_active_cell(col, row) continue;
+            p := Cell{ col = col, row = row };
+            ip := Board.idx(col, row);
+            gp := sim.cells[ip];
+            if gp == .empty continue;
+
+            for dir in 0..2 {
+                nc := col + (if dir == 0 then 1 else 0);
+                nr := row + (if dir == 1 then 1 else 0);
+                if nc >= BOARD_COLS or nr >= BOARD_ROWS or !sim.is_active_cell(nc, nr) continue;
+                q := Cell{ col = nc, row = nr };
+                iq := Board.idx(nc, nr);
+                gq := sim.cells[iq];
+                if gq == .empty continue;
+
+                if gem_is_special(gp) and gem_is_special(gq) {
+                    if !charge_has_cell(charge, ip) and !charge_has_cell(charge, iq) continue;
+                    cand_sw := if charge_has_cell(charge, ip)
+                        then Swap{ a = p, b = q }
+                        else Swap{ a = q, b = p };
+                    swap(*sim, cand_sw.a, cand_sw.b);
+                    pay := foresight_payoff(*sim, .swap(cand_sw), *empty_mr);
+                    swap(*sim, cand_sw.a, cand_sw.b);
+                    if pf := pay {
+                        r := preview_rank(*pf, 2);
+                        if best == null or r > best_rank {
+                            grp : [BOARD_CELLS]bool;
+                            grp[ip] = true;
+                            grp[iq] = true;
+                            best = ForesightGhost{ next = cand_sw, payoff = pf, group = grp };
+                            best_rank = r;
+                        }
+                    }
+                    continue;
+                }
+
+                if gem_is_special(gp) or gem_is_special(gq) continue;
+                if gp == gq continue;
+                if !swap_legal(*sim, p, q) continue;
+
+                swap(*sim, p, q);
+                mr := plan_matches(*sim, ip, iq);
+                if mr.spawn_count > 0 {
+                    if pf := foresight_payoff(*sim, .swap(Swap{ a = p, b = q }), *mr) {
+                        grp : [BOARD_CELLS]bool;
+                        grp_len := foresight_group_mask(*sim, *mr.matched, pf.focal, *grp);
+                        cand_sw := if grp[ip] and !grp[iq]
+                            then Swap{ a = q, b = p }
+                            else Swap{ a = p, b = q };
+                        r := preview_rank(*pf, grp_len);
+                        if best == null or r > best_rank {
+                            best = ForesightGhost{ next = cand_sw, payoff = pf, group = grp };
+                            best_rank = r;
+                        }
+                    }
+                }
+                swap(*sim, p, q);
+            }
+        }
+    }
+
+    best
+}

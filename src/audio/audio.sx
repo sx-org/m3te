@@ -28,8 +28,6 @@ inline match @host.os {
     else: {}
 }
 
-COMBO_CLIPS :: 5;
-
 private g_sfx_enabled   : atomic.Atomic(i64) = .{ value = 1 };
 private g_music_enabled : atomic.Atomic(i64) = .{ value = 0 };
 
@@ -40,17 +38,20 @@ inline if @host.os == .ios {
 
     // Own `alloc` avoids colliding with std Allocator.alloc UFCS.
     private AVAudioPlayer :: @ObjcClass("AVAudioPlayer", extends = NSObject) @extern() {
-        alloc              :: () -> *AVAudioPlayer;
-        initWithData_error :: (self: *Self, data: *void, outError: ?*void) -> ?*AVAudioPlayer;
-        prepareToPlay      :: (self: *Self) -> BOOL;
-        play               :: (self: *Self) -> BOOL;
-        pause              :: (self: *Self);
-        stop               :: (self: *Self);
-        isPlaying          :: (self: *Self) -> BOOL;
-        setCurrentTime     :: (self: *Self, time: f64);
-        setNumberOfLoops   :: (self: *Self, numberOfLoops: i64);
-        setVolume          :: (self: *Self, volume: f32);
-        setPan             :: (self: *Self, pan: f32);
+        alloc                  :: () -> *AVAudioPlayer;
+        initWithData_error     :: (self: *Self, data: *void, outError: ?*void) -> ?*AVAudioPlayer;
+        prepareToPlay          :: (self: *Self) -> BOOL;
+        play                   :: (self: *Self) -> BOOL;
+        playAtTime             :: (self: *Self, time: f64) -> BOOL;
+        deviceCurrentTime      :: (self: *Self) -> f64;
+        pause                  :: (self: *Self);
+        stop                   :: (self: *Self);
+        isPlaying              :: (self: *Self) -> BOOL;
+        setCurrentTime         :: (self: *Self, time: f64);
+        setNumberOfLoops       :: (self: *Self, numberOfLoops: i64);
+        setVolume              :: (self: *Self, volume: f32);
+        setVolume_fadeDuration :: (self: *Self, volume: f32, duration: f64);
+        setPan                 :: (self: *Self, pan: f32);
     }
 
     private IOS_SFX_VOICES :: 4;
@@ -59,7 +60,9 @@ inline if @host.os == .ios {
 
     private IosCuePool :: struct {
         voices: [IOS_SFX_VOICES]?*AVAudioPlayer;
-        next: i64;
+        count:  i64;
+        next:   i64;
+        loop:   bool;
     }
 
     private g_ios_sfx          : [AUDIO_CUE_COUNT]IosCuePool;
@@ -131,7 +134,50 @@ GameAudio :: struct {
         }
     }
 
-    play_cascade :: (self: *GameAudio, depth: i64) => self.play(((AudioCue.combo1 as i64) + cascade_cue_index(depth)) as AudioCue);
+    play_at :: (self: *GameAudio, cue: AudioCue, gain: f32, pan: f32 = 0.0, delay_ms: f32 = 0.0) {
+        if !self.loaded or g_sfx_enabled.load(.acquire) == 0 return;
+        inline match @host.os {
+            case .ios:     ios_play_cue_at(cue, gain, pan, delay_ms);
+            case .android: mixer_play_cue_at(cue, gain, pan, delay_ms);
+            case .macos:   mixer_play_cue_at(cue, gain, pan, delay_ms);
+            case .wasm:    mixer_play_cue_at(cue, gain, pan, delay_ms);
+            else: {
+                _ = cue;
+                _ = gain;
+                _ = pan;
+                _ = delay_ms;
+            }
+        }
+    }
+
+    stop_faded :: (self: *GameAudio, cue: AudioCue, fade_ms: f32) {
+        if !self.loaded return;
+        inline match @host.os {
+            case .ios:     ios_stop_cue_faded(cue, fade_ms);
+            case .android: mixer_stop_cue_faded(cue, fade_ms);
+            case .macos:   mixer_stop_cue_faded(cue, fade_ms);
+            case .wasm:    mixer_stop_cue_faded(cue, fade_ms);
+            else: {
+                _ = cue;
+                _ = fade_ms;
+            }
+        }
+    }
+
+    set_loop :: (self: *GameAudio, cue: AudioCue, on: bool) {
+        if !self.loaded return;
+        inline match @host.os {
+            case .ios:     ios_set_cue_loop(cue, on);
+            case .android: mixer_set_cue_loop(cue, on);
+            case .macos:   mixer_set_cue_loop(cue, on);
+            case .wasm:    mixer_set_cue_loop(cue, on);
+            else: {
+                _ = cue;
+                _ = on;
+            }
+        }
+    }
+
     play_star    :: (self: *GameAudio, idx: i64)   => self.play(((AudioCue.star1 as i64) + math.clamp(idx, 0, 2)) as AudioCue);
 }
 
@@ -275,7 +321,9 @@ inline if @host.os == .ios {
                 g_ios_sfx[cue].voices[j] = null;
             }
         }
+        g_ios_sfx[cue].count = 0;
         g_ios_sfx[cue].next = 0;
+        g_ios_sfx[cue].loop = false;
     }
 
     private ios_load_cue :: (cue: AudioCue) -> bool {
@@ -291,7 +339,8 @@ inline if @host.os == .ios {
             return false;
         };
         defer CFRelease(cfdata);
-        for v in 0..IOS_SFX_VOICES {
+        cap := math.clamp(cue_max_voices(cue), 1 as i64, IOS_SFX_VOICES);
+        for v in 0..cap {
             player := AVAudioPlayer.alloc().initWithData_error(cfdata, null) ?? {
                 ios_release_cue(cue);
                 ios_log("[sx] audio: load failed ", meta.asset_path);
@@ -301,7 +350,9 @@ inline if @host.os == .ios {
             player.prepareToPlay();
             g_ios_sfx[cue].voices[v] = player;
         }
+        g_ios_sfx[cue].count = cap;
         g_ios_sfx[cue].next = 0;
+        g_ios_sfx[cue].loop = false;
         ios_log("[sx] audio: loaded ", meta.asset_path);
         true
     }
@@ -309,31 +360,82 @@ inline if @host.os == .ios {
     private ios_sfx_init :: () -> bool {
         pool := objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
+        n : i64 = 0;
         for i in 0..AUDIO_CUE_COUNT {
-            if !ios_load_cue(i as AudioCue) {
-                for j in 0..AUDIO_CUE_COUNT { ios_release_cue(j as AudioCue); }
-                return false;
-            }
+            if ios_load_cue(i as AudioCue) { n += 1; }
+        }
+        if n != AUDIO_CUE_COUNT {
+            for j in 0..AUDIO_CUE_COUNT { ios_release_cue(j as AudioCue); }
+            return false;
         }
         true
     }
 
     private ios_play_cue_scaled :: (cue: AudioCue, gain: f32, pan: f32) {
-        pool_n : i64 = if cue == .globe_clink then math.min(IOS_SFX_VOICES, GLOBE_CLINK_MAX_VOICES) else IOS_SFX_VOICES;
-        slot := g_ios_sfx[cue].next % pool_n;
-        g_ios_sfx[cue].next = (slot + 1) % pool_n;
-        p := g_ios_sfx[cue].voices[slot] ?? return;
-        if p.isPlaying() != 0 { p.stop(); }
-        p.setVolume(math.clamp(IOS_SFX_VOLUME * gain, 0.0 as f32, 1.0 as f32));
-        p.setPan(math.clamp(pan, -1.0 as f32, 1.0 as f32));
-        p.setCurrentTime(0.0);
-        p.play();
+        ios_play_cue_at(cue, gain, pan, 0.0);
     }
 
     private ios_stop_cue :: (cue: AudioCue) {
-        for j in 0..IOS_SFX_VOICES {
+        pool_n := g_ios_sfx[cue].count;
+        for j in 0..pool_n {
             if p := g_ios_sfx[cue].voices[j] {
                 if p.isPlaying() != 0 { p.stop(); }
+            }
+        }
+    }
+
+    private ios_play_cue_at :: (cue: AudioCue, gain: f32, pan: f32, delay_ms: f32) {
+        pool_n := g_ios_sfx[cue].count;
+        if pool_n <= 0 return;
+        idle_slot : ?i64 = null;
+        for j in 0..pool_n {
+            idx := (g_ios_sfx[cue].next + j) % pool_n;
+            if p := g_ios_sfx[cue].voices[idx] {
+                if p.isPlaying() == 0 {
+                    idle_slot = idx;
+                    break;
+                }
+            }
+        }
+        slot := idle_slot ?? (g_ios_sfx[cue].next % pool_n);
+        g_ios_sfx[cue].next = (slot + 1) % pool_n;
+        p := g_ios_sfx[cue].voices[slot] ?? return;
+        if p.isPlaying() != 0 { p.stop(); }
+        p.setNumberOfLoops(if g_ios_sfx[cue].loop then -1 else 0);
+        p.setVolume(math.clamp(IOS_SFX_VOLUME * gain, 0.0 as f32, 1.0 as f32));
+        p.setPan(math.clamp(pan, -1.0 as f32, 1.0 as f32));
+        p.setCurrentTime(0.0);
+        if delay_ms > 0.0 {
+            _ = p.playAtTime(p.deviceCurrentTime() + (delay_ms as f64) / 1000.0);
+        } else {
+            _ = p.play();
+        }
+    }
+
+    private ios_stop_cue_faded :: (cue: AudioCue, fade_ms: f32) {
+        g_ios_sfx[cue].loop = false;
+        pool_n := g_ios_sfx[cue].count;
+        for j in 0..pool_n {
+            if p := g_ios_sfx[cue].voices[j] {
+                p.setNumberOfLoops(0);
+                if p.isPlaying() != 0 {
+                    if fade_ms > 0.0 {
+                        p.setVolume_fadeDuration(0.0, (fade_ms as f64) / 1000.0);
+                    } else {
+                        p.stop();
+                    }
+                }
+            }
+        }
+    }
+
+    private ios_set_cue_loop :: (cue: AudioCue, on: bool) {
+        g_ios_sfx[cue].loop = on;
+        loops : i64 = if on then -1 else 0;
+        pool_n := g_ios_sfx[cue].count;
+        for j in 0..pool_n {
+            if p := g_ios_sfx[cue].voices[j] {
+                p.setNumberOfLoops(loops);
             }
         }
     }
@@ -535,14 +637,10 @@ inline if @host.os == .ios {
     }
 }
 
-cascade_cue_name  :: (idx: i64)   -> string => AUDIO_CUES[(AudioCue.combo1 as i64) + math.clamp(idx, 0, COMBO_CLIPS - 1)].name;
-cascade_cue_index :: (depth: i64) -> i64    => math.clamp(depth - 1, 0, COMBO_CLIPS - 1);
-
 g_audio : *GameAudio = null;
 
 sfx_swap           :: ()           { if g_audio != null { g_audio.play(.swap); } }
 sfx_match          :: ()           { if g_audio != null { g_audio.play(.match); } }
-sfx_cascade        :: (depth: i64) { if g_audio != null { g_audio.play_cascade(depth); } }
 sfx_win            :: ()           { if g_audio != null { g_audio.play(.win); } }
 sfx_lose           :: ()           { if g_audio != null { g_audio.play(.lose); } }
 sfx_ui_tap         :: ()           { if g_audio != null { g_audio.play(.ui_tap); } }
@@ -561,9 +659,12 @@ sfx_tac_tension      :: ()                { if g_audio != null { g_audio.play(.t
 sfx_stop_tac_tension :: ()                { if g_audio != null { g_audio.stop(.tac_tension); } }
 sfx_tac_charged      :: ()                { if g_audio != null { g_audio.play(.tac_charged); } }
 sfx_tac_commit1      :: ()                { if g_audio != null { g_audio.play(.tac_commit1); } }
-sfx_tac_commit2      :: ()                { if g_audio != null { g_audio.play(.tac_commit2); } }
 sfx_tac_seat         :: ()                { if g_audio != null { g_audio.play(.tac_seat); } }
 sfx_tac_refused      :: ()                { if g_audio != null { g_audio.play(.tac_refused); } }
+
+audio_play_cue_at    :: (cue: AudioCue, gain: f32 = 1.0, pan: f32 = 0.0, delay_ms: f32 = 0.0) { if g_audio != null { g_audio.play_at(cue, gain, pan, delay_ms); } }
+audio_stop_cue_faded :: (cue: AudioCue, fade_ms: f32) { if g_audio != null { g_audio.stop_faded(cue, fade_ms); } }
+audio_set_cue_loop   :: (cue: AudioCue, on: bool) { if g_audio != null { g_audio.set_loop(cue, on); } }
 sfx_globe_edge       :: ()                { if g_audio != null { g_audio.play(.globe_edge); } }
 sfx_med_pluck        :: (gain: f32 = 1.0) { if g_audio != null { g_audio.play_scaled(.med_pluck, gain, 0.0); } }
 sfx_med_snap         :: (gain: f32 = 1.0) { if g_audio != null { g_audio.play_scaled(.med_snap, gain, 0.0); } }

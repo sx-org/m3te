@@ -2,6 +2,7 @@
 @import "modules/std/math.sx";
 @import "modules/ui/types.sx";
 @import "board.sx";
+@import "foresight.sx";
 
 SWAP_ANIM_DUR          :f32: 0.16;
 PAIR_FOREPLAY_DUR      :f32: 0.32;
@@ -12,7 +13,6 @@ CLEAR_ANIM_DUR         :f32: 0.14;
 
 TAC_COMMIT_ARC_DUR     :f32: 0.240;
 TAC_COMMIT_TOTAL_DUR   :f32: 0.300;
-TAC_PIP2_AT            :f32: 0.110;
 TAC_SEAT_AT            :f32: 0.240;
 TAC_DIGIT_ROLL_DUR     :f32: 0.100;
 TAC_SEAL_RING_DUR      :f32: 0.220;
@@ -58,6 +58,7 @@ HITSTOP_BOMB_DUR       :f32: 0.024;
 HITSTOP_SWIFT_DUR      :f32: 0.030;
 HITSTOP_PAIR_DUR       :f32: 0.040;
 HITSTOP_MEGA_BOMB_DUR  :f32: 0.060;
+HITSTOP_FORESIGHT_DUR  :f32: 0.060;
 
 RUMBLE_STARLANCE       :f32: 1.2;
 RUMBLE_NIGHTBLOOM      :f32: 2.0;
@@ -184,14 +185,15 @@ TacticalPhase :: enum {
 }
 
 TacticalEvents :: struct {
-    entered_tension: bool = false;
-    left_tension: bool = false;
-    crossed_q33: bool = false;
-    crossed_q66: bool = false;
-    became_charged: bool = false;
-    refused_pulse: bool = false;
+    entered_tension:       bool = false;
+    left_tension:          bool = false;
+    crossed_q33:           bool = false;
+    crossed_q66:           bool = false;
+    became_charged:        bool = false;
+    ghost_ready:           bool = false;
+    refused_pulse:         bool = false;
     cancelled_tap_preview: bool = false;
-    commit_swap: ?Swap = null;
+    commit_swap:           ?Swap = null;
 }
 
 TacticalReleaseKind :: enum {
@@ -227,6 +229,8 @@ TacticalGesture :: struct {
     had_tension: bool = false;
     q33_fired: bool = false;
     q66_fired: bool = false;
+    carry: ?Gem = null;
+    ghost: ?ForesightGhost = null;
 
     reset :: (self: *TacticalGesture) {
         self.* = .{};
@@ -273,10 +277,13 @@ TacticalGesture :: struct {
         board: *Board,
         allow_tactical: bool = true,
     ) -> bool {
-        if !swap_is_tactical_candidate(board, origin_cell, neighbor_cell, allow_tactical) {
+        if !swap_is_tactical_pair(board, origin_cell, neighbor_cell, allow_tactical) {
             self.reset();
             return false;
         }
+        ga := board.at(origin_cell.col, origin_cell.row);
+        gb := board.at(neighbor_cell.col, neighbor_cell.row);
+        carried : ?Gem = if gem_is_special(ga) then ga else if gem_is_special(gb) then gb else null;
         self.* = TacticalGesture{
             phase = .follow,
             active = true,
@@ -285,6 +292,7 @@ TacticalGesture :: struct {
             neighbor = neighbor_cell,
             axis_dx = axis_dx,
             axis_dy = axis_dy,
+            carry = carried,
         };
         true
     }
@@ -301,11 +309,11 @@ TacticalGesture :: struct {
         match self.phase {
             case .follow: {
                 if self.d_cells >= TAC_TENSION_ENTER {
-                    if swap_kind(board, self.origin, self.neighbor, allow_tactical) == .tactical {
+                    if swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
                         self.phase = .tension;
                         self.had_tension = true;
                         ev.entered_tension = true;
-                    } else if swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
+                    } else if swap_is_tactical_pair(board, self.origin, self.neighbor, allow_tactical) {
                         self.phase = .refused;
                         self.had_tension = true;
                         if !self.refused_pulsed {
@@ -317,16 +325,17 @@ TacticalGesture :: struct {
             }
             case .tension: {
                 if self.d_cells < TAC_TENSION_EXIT
-                or swap_kind(board, self.origin, self.neighbor, allow_tactical) != .tactical {
+                or !swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
                     self.phase = .follow;
                     ev.left_tension = true;
                 }
             }
             case .charged: {
                 if self.d_cells < TAC_TENSION_EXIT
-                or swap_kind(board, self.origin, self.neighbor, allow_tactical) != .tactical {
+                or !swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
                     self.phase = .follow;
                     self.flash_t = 0.0;
+                    self.ghost = null;
                     ev.left_tension = true;
                 }
             }
@@ -347,11 +356,11 @@ TacticalGesture :: struct {
         match self.phase {
             case .follow: {
                 if self.d_cells >= TAC_TENSION_ENTER {
-                    if swap_kind(board, self.origin, self.neighbor, allow_tactical) == .tactical {
+                    if swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
                         self.phase = .tension;
                         self.had_tension = true;
                         ev.entered_tension = true;
-                    } else if swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
+                    } else if swap_is_tactical_pair(board, self.origin, self.neighbor, allow_tactical) {
                         self.phase = .refused;
                         self.had_tension = true;
                         if !self.refused_pulsed {
@@ -376,7 +385,7 @@ TacticalGesture :: struct {
         match self.phase {
             case .tension: {
                 if self.d_cells < TAC_TENSION_EXIT
-                or swap_kind(board, self.origin, self.neighbor, allow_tactical) != .tactical {
+                or !swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
                     self.phase = .follow;
                     ev.left_tension = true;
                     self.q = math.max(0.0, self.q - (dt / TAC_CHARGE_DUR) * TAC_DRAIN_MULT);
@@ -396,15 +405,18 @@ TacticalGesture :: struct {
                         self.q = 1.0;
                         self.phase = .charged;
                         self.flash_t = TAC_FLASH_DUR;
+                        self.ghost = foresight_preview(board, Swap{ a = self.origin, b = self.neighbor });
                         ev.became_charged = true;
+                        ev.ghost_ready = self.ghost != null;
                     }
                 }
             }
             case .charged: {
                 if self.d_cells < TAC_TENSION_EXIT
-                or swap_kind(board, self.origin, self.neighbor, allow_tactical) != .tactical {
+                or !swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
                     self.phase = .follow;
                     self.flash_t = 0.0;
+                    self.ghost = null;
                     ev.left_tension = true;
                 } else if self.flash_t > 0.0 {
                     self.flash_t = math.max(0.0, self.flash_t - dt);
@@ -438,7 +450,7 @@ TacticalGesture :: struct {
         sw := Swap{ a = self.origin, b = self.neighbor };
         can_commit := self.phase == .charged
             and self.d_cells >= TAC_TENSION_EXIT
-            and swap_kind(board, self.origin, self.neighbor, allow_tactical) == .tactical;
+            and swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical);
         self.reset();
         if can_commit return TacticalReleaseResult{ kind = .commit, swap = sw };
         TacticalReleaseResult{ kind = .reject, swap = sw }
@@ -456,9 +468,9 @@ TacticalGesture :: struct {
             same_pair := (a == self.origin and b == self.neighbor)
                 or (a == self.neighbor and b == self.origin);
             if same_pair {
-                if swap_kind(board, self.origin, self.neighbor, allow_tactical) == .tactical {
+                if swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
                     ev.commit_swap = Swap{ a = self.origin, b = self.neighbor };
-                } else if swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
+                } else if swap_is_tactical_pair(board, self.origin, self.neighbor, allow_tactical) {
                     ev.refused_pulse = true;
                 } else {
                     ev.cancelled_tap_preview = true;
@@ -470,8 +482,11 @@ TacticalGesture :: struct {
             self.reset();
         }
 
-        sk := swap_kind(board, a, b, allow_tactical);
-        if sk == .tactical {
+        if swap_is_tactical_candidate(board, a, b, allow_tactical) {
+            ga := board.at(a.col, a.row);
+            gb := board.at(b.col, b.row);
+            carried : ?Gem = if gem_is_special(ga) then ga else if gem_is_special(gb) then gb else null;
+            gh := foresight_preview(board, Swap{ a = a, b = b });
             self.* = TacticalGesture{
                 phase = .tap_preview,
                 active = true,
@@ -485,11 +500,14 @@ TacticalGesture :: struct {
                 tap_preview_rem = TAC_TAP_PREVIEW_DUR,
                 q33_fired = true,
                 q66_fired = true,
+                carry = carried,
+                ghost = gh,
             };
             ev.became_charged = true;
+            ev.ghost_ready = gh != null;
             return ev;
         }
-        if swap_is_tactical_candidate(board, a, b, allow_tactical) {
+        if swap_is_tactical_pair(board, a, b, allow_tactical) {
             ev.refused_pulse = true;
         }
         ev
@@ -505,9 +523,9 @@ TacticalGesture :: struct {
         if self.phase != .tap_preview return ev;
         if c := cell {
             if c == self.origin or c == self.neighbor {
-                if swap_kind(board, self.origin, self.neighbor, allow_tactical) == .tactical {
+                if swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
                     ev.commit_swap = Swap{ a = self.origin, b = self.neighbor };
-                } else if swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
+                } else if swap_is_tactical_pair(board, self.origin, self.neighbor, allow_tactical) {
                     ev.refused_pulse = true;
                 } else {
                     ev.cancelled_tap_preview = true;
@@ -990,6 +1008,100 @@ HitStopState :: struct {
     }
 }
 
+// Twin events skip their own impact hit-stop because Foresight already paid HITSTOP_FORESIGHT_DUR.
+event_hitstop_dur :: (ev: *SpecialEvent) -> f32 {
+    if ev.twin return 0.0;
+    match ev.kind {
+        case .bomb:          HITSTOP_BOMB_DUR;
+        case .mega_bomb:     HITSTOP_MEGA_BOMB_DUR;
+        case .seeker_flight: if ev.target != null then HITSTOP_SWIFT_DUR else 0.0;
+        else:                0.0;
+    }
+}
+
+event_hitstop_origin :: (ev: *SpecialEvent) -> ?i64 => match ev.kind {
+    case .bomb:          ev.origin;
+    case .mega_bomb:     ev.origin;
+    case .seeker_flight: ev.target;
+    else:                null;
+};
+
+event_impact_offset :: (rd: *AnimRound, ev_idx: i64) -> f32 {
+    ev : *SpecialEvent = *rd.events.items[ev_idx];
+    ev_t0 := event_start_time(rd, ev_idx);
+    ev_dur := event_duration(rd, ev);
+    match ev.kind {
+        case .bomb:           ev_t0 + 0.110;
+        case .mega_bomb:      ev_t0 + 0.180;
+        case .rocket_h:       ev_t0 + 0.050;
+        case .rocket_v:       ev_t0 + 0.050;
+        case .rocket_cross:   ev_t0 + 0.050;
+        case .mega_cross:     ev_t0 + 0.050;
+        case .seeker_flight:  ev_t0 + 0.92 * ev_dur;
+        case .disco_beams:    ev_t0 + 0.420;
+        case .disco_wipe:     ev_t0 + 0.040;
+        case .finale_convert: ev_t0;
+    }
+}
+
+AnimHitStopDriver :: struct {
+    foresight_fired: bool = false;
+    pair_fired:      bool = false;
+    round_idx:       ?i64 = null;
+    event_fired:     [64]bool;
+    total_granted:   f32 = 0.0;
+
+    reset :: (self: *AnimHitStopDriver) {
+        self.* = .{};
+    }
+
+    step :: (self: *AnimHitStopDriver, hs: *HitStopState, mv: *AnimMove, prev_e: f32, cur_e: f32) {
+        if !mv.legal return;
+        if !self.foresight_fired {
+            if fp := mv.foresight {
+                if cur_e >= mv.foresight_at {
+                    self.foresight_fired = true;
+                    before := hs.budget_used;
+                    hs.trigger(HITSTOP_FORESIGHT_DUR, fp.focal);
+                    self.total_granted += math.max(0.0, hs.budget_used - before);
+                }
+            }
+        }
+        if mv.pair_combo != null and mv.pair_combo != .bomb_bomb and mv.foresight == null
+        and !self.pair_fired and cur_e >= PAIR_FOREPLAY_DUR {
+            self.pair_fired = true;
+            before := hs.budget_used;
+            hs.trigger(HITSTOP_PAIR_DUR, Board.idx(mv.b.col, mv.b.row));
+            self.total_granted += math.max(0.0, hs.budget_used - before);
+        }
+        for *rd, k in mv.rounds, 0.. {
+            t_round := round_start_time(mv, k);
+            t_fall := t_round + round_clear_dur(rd);
+            if cur_e < t_round continue;
+            if self.round_idx != k and prev_e <= t_fall {
+                self.round_idx = k;
+                mem.fill(self.event_fired, false);
+            }
+            if self.round_idx == k {
+                clear_e := cur_e - t_round;
+                for *ev, ei in rd.events, 0.. {
+                    if ei >= 64 break;
+                    if self.event_fired[ei] continue;
+                    if clear_e >= event_impact_offset(rd, ei) {
+                        self.event_fired[ei] = true;
+                        dur := event_hitstop_dur(ev);
+                        if dur > 0.0 {
+                            before := hs.budget_used;
+                            hs.trigger(dur, event_hitstop_origin(ev));
+                            self.total_granted += math.max(0.0, hs.budget_used - before);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 RumbleState :: struct {
     amp: f32 = 0.0;
     dir_x: f32 = 1.0;
@@ -1086,20 +1198,23 @@ seeker_curve_pos :: (origin: i64, target: i64, t: f32) -> Point {
 }
 
 AnimMove :: struct {
-    legal: bool;
-    tactical: bool = false;
-    action: MoveAction = .activate(0);
-    a: Cell;
-    b: Cell;
-    pre: [BOARD_CELLS]Gem;
-    rounds: List(AnimRound);
-    timelines: List(RoundTimeline);
-    total_dur: f32 = 0.0;
-    final: [BOARD_CELLS]Gem;
-    awarded: i64;
-    pair_combo: ?PairComboKind;
+    legal:            bool;
+    tactical:         bool = false;
+    action:           MoveAction = .activate(0);
+    a:                Cell;
+    b:                Cell;
+    pre:              [BOARD_CELLS]Gem;
+    rounds:           List(AnimRound);
+    timelines:        List(RoundTimeline);
+    total_dur:        f32 = 0.0;
+    final:            [BOARD_CELLS]Gem;
+    awarded:          i64;
+    pair_combo:       ?PairComboKind;
     finale_triggered: bool;
-    reshuffled: bool;
+    reshuffled:       bool;
+    carried:          ?Gem = null;
+    foresight:        ?ForesightPayoff = null;
+    foresight_at:     f32 = 0.0;
 
     build_timelines :: (self: *AnimMove) {
         for *tl in self.timelines {
@@ -1113,6 +1228,9 @@ AnimMove :: struct {
             self.timelines.append(tl);
         }
         self.total_dur = t;
+        self.foresight_at = if self.foresight != null
+            then (if self.timelines.len > 0 then self.timelines.items[0].start_time else move_swap_dur(self))
+            else 0.0;
     }
 
     deinit :: (self: *AnimMove) {
@@ -1236,6 +1354,8 @@ plan_and_commit_action :: (board: *Board, act: MoveAction) -> AnimMove {
         pair_combo = rep.pair_combo,
         finale_triggered = rep.finale_triggered,
         reshuffled = rep.reshuffled,
+        carried = rep.carried,
+        foresight = rep.foresight,
     };
     mv.build_timelines();
     mv
@@ -1286,6 +1406,7 @@ plan_and_commit_tactical :: (board: *Board, a: Cell, b: Cell, allow_tactical: bo
         pair_combo = null,
         finale_triggered = false,
         reshuffled = rep.reshuffled,
+        carried = rep.carried,
     };
     mv.build_timelines();
     mv

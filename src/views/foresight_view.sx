@@ -1,0 +1,319 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/path.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/font.sx";
+@import "candy.sx";
+@import "src/game/board.sx";
+@import "src/game/board_layout.sx";
+@import "src/game/board_fx.sx";
+@import "src/game/foresight.sx";
+@import "src/game/foresight_fx.sx";
+
+private FORESIGHT_CHAMPAGNE      :: Color{ r = 0xF7, g = 0xE7, b = 0xCE, a = 255 };
+private FORESIGHT_SPECIAL_ATLAS_W :f32: 640.0;
+private FORESIGHT_BRACKET_DEG_S  :f32: 24.0;
+private FORESIGHT_CALLOUT_TRACK  :f32: 0.02;
+
+private foresight_stroke_scale :: (cell_size: f32) -> f32 =>
+    math.clamp(cell_size / 45.0, 0.8, 2.0);
+
+private alpha_u8 :: (alpha: f32) -> u8 =>
+    math.clamp(math.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5, 0.0, 255.0) as u8;
+
+private color_lerp :: (a: Color, b: Color, t: f32) -> Color => Color{
+    r = math.clamp(math.lerp(a.r as f32, b.r as f32, t) + 0.5, 0.0, 255.0) as u8,
+    g = math.clamp(math.lerp(a.g as f32, b.g as f32, t) + 0.5, 0.0, 255.0) as u8,
+    b = math.clamp(math.lerp(a.b as f32, b.b as f32, t) + 0.5, 0.0, 255.0) as u8,
+    a = 255,
+};
+
+private iridescent_sample :: (t: f32) -> Color {
+    tc := math.clamp(t, 0.0, 1.0) * 4.0;
+    idx := math.clamp(tc as i64, 0, 3);
+    frac := tc - (idx as f32);
+    color_lerp(FX_IRIDESCENT_TINTS[idx], FX_IRIDESCENT_TINTS[idx + 1], frac)
+}
+
+private append_corner_brackets :: (p: *Path, half: f32, arm: f32) {
+    a := math.min(arm, half * 0.92);
+    if half <= 0.5 or a <= 0.5 return;
+    signs : [2]f32 = .[ -1.0, 1.0 ];
+    for sy in signs {
+        for sx in signs {
+            p.moveTo(sx * (half - a), sy * half);
+            p.lineTo(sx * half, sy * half);
+            p.lineTo(sx * half, sy * (half - a));
+        }
+    }
+}
+
+foresight_callout_container :: (lay: *BoardLayout, focal: i64) -> Frame {
+    sx := lay.eff_seam_x();
+    sy := lay.eff_seam_y();
+    if sx > 0.0 and sx >= sy {
+        col := focal % BOARD_COLS;
+        return if col < 4 then lay.tray_a_grid_frame() else lay.tray_b_grid_frame();
+    }
+    if sy > 0.0 {
+        row := focal / BOARD_COLS;
+        return if row < 4 then lay.tray_a_grid_frame() else lay.tray_b_grid_frame();
+    }
+    lay.grid_frame()
+}
+
+private ForesightCalloutLayout :: struct {
+    text:  string;
+    cx:    f32;
+    cy:    f32;
+    size:  f32;
+    frame: Frame;
+}
+
+private compute_callout_layout :: (lay: *BoardLayout, fx: *ForesightFx) -> ?ForesightCalloutLayout {
+    kind := fx.callout ?? return null;
+    cs := lay.cell_size;
+    if cs <= 1.0 return null;
+    container := foresight_callout_container(lay, fx.focal);
+    if container.size.width <= 1.0 or container.size.height <= 1.0 return null;
+
+    txt := if kind == .foresight then "FORESIGHT!" else "RESONANCE!";
+    font := font_display();
+    max_w := container.size.width * 0.86;
+    base_sz := math.clamp(cs * 0.72, 18.0, 44.0);
+    contour_pad := 2.0 * math.max(1.0, 0.05 * base_sz);
+    fit_sz := fit_styled_font(txt, base_sz, math.max(12.0, max_w - contour_pad), font, false, FORESIGHT_CALLOUT_TRACK);
+    draw_sz := fit_sz * fx.callout_scale();
+    if draw_sz <= 1.0 return null;
+
+    tw := measure_styled_text(txt, draw_sz, font, false, FORESIGHT_CALLOUT_TRACK);
+    lm := lineMetrics(draw_sz, font);
+    half_w := tw * 0.5;
+    half_h := lm.height * 0.5;
+
+    fp := lay.cell_center(fx.focal % BOARD_COLS, fx.focal / BOARD_COLS);
+    min_cx := container.origin.x + half_w + 1.0;
+    max_cx := container.maxX() - half_w - 1.0;
+    cx := if max_cx >= min_cx then math.clamp(fp.x, min_cx, max_cx) else container.midX();
+
+    raw_cy := fp.y - cs * 0.55;
+    min_cy := container.origin.y + half_h + 1.0;
+    max_cy := container.maxY() - half_h - 1.0;
+    cy := if max_cy >= min_cy then math.clamp(raw_cy, min_cy, max_cy) else container.midY();
+
+    ForesightCalloutLayout{
+        text = txt,
+        cx = cx,
+        cy = cy,
+        size = draw_sz,
+        frame = Frame.make(cx - half_w, cy - half_h, tw, lm.height),
+    }
+}
+
+foresight_callout_frame :: (lay: *BoardLayout, fx: *ForesightFx) -> ?Frame {
+    cl := compute_callout_layout(lay, fx) ?? return null;
+    cl.frame
+}
+
+draw_foresight_brackets :: (
+    rc: *RenderContext,
+    lay: BoardLayout,
+    fx: *ForesightFx,
+    reduce_motion: bool,
+) {
+    cs := lay.cell_size;
+    if cs <= 1.0 return;
+
+    charge : ForesightCharge;
+    alpha : f32 = 0.0;
+    age : f32 = 0.0;
+    if c := fx.armed {
+        charge = c;
+        alpha = 1.0;
+        age = fx.armed_age;
+    } else if fa := fx.fade_age {
+        fc := fx.fade_charge ?? return;
+        charge = fc;
+        alpha = math.clamp(1.0 - fa / FORESIGHT_EXPIRE_FADE, 0.0, 1.0);
+        age = fx.fade_base_age + fa;
+    } else {
+        return;
+    }
+    if alpha <= 0.004 return;
+
+    scale := foresight_stroke_scale(cs);
+    rad_per_s := FORESIGHT_BRACKET_DEG_S * math.DEG2RAD;
+    outer_rot : f32 = if reduce_motion then 0.0 else age * rad_per_s;
+    inner_rot : f32 = if reduce_motion or cs < 40.0 then 0.0 else -age * rad_per_s;
+
+    half_out := 0.42 * cs;
+    arm_out := 0.22 * cs;
+    half_in := math.max(0.18 * cs, half_out - 3.0 * scale);
+    arm_in := 0.16 * cs;
+
+    outer_path := Path.init();
+    defer outer_path.deinit();
+    append_corner_brackets(*outer_path, half_out, arm_out);
+
+    inner_path := Path.init();
+    defer inner_path.deinit();
+    append_corner_brackets(*inner_path, half_in, arm_in);
+
+    outer_col := FX_TAC_GOLD.withAlpha(alpha_u8(0.95 * alpha));
+    inner_col := FX_TAC_AMBER.withAlpha(alpha_u8(0.88 * alpha));
+    outer_style := StrokeStyle{ width = 1.5 * scale, cap = .round, join = .round };
+    inner_style := StrokeStyle{ width = 1.0 * scale, cap = .round, join = .round };
+
+    for cell in charge.cells {
+        if cell < 0 or cell >= BOARD_CELLS continue;
+        pt := lay.cell_center(cell % BOARD_COLS, cell / BOARD_COLS);
+        xf_out := Affine.rotation(outer_rot).then(Affine.translation(pt.x, pt.y));
+        xf_in := Affine.rotation(inner_rot).then(Affine.translation(pt.x, pt.y));
+        rc.addStroke(*outer_path, outer_col, outer_style, xf_out);
+        rc.addStroke(*inner_path, inner_col, inner_style, xf_in);
+    }
+}
+
+private draw_special_silhouette_glyph :: (rc: *RenderContext, cx: f32, cy: f32, dim: f32, g: Gem, col: Color, scale: f32) {
+    r := dim * 0.36;
+    p := Path.init();
+    defer p.deinit();
+    match g {
+        case .rocket_h: {
+            p.moveTo(cx - r, cy);
+            p.lineTo(cx, cy - r * 0.42);
+            p.lineTo(cx + r, cy);
+            p.lineTo(cx, cy + r * 0.42);
+            p.close();
+            rc.addFill(*p, col);
+        }
+        case .rocket_v: {
+            p.moveTo(cx, cy - r);
+            p.lineTo(cx + r * 0.42, cy);
+            p.lineTo(cx, cy + r);
+            p.lineTo(cx - r * 0.42, cy);
+            p.close();
+            rc.addFill(*p, col);
+        }
+        case .bomb: {
+            p.addCircle(cx, cy, r * 0.85);
+            rc.addFill(*p, col);
+        }
+        case .seeker: {
+            p.moveTo(cx, cy - r);
+            p.lineTo(cx + r * 0.72, cy + r * 0.55);
+            p.lineTo(cx, cy + r * 0.22);
+            p.lineTo(cx - r * 0.72, cy + r * 0.55);
+            p.close();
+            rc.addFill(*p, col);
+        }
+        case .disco: {
+            p.addCircle(cx, cy, r * 0.90);
+            rc.addStroke(*p, col, StrokeStyle{ width = 1.6 * scale, cap = .round });
+            draw_sparkle_star(rc, cx, cy, r * 0.85, col);
+        }
+        else: {}
+    }
+}
+
+draw_foresight_ghost :: (
+    rc: *RenderContext,
+    lay: BoardLayout,
+    ghost: *ForesightGhost,
+    specials_tex: u32,
+) {
+    cs := lay.cell_size;
+    if cs <= 1.0 return;
+    scale := foresight_stroke_scale(cs);
+    sight_col := FORESIGHT_CHAMPAGNE.withAlpha(alpha_u8(0.55));
+    sight_style := StrokeStyle{ width = 1.25 * scale, cap = .round, join = .round };
+
+    line := Path.init();
+    defer line.deinit();
+    has_seg := false;
+
+    if ghost.payoff.kind == .resonance {
+        pa := lay.grid_pt((ghost.next.a.col as f32) + 0.5, (ghost.next.a.row as f32) + 0.5);
+        pb := lay.grid_pt((ghost.next.b.col as f32) + 0.5, (ghost.next.b.row as f32) + 0.5);
+        line.moveTo(pa.x, pa.y);
+        line.lineTo(pb.x, pb.y);
+        has_seg = true;
+    } else {
+        for row in 0..BOARD_ROWS {
+            for col in 0..BOARD_COLS {
+                i := Board.idx(col, row);
+                if !ghost.group[i] continue;
+                p0 := lay.grid_pt((col as f32) + 0.5, (row as f32) + 0.5);
+                if col + 1 < BOARD_COLS and ghost.group[Board.idx(col + 1, row)] {
+                    p1 := lay.grid_pt(((col + 1) as f32) + 0.5, (row as f32) + 0.5);
+                    line.moveTo(p0.x, p0.y);
+                    line.lineTo(p1.x, p1.y);
+                    has_seg = true;
+                }
+                if row + 1 < BOARD_ROWS and ghost.group[Board.idx(col, row + 1)] {
+                    p1 := lay.grid_pt((col as f32) + 0.5, ((row + 1) as f32) + 0.5);
+                    line.moveTo(p0.x, p0.y);
+                    line.lineTo(p1.x, p1.y);
+                    has_seg = true;
+                }
+            }
+        }
+    }
+
+    if has_seg {
+        rc.addStroke(*line, sight_col, sight_style);
+    }
+
+    if ghost.payoff.kind == .foresight {
+        if forged := ghost.payoff.forged {
+            focal := ghost.payoff.focal;
+            if 0 <= focal < BOARD_CELLS {
+                fc := lay.cell_center(focal % BOARD_COLS, focal / BOARD_COLS);
+                dim := cs * 0.92;
+                rect := Frame.make(fc.x - dim * 0.5, fc.y - dim * 0.5, dim, dim);
+                if specials_tex != 0 {
+                    if idx := gem_special_index(forged) {
+                        su := 1.0 / (SPECIAL_COUNT as f32);
+                        u0 := (idx as f32) * su;
+                        eps := 0.5 / FORESIGHT_SPECIAL_ATLAS_W;
+                        uv_min := Point{ x = u0 + eps, y = 0.0 };
+                        uv_max := Point{ x = u0 + su - eps, y = 1.0 };
+                        prev_op := rc.opacity;
+                        rc.pushOpacity(0.38);
+                        rc.addImageUv(rect, specials_tex, uv_min, uv_max);
+                        rc.popOpacity(prev_op);
+                    }
+                } else {
+                    draw_special_silhouette_glyph(rc, fc.x, fc.y, dim, forged,
+                        FORESIGHT_CHAMPAGNE.withAlpha(alpha_u8(0.38)), scale);
+                }
+            }
+        }
+    }
+}
+
+draw_foresight_callout :: (
+    rc: *RenderContext,
+    lay: BoardLayout,
+    fx: *ForesightFx,
+    bounds: Frame,
+) {
+    _ = bounds;
+    alpha := fx.callout_alpha();
+    if alpha <= 0.004 return;
+    cl := compute_callout_layout(*lay, fx) ?? return;
+
+    u := math.clamp(fx.callout_age / FORESIGHT_CALLOUT_LIFE, 0.0, 1.0);
+    stops : [3]GradientStop = .[
+        GradientStop{ at = 0.0, color = iridescent_sample(math.max(0.0, u - 0.18)) },
+        GradientStop{ at = 0.5, color = iridescent_sample(u) },
+        GradientStop{ at = 1.0, color = iridescent_sample(math.min(1.0, u + 0.18)) },
+    ];
+    paint : Paint = LinearGradient{
+        from = Point{ x = 0.0, y = 0.0 },
+        to = Point{ x = 1.0, y = 1.0 },
+        stops = stops[..],
+    };
+    draw_popup_text(rc, cl.cx, cl.cy, cl.text, cl.size, paint, font_display(), false, FORESIGHT_CALLOUT_TRACK, alpha);
+}

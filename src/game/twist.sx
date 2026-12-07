@@ -1,0 +1,600 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "board.sx";
+@import "levels.sx";
+
+TwistKind :: enum {
+    dew_glass;
+    clover_bloom;
+    amethyst_mirror;
+    ruby_geode;
+    constellation_socket;
+}
+
+impl Default for TwistKind {
+    default :: (self: *TwistKind) { self.* = .dew_glass; }
+}
+
+MirrorDir :: enum {
+    slash;
+    backslash;
+}
+
+impl Default for MirrorDir {
+    default :: (self: *MirrorDir) { self.* = .slash; }
+}
+
+MirrorState :: struct {
+    dir:        MirrorDir = .slash;
+    lit:        bool = false;
+    match_hits: u8 = 0;
+}
+
+SocketState :: struct {
+    ticks: u8 = 0; // lit at 8 ticks
+    note:  u8 = 0; // indexes SUMMIT_NOTES
+}
+
+CellTwist :: enum {
+    none;
+    dew;
+    clover;
+    mirror: MirrorState;
+    geode:  u8;
+    socket: SocketState;
+}
+
+impl Default for CellTwist {
+    default :: (self: *CellTwist) { self.* = .none; }
+}
+
+THREAD_MAX :: 8;
+
+StarThread :: struct {
+    a:      i64 = 0;
+    b:      i64 = 0;
+    welded: bool = false;
+}
+
+TwistField :: struct {
+    kind:         ?TwistKind = null;
+    cells:        [BOARD_CELLS]CellTwist;
+    threads:      [THREAD_MAX]StarThread;
+    thread_count: i64 = 0;
+    bloom_goal:   i64 = 0;
+    total:        i64 = 0;
+}
+
+HitSource :: enum {
+    match;
+    rocket;
+    bomb;
+    swift;
+    disco;
+    eruption;
+    twin;
+}
+
+BeamDir :: enum {
+    east;
+    west;
+    north;
+    south;
+}
+
+BEAM_MAX_PTS :: 18; // origin, 16 turns, exit
+
+BeamPolyline :: struct {
+    pts: [BEAM_MAX_PTS]u8;
+    len: u8 = 0;
+}
+
+SPECIAL_EVENT_MAX_BEAMS :: 12;
+
+TwistPlacement :: struct {
+    cell:  Cell;
+    twist: CellTwist;
+}
+
+ThreadSpec :: struct {
+    a: Cell;
+    b: Cell;
+}
+
+TwistEventKind :: enum {
+    dew_clear;
+    clover_bloom;
+    mirror_hit;
+    mirror_lit;
+    geode_crack;
+    geode_erupt;
+    socket_tick;
+    socket_lit;
+    line_weld;
+    objective_done;
+}
+
+impl Default for TwistEventKind {
+    default :: (self: *TwistEventKind) { self.* = .dew_clear; }
+}
+
+TwistEvent :: struct {
+    wave:    i64 = 0;
+    cell:    i64 = 0;
+    kind:    TwistEventKind = .dew_clear;
+    value:   u8 = 0;
+    partner: ?i64 = null;
+    bounce:  u8 = 0;
+}
+
+SOCKET_LIT_TICKS :: 8;
+
+emit_twist_event :: (st: *StepState, ev: TwistEvent) {
+    if list := st.twist_events {
+        list.append(ev);
+    }
+}
+
+private maybe_emit_objective_done :: (board: *Board, st: *StepState, cell: i64, wave: i64, rem_before: i64) {
+    if rem_before > 0 and objective_remaining(*board.twist) == 0 {
+        emit_twist_event(st, TwistEvent{
+            wave = wave,
+            cell = cell,
+            kind = .objective_done,
+            value = board.level_id as u8,
+        });
+    }
+}
+
+objective_remaining :: (tw: *TwistField) -> i64 {
+    kind := tw.kind ?? return 0;
+    match kind {
+        case .dew_glass: {
+            n : i64 = 0;
+            for c in tw.cells {
+                if c == .dew { n += 1; }
+            }
+            n
+        }
+        case .clover_bloom: {
+            n : i64 = 0;
+            for c in tw.cells {
+                if c == .clover { n += 1; }
+            }
+            math.max(0, tw.bloom_goal - n)
+        }
+        case .amethyst_mirror: {
+            n : i64 = 0;
+            for c in tw.cells {
+                match c {
+                    case .mirror: |m| { if !m.lit { n += 1; } }
+                    else: {}
+                }
+            }
+            n
+        }
+        case .ruby_geode: {
+            n : i64 = 0;
+            for c in tw.cells {
+                match c {
+                    case .geode: |cracks| { if cracks > 0 { n += 1; } }
+                    else: {}
+                }
+            }
+            n
+        }
+        case .constellation_socket: {
+            n : i64 = 0;
+            for k in 0..tw.thread_count {
+                if !tw.threads[k].welded { n += 1; }
+            }
+            n
+        }
+    }
+}
+
+twist_field_init_level :: (tw: *TwistField, lv: LevelSpec) {
+    tw.* = .{};
+    if lv.twists.len == 0 and lv.threads.len == 0 return;
+    tw.kind = match lv.zone {
+        case .dewdrop_shore:  TwistKind.dew_glass;
+        case .clover_glade:   TwistKind.clover_bloom;
+        case .amethyst_grove: TwistKind.amethyst_mirror;
+        case .ruby_cliffs:    TwistKind.ruby_geode;
+        case .star_summit:    TwistKind.constellation_socket;
+    };
+    for p in lv.twists {
+        if 0 <= p.cell.col < BOARD_COLS and 0 <= p.cell.row < BOARD_ROWS {
+            tw.cells[Board.idx(p.cell.col, p.cell.row)] = p.twist;
+        }
+    }
+    tc := math.min(lv.threads.len, THREAD_MAX);
+    tw.thread_count = tc;
+    for k in 0..tc {
+        ts := lv.threads[k];
+        tw.threads[k] = StarThread{
+            a = Board.idx(ts.a.col, ts.a.row),
+            b = Board.idx(ts.b.col, ts.b.row),
+            welded = false,
+        };
+    }
+    tw.bloom_goal = lv.bloom_goal ?? 0;
+    tw.total = objective_remaining(tw);
+}
+
+private socket_is_lit :: (tw: *TwistField, cell: i64) -> bool {
+    if cell < 0 or cell >= BOARD_CELLS return false;
+    match tw.cells[cell] {
+        case .socket: |s| s.ticks >= SOCKET_LIT_TICKS;
+        else: false;
+    }
+}
+
+private check_thread_welds :: (board: *Board, st: *StepState, wave: i64) {
+    for k in 0..board.twist.thread_count {
+        if board.twist.threads[k].welded continue;
+        a := board.twist.threads[k].a;
+        b := board.twist.threads[k].b;
+        if socket_is_lit(*board.twist, a) and socket_is_lit(*board.twist, b) {
+            board.twist.threads[k].welded = true;
+            emit_twist_event(st, TwistEvent{
+                wave = wave,
+                cell = a,
+                kind = .line_weld,
+                partner = b,
+            });
+        }
+    }
+}
+
+private add_socket_ticks :: (board: *Board, st: *StepState, cell: i64, add: u8, wave: i64) {
+    if !board.is_active(cell) return;
+    match board.twist.cells[cell] {
+        case .socket: |s| {
+            if s.ticks >= SOCKET_LIT_TICKS return;
+            rem_before := objective_remaining(*board.twist);
+            next := s;
+            sum := (s.ticks as i64) + (add as i64);
+            next.ticks = math.min(sum, SOCKET_LIT_TICKS) as u8;
+            board.twist.cells[cell] = .socket(next);
+            if next.ticks < SOCKET_LIT_TICKS {
+                emit_twist_event(st, TwistEvent{
+                    wave = wave,
+                    cell = cell,
+                    kind = .socket_tick,
+                    value = next.ticks,
+                });
+            } else {
+                emit_twist_event(st, TwistEvent{
+                    wave = wave,
+                    cell = cell,
+                    kind = .socket_lit,
+                    value = next.note,
+                });
+                check_thread_welds(board, st, wave);
+                maybe_emit_objective_done(board, st, cell, wave, rem_before);
+            }
+        }
+        else: {}
+    }
+}
+
+twist_on_hit :: (board: *Board, st: *StepState, cell: i64, src: HitSource, from_clover: bool, wave: i64) {
+    if !board.is_active(cell) return;
+    kind := board.twist.kind ?? return;
+    rem_before := objective_remaining(*board.twist);
+
+    match kind {
+        case .dew_glass: {
+            if board.twist.cells[cell] != .dew return;
+            board.twist.cells[cell] = .none;
+            rem_after := objective_remaining(*board.twist);
+            emit_twist_event(st, TwistEvent{
+                wave = wave,
+                cell = cell,
+                kind = .dew_clear,
+                value = math.min(rem_after, 255) as u8,
+            });
+            maybe_emit_objective_done(board, st, cell, wave, rem_before);
+        }
+        case .clover_bloom: {
+            if !from_clover and src != .swift return;
+            if board.twist.cells[cell] != .none return;
+            board.twist.cells[cell] = .clover;
+            same_wave := false;
+            if cw := st.clover_wave { same_wave = cw == wave; }
+            if !same_wave {
+                st.clover_wave = wave;
+                st.clover_wave_count = 0;
+            }
+            st.clover_wave_count += 1;
+            val := math.min(st.clover_wave_count, 255) as u8;
+            emit_twist_event(st, TwistEvent{
+                wave = wave,
+                cell = cell,
+                kind = .clover_bloom,
+                value = val,
+            });
+            if list := st.twist_events {
+                k := list.len - 2;
+                while k >= 0 {
+                    if list.items[k].kind == .clover_bloom and list.items[k].wave == wave {
+                        list.items[k].value = val;
+                    }
+                    k -= 1;
+                }
+            }
+            maybe_emit_objective_done(board, st, cell, wave, rem_before);
+        }
+        case .amethyst_mirror: {
+            match board.twist.cells[cell] {
+                case .mirror: |m| {
+                    if m.lit return;
+                    next := m;
+                    if src == .rocket or src == .swift or src == .twin {
+                        next.lit = true;
+                    } else {
+                        next.match_hits += 1;
+                        if next.match_hits >= 2 {
+                            next.lit = true;
+                        }
+                    }
+                    board.twist.cells[cell] = .mirror(next);
+                    if next.lit {
+                        emit_twist_event(st, TwistEvent{
+                            wave = wave,
+                            cell = cell,
+                            kind = .mirror_lit,
+                        });
+                        maybe_emit_objective_done(board, st, cell, wave, rem_before);
+                    }
+                }
+                else: {}
+            }
+        }
+        case .ruby_geode: {
+            match board.twist.cells[cell] {
+                case .geode: |hp| {
+                    if hp == 0 return;
+                    dmg : u8 = match src {
+                        case .match:    1;
+                        case .rocket:   1;
+                        case .swift:    1;
+                        case .disco:    1;
+                        case .eruption: 1;
+                        case .bomb:     2;
+                        case .twin:     3;
+                    };
+                    new_hp : u8 = if dmg >= hp then 0 else hp - dmg;
+                    if new_hp > 0 {
+                        board.twist.cells[cell] = .geode(new_hp);
+                        crack_num : u8 = if new_hp < 3 then 3 - new_hp else 1;
+                        emit_twist_event(st, TwistEvent{
+                            wave = wave,
+                            cell = cell,
+                            kind = .geode_crack,
+                            value = crack_num,
+                        });
+                    } else {
+                        board.twist.cells[cell] = .none;
+                        emit_twist_event(st, TwistEvent{
+                            wave = wave,
+                            cell = cell,
+                            kind = .geode_crack,
+                            value = 3,
+                        });
+                        emit_twist_event(st, TwistEvent{
+                            wave = wave,
+                            cell = cell,
+                            kind = .geode_erupt,
+                        });
+                        enqueue_eruption(st, cell, wave + 1);
+                        maybe_emit_objective_done(board, st, cell, wave, rem_before);
+                    }
+                }
+                else: {}
+            }
+        }
+        case .constellation_socket: {
+            add : u8 = if src == .match or src == .eruption then 4 else SOCKET_LIT_TICKS;
+            add_socket_ticks(board, st, cell, add, wave);
+        }
+    }
+}
+
+twist_on_fire_origin :: (board: *Board, st: *StepState, cell: i64, wave: i64) {
+    if !board.is_active(cell) return;
+    kind := board.twist.kind ?? return;
+    if kind != .constellation_socket return;
+    is_socket := match board.twist.cells[cell] {
+        case .socket: |_| true;
+        else: false;
+    };
+    if !is_socket return;
+
+    add_socket_ticks(board, st, cell, SOCKET_LIT_TICKS, wave);
+    for k in 0..board.twist.thread_count {
+        th := board.twist.threads[k];
+        if th.a == cell {
+            add_socket_ticks(board, st, th.b, 4, wave);
+        } else if th.b == cell {
+            add_socket_ticks(board, st, th.a, 4, wave);
+        }
+    }
+}
+
+private cell_adjacent_to_clover :: (board: *Board, cell: i64) -> bool {
+    c := cell % BOARD_COLS;
+    r := cell / BOARD_COLS;
+    if c > 0 and board.active[cell - 1] and board.twist.cells[cell - 1] == .clover return true;
+    if c + 1 < BOARD_COLS and board.active[cell + 1] and board.twist.cells[cell + 1] == .clover return true;
+    if r > 0 and board.active[cell - BOARD_COLS] and board.twist.cells[cell - BOARD_COLS] == .clover return true;
+    if r + 1 < BOARD_ROWS and board.active[cell + BOARD_COLS] and board.twist.cells[cell + BOARD_COLS] == .clover return true;
+    false
+}
+
+private cell_on_unwelded_thread :: (tw: *TwistField, cell: i64) -> bool {
+    for k in 0..tw.thread_count {
+        th := tw.threads[k];
+        if !th.welded and (th.a == cell or th.b == cell) return true;
+    }
+    false
+}
+
+objective_target :: (board: *Board, reserved: *[BOARD_CELLS]bool) -> ?i64 {
+    kind := board.twist.kind ?? return null;
+    if objective_remaining(*board.twist) == 0 return null;
+
+    best_cell : ?i64 = null;
+    best_prog : i64 = 0;
+
+    for i in 0..BOARD_CELLS {
+        if !board.active[i] or reserved[i] continue;
+        prog : ?i64 = null;
+        match kind {
+            case .dew_glass: {
+                if board.twist.cells[i] == .dew { prog = 1; }
+            }
+            case .clover_bloom: {
+                if board.twist.cells[i] != .clover {
+                    prog = if cell_adjacent_to_clover(board, i) then 2 else 1;
+                }
+            }
+            case .amethyst_mirror: {
+                match board.twist.cells[i] {
+                    case .mirror: |m| {
+                        if !m.lit { prog = 1 + (m.match_hits as i64); }
+                    }
+                    else: {}
+                }
+            }
+            case .ruby_geode: {
+                match board.twist.cells[i] {
+                    case .geode: |hp| {
+                        if hp > 0 { prog = 256 - (hp as i64); }
+                    }
+                    else: {}
+                }
+            }
+            case .constellation_socket: {
+                match board.twist.cells[i] {
+                    case .socket: |s| {
+                        if s.ticks < SOCKET_LIT_TICKS and cell_on_unwelded_thread(*board.twist, i) {
+                            prog = 1 + (s.ticks as i64);
+                        }
+                    }
+                    else: {}
+                }
+            }
+        }
+        if p := prog {
+            if best_cell == null or p > best_prog {
+                best_cell = i;
+                best_prog = p;
+            }
+        }
+    }
+    best_cell
+}
+
+mirror_reflect :: (dir: BeamDir, mdir: MirrorDir) -> BeamDir => match mdir {
+    case .slash: match dir {
+        case .east:  .north;
+        case .north: .east;
+        case .west:  .south;
+        case .south: .west;
+    };
+    case .backslash: match dir {
+        case .east:  .south;
+        case .south: .east;
+        case .west:  .north;
+        case .north: .west;
+    };
+};
+
+private beam_dc :: (dir: BeamDir) -> i64 => match dir {
+    case .east:  1;
+    case .west:  -1;
+    case .north: 0;
+    case .south: 0;
+};
+
+private beam_dr :: (dir: BeamDir) -> i64 => match dir {
+    case .east:  0;
+    case .west:  0;
+    case .north: -1;
+    case .south: 1;
+};
+
+trace_beam :: (
+    board: *Board,
+    origin: i64,
+    dir: BeamDir,
+    visited: *[BOARD_CELLS * 4]bool,
+    hits: *[BOARD_CELLS]bool,
+    out: *BeamPolyline,
+) {
+    out.* = .{};
+    if origin < 0 or origin >= BOARD_CELLS return;
+    out.pts[0] = origin as u8;
+    out.len = 1;
+    if board.active[origin] {
+        hits[origin] = true;
+    }
+
+    cur := origin;
+    d := dir;
+    while true {
+        v_idx := cur * 4 + (d as i64);
+        if visited[v_idx] {
+            if out.len < BEAM_MAX_PTS and out.pts[(out.len as i64) - 1] != (cur as u8) {
+                out.pts[out.len as i64] = cur as u8;
+                out.len += 1;
+            }
+            return;
+        }
+        visited[v_idx] = true;
+
+        nc := (cur % BOARD_COLS) + beam_dc(d);
+        nr := (cur / BOARD_COLS) + beam_dr(d);
+        if nc < 0 or nc >= BOARD_COLS or nr < 0 or nr >= BOARD_ROWS {
+            if out.len < BEAM_MAX_PTS and out.pts[(out.len as i64) - 1] != (cur as u8) {
+                out.pts[out.len as i64] = cur as u8;
+                out.len += 1;
+            }
+            return;
+        }
+
+        cur = Board.idx(nc, nr);
+        if !board.active[cur] continue;
+        hits[cur] = true;
+
+        if cur != origin {
+            match board.twist.cells[cur] {
+                case .mirror: |m| {
+                    if out.len < BEAM_MAX_PTS and out.pts[(out.len as i64) - 1] != (cur as u8) {
+                        out.pts[out.len as i64] = cur as u8;
+                        out.len += 1;
+                    }
+                    d = mirror_reflect(d, m.dir);
+                }
+                else: {}
+            }
+        }
+    }
+}
+
+special_beam_preview :: (board: *Board, origin: i64, horiz: bool, out: *[2]BeamPolyline) {
+    out[0] = .{};
+    out[1] = .{};
+    if !board.is_active(origin) return;
+    visited : [BOARD_CELLS * 4]bool;
+    hits : [BOARD_CELLS]bool;
+    if horiz {
+        trace_beam(board, origin, .east, *visited, *hits, *out[0]);
+        trace_beam(board, origin, .west, *visited, *hits, *out[1]);
+    } else {
+        trace_beam(board, origin, .north, *visited, *hits, *out[0]);
+        trace_beam(board, origin, .south, *visited, *hits, *out[1]);
+    }
+}

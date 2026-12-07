@@ -3,11 +3,13 @@
 @import "modules/ui/types.sx";
 @import "modules/ui/path.sx";
 @import "modules/ui/render.sx";
+@import "levels.sx";
 @import "board.sx";
+@import "foresight.sx";
 @import "layout_tier.sx";
 @import "board_layout.sx";
 
-// save.seen_tips bit positions; bit 1 is reserved; bits 11..31 stay 0.
+// save.seen_tips bit positions; bit 1 is reserved; bits 12..31 stay 0.
 TIP_MAP_START      :u32: 0;
 TIP_CREST_PLAY     :u32: 1;
 TIP_FIRST_SWAP     :u32: 2;
@@ -19,7 +21,8 @@ TIP_PRISM_ORB      :u32: 7;
 TIP_MEGA_COMBO     :u32: 8;
 TIP_TACTICAL_SHOWN :u32: 9;
 TIP_TACTICAL_DONE  :u32: 10;
-TIP_VALID_MASK     :u32: 0x07FF;
+TIP_FORESIGHT_DONE :u32: 11;
+TIP_VALID_MASK     :u32: 0x0FFF;
 
 GUIDE_REF_W        :f32: 402.0;
 GUIDE_MAX_HOLES    :: 64;
@@ -49,7 +52,7 @@ DELAY_TACTICAL_PROACTIVE :f32: 5.000;
 TACTICAL_PROACTIVE_DUR   :f32: 2.200;
 TACTICAL_REACTIVE_MAX        :: 3;
 TACTICAL_PROACTIVE_MIN_MOVES :: 6;
-TACTICAL_PROACTIVE_MIN_LEVEL :: 6;
+TACTICAL_PROACTIVE_MIN_LEVEL :: 3;
 
 VEIL_ALPHA_MAP_FULL      :f32: 0.42;
 VEIL_ALPHA_MAP_SOFT      :f32: 0.20;
@@ -85,7 +88,7 @@ private GUIDE_GEM_TINTS : [GEM_COUNT]Color : .[
 ];
 
 tip_bit_mask :: (bit: u32) -> u32 =>
-    if bit <= TIP_TACTICAL_DONE then (1 as u32) << bit else 0 as u32;
+    if bit <= TIP_FORESIGHT_DONE then (1 as u32) << bit else 0 as u32;
 
 tip_seen :: (seen_tips: u32, bit: u32) -> bool {
     m := tip_bit_mask(bit);
@@ -134,6 +137,7 @@ GuideTipKind :: enum {
     mega_combo;
     tactical_proactive;
     tactical_reactive;
+    foresight_payoff;
 }
 
 tip_kind_bit :: (kind: GuideTipKind) -> ?u32 => match kind {
@@ -148,6 +152,7 @@ tip_kind_bit :: (kind: GuideTipKind) -> ?u32 => match kind {
     case .mega_combo:         TIP_MEGA_COMBO;
     case .tactical_proactive: TIP_TACTICAL_SHOWN;
     case .tactical_reactive:  TIP_TACTICAL_DONE;
+    case .foresight_payoff:   TIP_FORESIGHT_DONE;
 };
 
 tip_kind_is_demo :: (kind: GuideTipKind) -> bool => match kind {
@@ -192,6 +197,7 @@ guide_demo_peak_ms :: (kind: GuideTipKind) -> f32 => match kind {
     case .mega_combo:         1550.0;
     case .tactical_proactive: 1100.0;
     case .tactical_reactive:  500.0;
+    case .foresight_payoff:   900.0;
     case .none:               0.0;
 };
 
@@ -238,6 +244,7 @@ GuideBoardContext :: struct {
     tactical_q: f32 = 0.0;
     tactical_a: ?i64 = null;
     tactical_b: ?i64 = null;
+    foresight: ?ForesightCharge = null;
 }
 
 GuideMapContext :: struct {
@@ -312,6 +319,7 @@ GuideState :: struct {
     tactical_reactive_count: i64 = 0;
     reactive_in_gesture: bool = false;
     reactive_q: f32 = 0.0;
+    foresight_next: ?Swap = null;
 
     mover_cell: ?i64 = null;
     dest_cell: ?i64 = null;
@@ -351,6 +359,7 @@ GuideState :: struct {
         self.demo_shown_this_settle = false;
         self.reactive_in_gesture = false;
         self.reactive_q = 0.0;
+        self.foresight_next = null;
         clear_targets(self);
         for *sp in self.specials { sp.* = .{}; }
         self.next_special_seq = 1;
@@ -471,6 +480,22 @@ GuideState :: struct {
         self.reactive_in_gesture = false;
         self.reactive_q = 0.0;
         tip_mark_bit(seen_tips, TIP_TACTICAL_DONE)
+    }
+
+    on_foresight_armed :: (self: *GuideState, ghost: ?ForesightGhost, seen_tips: u32 = 0) {
+        if tip_seen(seen_tips, TIP_FORESIGHT_DONE) {
+            self.foresight_next = null;
+            return;
+        }
+        self.foresight_next = if g := ghost { g.next } else { null };
+    }
+
+    on_foresight_paid :: (self: *GuideState, seen_tips: *u32) -> bool {
+        self.foresight_next = null;
+        if self.active == .foresight_payoff {
+            begin_yield_from_active(self);
+        }
+        tip_mark_bit(seen_tips, TIP_FORESIGHT_DONE)
     }
 
     light_alpha_mul :: (self: *GuideState) -> f32 {
@@ -669,6 +694,14 @@ GuideState :: struct {
             }
         }
 
+        if ctx.foresight == null or tip_seen(seen_tips.*, TIP_FORESIGHT_DONE) {
+            self.foresight_next = null;
+            if self.active == .foresight_payoff {
+                begin_yield_from_active(self);
+                return GuideTickResult{ active = self.active };
+            }
+        }
+
         if !ctx.settled or ctx.cascade_running {
             self.board_settle_timer = 0.0;
             self.board_idle_timer = 0.0;
@@ -734,6 +767,17 @@ GuideState :: struct {
             return GuideTickResult{ active = self.active };
         }
 
+        if ctx.foresight != null and !tip_seen(seen_tips.*, TIP_FORESIGHT_DONE) {
+            if fn_sw := self.foresight_next {
+                if !swap_legal(board, fn_sw.a, fn_sw.b) {
+                    self.foresight_next = null;
+                } else if self.board_settle_timer >= DELAY_SPECIAL_DEMO {
+                    activate_foresight_payoff(self, fn_sw);
+                    return GuideTickResult{ active = self.active };
+                }
+            }
+        }
+
         // Single-special demos run before Mega Combo, one per settle in creation order.
         if !self.demo_shown_this_settle and self.demo_cooldown <= 0.0 and self.board_settle_timer >= DELAY_SPECIAL_DEMO {
             best_cell : ?i64 = null;
@@ -779,7 +823,7 @@ GuideState :: struct {
             and !tip_seen(seen_tips.*, TIP_TACTICAL_DONE)
             and ctx.moves_remaining >= TACTICAL_PROACTIVE_MIN_MOVES
             and self.board_idle_timer >= DELAY_TACTICAL_PROACTIVE {
-                if tp := guide_find_tactical_pair(board, ctx.fold_orient) {
+                if tp := guide_find_tactical_pair(board, ctx.fold_orient, ctx.level) {
                     activate_tactical_proactive(self, tp.a, tp.b);
                     self.demo_shown_this_settle = true;
                     marked : ?u32 = null;
@@ -895,6 +939,7 @@ private compute_active_veil_alpha :: (self: *GuideState) -> f32 {
         case .mega_combo:         VEIL_ALPHA_MEGA;
         case .tactical_proactive: VEIL_ALPHA_TACTICAL;
         case .tactical_reactive:  VEIL_ALPHA_TACTICAL;
+        case .foresight_payoff:   VEIL_ALPHA_TACTICAL;
         case .none:               0.0;
     };
     in_mul := if self.elapsed < VEIL_FADE_IN_DUR
@@ -1003,6 +1048,19 @@ private activate_tactical_proactive :: (self: *GuideState, a: i64, b: i64) {
     self.effective_veil_alpha = compute_active_veil_alpha(self);
 }
 
+private activate_foresight_payoff :: (self: *GuideState, sw: Swap) {
+    clear_targets(self);
+    self.active = .foresight_payoff;
+    self.elapsed = 0.0;
+    a_idx := Board.idx(sw.a.col, sw.a.row);
+    b_idx := Board.idx(sw.b.col, sw.b.row);
+    self.mover_cell = a_idx;
+    self.dest_cell = b_idx;
+    self.pair_a = a_idx;
+    self.pair_b = b_idx;
+    self.effective_veil_alpha = compute_active_veil_alpha(self);
+}
+
 // Freezes state for a capture frame. `null` selects guide_demo_peak_ms for finite demos
 // (0 for action tips); explicit values are scene time since settle (action) or tip-local time (demo).
 guide_freeze_for_scene :: (
@@ -1106,10 +1164,32 @@ guide_freeze_at_tip_time :: (
                 }
                 case .tactical_proactive: {
                     if state.pair_a == null or state.pair_b == null {
-                        if tp := guide_find_tactical_pair(b, c.fold_orient) {
+                        if tp := guide_find_tactical_pair(b, c.fold_orient, c.level) {
                             state.pair_a = tp.a;
                             state.pair_b = tp.b;
                         }
+                    }
+                }
+                case .foresight_payoff: {
+                    if sw := state.foresight_next {
+                        a_idx := Board.idx(sw.a.col, sw.a.row);
+                        b_idx := Board.idx(sw.b.col, sw.b.row);
+                        state.mover_cell = a_idx;
+                        state.dest_cell = b_idx;
+                        state.pair_a = a_idx;
+                        state.pair_b = b_idx;
+                    } else if c.tactical_a != null and c.tactical_b != null {
+                        state.mover_cell = c.tactical_a;
+                        state.dest_cell = c.tactical_b;
+                        state.pair_a = c.tactical_a;
+                        state.pair_b = c.tactical_b;
+                    } else if trap := level(c.level).trap {
+                        a_idx := Board.idx(trap.payoff.a.col, trap.payoff.a.row);
+                        b_idx := Board.idx(trap.payoff.b.col, trap.payoff.b.row);
+                        state.mover_cell = a_idx;
+                        state.dest_cell = b_idx;
+                        state.pair_a = a_idx;
+                        state.pair_b = b_idx;
                     }
                 }
                 else: {}
@@ -1427,7 +1507,17 @@ guide_find_mega_pair :: (board: *Board, fold_orient: FoldOrientation = .none) ->
     best
 }
 
-guide_find_tactical_pair :: (board: *Board, fold_orient: FoldOrientation = .none) -> ?GuidePair {
+guide_find_tactical_pair :: (board: *Board, fold_orient: FoldOrientation = .none, level_id: ?i64 = null) -> ?GuidePair {
+    if lv_id := level_id {
+        if trap := level(lv_id).trap {
+            if swap_is_tactical_candidate(board, trap.carry.a, trap.carry.b, true) {
+                return GuidePair{
+                    a = Board.idx(trap.carry.a.col, trap.carry.a.row),
+                    b = Board.idx(trap.carry.b.col, trap.carry.b.row),
+                };
+            }
+        }
+    }
     best : ?GuidePair = null;
     for row in 0..BOARD_ROWS {
         for col in 0..BOARD_COLS {
@@ -1617,6 +1707,10 @@ guide_lit_cells :: (state: *GuideState, out_lit: *[BOARD_CELLS]bool) {
             if pb := state.pair_b { out_lit[pb] = true; }
         }
         case .tactical_reactive: {
+            if pa := state.pair_a { out_lit[pa] = true; }
+            if pb := state.pair_b { out_lit[pb] = true; }
+        }
+        case .foresight_payoff: {
             if pa := state.pair_a { out_lit[pa] = true; }
             if pb := state.pair_b { out_lit[pb] = true; }
         }
@@ -3145,6 +3239,59 @@ private draw_tactical_demo :: (
     }
 }
 
+private draw_foresight_payoff_overlay :: (
+    rc: *RenderContext,
+    state: *GuideState,
+    bounds: Frame,
+    lay: *BoardLayout,
+    s: f32,
+    a: f32,
+    light_mul: f32,
+) {
+    pa_idx := state.pair_a ?? return;
+    pb_idx := state.pair_b ?? return;
+    c := lay.cell_size;
+    pa := cell_center_pt(lay, pa_idx);
+    pb := cell_center_pt(lay, pb_idx);
+    cap_r := 0.5 * c + 4.0 * s;
+
+    holes : [1]GuideHole = .[
+        .capsule(GuideHoleCapsule{ p0 = pa, p1 = pb, r = cap_r }),
+    ];
+    draw_tip_veil(rc, bounds, holes[..], a, 10.0 * s);
+
+    if state.reduce_motion {
+        draw_tip_glint_static(rc, pa.x, pa.y, 12.0 * s, GUIDE_CHARGED_GOLD, light_mul);
+        df := cell_frame_rect(lay, pb_idx).expand(-2.0 * s);
+        rc.addStrokedRect(df, COLOR_TRANSPARENT, tint_a(GUIDE_CHARGED_GOLD, 0.80 * light_mul), 1.8 * s, 8.0 * s);
+        return;
+    }
+
+    tc := fmod_pos(state.elapsed, CYCLE_FIRST_SWAP);
+    if tc >= 0.060 and tc <= 0.280 {
+        draw_tip_glint(rc, pa.x, pa.y, 11.5 * s, GUIDE_CHARGED_GOLD, (tc - 0.060) / 0.220, 0.0, light_mul);
+    }
+    if tc >= 0.250 and tc <= 1.150 {
+        if tc <= 0.770 {
+            draw_tip_wisp(rc, pa, pb, (tc - 0.250) / 0.520, s, light_mul, 1.0);
+        } else if tc <= 0.950 {
+            tf := math.clamp(1.0 - (tc - 0.770) / 0.140, 0.0, 1.0);
+            draw_tip_wisp(rc, pa, pb, 1.0, s, light_mul, tf);
+        } else {
+            wa := math.clamp(1.0 - (tc - 0.950) / 0.200, 0.0, 1.0);
+            draw_tip_wisp(rc, pa, pb, 1.0, s, wa * light_mul, 0.0);
+        }
+    }
+    if tc >= 0.750 and tc <= 1.250 {
+        u := (tc - 0.750) / 0.500;
+        ring_a := 0.75 * math.sin(math.PI * u) * light_mul;
+        if ring_a > 0.005 {
+            df := cell_frame_rect(lay, pb_idx).expand(-2.0 * s);
+            rc.addStrokedRect(df, COLOR_TRANSPARENT, tint_a(GUIDE_CHARGED_GOLD, ring_a), 1.8 * s, 8.0 * s);
+        }
+    }
+}
+
 private draw_first_swap_overlay :: (
     rc: *RenderContext,
     state: *GuideState,
@@ -3295,6 +3442,9 @@ guide_draw_board_overlay :: (
         }
         case .tactical_reactive: {
             draw_tactical_demo(rc, state, bounds, *lay, moves_rect, s, a, light_mul, false);
+        }
+        case .foresight_payoff: {
+            draw_foresight_payoff_overlay(rc, state, bounds, *lay, s, a, light_mul);
         }
         else: {}
     }

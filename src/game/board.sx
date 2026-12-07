@@ -1,6 +1,8 @@
 @import "modules/std.sx";
 @import "modules/std/math.sx";
 @import "levels.sx";
+@import "twist.sx";
+@import "foresight.sx";
 
 GEM_COUNT     :: 6;
 SPECIAL_COUNT :: 5;
@@ -83,7 +85,6 @@ BOARD_ROWS  :: 8;
 BOARD_CELLS :: BOARD_COLS * BOARD_ROWS;
 
 DEFAULT_MOVE_LIMIT   :: 30;
-DEFAULT_TARGET_SCORE :: 1500;
 DEFAULT_TARGET_2     :: 2500;
 DEFAULT_TARGET_3     :: 3800;
 DEFAULT_MOVE_BONUS   :: 100;
@@ -132,13 +133,16 @@ SpecialEventKind :: enum {
 }
 
 SpecialEvent :: struct {
-    wave: i64;
-    kind: SpecialEventKind;
-    origin: i64;
-    target: ?i64;
-    color_idx: ?i64;
-    hit_cells: [BOARD_CELLS]bool;
-    shake: f32;
+    wave:       i64;
+    kind:       SpecialEventKind;
+    origin:     i64;
+    target:     ?i64;
+    color_idx:  ?i64;
+    hit_cells:  [BOARD_CELLS]bool;
+    shake:      f32;
+    twin:       bool = false;
+    beams:      [SPECIAL_EVENT_MAX_BEAMS]BeamPolyline = ---;
+    beam_count: u8 = 0;
 }
 
 PairComboKind :: enum {
@@ -166,43 +170,50 @@ LinkScore :: struct {
 }
 
 AnimRound :: struct {
-    before: [BOARD_CELLS]Gem;
-    cleared: [BOARD_CELLS]bool;
-    spawned: [BOARD_CELLS]Gem;
-    src: [BOARD_CELLS]i64;
-    after: [BOARD_CELLS]Gem;
-    depth: i64;
-    score: i64;
-    is_finale: bool;
-    events: List(SpecialEvent);
-    link_scores: List(LinkScore);
+    before:          [BOARD_CELLS]Gem;
+    cleared:         [BOARD_CELLS]bool;
+    spawned:         [BOARD_CELLS]Gem;
+    src:             [BOARD_CELLS]i64;
+    after:           [BOARD_CELLS]Gem;
+    depth:           i64;
+    score:           i64;
+    is_finale:       bool;
+    events:          List(SpecialEvent);
+    link_scores:     List(LinkScore);
+    twist_events:    List(TwistEvent);
+    twist_before:    TwistField = .{};
+    objective_after: i64 = 0;
 
     deinit :: (self: *AnimRound) {
         self.events.deinit();
         self.link_scores.deinit();
+        self.twist_events.deinit();
     }
 }
 
 MoveReport :: struct {
-    legal: bool;
-    tactical: bool = false;
-    awarded: i64;
-    cascade_depth: i64;
-    max_link: i64;
+    legal:            bool;
+    tactical:         bool = false;
+    awarded:          i64;
+    cascade_depth:    i64;
+    max_link:         i64;
     link3_plus_score: i64;
     finale_triggered: bool;
-    finale_awarded: i64;
-    moves_remaining: i64;
-    stars: u8;
+    finale_awarded:   i64;
+    moves_remaining:  i64;
+    stars:            u8;
     created_specials: i64;
-    fired_specials: i64;
-    pair_combo: ?PairComboKind;
-    reshuffled: bool;
-    len4: i64;
-    len5_plus: i64;
+    fired_specials:   i64;
+    pair_combo:       ?PairComboKind;
+    reshuffled:       bool;
+    len4:             i64;
+    len5_plus:        i64;
+    carried:          ?Gem = null;
+    foresight:        ?ForesightPayoff = null;
+    objective_before: i64 = 0;
+    objective_after:  i64 = 0;
+    objective_done:   bool = false;
 }
-
-TACTICAL_MIN_MOVES :: 3;
 
 SwapKind :: enum {
     match;
@@ -273,7 +284,6 @@ Board :: struct {
     score: i64 = 0;
     moves_made: i64 = 0;
     move_limit: i64 = DEFAULT_MOVE_LIMIT;
-    target_score: i64 = DEFAULT_TARGET_SCORE;
     target_2: i64 = DEFAULT_TARGET_2;
     target_3: i64 = DEFAULT_TARGET_3;
     move_bonus: i64 = DEFAULT_MOVE_BONUS;
@@ -281,6 +291,9 @@ Board :: struct {
     flat_scoring: bool = false;
     finale_move_bonus: i64 = 0;
     finale_done: bool = false;
+    level_id: i64 = 0;
+    foresight: ?ForesightCharge = null;
+    twist: TwistField = .{};
 
     idx :: (col: i64, row: i64) -> i64 => row * BOARD_COLS + col;
 
@@ -292,10 +305,15 @@ Board :: struct {
     moves_remaining :: (self: *Board) -> i64 => self.move_limit - self.moves_made;
 
     stars_earned :: (self: *Board) -> u8 {
-        if self.score < self.target_score return 0;
-        if self.score < self.target_2 return 1;
-        if self.score < self.target_3 return 2;
-        3
+        if self.twist.kind != null {
+            if objective_remaining(*self.twist) > 0 return 0;
+            if self.score >= self.target_3 return 3;
+            if self.score >= self.target_2 return 2;
+            return 1;
+        }
+        if self.score >= self.target_3 return 3;
+        if self.score >= self.target_2 return 2;
+        0
     }
 
     at :: (self: *Board, col: i64, row: i64) -> Gem => self.cells[Board.idx(col, row)];
@@ -320,17 +338,19 @@ Board :: struct {
 
     init_level :: (self: *Board, lv: LevelSpec) {
         self.init_blank();
+        self.level_id = lv.id;
         self.active = shape_mask(lv.shape);
         self.color_count = lv.colors;
         self.rng = rng_seeded(lv.seed);
         self.move_limit = lv.moves;
-        self.target_score = lv.t1;
         self.target_2 = lv.t2;
         self.target_3 = lv.t3;
         self.move_bonus = lv.move_bonus;
         self.score_scale_x20 = lv.score_scale_x20;
+        twist_field_init_level(*self.twist, lv);
         fill_initial_board(self);
         apply_opening(self, lv.opening, lv.seed);
+        apply_trap(self, lv, *self.rng);
         if !has_legal_swap(self) {
             reshuffle(self);
         }
@@ -654,14 +674,15 @@ private scan_matches :: (b: *Board) -> MatchScan {
 
 find_matches :: (b: *Board) -> MatchMask => MatchMask{ cells = scan_matches(b).matched };
 
-private SpawnPlan :: struct {
+SpawnPlan :: struct {
     cell: i64;
     piece: Gem;
     match_len: i64;
 }
 
-private MatchResolution :: struct {
+MatchResolution :: struct {
     matched: [BOARD_CELLS]bool;
+    clover_group: [BOARD_CELLS]bool;
     matched_count: i64;
     spawns: [BOARD_CELLS]SpawnPlan;
     spawn_count: i64;
@@ -672,7 +693,7 @@ private MatchResolution :: struct {
     focal_pts: i64 = 0;
 }
 
-private plan_matches :: (b: *Board, swap_a: ?i64, swap_b: ?i64) -> MatchResolution {
+plan_matches :: (b: *Board, swap_a: ?i64, swap_b: ?i64) -> MatchResolution {
     s := scan_matches(b);
     res := MatchResolution{ matched = s.matched };
     if !s.has_any return res;
@@ -726,6 +747,19 @@ private plan_matches :: (b: *Board, swap_a: ?i64, swap_b: ?i64) -> MatchResoluti
         }
 
         res.matched_count += clen;
+
+        comp_has_clover := false;
+        for k in 0..clen {
+            if b.twist.cells[comp[k]] == .clover {
+                comp_has_clover = true;
+                break;
+            }
+        }
+        if comp_has_clover {
+            for k in 0..clen {
+                res.clover_group[comp[k]] = true;
+            }
+        }
 
         // Priority 1: Disco (straight H or V run >= 5)
         disco_anchor : ?i64 = null;
@@ -879,17 +913,6 @@ swap_legal :: (board: *Board, a: Cell, b: Cell) -> bool {
     legal := cell_makes_match(board, a.col, a.row) or cell_makes_match(board, b.col, b.row);
     swap(board, a, b);
     legal
-}
-
-swap_is_tactical_candidate :: (board: *Board, a: Cell, b: Cell, allow_tactical: bool = true) -> bool {
-    if !allow_tactical return false;
-    if !board.is_active_cell(a.col, a.row) or !board.is_active_cell(b.col, b.row) return false;
-    if !adjacent(a, b) return false;
-    ga := board.at(a.col, a.row);
-    gb := board.at(b.col, b.row);
-    if !gem_is_normal(ga) or !gem_is_normal(gb) return false;
-    if ga == gb return false;
-    !swap_legal(board, a, b)
 }
 
 swap_kind :: (board: *Board, a: Cell, b: Cell, allow_tactical: bool = true) -> SwapKind {
@@ -1125,6 +1148,7 @@ most_common_color :: (board: *Board, reserved: ?*[BOARD_CELLS]bool) -> ?i64 {
 }
 
 seeker_target :: (board: *Board, reserved: *[BOARD_CELLS]bool, rng: *Rng) -> ?i64 {
+    if obj := objective_target(board, reserved) { return obj; }
     best_cell : ?i64 = null;
     best_tier : MatchTier = .none;
     best_matched : i64 = 0;
@@ -1302,23 +1326,31 @@ private RocketAxis :: enum {
     vertical;
 }
 
-private ChainEntry :: struct {
+ChainEntry :: struct {
     cell: i64;
     piece: Gem;
     wave: i64;
     score_wave: i64;
     disco_color: ?i64;
     fired: bool;
+    twin: bool = false;
 }
 
-private SwiftImpactScore :: struct {
+SwiftImpactScore :: struct {
     base_points: i64;
     focal_cell: i64;
     wave: i64;
     ev_idx: i64;
 }
 
-private StepState :: struct {
+GeodeEruption :: struct {
+    cell: i64;
+    wave: i64;
+    score_wave: i64;
+    fired: bool = false;
+}
+
+StepState :: struct {
     cleared: [BOARD_CELLS]bool;
     scored_piece: [BOARD_CELLS]bool;
     newly_spawned: [BOARD_CELLS]bool;
@@ -1327,10 +1359,16 @@ private StepState :: struct {
     reserved: [BOARD_CELLS]bool;
     queue: [BOARD_CELLS]ChainEntry;
     q_len: i64;
+    eruptions: [BOARD_CELLS]GeodeEruption;
+    erupt_len: i64 = 0;
+    erupt_queued: [BOARD_CELLS]bool;
+    clover_wave: ?i64 = null;
+    clover_wave_count: i64 = 0;
     scale_x20: i64;
     flat: bool;
     is_finale: bool;
     cur_link: i64;
+    link_offset: i64 = 0;
     cur_score_wave: i64;
     cur_link_wave: i64;
     chain_min_vis_wave: i64;
@@ -1347,6 +1385,7 @@ private StepState :: struct {
     fired_specials: i64;
     events: ?*List(SpecialEvent);
     link_scores: ?*List(LinkScore);
+    twist_events: ?*List(TwistEvent) = null;
 }
 
 private step_state_init :: (
@@ -1410,17 +1449,18 @@ private emit_link_score :: (
     swift_ev_idx: ?i64
 ) {
     if base_pts <= 0 return;
-    mult := if st.flat then 1 else link_multiplier(st.cur_link);
+    eff_link := st.cur_link + st.link_offset;
+    mult := if st.flat then 1 else link_multiplier(eff_link);
     raw := base_pts * mult;
     pts := scale_points(raw, st.scale_x20);
     st.round_score += pts;
     if !st.is_finale {
-        if st.cur_link > st.max_link { st.max_link = st.cur_link; }
-        if st.cur_link >= 3 { st.link3_plus_score += pts; }
+        if eff_link > st.max_link { st.max_link = eff_link; }
+        if eff_link >= 3 { st.link3_plus_score += pts; }
     }
     if ls := st.link_scores {
         ls.append(LinkScore{
-            link = st.cur_link,
+            link = eff_link,
             mult = mult,
             wave = wave,
             base_points = base_pts,
@@ -1460,6 +1500,22 @@ private enqueue_chain :: (st: *StepState, entry: ChainEntry) {
     st.queue[st.q_len] = entry;
     st.q_len += 1;
 }
+
+enqueue_eruption :: (st: *StepState, cell: i64, wave: i64) {
+    if cell < 0 or cell >= BOARD_CELLS return;
+    if st.erupt_queued[cell] or st.erupt_len >= BOARD_CELLS return;
+    st.erupt_queued[cell] = true;
+    st.eruptions[st.erupt_len] = GeodeEruption{
+        cell = cell,
+        wave = wave,
+        score_wave = st.cur_score_wave,
+        fired = false,
+    };
+    st.erupt_len += 1;
+}
+
+private cell_is_clover :: (board: *Board, cell: i64) -> bool =>
+    board.is_active(cell) and board.twist.cells[cell] == .clover;
 
 private hit_cell :: (
     board: *Board,
@@ -1504,30 +1560,61 @@ private hit_cell :: (
     }
 }
 
-private blast_orthogonal_neighbors :: (board: *Board, st: *StepState, origin: i64, wave: i64, score_wave: i64, hits: *[BOARD_CELLS]bool) {
+private blast_orthogonal_neighbors :: (
+    board: *Board,
+    st: *StepState,
+    origin: i64,
+    skip_cell: ?i64,
+    wave: i64,
+    score_wave: i64,
+    src: HitSource,
+    from_clover: bool,
+    hits: *[BOARD_CELLS]bool,
+) {
     oc := origin % BOARD_COLS;
     orow := origin / BOARD_COLS;
-    if oc > 0 { hit_cell(board, st, origin - 1, wave, score_wave, null, hits); }
-    if oc + 1 < BOARD_COLS { hit_cell(board, st, origin + 1, wave, score_wave, null, hits); }
-    if orow > 0 { hit_cell(board, st, origin - BOARD_COLS, wave, score_wave, null, hits); }
-    if orow + 1 < BOARD_ROWS { hit_cell(board, st, origin + BOARD_COLS, wave, score_wave, null, hits); }
+    if oc > 0 {
+        nb := origin - 1;
+        if skip_cell != nb and board.is_active(nb) {
+            hit_cell(board, st, nb, wave, score_wave, null, hits);
+            twist_on_hit(board, st, nb, src, from_clover, wave);
+        }
+    }
+    if oc + 1 < BOARD_COLS {
+        nb := origin + 1;
+        if skip_cell != nb and board.is_active(nb) {
+            hit_cell(board, st, nb, wave, score_wave, null, hits);
+            twist_on_hit(board, st, nb, src, from_clover, wave);
+        }
+    }
+    if orow > 0 {
+        nb := origin - BOARD_COLS;
+        if skip_cell != nb and board.is_active(nb) {
+            hit_cell(board, st, nb, wave, score_wave, null, hits);
+            twist_on_hit(board, st, nb, src, from_clover, wave);
+        }
+    }
+    if orow + 1 < BOARD_ROWS {
+        nb := origin + BOARD_COLS;
+        if skip_cell != nb and board.is_active(nb) {
+            hit_cell(board, st, nb, wave, score_wave, null, hits);
+            twist_on_hit(board, st, nb, src, from_clover, wave);
+        }
+    }
 }
 
 special_line_cells :: (board: *Board, origin: i64, horiz: bool, out: *[BOARD_CELLS]bool) {
     mem.fill(out.*, false);
     if !board.is_active(origin) return;
-    oc := origin % BOARD_COLS;
-    orow := origin / BOARD_COLS;
+    visited : [BOARD_CELLS * 4]bool;
+    p0 : BeamPolyline;
+    p1 : BeamPolyline;
     if horiz {
-        for col in 0..BOARD_COLS {
-            idx := Board.idx(col, orow);
-            if board.active[idx] { out[idx] = true; }
-        }
+        trace_beam(board, origin, .east, *visited, out, *p0);
+        trace_beam(board, origin, .west, *visited, out, *p1);
     } else {
-        for r in 0..BOARD_ROWS {
-            idx := Board.idx(oc, r);
-            if board.active[idx] { out[idx] = true; }
-        }
+        trace_beam(board, origin, .north, *visited, out, *p0);
+        trace_beam(board, origin, .south, *visited, out, *p1);
     }
 }
 
@@ -1548,45 +1635,141 @@ special_blast_cells :: (board: *Board, origin: i64, out: *[BOARD_CELLS]bool) {
     }
 }
 
-private blast_rocket :: (board: *Board, st: *StepState, origin: i64, is_vertical: bool, wave: i64, score_wave: i64, hits: *[BOARD_CELLS]bool) {
-    mask : [BOARD_CELLS]bool;
-    special_line_cells(board, origin, !is_vertical, *mask);
+private fire_rocket_ray :: (
+    board: *Board,
+    st: *StepState,
+    origin: i64,
+    dir: BeamDir,
+    visited: *[BOARD_CELLS * 4]bool,
+    wave: i64,
+    score_wave: i64,
+    src: HitSource,
+    from_clover: bool,
+    hits: *[BOARD_CELLS]bool,
+    hit_done: *[BOARD_CELLS]bool,
+    out_beam: *BeamPolyline,
+) {
+    trace_beam(board, origin, dir, visited, hits, out_beam);
+    n := out_beam.len as i64;
+    if n < 2 return;
+    bounce : i64 = 0;
+    for seg in 0..(n - 1) {
+        p0 := out_beam.pts[seg] as i64;
+        p1 := out_beam.pts[seg + 1] as i64;
+        c0 := p0 % BOARD_COLS;
+        r0 := p0 / BOARD_COLS;
+        c1 := p1 % BOARD_COLS;
+        r1 := p1 / BOARD_COLS;
+        dc : i64 = if c1 > c0 then 1 else if c1 < c0 then -1 else 0;
+        dr : i64 = if r1 > r0 then 1 else if r1 < r0 then -1 else 0;
+        if dc == 0 and dr == 0 continue;
+        axis : RocketAxis = if dr == 0 then .horizontal else .vertical;
+
+        c := c0 + dc;
+        r := r0 + dr;
+        while true {
+            cur := Board.idx(c, r);
+            if board.active[cur] and cur != origin {
+                is_mirror := match board.twist.cells[cur] {
+                    case .mirror: |_| true;
+                    else: false;
+                };
+                if cur == p1 and is_mirror {
+                    bounce += 1;
+                    emit_twist_event(st, TwistEvent{
+                        wave = wave,
+                        cell = cur,
+                        kind = .mirror_hit,
+                        bounce = math.min(bounce, 255) as u8,
+                    });
+                }
+                if !hit_done[cur] {
+                    hit_done[cur] = true;
+                    hit_cell(board, st, cur, wave, score_wave, axis, hits);
+                    twist_on_hit(board, st, cur, src, from_clover, wave);
+                }
+            }
+            if c == c1 and r == r1 break;
+            c += dc;
+            r += dr;
+        }
+    }
+}
+
+private blast_rocket_beams :: (
+    board: *Board,
+    st: *StepState,
+    origin: i64,
+    is_vertical: bool,
+    wave: i64,
+    score_wave: i64,
+    src: HitSource,
+    from_clover: bool,
+    hits: *[BOARD_CELLS]bool,
+    hit_done: *[BOARD_CELLS]bool,
+    beams: *[SPECIAL_EVENT_MAX_BEAMS]BeamPolyline,
+    beam_offset: i64,
+) -> u8 {
+    visited : [BOARD_CELLS * 4]bool;
+    if is_vertical {
+        fire_rocket_ray(board, st, origin, .north, *visited, wave, score_wave, src, from_clover, hits, hit_done, *beams[beam_offset]);
+        fire_rocket_ray(board, st, origin, .south, *visited, wave, score_wave, src, from_clover, hits, hit_done, *beams[beam_offset + 1]);
+    } else {
+        fire_rocket_ray(board, st, origin, .east, *visited, wave, score_wave, src, from_clover, hits, hit_done, *beams[beam_offset]);
+        fire_rocket_ray(board, st, origin, .west, *visited, wave, score_wave, src, from_clover, hits, hit_done, *beams[beam_offset + 1]);
+    }
+    (beam_offset + 2) as u8
+}
+
+private blast_bomb :: (
+    board: *Board,
+    st: *StepState,
+    origin: i64,
+    radius: i64,
+    wave: i64,
+    score_wave: i64,
+    src: HitSource,
+    from_clover: bool,
+    hits: *[BOARD_CELLS]bool,
+) {
     oc := origin % BOARD_COLS;
     orow := origin / BOARD_COLS;
-    if is_vertical {
-        for r in 0..BOARD_ROWS {
-            c := Board.idx(oc, r);
-            if mask[c] and c != origin {
-                hit_cell(board, st, c, wave, score_wave, .vertical, hits);
+    if radius <= 2 {
+        mask : [BOARD_CELLS]bool;
+        special_blast_cells(board, origin, *mask);
+        r0 := math.max(0, orow - 2);
+        r1 := math.min(BOARD_ROWS - 1, orow + 2);
+        c0 := math.max(0, oc - 2);
+        c1 := math.min(BOARD_COLS - 1, oc + 2);
+        for r in r0..=r1 {
+            for c in c0..=c1 {
+                idx := Board.idx(c, r);
+                if mask[idx] and idx != origin {
+                    hit_cell(board, st, idx, wave, score_wave, null, hits);
+                    twist_on_hit(board, st, idx, src, from_clover, wave);
+                }
             }
         }
-    } else {
-        for col in 0..BOARD_COLS {
-            c := Board.idx(col, orow);
-            if mask[c] and c != origin {
-                hit_cell(board, st, c, wave, score_wave, .horizontal, hits);
+        return;
+    }
+    r0 := math.max(0, orow - radius);
+    r1 := math.min(BOARD_ROWS - 1, orow + radius);
+    c0 := math.max(0, oc - radius);
+    c1 := math.min(BOARD_COLS - 1, oc + radius);
+    for r in r0..=r1 {
+        for c in c0..=c1 {
+            idx := Board.idx(c, r);
+            if board.active[idx] and idx != origin {
+                hit_cell(board, st, idx, wave, score_wave, null, hits);
+                twist_on_hit(board, st, idx, src, from_clover, wave);
             }
         }
     }
 }
 
-private blast_bomb_5x5 :: (board: *Board, st: *StepState, origin: i64, wave: i64, score_wave: i64, hits: *[BOARD_CELLS]bool) {
-    mask : [BOARD_CELLS]bool;
-    special_blast_cells(board, origin, *mask);
-    oc := origin % BOARD_COLS;
-    orow := origin / BOARD_COLS;
-    r0 := math.max(0, orow - 2);
-    r1 := math.min(BOARD_ROWS - 1, orow + 2);
-    c0 := math.max(0, oc - 2);
-    c1 := math.min(BOARD_COLS - 1, oc + 2);
-    for r in r0..=r1 {
-        for c in c0..=c1 {
-            idx := Board.idx(c, r);
-            if mask[idx] and idx != origin {
-                hit_cell(board, st, idx, wave, score_wave, null, hits);
-            }
-        }
-    }
+private fire_eruption :: (board: *Board, st: *StepState, er: GeodeEruption) {
+    er_hits : [BOARD_CELLS]bool;
+    blast_orthogonal_neighbors(board, st, er.cell, null, er.wave, er.score_wave, .eruption, false, *er_hits);
 }
 
 private fire_single_entry :: (board: *Board, st: *StepState, e: ChainEntry) {
@@ -1597,37 +1780,110 @@ private fire_single_entry :: (board: *Board, st: *StepState, e: ChainEntry) {
     board.cells[e.cell] = .empty;
     score_removed_piece(st, e.cell);
 
+    from_clover := cell_is_clover(board, e.cell);
+    twist_on_fire_origin(board, st, e.cell, e.wave);
+
     hits : [BOARD_CELLS]bool;
     hits[e.cell] = true;
 
     match e.piece {
         case .rocket_h: {
-            blast_rocket(board, st, e.cell, false, e.wave, e.score_wave, *hits);
-            _ = emit_event(st, SpecialEvent{
-                wave = e.wave, kind = .rocket_h, origin = e.cell,
-                target = null, color_idx = null, hit_cells = hits, shake = 0.35,
-            });
+            src : HitSource = if e.twin then .twin else .rocket;
+            twist_on_hit(board, st, e.cell, src, from_clover, e.wave);
+            hit_done : [BOARD_CELLS]bool;
+            hit_done[e.cell] = true;
+            beams : [SPECIAL_EVENT_MAX_BEAMS]BeamPolyline;
+            if e.twin {
+                bc := blast_rocket_beams(board, st, e.cell, false, e.wave, e.score_wave, src, from_clover, *hits, *hit_done, *beams, 0);
+                bc = blast_rocket_beams(board, st, e.cell, true, e.wave, e.score_wave, src, from_clover, *hits, *hit_done, *beams, bc as i64);
+                _ = emit_event(st, SpecialEvent{
+                    wave = e.wave, kind = .rocket_cross, origin = e.cell,
+                    target = null, color_idx = null, hit_cells = hits, shake = 0.60, twin = true,
+                    beams = beams, beam_count = bc,
+                });
+            } else {
+                bc := blast_rocket_beams(board, st, e.cell, false, e.wave, e.score_wave, src, from_clover, *hits, *hit_done, *beams, 0);
+                _ = emit_event(st, SpecialEvent{
+                    wave = e.wave, kind = .rocket_h, origin = e.cell,
+                    target = null, color_idx = null, hit_cells = hits, shake = 0.35,
+                    beams = beams, beam_count = bc,
+                });
+            }
         }
         case .rocket_v: {
-            blast_rocket(board, st, e.cell, true, e.wave, e.score_wave, *hits);
-            _ = emit_event(st, SpecialEvent{
-                wave = e.wave, kind = .rocket_v, origin = e.cell,
-                target = null, color_idx = null, hit_cells = hits, shake = 0.35,
-            });
+            src : HitSource = if e.twin then .twin else .rocket;
+            twist_on_hit(board, st, e.cell, src, from_clover, e.wave);
+            hit_done : [BOARD_CELLS]bool;
+            hit_done[e.cell] = true;
+            beams : [SPECIAL_EVENT_MAX_BEAMS]BeamPolyline;
+            if e.twin {
+                bc := blast_rocket_beams(board, st, e.cell, false, e.wave, e.score_wave, src, from_clover, *hits, *hit_done, *beams, 0);
+                bc = blast_rocket_beams(board, st, e.cell, true, e.wave, e.score_wave, src, from_clover, *hits, *hit_done, *beams, bc as i64);
+                _ = emit_event(st, SpecialEvent{
+                    wave = e.wave, kind = .rocket_cross, origin = e.cell,
+                    target = null, color_idx = null, hit_cells = hits, shake = 0.60, twin = true,
+                    beams = beams, beam_count = bc,
+                });
+            } else {
+                bc := blast_rocket_beams(board, st, e.cell, true, e.wave, e.score_wave, src, from_clover, *hits, *hit_done, *beams, 0);
+                _ = emit_event(st, SpecialEvent{
+                    wave = e.wave, kind = .rocket_v, origin = e.cell,
+                    target = null, color_idx = null, hit_cells = hits, shake = 0.35,
+                    beams = beams, beam_count = bc,
+                });
+            }
         }
         case .bomb: {
-            blast_bomb_5x5(board, st, e.cell, e.wave, e.score_wave, *hits);
-            _ = emit_event(st, SpecialEvent{
-                wave = e.wave, kind = .bomb, origin = e.cell,
-                target = null, color_idx = null, hit_cells = hits, shake = 0.65,
-            });
+            src : HitSource = if e.twin then .twin else .bomb;
+            twist_on_hit(board, st, e.cell, src, from_clover, e.wave);
+            if e.twin {
+                blast_bomb(board, st, e.cell, 3, e.wave, e.score_wave, src, from_clover, *hits);
+                _ = emit_event(st, SpecialEvent{
+                    wave = e.wave, kind = .mega_bomb, origin = e.cell,
+                    target = null, color_idx = null, hit_cells = hits, shake = 1.00, twin = true,
+                });
+            } else {
+                blast_bomb(board, st, e.cell, 2, e.wave, e.score_wave, src, from_clover, *hits);
+                _ = emit_event(st, SpecialEvent{
+                    wave = e.wave, kind = .bomb, origin = e.cell,
+                    target = null, color_idx = null, hit_cells = hits, shake = 0.65,
+                });
+            }
         }
         case .seeker: {
-            blast_orthogonal_neighbors(board, st, e.cell, e.wave, e.score_wave, *hits);
+            st.reserved[e.cell] = true;
+            twist_on_hit(board, st, e.cell, .match, from_clover, e.wave);
+            blast_orthogonal_neighbors(board, st, e.cell, null, e.wave, e.score_wave, .match, from_clover, *hits);
+            if e.twin {
+                first_ev_idx : ?i64 = null;
+                first_target : ?i64 = null;
+                for k in 0..3 {
+                    tgt := seeker_target(board, *st.reserved, *board.rng);
+                    shits : [BOARD_CELLS]bool;
+                    if k == 0 { shits = hits; }
+                    if t := tgt {
+                        st.reserved[t] = true;
+                        hit_cell(board, st, t, e.wave, e.score_wave, null, *shits);
+                        twist_on_hit(board, st, t, .twin, true, e.wave);
+                        if first_target == null { first_target = t; }
+                    }
+                    ev_idx := emit_event(st, SpecialEvent{
+                        wave = e.wave, kind = .seeker_flight, origin = e.cell,
+                        target = tgt, color_idx = null, hit_cells = shits,
+                        shake = if k == 0 then 0.35 else 0.0, twin = true,
+                    });
+                    if first_ev_idx == null { first_ev_idx = ev_idx; }
+                }
+                swift_base := st.link_base_points - base_before;
+                st.link_base_points = base_before;
+                record_swift_impact(st, swift_base, first_target ?? e.cell, e.wave, first_ev_idx ?? 0);
+                return;
+            }
             tgt := seeker_target(board, *st.reserved, *board.rng);
             if t := tgt {
                 st.reserved[t] = true;
                 hit_cell(board, st, t, e.wave, e.score_wave, null, *hits);
+                twist_on_hit(board, st, t, .swift, true, e.wave);
             }
             ev_idx := emit_event(st, SpecialEvent{
                 wave = e.wave, kind = .seeker_flight, origin = e.cell,
@@ -1639,24 +1895,66 @@ private fire_single_entry :: (board: *Board, st: *StepState, e: ChainEntry) {
             return;
         }
         case .disco: {
-            ci_opt := e.disco_color;
-            if ci_opt == null { ci_opt = most_common_color(board, null); }
-            if ci := ci_opt {
-                target_gem := ci as Gem;
-                for i in 0..BOARD_CELLS {
-                    if board.active[i] and !st.newly_spawned[i] and board.cells[i] == target_gem {
-                        hit_cell(board, st, i, e.wave, e.score_wave, null, *hits);
+            src : HitSource = if e.twin then .twin else .disco;
+            twist_on_hit(board, st, e.cell, src, from_clover, e.wave);
+            if e.twin {
+                c1 := most_common_color(board, null);
+                if ci1 := c1 {
+                    h1 := hits;
+                    t1 := ci1 as Gem;
+                    for i in 0..BOARD_CELLS {
+                        if board.active[i] and !st.newly_spawned[i] and board.cells[i] == t1 {
+                            hit_cell(board, st, i, e.wave, e.score_wave, null, *h1);
+                            twist_on_hit(board, st, i, src, from_clover, e.wave);
+                        }
                     }
+                    _ = emit_event(st, SpecialEvent{
+                        wave = e.wave, kind = .disco_beams, origin = e.cell,
+                        target = null, color_idx = ci1, hit_cells = h1, shake = 0.50, twin = true,
+                    });
+                    c2 := most_common_color(board, null);
+                    if ci2 := c2 {
+                        h2 : [BOARD_CELLS]bool;
+                        h2[e.cell] = true;
+                        t2 := ci2 as Gem;
+                        for i in 0..BOARD_CELLS {
+                            if board.active[i] and !st.newly_spawned[i] and board.cells[i] == t2 {
+                                hit_cell(board, st, i, e.wave, e.score_wave, null, *h2);
+                                twist_on_hit(board, st, i, src, from_clover, e.wave);
+                            }
+                        }
+                        _ = emit_event(st, SpecialEvent{
+                            wave = e.wave, kind = .disco_beams, origin = e.cell,
+                            target = null, color_idx = ci2, hit_cells = h2, shake = 0.0, twin = true,
+                        });
+                    }
+                } else {
+                    _ = emit_event(st, SpecialEvent{
+                        wave = e.wave, kind = .disco_beams, origin = e.cell,
+                        target = null, color_idx = null, hit_cells = hits, shake = 0.25, twin = true,
+                    });
                 }
-                _ = emit_event(st, SpecialEvent{
-                    wave = e.wave, kind = .disco_beams, origin = e.cell,
-                    target = null, color_idx = ci, hit_cells = hits, shake = 0.50,
-                });
             } else {
-                _ = emit_event(st, SpecialEvent{
-                    wave = e.wave, kind = .disco_beams, origin = e.cell,
-                    target = null, color_idx = null, hit_cells = hits, shake = 0.25,
-                });
+                ci_opt := e.disco_color;
+                if ci_opt == null { ci_opt = most_common_color(board, null); }
+                if ci := ci_opt {
+                    target_gem := ci as Gem;
+                    for i in 0..BOARD_CELLS {
+                        if board.active[i] and !st.newly_spawned[i] and board.cells[i] == target_gem {
+                            hit_cell(board, st, i, e.wave, e.score_wave, null, *hits);
+                            twist_on_hit(board, st, i, src, from_clover, e.wave);
+                        }
+                    }
+                    _ = emit_event(st, SpecialEvent{
+                        wave = e.wave, kind = .disco_beams, origin = e.cell,
+                        target = null, color_idx = ci, hit_cells = hits, shake = 0.50,
+                    });
+                } else {
+                    _ = emit_event(st, SpecialEvent{
+                        wave = e.wave, kind = .disco_beams, origin = e.cell,
+                        target = null, color_idx = null, hit_cells = hits, shake = 0.25,
+                    });
+                }
             }
         }
         else: {}
@@ -1667,10 +1965,9 @@ private fire_single_entry :: (board: *Board, st: *StepState, e: ChainEntry) {
 
 private drain_chains_max_wave :: (board: *Board, st: *StepState, max_score_wave: ?i64) {
     while true {
-        // Pick the unfired queued entry with lowest (score_wave, wave), FIFO within ties.
-        best_idx : ?i64 = null;
-        best_swave : i64 = 0;
-        best_vwave : i64 = 0;
+        best_c : ?i64 = null;
+        best_c_sw : i64 = 0;
+        best_c_vw : i64 = 0;
         for k in 0..st.q_len {
             if st.queue[k].fired continue;
             sw := st.queue[k].score_wave;
@@ -1678,22 +1975,64 @@ private drain_chains_max_wave :: (board: *Board, st: *StepState, max_score_wave:
                 if sw > limit continue;
             }
             vw := st.queue[k].wave;
-            if best_idx == null or sw < best_swave or (sw == best_swave and vw < best_vwave) {
-                best_idx = k;
-                best_swave = sw;
-                best_vwave = vw;
+            if best_c == null or sw < best_c_sw or (sw == best_c_sw and vw < best_c_vw) {
+                best_c = k;
+                best_c_sw = sw;
+                best_c_vw = vw;
             }
         }
-        idx := best_idx ?? break;
-        st.queue[idx].fired = true;
-        e := st.queue[idx];
-        if e.score_wave > st.cur_score_wave {
-            flush_current_link(st);
-            st.cur_link += (e.score_wave - st.cur_score_wave);
-            st.cur_score_wave = e.score_wave;
-            st.cur_link_wave = e.wave;
+
+        best_e : ?i64 = null;
+        best_e_sw : i64 = 0;
+        best_e_vw : i64 = 0;
+        for k in 0..st.erupt_len {
+            if st.eruptions[k].fired continue;
+            sw := st.eruptions[k].score_wave;
+            vw := st.eruptions[k].wave;
+            if limit := max_score_wave {
+                if sw > limit or vw > limit continue;
+            }
+            if best_e == null or sw < best_e_sw or (sw == best_e_sw and vw < best_e_vw) {
+                best_e = k;
+                best_e_sw = sw;
+                best_e_vw = vw;
+            }
         }
-        fire_single_entry(board, st, e);
+
+        if best_c == null and best_e == null break;
+
+        pick_erupt := false;
+        if best_c == null {
+            pick_erupt = true;
+        } else if best_e != null {
+            if best_e_sw < best_c_sw or (best_e_sw == best_c_sw and best_e_vw < best_c_vw) {
+                pick_erupt = true;
+            }
+        }
+
+        if pick_erupt {
+            eidx := best_e ?? break;
+            st.eruptions[eidx].fired = true;
+            er := st.eruptions[eidx];
+            if er.score_wave > st.cur_score_wave {
+                flush_current_link(st);
+                st.cur_link += (er.score_wave - st.cur_score_wave);
+                st.cur_score_wave = er.score_wave;
+                st.cur_link_wave = er.wave;
+            }
+            fire_eruption(board, st, er);
+        } else {
+            idx := best_c ?? break;
+            st.queue[idx].fired = true;
+            e := st.queue[idx];
+            if e.score_wave > st.cur_score_wave {
+                flush_current_link(st);
+                st.cur_link += (e.score_wave - st.cur_score_wave);
+                st.cur_score_wave = e.score_wave;
+                st.cur_link_wave = e.wave;
+            }
+            fire_single_entry(board, st, e);
+        }
     }
     flush_current_link(st);
 }
@@ -1709,6 +2048,7 @@ private execute_disco_convert :: (
     b_idx: i64,
     dst: i64,
     piece: Gem,
+    from_clover: bool,
     shake: f32
 ) {
     tcol := most_common_color(board, null);
@@ -1721,6 +2061,7 @@ private execute_disco_convert :: (
         for i in 0..BOARD_CELLS {
             if board.active[i] and board.cells[i] == target_gem {
                 bhits[i] = true;
+                twist_on_hit(board, st, i, .disco, from_clover, 0);
                 conv := if gem_is_rocket(piece)
                     then (if (idx_n % 2) == 0 then Gem.rocket_h else Gem.rocket_v)
                     else piece;
@@ -1759,6 +2100,12 @@ private execute_pair_combo :: (board: *Board, st: *StepState, pair: PairComboKin
     score_removed_piece(st, a_idx);
     score_removed_piece(st, b_idx);
 
+    from_clover := cell_is_clover(board, a_idx) or cell_is_clover(board, b_idx);
+    twist_on_fire_origin(board, st, a_idx, 0);
+    twist_on_fire_origin(board, st, b_idx, 0);
+    twist_on_hit(board, st, a_idx, .twin, from_clover, 0);
+    twist_on_hit(board, st, b_idx, .twin, from_clover, 0);
+
     dc := dst % BOARD_COLS;
     dr := dst / BOARD_COLS;
 
@@ -1767,33 +2114,74 @@ private execute_pair_combo :: (board: *Board, st: *StepState, pair: PairComboKin
             hits : [BOARD_CELLS]bool;
             hits[a_idx] = true;
             hits[b_idx] = true;
-            blast_rocket(board, st, dst, false, 0, 0, *hits);
-            blast_rocket(board, st, dst, true, 0, 0, *hits);
+            hit_done : [BOARD_CELLS]bool;
+            hit_done[a_idx] = true;
+            hit_done[b_idx] = true;
+            beams : [SPECIAL_EVENT_MAX_BEAMS]BeamPolyline;
+            bc := blast_rocket_beams(board, st, dst, false, 0, 0, .twin, from_clover, *hits, *hit_done, *beams, 0);
+            bc = blast_rocket_beams(board, st, dst, true, 0, 0, .twin, from_clover, *hits, *hit_done, *beams, bc as i64);
             _ = emit_event(st, SpecialEvent{
                 wave = 0, kind = .rocket_cross, origin = dst,
                 target = null, color_idx = null, hit_cells = hits, shake = 0.60,
+                beams = beams, beam_count = bc,
             });
         }
         case .rocket_bomb: {
             hits : [BOARD_CELLS]bool;
             hits[a_idx] = true;
             hits[b_idx] = true;
-            for r in 0..BOARD_ROWS {
-                in_r := math.abs(r - dr) <= 1;
-                for c in 0..BOARD_COLS {
-                    in_c := math.abs(c - dc) <= 1;
-                    if !in_r and !in_c continue;
-                    idx := Board.idx(c, r);
-                    if idx == a_idx or idx == b_idx continue;
-                    ax : ?RocketAxis = null;
-                    if in_r and !in_c { ax = .horizontal; }
-                    else if in_c and !in_r { ax = .vertical; }
-                    hit_cell(board, st, idx, 0, 0, ax, *hits);
-                }
+            hit_done : [BOARD_CELLS]bool;
+            hit_done[a_idx] = true;
+            hit_done[b_idx] = true;
+            beams : [SPECIAL_EVENT_MAX_BEAMS]BeamPolyline;
+            bc : i64 = 0;
+
+            // Indices 0..3 hold the 4 center rays so board_view draws them before flanking lanes.
+            c_dirs : [4]BeamDir = .[ .east, .west, .north, .south ];
+            for cd in c_dirs {
+                v : [BOARD_CELLS * 4]bool;
+                fire_rocket_ray(board, st, dst, cd, *v, 0, 0, .twin, from_clover, *hits, *hit_done, *beams[bc]);
+                bc += 1;
             }
+
+            flank_rows : [2]i64 = .[ dr - 1, dr + 1 ];
+            for fr in flank_rows {
+                if fr < 0 or fr >= BOARD_ROWS continue;
+                fo := Board.idx(dc, fr);
+                if board.active[fo] and !hit_done[fo] {
+                    hit_done[fo] = true;
+                    hit_cell(board, st, fo, 0, 0, .horizontal, *hits);
+                    twist_on_hit(board, st, fo, .twin, from_clover, 0);
+                }
+                v0 : [BOARD_CELLS * 4]bool;
+                fire_rocket_ray(board, st, fo, .east, *v0, 0, 0, .twin, from_clover, *hits, *hit_done, *beams[bc]);
+                bc += 1;
+                v1 : [BOARD_CELLS * 4]bool;
+                fire_rocket_ray(board, st, fo, .west, *v1, 0, 0, .twin, from_clover, *hits, *hit_done, *beams[bc]);
+                bc += 1;
+            }
+
+            flank_cols : [2]i64 = .[ dc - 1, dc + 1 ];
+            for fc in flank_cols {
+                if fc < 0 or fc >= BOARD_COLS continue;
+                fo := Board.idx(fc, dr);
+                if board.active[fo] and !hit_done[fo] {
+                    hit_done[fo] = true;
+                    hit_cell(board, st, fo, 0, 0, .vertical, *hits);
+                    twist_on_hit(board, st, fo, .twin, from_clover, 0);
+                }
+                v0 : [BOARD_CELLS * 4]bool;
+                fire_rocket_ray(board, st, fo, .north, *v0, 0, 0, .twin, from_clover, *hits, *hit_done, *beams[bc]);
+                bc += 1;
+                v1 : [BOARD_CELLS * 4]bool;
+                fire_rocket_ray(board, st, fo, .south, *v1, 0, 0, .twin, from_clover, *hits, *hit_done, *beams[bc]);
+                bc += 1;
+            }
+
             _ = emit_event(st, SpecialEvent{
                 wave = 0, kind = .mega_cross, origin = dst,
                 target = null, color_idx = null, hit_cells = hits, shake = 0.85,
+                beams = beams, beam_count = bc as u8,
             });
         }
         case .bomb_bomb: {
@@ -1806,7 +2194,9 @@ private execute_pair_combo :: (board: *Board, st: *StepState, pair: PairComboKin
                     if math.abs(c - dc) > 3 continue;
                     idx := Board.idx(c, r);
                     if idx == a_idx or idx == b_idx continue;
+                    if !board.active[idx] continue;
                     hit_cell(board, st, idx, 0, 0, null, *hits);
+                    twist_on_hit(board, st, idx, .twin, from_clover, 0);
                 }
             }
             _ = emit_event(st, SpecialEvent{
@@ -1821,7 +2211,7 @@ private execute_pair_combo :: (board: *Board, st: *StepState, pair: PairComboKin
             takeoff_hits : [BOARD_CELLS]bool;
             takeoff_hits[a_idx] = true;
             takeoff_hits[b_idx] = true;
-            blast_orthogonal_neighbors(board, st, dst, 0, 0, *takeoff_hits);
+            blast_orthogonal_neighbors(board, st, dst, a_idx, 0, 0, .match, from_clover, *takeoff_hits);
             tgt := best_rocket_target(board, is_vert, *board.rng);
             _ = emit_event(st, SpecialEvent{
                 wave = 0, kind = .seeker_flight, origin = dst,
@@ -1829,11 +2219,18 @@ private execute_pair_combo :: (board: *Board, st: *StepState, pair: PairComboKin
             });
             if t := tgt {
                 rhits : [BOARD_CELLS]bool;
+                hit_done : [BOARD_CELLS]bool;
+                hit_done[t] = true;
                 hit_cell(board, st, t, 1, 0, if is_vert then .vertical else .horizontal, *rhits);
-                blast_rocket(board, st, t, is_vert, 1, 0, *rhits);
+                twist_on_fire_origin(board, st, t, 1);
+                twist_on_hit(board, st, t, .twin, true, 1);
+                from_clover_t := from_clover or cell_is_clover(board, t);
+                beams : [SPECIAL_EVENT_MAX_BEAMS]BeamPolyline;
+                bc := blast_rocket_beams(board, st, t, is_vert, 1, 0, .twin, from_clover_t, *rhits, *hit_done, *beams, 0);
                 _ = emit_event(st, SpecialEvent{
                     wave = 1, kind = if is_vert then .rocket_v else .rocket_h, origin = t,
                     target = null, color_idx = null, hit_cells = rhits, shake = 0.45,
+                    beams = beams, beam_count = bc,
                 });
             }
         }
@@ -1842,7 +2239,7 @@ private execute_pair_combo :: (board: *Board, st: *StepState, pair: PairComboKin
             takeoff_hits : [BOARD_CELLS]bool;
             takeoff_hits[a_idx] = true;
             takeoff_hits[b_idx] = true;
-            blast_orthogonal_neighbors(board, st, dst, 0, 0, *takeoff_hits);
+            blast_orthogonal_neighbors(board, st, dst, a_idx, 0, 0, .match, from_clover, *takeoff_hits);
             tgt := best_bomb_target(board, *board.rng);
             _ = emit_event(st, SpecialEvent{
                 wave = 0, kind = .seeker_flight, origin = dst,
@@ -1851,7 +2248,10 @@ private execute_pair_combo :: (board: *Board, st: *StepState, pair: PairComboKin
             if t := tgt {
                 bhits : [BOARD_CELLS]bool;
                 hit_cell(board, st, t, 1, 0, null, *bhits);
-                blast_bomb_5x5(board, st, t, 1, 0, *bhits);
+                twist_on_fire_origin(board, st, t, 1);
+                twist_on_hit(board, st, t, .twin, true, 1);
+                from_clover_t := from_clover or cell_is_clover(board, t);
+                blast_bomb(board, st, t, 2, 1, 0, .twin, from_clover_t, *bhits);
                 _ = emit_event(st, SpecialEvent{
                     wave = 1, kind = .bomb, origin = t,
                     target = null, color_idx = null, hit_cells = bhits, shake = 0.70,
@@ -1859,10 +2259,12 @@ private execute_pair_combo :: (board: *Board, st: *StepState, pair: PairComboKin
             }
         }
         case .seeker_seeker: {
+            st.reserved[a_idx] = true;
+            st.reserved[b_idx] = true;
             takeoff_hits : [BOARD_CELLS]bool;
             takeoff_hits[a_idx] = true;
             takeoff_hits[b_idx] = true;
-            blast_orthogonal_neighbors(board, st, dst, 0, 0, *takeoff_hits);
+            blast_orthogonal_neighbors(board, st, dst, a_idx, 0, 0, .match, from_clover, *takeoff_hits);
             first_ev_idx : ?i64 = null;
             first_target : ?i64 = null;
             for k in 0..3 {
@@ -1872,6 +2274,7 @@ private execute_pair_combo :: (board: *Board, st: *StepState, pair: PairComboKin
                 if t := tgt {
                     st.reserved[t] = true;
                     hit_cell(board, st, t, 0, 0, null, *shits);
+                    twist_on_hit(board, st, t, .twin, true, 0);
                     if first_target == null { first_target = t; }
                 }
                 ev_idx := emit_event(st, SpecialEvent{
@@ -1885,9 +2288,9 @@ private execute_pair_combo :: (board: *Board, st: *StepState, pair: PairComboKin
             record_swift_impact(st, swift_base, first_target ?? dst, 0, first_ev_idx ?? 0);
             return;
         }
-        case .disco_rocket: execute_disco_convert(board, st, a_idx, b_idx, dst, .rocket_h, 0.65);
-        case .disco_bomb:   execute_disco_convert(board, st, a_idx, b_idx, dst, .bomb, 0.75);
-        case .disco_seeker: execute_disco_convert(board, st, a_idx, b_idx, dst, .seeker, 0.55);
+        case .disco_rocket: execute_disco_convert(board, st, a_idx, b_idx, dst, .rocket_h, from_clover, 0.65);
+        case .disco_bomb:   execute_disco_convert(board, st, a_idx, b_idx, dst, .bomb, from_clover, 0.75);
+        case .disco_seeker: execute_disco_convert(board, st, a_idx, b_idx, dst, .seeker, from_clover, 0.55);
         case .disco_disco: {
             hits : [BOARD_CELLS]bool;
             for i in 0..BOARD_CELLS {
@@ -1906,6 +2309,7 @@ private execute_pair_combo :: (board: *Board, st: *StepState, pair: PairComboKin
                     board.cells[i] = .empty;
                     score_removed_piece(st, i);
                 }
+                twist_on_hit(board, st, i, .twin, from_clover, 0);
             }
             _ = emit_event(st, SpecialEvent{
                 wave = 0, kind = .disco_wipe, origin = dst,
@@ -1923,6 +2327,7 @@ private apply_match_plan :: (board: *Board, st: *StepState, mr: *MatchResolution
             st.cleared[i] = true;
             board.cells[i] = .empty;
             score_removed_piece(st, i);
+            twist_on_hit(board, st, i, .match, mr.clover_group[i], 0);
         }
     }
     for k in 0..mr.spawn_count {
@@ -1942,6 +2347,7 @@ private run_cascade_loop :: (
     board: *Board,
     start_depth: i64,
     start_link: i64,
+    link_offset: i64,
     is_finale: bool,
     out_rounds: ?*List(AnimRound),
     report: *MoveReport
@@ -1956,14 +2362,19 @@ private run_cascade_loop :: (
         depth += 1;
         cur_link += 1;
         before := board.cells;
+        tw_before := board.twist;
 
         ev_list := List(SpecialEvent){};
         ls_list := List(LinkScore){};
+        te_list := List(TwistEvent){};
         ev_ptr : ?*List(SpecialEvent) = if out_rounds != null then *ev_list else null;
         ls_ptr : ?*List(LinkScore) = if out_rounds != null then *ls_list else null;
         st := step_state_init(cur_link, board.score_scale_x20, board.flat_scoring or is_finale, is_finale, ev_ptr, ls_ptr);
+        st.link_offset = link_offset;
+        if out_rounds != null { st.twist_events = *te_list; }
 
         apply_match_plan(board, *st, *mr);
+        drain_chains(board, *st);
         flush_current_link(*st);
 
         src : [BOARD_CELLS]i64 = ---;
@@ -1994,10 +2405,14 @@ private run_cascade_loop :: (
                 is_finale = is_finale,
                 events = ev_list,
                 link_scores = ls_list,
+                twist_events = te_list,
+                twist_before = tw_before,
+                objective_after = objective_remaining(*board.twist),
             });
         } else {
             ev_list.deinit();
             ls_list.deinit();
+            te_list.deinit();
         }
     }
     total_pts
@@ -2010,6 +2425,7 @@ private run_finale :: (board: *Board, out_rounds: ?*List(AnimRound), report: *Mo
     report.finale_triggered = true;
 
     before_conv := board.cells;
+    tw_before_conv := board.twist;
     conv_events := List(SpecialEvent){};
     conv_ls := List(LinkScore){};
     conv_spawned : [BOARD_CELLS]Gem;
@@ -2088,6 +2504,8 @@ private run_finale :: (board: *Board, out_rounds: ?*List(AnimRound), report: *Mo
             is_finale = true,
             events = conv_events,
             link_scores = conv_ls,
+            twist_before = tw_before_conv,
+            objective_after = objective_remaining(*board.twist),
         });
     } else {
         conv_events.deinit();
@@ -2096,11 +2514,14 @@ private run_finale :: (board: *Board, out_rounds: ?*List(AnimRound), report: *Mo
 
     if finale_count > 0 {
         before_det := board.cells;
+        tw_before_det := board.twist;
         det_events := List(SpecialEvent){};
         det_ls := List(LinkScore){};
+        det_te := List(TwistEvent){};
         ev_ptr : ?*List(SpecialEvent) = if out_rounds != null then *det_events else null;
         ls_ptr : ?*List(LinkScore) = if out_rounds != null then *det_ls else null;
         st := step_state_init(1, board.score_scale_x20, true, true, ev_ptr, ls_ptr);
+        if out_rounds != null { st.twist_events = *det_te; }
         st.chain_min_vis_wave = finale_count;
 
         for k in 0..finale_count {
@@ -2136,20 +2557,26 @@ private run_finale :: (board: *Board, out_rounds: ?*List(AnimRound), report: *Mo
                 is_finale = true,
                 events = det_events,
                 link_scores = det_ls,
+                twist_events = det_te,
+                twist_before = tw_before_det,
+                objective_after = objective_remaining(*board.twist),
             });
         } else {
             det_events.deinit();
             det_ls.deinit();
+            det_te.deinit();
         }
 
-        casc_pts := run_cascade_loop(board, 1, 1, true, out_rounds, report);
+        casc_pts := run_cascade_loop(board, 1, 1, 0, true, out_rounds, report);
         report.finale_awarded += casc_pts;
     }
 }
 
-private empty_report :: (board: *Board) -> MoveReport => MoveReport{
+empty_report :: (board: *Board) -> MoveReport => MoveReport{
     moves_remaining = board.moves_remaining(),
     stars = board.stars_earned(),
+    objective_before = objective_remaining(*board.twist),
+    objective_after = objective_remaining(*board.twist),
 };
 
 // Single authoritative move resolver. Pass `out_rounds = null` for zero-allocation simulation.
@@ -2171,8 +2598,10 @@ commit_action_recorded :: (board: *Board, act: MoveAction, out_rounds: ?*List(An
     }
 
     score_start := board.score;
+    obj_before := objective_remaining(*board.twist);
     report := empty_report(board);
     report.legal = true;
+    report.objective_before = obj_before;
 
     if is_swap {
         swap(board, sw.a, sw.b);
@@ -2180,11 +2609,14 @@ commit_action_recorded :: (board: *Board, act: MoveAction, out_rounds: ?*List(An
     board.moves_made += 1;
 
     before_step1 := board.cells;
+    tw_before1 := board.twist;
     ev1 := List(SpecialEvent){};
     ls1 := List(LinkScore){};
+    te1 := List(TwistEvent){};
     ev1_ptr : ?*List(SpecialEvent) = if out_rounds != null then *ev1 else null;
     ls1_ptr : ?*List(LinkScore) = if out_rounds != null then *ls1 else null;
     st1 := step_state_init(1, board.score_scale_x20, board.flat_scoring, false, ev1_ptr, ls1_ptr);
+    if out_rounds != null { st1.twist_events = *te1; }
 
     if is_swap {
         ai := Board.idx(sw.a.col, sw.a.row);
@@ -2193,12 +2625,20 @@ commit_action_recorded :: (board: *Board, act: MoveAction, out_rounds: ?*List(An
         gb := board.cells[bi];
 
         if gem_is_special(ga) and gem_is_special(gb) {
+            empty_mr := MatchResolution{};
+            payoff := foresight_payoff(board, act, *empty_mr);
+            board.foresight = null;
+            if p := payoff {
+                report.foresight = p;
+                st1.link_offset = FORESIGHT_LINK_OFFSET;
+            }
             if pair := classify_pair(ga, gb) {
                 report.pair_combo = pair;
                 execute_pair_combo(board, *st1, pair, ai, bi, ga, gb);
                 drain_chains(board, *st1);
             }
         } else if gem_is_special(ga) or gem_is_special(gb) {
+            board.foresight = null;
             sp_cell := if gem_is_special(gb) then bi else ai;
             other_cell := if gem_is_special(gb) then ai else bi;
             sp_piece := board.cells[sp_cell];
@@ -2223,11 +2663,36 @@ commit_action_recorded :: (board: *Board, act: MoveAction, out_rounds: ?*List(An
             drain_chains(board, *st1);
         } else {
             mr := plan_matches(board, ai, bi);
+            payoff := foresight_payoff(board, act, *mr);
+            board.foresight = null;
+            if p := payoff {
+                report.foresight = p;
+                st1.link_offset = FORESIGHT_LINK_OFFSET;
+            }
             apply_match_plan(board, *st1, *mr);
             report.len4 += mr.len4;
             report.len5_plus += mr.len5_plus;
+            if p := payoff {
+                if p.kind == .foresight {
+                    if forged := p.forged {
+                        st1.spawned[p.focal] = .empty;
+                        st1.newly_spawned[p.focal] = false;
+                        enqueue_chain(*st1, ChainEntry{
+                            cell = p.focal,
+                            piece = forged,
+                            wave = 1,
+                            score_wave = 1,
+                            disco_color = null,
+                            fired = false,
+                            twin = true,
+                        });
+                    }
+                }
+            }
+            drain_chains(board, *st1);
         }
     } else {
+        board.foresight = null;
         sp_piece := board.cells[act_cell];
         enqueue_chain(*st1, ChainEntry{
             cell = act_cell,
@@ -2265,15 +2730,23 @@ commit_action_recorded :: (board: *Board, act: MoveAction, out_rounds: ?*List(An
             is_finale = false,
             events = ev1,
             link_scores = ls1,
+            twist_events = te1,
+            twist_before = tw_before1,
+            objective_after = objective_remaining(*board.twist),
         });
     } else {
         ev1.deinit();
         ls1.deinit();
+        te1.deinit();
     }
 
-    run_cascade_loop(board, 1, math.max(st1.max_link, 1), false, out_rounds, *report);
+    run_cascade_loop(board, 1, math.max(st1.cur_link, 1), st1.link_offset, false, out_rounds, *report);
 
-    if board.score >= board.target_3 and !board.finale_done {
+    obj_after := objective_remaining(*board.twist);
+    report.objective_after = obj_after;
+    report.objective_done = board.twist.kind != null and obj_before > 0 and obj_after == 0;
+
+    if board.twist.kind != null and obj_after == 0 and !board.finale_done {
         run_finale(board, out_rounds, *report);
     }
 
@@ -2353,6 +2826,7 @@ resolve_step :: (board: *Board, depth: i64 = 1) -> i64 {
     if mr.matched_count == 0 return 0;
     st := step_state_init(depth, board.score_scale_x20, board.flat_scoring, false, null, null);
     apply_match_plan(board, *st, *mr);
+    drain_chains(board, *st);
     flush_current_link(*st);
     collapse(board);
     refill(board);
@@ -2362,9 +2836,14 @@ resolve_step :: (board: *Board, depth: i64 = 1) -> i64 {
 
 resolve :: (board: *Board) -> MoveReport {
     score_start := board.score;
+    obj_before := objective_remaining(*board.twist);
     report := empty_report(board);
     report.legal = true;
-    run_cascade_loop(board, 0, 0, false, null, *report);
+    report.objective_before = obj_before;
+    run_cascade_loop(board, 0, 0, 0, false, null, *report);
+    obj_after := objective_remaining(*board.twist);
+    report.objective_after = obj_after;
+    report.objective_done = board.twist.kind != null and obj_before > 0 and obj_after == 0;
     report.awarded = board.score - score_start;
     report.moves_remaining = board.moves_remaining();
     report.stars = board.stars_earned();
@@ -2372,11 +2851,8 @@ resolve :: (board: *Board) -> MoveReport {
 }
 
 level_status :: (board: *Board) -> LevelStatus {
-    if board.score >= board.target_3 return .won;
-    if board.moves_remaining() <= 0 {
-        if board.score >= board.target_score return .won;
-        return .lost;
-    }
+    if board.twist.kind != null and objective_remaining(*board.twist) == 0 return .won;
+    if board.moves_remaining() <= 0 return .lost;
     .in_progress
 }
 
@@ -2435,20 +2911,6 @@ play_turn_action :: (board: *Board, act: MoveAction) -> TurnResult {
 
 play_turn :: (board: *Board, a: Cell, b: Cell) -> TurnResult =>
     play_turn_action(board, .swap(Swap{ a = a, b = b }));
-
-commit_tactical_swap :: (board: *Board, sw: Swap, allow_tactical: bool = true) -> MoveReport {
-    if swap_kind(board, sw.a, sw.b, allow_tactical) != .tactical return empty_report(board);
-    report := empty_report(board);
-    report.legal = true;
-    report.tactical = true;
-    swap(board, sw.a, sw.b);
-    board.moves_made += 2;
-    report.reshuffled = reshuffle_if_deadlocked(board);
-    report.awarded = 0;
-    report.moves_remaining = board.moves_remaining();
-    report.stars = board.stars_earned();
-    report
-}
 
 private pair_center_better :: (cand: Swap, cur: Swap) -> bool {
     cx := (cand.a.col + cand.b.col) - 7;
@@ -2539,6 +3001,7 @@ special_seeker_target :: (board: *Board, origin: i64) -> ?i64 {
     sim := board.*;
     reserved : [BOARD_CELLS]bool;
     reserved[origin] = true;
+    if obj := objective_target(*sim, *reserved) { return obj; }
     rng := sim.rng;
     seeker_target(*sim, *reserved, *rng)
 }

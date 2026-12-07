@@ -291,9 +291,14 @@ inline match @host.os {
     }
 }
 @import "src/game/board.sx";
+@import "src/game/twist.sx";
+@import "src/game/foresight.sx";
+@import "src/game/foresight_fx.sx";
 @import "src/game/board_layout.sx";
 @import "src/game/layout_tier.sx";
 @import "src/platform/hinge.sx";
+@import "src/audio/scale.sx";
+@import "src/audio/conductor.sx";
 @import "src/audio/hinge_audio.sx";
 @import "src/views/board_view.sx";
 @import "src/game/board_anim.sx";
@@ -375,8 +380,9 @@ private g_ripples  : *TouchRipples    = null;
 private g_guide    : *GuideState      = null;
 private g_tactical : *TacticalGesture = null;
 
-private g_hitstop : HitStopState;
-private g_rumble  : RumbleState;
+private g_hitstop        : HitStopState;
+private g_hitstop_driver : AnimHitStopDriver;
+private g_rumble         : RumbleState;
 
 private g_swift_bank      : *SwiftMeshBank = null;
 private g_shrine_mesh     : *ShrineMeshData = null;
@@ -393,9 +399,14 @@ private g_anim_prev_active : bool = false;
 private g_round_sfx_fired : i64 = 0;
 private g_sfx_wave_round : ?i64 = null;
 private g_wave_sfx_fired : [64]bool;
-private g_pair_hitstop_fired : bool = false;
+private g_twist_sfx_round : ?i64 = null;
+private g_twist_wave_fired : [64]bool;
+private g_pair_rumble_fired : bool = false;
+private g_foresight_payoff_fired : bool = false;
+private g_obj_round_synced : i64 = 0;
 private g_event_fx_round : ?i64 = null;
 private g_event_impact_fired : [64]bool;
+private g_disco_notified : [64]bool;
 private g_fall_land_round : ?i64 = null;
 private g_fall_land_stamped : [BOARD_CELLS]bool;
 private g_link_sfx_round : ?i64 = null;
@@ -675,12 +686,18 @@ private fire_swift_dance_cue :: (kind: SwiftDanceKind) {
 }
 
 private reset_move_trackers :: () {
+    g_hitstop_driver.reset();
     g_round_sfx_fired = 0;
     g_sfx_wave_round = null;
     mem.fill(g_wave_sfx_fired, false);
-    g_pair_hitstop_fired = false;
+    g_twist_sfx_round = null;
+    mem.fill(g_twist_wave_fired, false);
+    g_pair_rumble_fired = false;
+    g_foresight_payoff_fired = false;
+    g_obj_round_synced = 0;
     g_event_fx_round = null;
     mem.fill(g_event_impact_fired, false);
+    mem.fill(g_disco_notified, false);
     g_fall_land_round = null;
     mem.fill(g_fall_land_stamped, false);
     g_link_sfx_round = null;
@@ -694,12 +711,19 @@ private start_level :: (i: i64) {
     g_drag.init();
     g_anim.init();
     g_fx.clear();
-    g_fx.arch.reset(0, lv.t1, lv.t2, lv.t3);
+    g_fx.foresight = .{};
+    g_fx.arch.reset(0, lv.t2, lv.t3, g_board.twist.total);
+    g_fx.arch.on_objective(objective_remaining(*g_board.twist));
     g_hitstop.reset();
+    g_hitstop_driver.reset();
     g_rumble.reset();
     g_motion.reset_landings();
     if g_tactical != null { g_tactical.reset(); }
     sfx_stop_tac_tension();
+    if g_conductor != null {
+        g_conductor.foresight_expired();
+        g_conductor.begin_turn();
+    }
     if g_guide != null { g_guide.on_level_start(i); }
     if g_swift_state != null {
         g_swift_state.active_slots = 0;
@@ -753,6 +777,131 @@ private fire_round_special_sfx :: (rd: *AnimRound, wave: i64) {
     }
 }
 
+private round_has_event_on_wave :: (rd: *AnimRound, wave: i64) -> bool {
+    for *ev in rd.events {
+        if ev.wave == wave return true;
+    }
+    false
+}
+
+private twist_event_rel_time :: (rd: *AnimRound, tl: ?*RoundTimeline, te: *TwistEvent) -> f32 {
+    wave_t0 := if t := tl { timeline_wave_start_time(rd, t, te.wave) } else { round_wave_start_time(rd, te.wave) };
+    te_rel := wave_t0 + BEAM_IMPACT_BASE_S;
+
+    if te.kind == .mirror_hit and te.bounce >= 1 {
+        bidx := te.bounce as i64;
+        for *ev, ei in rd.events, 0.. {
+            if ev.wave != te.wave or ev.beam_count == 0 continue;
+            ev_t0 := if t := tl { t.event_start.items[ei] } else { event_start_time(rd, ei) };
+            cnt := math.min(ev.beam_count as i64, SPECIAL_EVENT_MAX_BEAMS);
+            for bi in 0..cnt {
+                poly : *BeamPolyline = *ev.beams[bi];
+                n := math.min(poly.len as i64, BEAM_MAX_PTS);
+                if bidx < n and (poly.pts[bidx] as i64) == te.cell {
+                    dist : f32 = 0.0;
+                    for s in 0..bidx {
+                        a := poly.pts[s] as i64;
+                        b := poly.pts[s + 1] as i64;
+                        dist += (math.abs((b % BOARD_COLS) - (a % BOARD_COLS))
+                            + math.abs((b / BOARD_COLS) - (a / BOARD_COLS))) as f32;
+                    }
+                    flank_d : f32 = if ev.kind == .mega_cross and bi >= 4 then 0.045 else 0.0;
+                    return ev_t0 + flank_d + beam_impact_delay(dist);
+                }
+            }
+        }
+    }
+
+    if 0 <= te.cell < BOARD_CELLS {
+        best_ei : ?i64 = null;
+        best_t : f32 = 0.0;
+        for *ev, ei in rd.events, 0.. {
+            if ev.wave != te.wave or !ev.hit_cells[te.cell] continue;
+            t0 := if t := tl { t.event_start.items[ei] } else { event_start_time(rd, ei) };
+            if best_ei == null or t0 < best_t {
+                best_ei = ei;
+                best_t = t0;
+            }
+        }
+        if ei := best_ei {
+            ev : *SpecialEvent = *rd.events.items[ei];
+            ev_t0 := if t := tl { t.event_start.items[ei] } else { event_start_time(rd, ei) };
+            if hit := beam_polyline_hit(ev, te.cell) {
+                flank_d : f32 = if ev.kind == .mega_cross and hit.beam_idx >= 4 then 0.045 else 0.0;
+                te_rel = ev_t0 + flank_d + beam_impact_delay(hit.dist);
+            } else if ev.kind == .seeker_flight and ev.target == te.cell {
+                ev_dur := if t := tl { t.event_dur.items[ei] } else { event_duration(rd, ev) };
+                te_rel = ev_t0 + 0.92 * ev_dur;
+            } else if ev.kind == .bomb {
+                te_rel = ev_t0 + 0.110;
+            } else if ev.kind == .mega_bomb {
+                te_rel = ev_t0 + 0.180;
+            } else if ev.kind == .disco_beams {
+                te_rel = ev_t0 + 0.420;
+            } else if ev.kind == .disco_wipe {
+                te_rel = ev_t0 + 0.040;
+            }
+        }
+    }
+
+    if te.kind == .objective_done { te_rel += 0.030; }
+    te_rel
+}
+
+private schedule_ready_twist_waves :: (rd: *AnimRound, tl: ?*RoundTimeline, clear_e: ?f32, board_dt: f32) {
+    if g_conductor == null or rd.twist_events.len == 0 return;
+    wave_has : [64]bool;
+    for *te in rd.twist_events {
+        w := te.wave;
+        if 0 <= w < 64 and !g_twist_wave_fired[w] {
+            wave_has[w] = true;
+        }
+    }
+    for w in 0..64 {
+        if !wave_has[w] continue;
+        wt := if t := tl { timeline_wave_start_time(rd, t, w) } else { round_wave_start_time(rd, w) };
+        ready := true;
+        if ce := clear_e { ready = ce >= wt; }
+        if !ready continue;
+        g_twist_wave_fired[w] = true;
+        for *te in rd.twist_events {
+            if te.wave != w continue;
+            te_rel := twist_event_rel_time(rd, tl, te);
+            due : f32 = if ce := clear_e { math.max(0.0 as f32, te_rel - ce + board_dt) } else { 0.0 };
+            g_conductor.twist(te.*, due);
+        }
+    }
+}
+
+private fire_ready_link_sfx :: (mv: *AnimMove, rd: *AnimRound, tl: ?*RoundTimeline, clear_e: ?f32) {
+    if g_conductor == null or rd.is_finale return;
+    link_offset : i64 = if mv.foresight != null then FORESIGHT_LINK_OFFSET else 0;
+    for *ls, li in rd.link_scores, 0.. {
+        if li >= 64 break;
+        if g_link_sfx_fired[li] continue;
+        wt : f32 = if sei := ls.swift_ev_idx {
+            if 0 <= sei < rd.events.len {
+                ev_t0 := if t := tl { t.event_start.items[sei] } else { event_start_time(rd, sei) };
+                ev_dur := if t := tl { t.event_dur.items[sei] } else { event_duration(rd, *rd.events.items[sei]) };
+                ev_t0 + 0.92 * ev_dur
+            } else {
+                if t := tl { timeline_wave_start_time(rd, t, ls.wave) } else { round_wave_start_time(rd, ls.wave) }
+            }
+        } else {
+            if t := tl { timeline_wave_start_time(rd, t, ls.wave) } else { round_wave_start_time(rd, ls.wave) }
+        };
+        ready := true;
+        if ce := clear_e { ready = ce >= wt; }
+        if !ready continue;
+        g_link_sfx_fired[li] = true;
+        if ls.link >= 2 or !round_has_event_on_wave(rd, ls.wave) {
+            col := (ls.focal_cell % BOARD_COLS) as f32;
+            pan := math.clamp(((col - 3.5) / 3.5) * 0.30, -0.30 as f32, 0.30 as f32);
+            g_conductor.link(ls.link, link_offset, pan, 0.0);
+        }
+    }
+}
+
 private round_has_finale_convert :: (rd: *AnimRound) -> bool {
     for *ev in rd.events {
         if ev.kind == .finale_convert return true;
@@ -799,10 +948,20 @@ private step_board_simulation :: (real_dt: f32, play_audio: bool) {
         cur_e := g_anim.elapsed;
         mv := *g_anim.move;
 
-        if mv.legal and mv.pair_combo != null and mv.pair_combo != .bomb_bomb and !g_pair_hitstop_fired and cur_e >= PAIR_FOREPLAY_DUR {
-            g_pair_hitstop_fired = true;
-            origin_idx := Board.idx(mv.b.col, mv.b.row);
-            g_hitstop.trigger(HITSTOP_PAIR_DUR, origin_idx);
+        g_hitstop_driver.step(*g_hitstop, mv, prev_e, cur_e);
+
+        if mv.legal and !g_foresight_payoff_fired {
+            if fp := mv.foresight {
+                if cur_e >= mv.foresight_at {
+                    g_foresight_payoff_fired = true;
+                    if g_fx != null { g_fx.foresight.pay(fp); }
+                    if play_audio and g_conductor != null { g_conductor.foresight_paid(); }
+                }
+            }
+        }
+
+        if mv.legal and mv.pair_combo != null and mv.pair_combo != .bomb_bomb and !g_pair_rumble_fired and cur_e >= PAIR_FOREPLAY_DUR {
+            g_pair_rumble_fired = true;
             dx := (mv.b.col - mv.a.col) as f32;
             dy := (mv.b.row - mv.a.row) as f32;
             if dx == 0.0 and dy == 0.0 { dx = 1.0; }
@@ -810,54 +969,71 @@ private step_board_simulation :: (real_dt: f32, play_audio: bool) {
             g_rumble.trigger(amp, dx, dy);
         }
 
+        has_tl := mv.timelines.len == mv.rounds.len and mv.total_dur > 0.0;
         for *rd, k in mv.rounds, 0.. {
-            t_round := round_start_time(mv, k);
-            cdur := round_clear_dur(rd);
+            tl : ?*RoundTimeline = if has_tl then *mv.timelines.items[k] else null;
+            t_round := if t := tl { t.start_time } else { round_start_time(mv, k) };
+            cdur := if t := tl { t.clear_dur } else { round_clear_dur(rd) };
+            fdur := if t := tl { t.fall_dur } else { round_fall_dur(rd) };
             t_fall := t_round + cdur;
-            t_end := t_fall + round_fall_dur(rd);
+            t_end := t_fall + fdur;
 
             if cur_e < t_round continue;
 
             if g_event_fx_round != k and prev_e <= t_fall {
+                if play_audio {
+                    if prev_r := g_twist_sfx_round {
+                        if 0 <= prev_r < mv.rounds.len {
+                            prev_tl : ?*RoundTimeline = if has_tl then *mv.timelines.items[prev_r] else null;
+                            schedule_ready_twist_waves(*mv.rounds.items[prev_r], prev_tl, null, 0.0);
+                        }
+                    }
+                    if prev_l := g_link_sfx_round {
+                        if 0 <= prev_l < mv.rounds.len {
+                            prev_tl : ?*RoundTimeline = if has_tl then *mv.timelines.items[prev_l] else null;
+                            fire_ready_link_sfx(mv, *mv.rounds.items[prev_l], prev_tl, null);
+                        }
+                    }
+                }
                 g_event_fx_round = k;
                 mem.fill(g_event_impact_fired, false);
+                mem.fill(g_disco_notified, false);
                 g_link_sfx_round = k;
                 mem.fill(g_link_sfx_fired, false);
+                g_twist_sfx_round = k;
+                mem.fill(g_twist_wave_fired, false);
             }
 
             if g_event_fx_round == k {
                 clear_e := cur_e - t_round;
+                if play_audio and g_conductor != null {
+                    for *ev, ei in rd.events, 0.. {
+                        if ei >= 64 break;
+                        if g_disco_notified[ei] continue;
+                        if ev.kind != .disco_beams and ev.kind != .disco_wipe continue;
+                        ev_t0 := if t := tl { t.event_start.items[ei] } else { event_start_time(rd, ei) };
+                        if clear_e >= ev_t0 {
+                            g_disco_notified[ei] = true;
+                            g_conductor.notify_disco();
+                        }
+                    }
+                }
                 for *ev, ei in rd.events, 0.. {
                     if ei >= 64 break;
                     if g_event_impact_fired[ei] continue;
-                    ev_t0 := event_start_time(rd, ei);
-                    ev_dur := event_duration(rd, ev);
-                    trigger_at := match ev.kind {
-                        case .bomb:           ev_t0 + 0.110;
-                        case .mega_bomb:      ev_t0 + 0.180;
-                        case .rocket_h:       ev_t0 + 0.050;
-                        case .rocket_v:       ev_t0 + 0.050;
-                        case .rocket_cross:   ev_t0 + 0.050;
-                        case .mega_cross:     ev_t0 + 0.050;
-                        case .seeker_flight:  ev_t0 + 0.92 * ev_dur;
-                        case .disco_beams:    ev_t0 + 0.420;
-                        case .disco_wipe:     ev_t0 + 0.040;
-                        case .finale_convert: ev_t0;
-                    };
+                    trigger_at := event_impact_offset(rd, ei);
                     if clear_e >= trigger_at {
                         g_event_impact_fired[ei] = true;
                         oc := (ev.origin % BOARD_COLS) as f32;
                         orow := (ev.origin / BOARD_COLS) as f32;
                         match ev.kind {
                             case .bomb: {
-                                g_hitstop.trigger(HITSTOP_BOMB_DUR, ev.origin);
                                 g_rumble.trigger(RUMBLE_NIGHTBLOOM, 0.707, 0.707);
                                 if g_motion != null {
                                     g_motion.stamp_knockback(oc, orow, KNOCK_NIGHTBLOOM_R, KNOCK_NIGHTBLOOM_PEAK, clock);
                                 }
                             }
                             case .mega_bomb: {
-                                g_hitstop.trigger(HITSTOP_MEGA_BOMB_DUR, ev.origin);
                                 g_rumble.trigger(RUMBLE_MEGA, 0.707, 0.707);
                                 if g_motion != null {
                                     g_motion.stamp_knockback(oc, orow, KNOCK_MEGA_BOMB_R, KNOCK_NIGHTBLOOM_PEAK, clock);
@@ -885,7 +1061,6 @@ private step_board_simulation :: (real_dt: f32, play_audio: bool) {
                                 if tgt := ev.target {
                                     tc := (tgt % BOARD_COLS) as f32;
                                     trow := (tgt / BOARD_COLS) as f32;
-                                    g_hitstop.trigger(HITSTOP_SWIFT_DUR, tgt);
                                     g_rumble.trigger(RUMBLE_STARLANCE, tc - oc, trow - orow);
                                     if g_motion != null {
                                         g_motion.stamp_knockback(tc, trow, KNOCK_SWIFT_R, KNOCK_SWIFT_PEAK, clock);
@@ -898,26 +1073,26 @@ private step_board_simulation :: (real_dt: f32, play_audio: bool) {
                 }
 
                 if play_audio and g_link_sfx_round == k {
-                    emitted_combo : [COMBO_CLIPS]bool;
-                    for *ls, li in rd.link_scores, 0.. {
-                        if li >= 64 break;
-                        if g_link_sfx_fired[li] continue;
-                        wt := round_wave_start_time(rd, ls.wave);
-                        if clear_e >= wt {
-                            g_link_sfx_fired[li] = true;
-                            if ls.link >= 2 and !rd.is_finale {
-                                ci := cascade_cue_index(ls.link - 1);
-                                if !emitted_combo[ci] {
-                                    emitted_combo[ci] = true;
-                                    sfx_cascade(ls.link - 1);
-                                }
-                            }
-                        }
-                    }
+                    fire_ready_link_sfx(mv, rd, tl, clear_e);
+                }
+                if play_audio and g_twist_sfx_round == k {
+                    schedule_ready_twist_waves(rd, tl, clear_e, board_dt);
                 }
             }
 
             if cur_e >= t_fall {
+                if g_obj_round_synced <= k {
+                    g_obj_round_synced = k + 1;
+                    if g_fx != null and g_board != null and g_board.twist.kind != null {
+                        g_fx.arch.on_objective(rd.objective_after);
+                    }
+                }
+                if play_audio and g_twist_sfx_round == k {
+                    schedule_ready_twist_waves(rd, tl, null, 0.0);
+                }
+                if play_audio and g_link_sfx_round == k {
+                    fire_ready_link_sfx(mv, rd, tl, null);
+                }
                 if g_fall_land_round != k and prev_e <= t_end {
                     g_fall_land_round = k;
                     mem.fill(g_fall_land_stamped, false);
@@ -945,12 +1120,43 @@ private step_board_simulation :: (real_dt: f32, play_audio: bool) {
                 }
             }
         }
+
+        if !g_anim.active and mv.legal and !mv.tactical {
+            if !g_foresight_payoff_fired {
+                if fp := mv.foresight {
+                    g_foresight_payoff_fired = true;
+                    if g_fx != null { g_fx.foresight.pay(fp); }
+                    if play_audio and g_conductor != null { g_conductor.foresight_paid(); }
+                }
+            }
+            if play_audio {
+                if tr := g_twist_sfx_round {
+                    if 0 <= tr < mv.rounds.len {
+                        tl_r : ?*RoundTimeline = if has_tl then *mv.timelines.items[tr] else null;
+                        schedule_ready_twist_waves(*mv.rounds.items[tr], tl_r, null, 0.0);
+                    }
+                }
+                if lr := g_link_sfx_round {
+                    if 0 <= lr < mv.rounds.len {
+                        tl_r : ?*RoundTimeline = if has_tl then *mv.timelines.items[lr] else null;
+                        fire_ready_link_sfx(mv, *mv.rounds.items[lr], tl_r, null);
+                    }
+                }
+            }
+            if g_fx != null and g_board != null and g_board.twist.kind != null {
+                g_fx.arch.on_objective(objective_remaining(*g_board.twist));
+            }
+        }
+    }
+
+    if play_audio and g_conductor != null {
+        g_conductor.tick(real_dt, board_dt);
     }
 
     if g_fx != null {
         g_fx.tick_split(real_dt, board_dt);
         if g_board != null {
-            g_fx.arch.sync_thresholds(g_board.target_score, g_board.target_2, g_board.target_3);
+            g_fx.arch.sync_thresholds(g_board.target_2, g_board.target_3);
             if (g_anim == null or !g_anim.active) and !g_fx.has_active() and !g_fx.arch.score_rolling {
                 if g_fx.arch.target_score != g_board.score {
                     g_fx.arch.snap_to_score(g_board.score);
@@ -1077,7 +1283,7 @@ private play_reject_bounce :: (sw: Swap, silent_sfx: bool) {
     g_sel.clear();
 }
 
-private commit_tactical_swap_move :: (sw: Swap, allow_tactical: bool) {
+private commit_tactical_swap_move :: (sw: Swap, allow_tactical: bool, ghost: ?ForesightGhost = null) {
     mv := plan_and_commit_tactical(g_board, sw.a, sw.b, allow_tactical);
     legal := mv.legal;
     reshuffled := mv.reshuffled;
@@ -1090,20 +1296,26 @@ private commit_tactical_swap_move :: (sw: Swap, allow_tactical: bool) {
         if reshuffled { sfx_shuffle(); }
     }
     if legal {
+        if g_fx != null {
+            if charge := g_board.foresight {
+                g_fx.foresight.arm(charge);
+            }
+        }
+        if g_conductor != null {
+            g_conductor.begin_turn();
+            g_conductor.foresight_armed();
+        }
         if g_guide != null {
             if g_guide.on_tactical_commit(*g_session.save.seen_tips) and !g_capture {
                 g_session.flush_save();
             }
+            g_guide.on_foresight_armed(ghost, g_session.save.seen_tips);
             g_guide.on_board_unsettled();
         }
         if g_fx != null {
             ce := g_fx.tactical.poll_events();
             if ce.pip_1 {
                 sfx_tac_commit1();
-                if !g_capture { haptic_medium_at(0.8); }
-            }
-            if ce.pip_2 {
-                sfx_tac_commit2();
                 if !g_capture { haptic_medium_at(0.8); }
             }
             if ce.seat  { sfx_tac_seat(); }
@@ -1136,16 +1348,17 @@ private commit_board_action :: (act: MoveAction) {
         }
     }
 
+    had_foresight := g_board.foresight != null;
     mv := plan_and_commit_action(g_board, act);
     legal := mv.legal;
-    is_heavy := mv.pair_combo != null or mv.finale_triggered;
+    has_foresight := mv.foresight != null;
+    has_pair := mv.pair_combo != null;
+    is_heavy := has_pair or mv.finale_triggered or has_foresight;
     reshuffled := mv.reshuffled;
     is_swap := match act {
         case .swap: true;
         case .activate: false;
     };
-    play_match := is_swap and mv.pair_combo == null
-        and (mv.rounds.len == 0 or mv.rounds.items[0].events.len == 0);
     if legal and g_guide != null {
         tips_dirty := false;
         if is_swap {
@@ -1164,23 +1377,54 @@ private commit_board_action :: (act: MoveAction) {
         } else if gem_is_special(pre_a) {
             if g_guide.on_special_activated(*g_session.save.seen_tips, pre_a) { tips_dirty = true; }
         }
+        if has_foresight {
+            if g_guide.on_foresight_paid(*g_session.save.seen_tips) { tips_dirty = true; }
+        }
         g_guide.apply_move_rounds(mv.rounds.items[..]);
         if tips_dirty and !g_capture {
             g_session.flush_save();
         }
         g_guide.on_board_unsettled();
     }
+    if legal {
+        if g_conductor != null {
+            g_conductor.begin_turn();
+            if has_pair { g_conductor.notify_pair_combo(); }
+        }
+        if !has_foresight and had_foresight {
+            if g_fx != null { g_fx.foresight.expire(); }
+            if g_conductor != null { g_conductor.foresight_expired(); }
+        }
+    }
     reset_move_trackers();
     if g_anim != null {
         g_anim.begin(mv);
         if g_fx != null { g_fx.begin(*g_anim.move); }
+        if legal {
+            if fp := g_anim.move.foresight {
+                if g_anim.move.foresight_at <= 0.0 {
+                    g_foresight_payoff_fired = true;
+                    if g_fx != null { g_fx.foresight.pay(fp); }
+                    if g_conductor != null { g_conductor.foresight_paid(); }
+                }
+            }
+        }
     } else {
+        if legal {
+            if fp := mv.foresight {
+                if g_fx != null { g_fx.foresight.pay(fp); }
+                if g_conductor != null { g_conductor.foresight_paid(); }
+            }
+            if g_fx != null and g_board.twist.kind != null {
+                g_fx.arch.on_objective(objective_remaining(*g_board.twist));
+            }
+            if g_conductor != null { g_conductor.end_turn(mv.awarded); }
+        }
         mv.deinit();
         if reshuffled { sfx_shuffle(); }
     }
     if legal {
         if is_swap { sfx_swap(); }
-        if play_match { sfx_match(); }
         if is_heavy { haptic_heavy(); } else { haptic_match(); }
         if !g_capture {
             st := level_status(g_board);
@@ -1671,6 +1915,7 @@ private board_gesture :: (ev: *InputEvent) -> bool {
                 prev_q := g_tactical.q;
                 prev_had_tension := g_tactical.had_tension;
                 prev_d_cells := g_tactical.d_cells;
+                prev_ghost := g_tactical.ghost;
                 rel_d : f32 = if lay.cell_size > 1.0
                     then ((d.position.x - start.x) * g_tactical.axis_dx + (d.position.y - start.y) * g_tactical.axis_dy) / lay.cell_size
                     else prev_d_cells;
@@ -1679,7 +1924,7 @@ private board_gesture :: (ev: *InputEvent) -> bool {
                 match res.kind {
                     case .commit: {
                         if sw := res.swap {
-                            commit_tactical_swap_move(sw, allow);
+                            commit_tactical_swap_move(sw, allow, prev_ghost);
                         }
                         return false;
                     }
@@ -1691,8 +1936,12 @@ private board_gesture :: (ev: *InputEvent) -> bool {
                         intent := swipe_intent_on_board(*lay, g_board, start, d.position);
                         if sw := res.swap {
                             same_swipe := if iv := intent { iv.a == sw.a and iv.b == sw.b } else { false };
-                            if prev_phase == .tension or prev_d_cells >= SWIPE_THRESHOLD_FRACTION or same_swipe {
-                                play_reject_bounce(sw, false);
+                            if prev_phase != .charged and (prev_phase == .tension or prev_d_cells >= SWIPE_THRESHOLD_FRACTION or same_swipe) {
+                                if swap_legal(g_board, sw.a, sw.b) {
+                                    commit_board_action(.swap(sw));
+                                } else {
+                                    play_reject_bounce(sw, false);
+                                }
                                 return false;
                             }
                         }
@@ -1717,10 +1966,11 @@ private board_gesture :: (ev: *InputEvent) -> bool {
                         tapped = h;
                     }
                 }
+                prev_ghost := g_tactical.ghost;
                 tev := g_tactical.tap_preview_tap(tapped, g_board, allow);
                 handle_tactical_events(tev);
                 if sw := tev.commit_swap {
-                    commit_tactical_swap_move(sw, allow);
+                    commit_tactical_swap_move(sw, allow, prev_ghost);
                 } else {
                     g_sel.clear();
                 }
@@ -2824,8 +3074,9 @@ private frame :: () {
         android_audio_watchdog(g_delta_time);
     }
 
-    if g_session.in_menu and g_motion != null and !pinned {
-        g_motion.clock += g_delta_time;
+    if g_session.in_menu and !pinned {
+        if g_motion != null { g_motion.clock += g_delta_time; }
+        if g_conductor != null { g_conductor.tick(g_delta_time, 0.0); }
     }
 
     if !g_session.in_menu {
@@ -2849,10 +3100,6 @@ private frame :: () {
             ce := g_fx.tactical.poll_events();
             if ce.pip_1 {
                 sfx_tac_commit1();
-                if !g_capture { haptic_medium_at(0.8); }
-            }
-            if ce.pip_2 {
-                sfx_tac_commit2();
                 if !g_capture { haptic_medium_at(0.8); }
             }
             if ce.seat {
@@ -2905,6 +3152,21 @@ private frame :: () {
         if g_anim != null {
             if g_anim_prev_active and !g_anim.active {
                 mv := *g_anim.move;
+                if mv.legal and !mv.tactical {
+                    if !g_foresight_payoff_fired {
+                        if fp := mv.foresight {
+                            g_foresight_payoff_fired = true;
+                            if g_fx != null { g_fx.foresight.pay(fp); }
+                            if g_conductor != null { g_conductor.foresight_paid(); }
+                        }
+                    }
+                    if g_fx != null and g_board != null and g_board.twist.kind != null {
+                        g_fx.arch.on_objective(objective_remaining(*g_board.twist));
+                    }
+                    if g_conductor != null {
+                        g_conductor.end_turn(mv.awarded);
+                    }
+                }
                 if mv.reshuffled { sfx_shuffle(); }
                 if mv.legal and level_status(g_board) == .in_progress {
                     rem := g_board.moves_remaining();
@@ -2937,7 +3199,12 @@ private frame :: () {
             g_anim.init();
             g_fx.clear();
             g_hitstop.reset();
+            g_hitstop_driver.reset();
             g_rumble.reset();
+            if g_conductor != null {
+                g_conductor.foresight_expired();
+                g_conductor.begin_turn();
+            }
             g_anim_prev_active = false;
             reset_move_trackers();
             g_banner_prev_up = true;
@@ -3161,6 +3428,7 @@ private frame :: () {
                 tactical_q = tac_q,
                 tactical_a = tac_a,
                 tactical_b = tac_b,
+                foresight = g_board.foresight,
             };
             gres := g_guide.tick_board(g_delta_time, *g_session.save.seen_tips, *bctx);
             if gres.marked_bit != null and !g_capture {
@@ -3639,7 +3907,7 @@ private apply_demo_progress :: (sess: *Session, n_raw: i64) {
     for k in 0..n {
         lv := level(k + 1);
         st := demo_stars[k];
-        sc := if st == 3 then lv.t3 + 450 else if st == 2 then lv.t2 + 300 else lv.t1 + 200;
+        sc := if st == 3 then lv.t3 + 450 else if st == 2 then lv.t2 + 300 else lv.t2 / 2;
         save_record_level(*d, k + 1, sc, st);
         if k < 5 { _ = save_mark_tip_seen(*d, k as u32); }
     }
@@ -3676,7 +3944,8 @@ private start_scene_move :: (act: MoveAction, skip_swap: bool, target_s: f32) {
         if sdur > 0.0 {
             g_anim.elapsed = sdur;
             g_fx.elapsed = sdur;
-            g_pair_hitstop_fired = true;
+            g_pair_rumble_fired = true;
+            g_hitstop_driver.pair_fired = true;
         }
     }
     advance_capture_to(target_s);
@@ -3836,7 +4105,8 @@ private setup_scene_s3 :: (target_s: f32, log_s4: bool = true) {
     sdur := move_swap_dur(*g_anim.move);
     g_anim.elapsed = sdur;
     g_fx.elapsed = sdur;
-    g_pair_hitstop_fired = true;
+    g_pair_rumble_fired = true;
+    g_hitstop_driver.pair_fired = true;
     if log_s4 { print_scene_score_log("S3", *g_anim.move); }
     advance_capture_to(target_s);
 }
@@ -3947,6 +4217,101 @@ private apply_verification_scene :: (
         g_applied_seq = sess.level_seq;
         return;
     }
+    if scene == "m5_l1_dew" {
+        sess.level = 1;
+        sess.in_menu = false;
+        start_level(1);
+        g_applied_seq = sess.level_seq;
+        g_motion.clock = (t_ms ?? 400.0) / 1000.0;
+        return;
+    }
+    if scene == "m5_l3_foresight" {
+        sess.level = 3;
+        sess.in_menu = false;
+        start_level(3);
+        g_applied_seq = sess.level_seq;
+        lv := level(3);
+        carry := if tr := lv.trap { tr.carry } else { Swap{ a = Cell{ col = 3, row = 4 }, b = Cell{ col = 3, row = 5 } } };
+        gh := foresight_preview(g_board, carry);
+        mv := plan_and_commit_tactical(g_board, carry.a, carry.b, true);
+        mv.deinit();
+        if ch := g_board.foresight {
+            g_fx.foresight.arm(ch);
+            g_fx.foresight.tick((t_ms ?? 350.0) / 1000.0);
+        }
+        g_tactical.ghost = gh;
+        g_motion.clock = (t_ms ?? 400.0) / 1000.0;
+        return;
+    }
+    if scene == "m5_l6_clover" {
+        sess.level = 6;
+        sess.in_menu = false;
+        start_level(6);
+        g_applied_seq = sess.level_seq;
+        for r in 2..6 {
+            for c in 2..6 {
+                if g_board.is_active_cell(c, r) {
+                    g_board.twist.cells[Board.idx(c, r)] = .clover;
+                }
+            }
+        }
+        extra_clovers : [4]Cell = .[
+            .{ col = 1, row = 3 }, .{ col = 6, row = 3 },
+            .{ col = 3, row = 1 }, .{ col = 4, row = 6 },
+        ];
+        for ec in extra_clovers {
+            if g_board.is_active_cell(ec.col, ec.row) {
+                g_board.twist.cells[Board.idx(ec.col, ec.row)] = .clover;
+            }
+        }
+        g_fx.arch.on_objective(objective_remaining(*g_board.twist));
+        g_motion.clock = (t_ms ?? 400.0) / 1000.0;
+        return;
+    }
+    if scene == "m5_l9_mirrors" {
+        sess.level = 9;
+        sess.in_menu = false;
+        start_level(9);
+        g_applied_seq = sess.level_seq;
+        g_board.set(3, 4, .rocket_h);
+        g_board.twist.cells[Board.idx(4, 0)] = .mirror(MirrorState{ dir = .slash, lit = true });
+        g_board.twist.cells[Board.idx(3, 7)] = .mirror(MirrorState{ dir = .backslash, lit = true });
+        g_fx.arch.on_objective(objective_remaining(*g_board.twist));
+        g_motion.clock = (t_ms ?? 400.0) / 1000.0;
+        g_sel.active = true;
+        g_sel.cell = Cell{ col = 3, row = 4 };
+        g_sel.since = g_motion.clock - 1.0;
+        return;
+    }
+    if scene == "m5_l12_geodes" {
+        sess.level = 12;
+        sess.in_menu = false;
+        start_level(12);
+        g_applied_seq = sess.level_seq;
+        for c in 2..6 {
+            g_board.twist.cells[Board.idx(c, 3)] = .geode(2);
+            g_board.twist.cells[Board.idx(c, 4)] = .geode(1);
+        }
+        g_board.twist.cells[Board.idx(3, 5)] = .none;
+        g_fx.arch.on_objective(objective_remaining(*g_board.twist));
+        g_motion.clock = (t_ms ?? 400.0) / 1000.0;
+        return;
+    }
+    if scene == "m5_l15_summit" {
+        sess.level = 15;
+        sess.in_menu = false;
+        start_level(15);
+        g_applied_seq = sess.level_seq;
+        g_board.twist.cells[Board.idx(1, 3)] = .socket(SocketState{ ticks = 4, note = 0 });
+        g_board.twist.cells[Board.idx(2, 6)] = .socket(SocketState{ ticks = SOCKET_LIT_TICKS, note = 1 });
+        g_board.twist.cells[Board.idx(5, 6)] = .socket(SocketState{ ticks = SOCKET_LIT_TICKS, note = 2 });
+        if g_board.twist.thread_count > 1 {
+            g_board.twist.threads[1].welded = true;
+        }
+        g_fx.arch.on_objective(objective_remaining(*g_board.twist));
+        g_motion.clock = (t_ms ?? 400.0) / 1000.0;
+        return;
+    }
     if scene == "zoom_mid" {
         lvl : i64 = 8;
         if slv := env_nonempty("M3TE_START_LEVEL") {
@@ -3979,28 +4344,31 @@ private apply_verification_scene :: (
         g_applied_seq = sess.level_seq;
         lv := level(lvl);
         if scene == "lose_crest" {
-            g_board.score = math.max(0, lv.t1 / 2);
+            g_board.score = math.max(0, lv.t2 / 3);
             g_board.moves_made = lv.moves;
-            g_fx.arch.reset(g_board.score, lv.t1, lv.t2, lv.t3);
+            g_fx.arch.reset(g_board.score, lv.t2, lv.t3, g_board.twist.total);
             sess.last_earned_stars = 0;
             sess.last_was_new_best = false;
         } else if scene == "win_1star" {
-            g_board.score = lv.t1 + 50;
+            g_board.score = lv.t2 / 2;
             g_board.moves_made = lv.moves;
-            g_fx.arch.reset(g_board.score, lv.t1, lv.t2, lv.t3);
+            g_fx.arch.reset(g_board.score, lv.t2, lv.t3, g_board.twist.total);
+            g_fx.arch.on_objective(0);
             sess.last_earned_stars = 1;
             sess.last_was_new_best = false;
         } else if scene == "win_2star" {
             g_board.score = lv.t2 + 50;
             g_board.moves_made = lv.moves;
-            g_fx.arch.reset(g_board.score, lv.t1, lv.t2, lv.t3);
+            g_fx.arch.reset(g_board.score, lv.t2, lv.t3, g_board.twist.total);
+            g_fx.arch.on_objective(0);
             sess.last_earned_stars = 2;
             sess.last_was_new_best = false;
         } else {
             g_board.score = lv.t3 + 450;
             g_board.moves_made = lv.moves;
             g_board.finale_move_bonus = 4 * lv.move_bonus;
-            g_fx.arch.reset(g_board.score, lv.t1, lv.t2, lv.t3);
+            g_fx.arch.reset(g_board.score, lv.t2, lv.t3, g_board.twist.total);
+            g_fx.arch.on_objective(0);
             sess.last_earned_stars = g_board.stars_earned();
             sess.last_was_new_best = true;
         }
@@ -4227,7 +4595,7 @@ private apply_verification_scene :: (
     }
     if scene == "tac_refused" {
         setup_tac_scene_board(sess);
-        g_board.moves_made = math.max(0, g_board.move_limit - 2);
+        g_board.moves_made = math.max(0, g_board.move_limit - 1);
         a := Cell{ col = 3, row = 4 };
         b := Cell{ col = 4, row = 4 };
         _ = g_tactical.begin_drag(1, a, b, 1.0, 0.0, g_board, true);
@@ -4445,9 +4813,9 @@ private apply_verification_scene :: (
         sess.level = f3_lvl;
         start_level(f3_lvl);
         lv := level(f3_lvl);
-        roll_target := lv.t1 + 450;
+        roll_target := lv.t2 + 450;
         g_board.score = roll_target;
-        g_fx.arch.reset(0, lv.t1, lv.t2, lv.t3);
+        g_fx.arch.reset(0, lv.t2, lv.t3, g_board.twist.total);
         g_fx.arch.on_score_impact(roll_target, .p3, true);
         advance_capture_to(target_s);
         return;
@@ -4843,6 +5211,11 @@ private shutdown_globals :: () {
     g_trans_curve = .timed;
     g_back_last_w = 0.0;
     g_back_last_h = 0.0;
+    if g_conductor != null {
+        g_conductor.deinit();
+        context.allocator.free(g_conductor);
+        g_conductor = null;
+    }
     if g_audio != null {
         audio_apply_settings(false, false);
         audio_shutdown();
@@ -5140,7 +5513,9 @@ main :: () {
     g_anim = context.allocator.make(BoardAnim{});
     g_fx = context.allocator.make(BoardFx{});
     lv1 := level(1);
-    g_fx.arch.reset(0, lv1.t1, lv1.t2, lv1.t3);
+    g_fx.foresight = .{};
+    g_fx.arch.reset(0, lv1.t2, lv1.t3, g_board.twist.total);
+    g_fx.arch.on_objective(objective_remaining(*g_board.twist));
 
     g_motion = context.allocator.make(GemMotion{});
     g_orient = context.allocator.make(OrientAnim{});
@@ -5250,6 +5625,8 @@ main :: () {
         g_initial_map_focus = math.clamp(strconv.parseInt(i64, mf) catch 0, 1, LEVEL_COUNT);
     }
 
+    g_conductor = context.allocator.make(Conductor{});
+    g_conductor.init();
     g_audio = context.allocator.make(GameAudio{});
     audio_apply_settings(false, false);
     g_audio.init();
@@ -5415,8 +5792,8 @@ main :: () {
 
     if tg := env_nonempty("M3TE_TARGET") {
         defer context.allocator.free(tg);
-        g_board.target_score = strconv.parseInt(i64, tg) catch 0;
-        g_fx.arch.sync_thresholds(g_board.target_score, g_board.target_2, g_board.target_3);
+        g_board.target_2 = strconv.parseInt(i64, tg) catch 0;
+        g_fx.arch.sync_thresholds(g_board.target_2, g_board.target_3);
     }
     if ml := env_nonempty("M3TE_MOVE_LIMIT") {
         defer context.allocator.free(ml);
@@ -5424,7 +5801,10 @@ main :: () {
     }
     if env_flag_on("M3TE_RESTART") {
         g_board.restart(BOARD_SEED);
-        g_fx.arch.reset(0, g_board.target_score, g_board.target_2, g_board.target_3);
+        g_fx.foresight = .{};
+        g_fx.arch.reset(0, g_board.target_2, g_board.target_3, g_board.twist.total);
+        g_fx.arch.on_objective(objective_remaining(*g_board.twist));
+        if g_conductor != null { g_conductor.foresight_expired(); }
     }
 
     if fw := env_nonempty("M3TE_FORCE_WIN") {
@@ -5441,7 +5821,8 @@ main :: () {
                 g_board.moves_made = lv.moves;
                 g_board.finale_move_bonus = 4 * lv.move_bonus;
             }
-            g_fx.arch.reset(g_board.score, lv.t1, lv.t2, lv.t3);
+            g_fx.arch.reset(g_board.score, lv.t2, lv.t3, g_board.twist.total);
+            g_fx.arch.on_objective(0);
             sess.last_earned_stars = g_board.stars_earned();
             sess.last_was_new_best = true;
             g_banner_since = g_motion.clock - 2.0;
@@ -5449,9 +5830,9 @@ main :: () {
     }
     if env_flag_on("M3TE_FORCE_LOSE") {
         lv := level(sess.level);
-        g_board.score = ((lv.t1 * 82) / 100 / 50) * 50;
+        g_board.score = ((lv.t2 * 40) / 100 / 50) * 50;
         g_board.moves_made = g_board.move_limit;
-        g_fx.arch.reset(g_board.score, lv.t1, lv.t2, lv.t3);
+        g_fx.arch.reset(g_board.score, lv.t2, lv.t3, g_board.twist.total);
         sess.last_earned_stars = 0;
         sess.last_was_new_best = false;
         g_banner_since = g_motion.clock - 2.0;

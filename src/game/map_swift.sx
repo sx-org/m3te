@@ -195,7 +195,6 @@ MapNoiseKind :: enum {
     globe_edge;
     globe_glass;
     globe_mute;
-    shrine_chime;
     bird_tap;
     map_tap;
     scroll_fling;
@@ -237,6 +236,8 @@ SwiftBirdState :: enum {
     takeoff;
     evade;
     curious_flyby;
+    shrine_summon;
+    shrine_hosted;
 }
 
 SwiftTrailSample :: struct {
@@ -372,6 +373,10 @@ SwiftBirdAgent :: struct {
     startle_ribbon_t: f32 = 0.0;
     glint_t: f32 = 0.0;
     flutter_burst_t: f32 = 0.0;
+
+    // Shrine choir handoff state.
+    shrine_target: Point = .{ x = 0.0, y = 0.0 };
+    shrine_shy_cd: f32 = 0.0;
 
     // Dance release state.
     dance_released: bool = false;
@@ -571,17 +576,139 @@ MapSwift :: struct {
 
     hit_test_member :: (self: *MapSwift, screen_pos: Point, scale_s: f32) -> ?i64 {
         rad := MAP_SWIFT_FLUTTER_TAP_R * scale_s;
-        if self.last_bird_valid and screen_pos.distance(self.last_bird_pt) <= rad {
+        lead_hosted := self.sim_initialized and self.agents[0].state == .shrine_hosted;
+        if !lead_hosted and self.last_bird_valid and screen_pos.distance(self.last_bird_pt) <= rad {
             return 0;
         }
         if self.last_family_valid {
             for i in 1..self.last_family_count {
+                if self.sim_initialized and self.agents[i].state == .shrine_hosted continue;
                 if screen_pos.distance(self.last_family_bird_pts[i]) <= rad * math.max(0.75, MAP_SWIFT_FAMILY_SCALES[i]) {
                     return i;
                 }
             }
         }
         null
+    }
+
+    summon_member_to_shrine :: (self: *MapSwift, member_idx: i64, target_map: Point, s: f32) -> bool {
+        if !self.sim_initialized or self.busy_celebration or self.dance_kind != .none return false;
+        if member_idx < 0 or member_idx >= MAP_SWIFT_FAMILY_MAX return false;
+        a : *SwiftBirdAgent = *self.agents[member_idx];
+        if a.state == .shrine_hosted return true;
+        if a.shrine_shy_cd > 0.0 return false;
+        spec := SWIFT_BIRD_SPECS[member_idx];
+        if a.state != .shrine_summon {
+            was_grounded := a.state == .perched or a.state == .startle_stiffen or a.state == .takeoff or a.state == .flare;
+            a.perch_id = null;
+            a.perch_medallion_lv = null;
+            a.target_perch_id = null;
+            a.hop_active = false;
+            a.hop_off_cur = Point.zero();
+            a.alarm_delay = null;
+            a.state = .shrine_summon;
+            a.state_age = 0.0;
+            a.is_tucking = false;
+            a.bound_tuck = 0.0;
+            if was_grounded {
+                a.heading = heading_yaw(target_map.x - a.pos.x, target_map.y - a.pos.y, a.heading);
+                a.speed = spec.v_cruise * 0.95 * s;
+                a.vz = 1.15;
+                a.wing_phase = 0.08;
+            }
+        }
+        a.shrine_target = target_map;
+        a.pos.distance(target_map) <= 28.0 * math.max(0.1, s)
+    }
+
+    mark_member_shrine_hosted :: (self: *MapSwift, member_idx: i64) {
+        if !self.sim_initialized or member_idx < 0 or member_idx >= MAP_SWIFT_FAMILY_MAX return;
+        a : *SwiftBirdAgent = *self.agents[member_idx];
+        a.state = .shrine_hosted;
+        a.state_age = 0.0;
+        a.perch_id = null;
+        a.perch_medallion_lv = null;
+        a.target_perch_id = null;
+        a.hop_active = false;
+        a.hop_off_cur = Point.zero();
+        a.alarm_delay = null;
+        clear_agent_trail(a);
+    }
+
+    cancel_shrine_summon :: (self: *MapSwift, member_idx: i64) {
+        if !self.sim_initialized or member_idx < 0 or member_idx >= MAP_SWIFT_FAMILY_MAX return;
+        a : *SwiftBirdAgent = *self.agents[member_idx];
+        if a.state == .shrine_summon {
+            a.state = .cruise;
+            a.state_age = 0.0;
+            a.wp_timer = 0.0;
+        }
+    }
+
+    release_member_from_shrine :: (
+        self: *MapSwift,
+        member_idx: i64,
+        map_pos: Point,
+        heading_yaw_in: f32,
+        z: f32,
+        startled: bool,
+        s: f32,
+        shrine_map_pos: Point,
+    ) {
+        if !self.sim_initialized or member_idx < 0 or member_idx >= MAP_SWIFT_FAMILY_MAX return;
+        a : *SwiftBirdAgent = *self.agents[member_idx];
+        spec := SWIFT_BIRD_SPECS[member_idx];
+        s_eff := math.max(0.1, s);
+        a.pos = map_pos;
+        a.heading = heading_yaw_in;
+        a.z = math.clamp(z, 0.55 as f32, 1.85 as f32);
+        a.yaw_rate = 0.0;
+        a.roll = 0.0;
+        a.perch_id = null;
+        a.perch_medallion_lv = null;
+        a.target_perch_id = null;
+        a.hop_active = false;
+        a.hop_off_cur = Point.zero();
+        a.alarm_delay = null;
+        a.is_tucking = false;
+        a.bound_tuck = 0.0;
+        clear_agent_trail(a);
+
+        if startled {
+            a.state = .evade;
+            a.state_age = 0.0;
+            a.evade_dur = 0.72;
+            a.startle_src = shrine_map_pos;
+            a.speed = spec.v_burst * 1.32 * s_eff;
+            a.vz = 1.25;
+            a.flap_hz = spec.flap_hz_startle;
+            a.startle_ribbon_t = 0.36;
+            a.glint_t = 0.14;
+            a.shrine_shy_cd = 2.8;
+            a.perch_cooldown = 3.2;
+            a.stamina = math.max(0.10 as f32, a.stamina - 0.12);
+            spawn_flush_motes(self, a.pos, a.z, a.heading, member_idx, s_eff);
+        } else {
+            a.state = .cruise;
+            a.state_age = 0.0;
+            a.speed = spec.v_cruise * 0.95 * s_eff;
+            a.vz = 0.25;
+            a.flap_hz = spec.flap_hz_cruise;
+            a.perch_cooldown = 1.8;
+            a.wp_timer = 0.0;
+        }
+    }
+
+    release_all_from_shrine :: (self: *MapSwift) {
+        if !self.sim_initialized return;
+        for m in 0..MAP_SWIFT_FAMILY_MAX {
+            a : *SwiftBirdAgent = *self.agents[m];
+            if a.state == .shrine_summon or a.state == .shrine_hosted {
+                a.state = .cruise;
+                a.state_age = 0.0;
+                a.wp_timer = 0.0;
+            }
+        }
     }
 
     hit_test_tap :: (self: *MapSwift, screen_pos: Point, scale_s: f32) -> bool =>
@@ -2831,7 +2958,7 @@ private record_agent_trail :: (a: *SwiftBirdAgent, dt: f32) {
             a.trail[i].age += dt;
         }
     }
-    if a.state == .perched or a.state == .startle_stiffen {
+    if a.state == .perched or a.state == .startle_stiffen or a.state == .shrine_hosted {
         if a.trail_count > 0 { clear_agent_trail(a); }
         return;
     }
@@ -3015,6 +3142,7 @@ private swift_apply_noise :: (self: *MapSwift, ev: MapNoiseEvent, now_s: f32, s:
 
     for m in 0..active_count {
         a : *SwiftBirdAgent = *self.agents[m];
+        if a.state == .shrine_summon or a.state == .shrine_hosted continue;
         spec := SWIFT_BIRD_SPECS[m];
         d := a.pos.distance(ev.map_pos);
         ratio := d / r_eff;
@@ -3137,6 +3265,7 @@ private apply_3d_steering_sep :: (
     for j in 0..active_count {
         if j == m continue;
         o : *SwiftBirdAgent = *self.agents[j];
+        if o.state == .shrine_hosted continue;
         if o.state == .perched and a.z > 0.55 continue;
         ofwd := fwd_dir(o.heading);
         ox := o.pos.x + ofwd.x * o.speed * 0.25;
@@ -3480,8 +3609,21 @@ private step_agent_single :: (
     if a.glint_t > 0.0 { a.glint_t = math.max(0.0, a.glint_t - dt); }
     if a.flutter_burst_t > 0.0 { a.flutter_burst_t = math.max(0.0, a.flutter_burst_t - dt); }
     if a.dance_ribbon_fade > 0.0 { a.dance_ribbon_fade = math.max(0.0, a.dance_ribbon_fade - dt); }
+    if a.shrine_shy_cd > 0.0 { a.shrine_shy_cd = math.max(0.0, a.shrine_shy_cd - dt); }
 
     match a.state {
+        case .shrine_hosted: {}
+
+        case .shrine_summon: {
+            want_yaw := heading_yaw(a.shrine_target.x - a.pos.x, a.shrine_target.y - a.pos.y, a.heading);
+            step_flight_kinematics(a, spec, want_yaw, 1.55, spec.v_burst * 1.18 * s, 1.25, false, spec.flap_hz_cruise * 1.10, s, cs, dt);
+            if a.state_age > 3.5 {
+                a.state = .cruise;
+                a.state_age = 0.0;
+                a.wp_timer = 0.0;
+            }
+        }
+
         case .perched: {
             step_agent_perched(self, m, input, perches, perch_n, s, dt);
         }
@@ -3885,6 +4027,7 @@ private rescale_sim_layout :: (self: *MapSwift, node0_map_x: f32, node0_map_y: f
         a.flare_m1 = Point{ x = a.flare_m1.x * ratio, y = a.flare_m1.y * ratio };
         a.startle_src = Point{ x = node0_map_x + (a.startle_src.x - ox) * ratio, y = node0_map_y + (a.startle_src.y - oy) * ratio };
         a.curious_target = Point{ x = node0_map_x + (a.curious_target.x - ox) * ratio, y = node0_map_y + (a.curious_target.y - oy) * ratio };
+        a.shrine_target = Point{ x = node0_map_x + (a.shrine_target.x - ox) * ratio, y = node0_map_y + (a.shrine_target.y - oy) * ratio };
         a.hop_off_cur = Point{ x = a.hop_off_cur.x * ratio, y = a.hop_off_cur.y * ratio };
         a.hop_off_from = Point{ x = a.hop_off_from.x * ratio, y = a.hop_off_from.y * ratio };
         a.hop_off_to = Point{ x = a.hop_off_to.x * ratio, y = a.hop_off_to.y * ratio };

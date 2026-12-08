@@ -571,6 +571,7 @@ MapState :: struct {
     swift: MapSwift = .{};
     shrine_anim: ShrineAnimState = .{};
     shrine_awaken: ShrineAwakenState = .{};
+    shrine_choir: ShrineChoirState = .{};
     // Screen-space finger ring point for pull capture inspection.
     pull_finger_marker: ?Point = null;
 
@@ -964,8 +965,10 @@ MapState :: struct {
         }
 
         if step > 0.0 {
+            choir_owns_chimes := self.shrine_choir.initialized
+                and (self.shrine_choir.combo_stage > 0 or self.shrine_choir.scatter_active or self.shrine_choir.wary_timer > 0.0);
             gs := guardian_sample(clock, step, reduce_motion);
-            pass_kick := if self.shrine_awaken.lit then gs.swoop_pass_edge else false;
+            pass_kick := if self.shrine_awaken.lit and !choir_owns_chimes then gs.swoop_pass_edge else false;
             self.shrine_anim.tick(step, self.persp.sensor_roll, pass_kick, reduce_motion);
         }
 
@@ -1299,6 +1302,90 @@ MapState :: struct {
             if st := started_out { st.* = true; }
         }
         self.shrine_awaken.tick(dt, *self.shrine_anim, reduce_motion)
+    }
+
+    tick_shrine_choir :: (
+        self: *MapState,
+        dt: f32,
+        frame: Frame,
+        clock: f32,
+        safe: EdgeInsets = .{},
+        fold: FoldInfo = .{},
+        reduce_motion: bool = false,
+        session: *Session = null,
+        results_flight_active: bool = false,
+    ) -> bool {
+        spec := self.resolve_layout(frame, safe, fold);
+        m := map_metrics_for_spec(spec, frame);
+        cam := self.camera_for(frame, *m);
+        cam_ptr : ?*MapCamera = if cam.active then *cam else null;
+        shrine_lit := session != null and session.all_cleared() and self.shrine_awaken.lit;
+
+        self.shrine_choir.tick(dt, clock, *self.shrine_anim, shrine_lit, reduce_motion, results_flight_active);
+
+        shrine_cfg := ShrineDrawConfig{
+            col_x = m.col_x,
+            col_w = m.col_w,
+            art_y = frame.origin.y + m.top_pad - self.scroll_y,
+            art_h = m.art_h,
+            scale_s = spec.scale_s,
+            view_w = math.max(1.0, frame.size.width),
+            view_h = math.max(1.0, frame.size.height),
+            clock = clock,
+            dt = dt,
+            reduce_motion = reduce_motion,
+            landscape_t = self.persp.landscape_sp.val,
+            sensor_roll = self.persp.sensor_roll,
+            sensor_pitch = self.persp.sensor_pitch,
+            lit = shrine_lit,
+        };
+        rig := shrine_compute_camera(*shrine_cfg, cam_ptr);
+        s_eff := math.max(0.1, spec.scale_s);
+
+        // Reconcile seamless 2.5D <-> 3D handoffs for Map Family sparrows (choir slots 1..4).
+        for ci in 1..5 {
+            b : *ShrineChoirBird = *self.shrine_choir.birds[ci];
+            mm := ci - 1;
+            if b.join_state == .summoning {
+                if self.swift.busy_celebration or self.swift.is_dancing() continue;
+                anc_3d := self.shrine_choir.entry_anchor_3d(ci);
+                scr := shrine_project_3d(*rig, anc_3d);
+                flat := if cam.active then cam.unproject(scr) else scr;
+                z_ho : f32 = 1.25;
+                target_map := Point{ x = flat.x, y = flat.y + 12.6 * s_eff * z_ho + self.scroll_y };
+                arrived := self.swift.summon_member_to_shrine(mm, target_map, s_eff);
+                if arrived or b.summon_age >= 1.65 {
+                    fwd2 := Point{ x = 0.0, y = -1.0 };
+                    wph : f32 = 0.0;
+                    if self.swift.sim_initialized {
+                        hdg := self.swift.agents[mm].heading;
+                        fwd2 = Point{ x = -math.sin(hdg), y = -math.cos(hdg) };
+                        wph = self.swift.agents[mm].wing_phase;
+                    }
+                    self.shrine_choir.complete_map_handoff_in(ci, fwd2, wph, ci == 1 and self.shrine_choir.combo_stage <= 1);
+                    self.swift.mark_member_shrine_hosted(mm);
+                }
+            } else if b.handed_back {
+                b.handed_back = false;
+                scr0 := shrine_project_3d(*rig, b.pos);
+                scr1 := shrine_project_3d(*rig, b.pos.add(b.vel.scale(0.10)));
+                f0 := if cam.active then cam.unproject(scr0) else scr0;
+                f1 := if cam.active then cam.unproject(scr1) else scr1;
+                dx := f1.x - f0.x;
+                dy := f1.y - f0.y;
+                depart_yaw : f32 = if math.hypot(dx, dy) > 1e-3 then math.atan2(-dx, -dy) else 0.0;
+                z_out : f32 = 1.20;
+                map_pos := Point{ x = f0.x, y = f0.y + 12.6 * s_eff * z_out + self.scroll_y };
+                heart_scr := shrine_project_3d(*rig, math.Vec3{ x = 0.0, y = SHRINE_HEART_Y, z = 0.0 });
+                heart_flat := if cam.active then cam.unproject(heart_scr) else heart_scr;
+                shrine_map := Point{ x = heart_flat.x, y = heart_flat.y + self.scroll_y };
+                self.swift.release_member_from_shrine(mm, map_pos, depart_yaw, z_out, b.handed_startled, s_eff, shrine_map);
+            } else if b.join_state == .inactive {
+                self.swift.cancel_shrine_summon(mm);
+            }
+        }
+
+        self.shrine_choir.consume_omen_audio()
     }
 }
 
@@ -3327,6 +3414,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
 
             shrine_anim_ptr : ?*ShrineAnimState = if self.map_state != null then *self.map_state.shrine_anim else null;
             shrine_awaken_ptr : ?*ShrineAwakenState = if self.map_state != null then *self.map_state.shrine_awaken else null;
+            shrine_choir_ptr : ?*ShrineChoirState = if self.map_state != null then *self.map_state.shrine_choir else null;
             shrine_art_y := art_y;
             if art_top_over > 0.01 and stretch_band_h > 1.0 and m.art_h > 1e-4 {
                 band_uv := stretch_band_h / m.art_h;
@@ -3365,7 +3453,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
             };
             shrine_guardian_draw(
                 rc, *shrine_cfg, cam_ptr, shrine_anim_ptr,
-                sw_bank, self.shrine_mesh, sw_pal, sw_gpu, sw_live, shrine_awaken_ptr,
+                sw_bank, self.shrine_mesh, sw_pal, sw_gpu, sw_live, shrine_awaken_ptr, shrine_choir_ptr,
             );
 
             if use_scene_op { rc.popOpacity(prev_scene_op); }
@@ -3580,11 +3668,13 @@ private WorldMapCanvas :: @OpenVariant(View) {
             }
             sw_ann := self.swift_state != null and self.swift_state.annotate_swift;
             sw_ptr : ?*MapSwift = if self.map_state != null then *self.map_state.swift else null;
+            eff_skip_mask : u8 = self.swift_skip_mask
+                | (if self.map_state != null then self.map_state.shrine_choir.map_skip_mask() else 0);
             map_swift_draw(
                 rc, *swift_in, swift_springs, *swift_frame,
                 b.size.width, b.size.height, mask_box, swift_fold_shift,
                 sw_bank, sw_pal, sw_gpu, sw_live, sw_ann, sw_ptr, cam_ptr, *light,
-                self.swift_skip_mask);
+                eff_skip_mask);
 
             rc.popMask();
         }

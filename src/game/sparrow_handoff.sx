@@ -12,10 +12,12 @@
 @import "map_perspective.sx";
 @import "map_sun.sx";
 
-HUD_WIN_BREATH_DUR     :f32: 0.55;
-HUD_WIN_BONUS_CAP_DUR  :f32: 0.45;
+HUD_WIN_BREATH_DUR     :f32: 1.35;
+HUD_WIN_TAKEOFF_AT     :f32: 0.44;
+HUD_WIN_BONUS_CAP_DUR  :f32: 0.55;
 HUD_WIN_LAUNCH_STAGGER :f32: 0.085;
-HUD_LOSS_ESCAPE_DUR    :f32: 1.05;
+HUD_LOSS_ESCAPE_DUR    :f32: 1.55;
+HUD_LOSS_TAKEOFF_AT    :f32: 0.56;
 HUD_HANDOFF_MAX_DUR    :f32: 1.18;
 HUD_HANDOFF_RM_DUR     :f32: 0.26;
 HUD_PIONEER_ENTER_MAX  :f32: 1.55;
@@ -24,6 +26,7 @@ HUD_PIONEER_RM_DUR     :f32: 0.24;
 HUD_PIONEER_TRAIL_MAX  :: 10;
 HUD_PIONEER_TRAIL_DT   :f32: 0.016;
 HUD_FLOCK_DRAW_MAX     :: 4;
+HUD_SPARROW_CS_MUL     :f32: 1.38;
 
 private DEG :f32: math.DEG2RAD;
 
@@ -45,6 +48,37 @@ private lerp_color :: (a: Color, b: Color, t: f32) -> Color {
     }
 }
 
+private wrap_pi_local :: (a: f32) -> f32 {
+    r := a;
+    while r > math.PI { r -= math.TAU; }
+    while r < -math.PI { r += math.TAU; }
+    r
+}
+
+private lerp_angle_local :: (a: f32, b: f32, t: f32) -> f32 =>
+    a + wrap_pi_local(b - a) * math.clamp(t, 0.0 as f32, 1.0 as f32);
+
+private unproject_bird_vis_to_map :: (
+    vis_pt: Point,
+    z: f32,
+    cs_map: f32,
+    scroll_y: f32,
+    cam: ?*MapCamera,
+) -> Point {
+    if c := cam {
+        if c.active {
+            k := c.scale_at_screen_y(vis_pt.y);
+            sy_g := vis_pt.y + 0.42 * cs_map * k * z;
+            k = c.scale_at_screen_y(sy_g);
+            sy_g = vis_pt.y + 0.42 * cs_map * k * z;
+            sx_g := vis_pt.x - c.roll_parallax_px * (z / MAP_SWIFT_HOVER_Z) * k;
+            g_flat := c.unproject(Point{ x = sx_g, y = sy_g });
+            return Point{ x = g_flat.x, y = g_flat.y + scroll_y };
+        }
+    }
+    Point{ x = vis_pt.x, y = vis_pt.y + 0.42 * cs_map * z + scroll_y }
+}
+
 HudRoostLayout :: struct {
     roosts: [3]Point = .[ .{}, .{}, .{} ];
     outlook_yaws: [3]f32 = .[ math.PI, math.PI, math.PI ];
@@ -61,6 +95,7 @@ HudPioneerState :: enum {
     hidden;
     entering_hud;
     perched_hud;
+    taking_off;
     returning_to_map;
     done;
 }
@@ -77,6 +112,7 @@ HudPioneerSparrow :: struct {
     age: f32 = 0.0;
     enter_start: Point = .{ x = 0.0, y = 0.0 };
     enter_start_z: f32 = 0.85;
+    enter_scale_start: f32 = 1.0;
     enter_landing_started: bool = false;
     return_level: i64 = 1;
     return_to_shrine: bool = false;
@@ -84,6 +120,7 @@ HudPioneerSparrow :: struct {
     return_start: Point = .{ x = 0.0, y = 0.0 };
     return_start_z: f32 = 0.14;
     return_cam_k: f32 = 1.0;
+    return_scale_end: f32 = 1.0;
     return_merge_age: f32 = 0.0;
     trail: [HUD_PIONEER_TRAIL_MAX]HudPioneerTrailPt;
     trail_head: i64 = 0;
@@ -93,10 +130,12 @@ HudPioneerSparrow :: struct {
 
 HudSparrowState :: enum {
     hidden;
+    locked_shy;
     arriving;
     perched;
     sleeping;
     ruffling;
+    taking_off;
     camera_dive;
     flushing_up;
     to_map;
@@ -118,11 +157,20 @@ HudSparrow :: struct {
     spawn_delay: f32 = 0.0;
     launch_delay: f32 = 0.0;
     handoff_age: f32 = 0.0;
+    return_merge_age: f32 = 0.0;
     handoff_start: Point = .{ x = 0.0, y = 0.0 };
     handoff_start_z: f32 = 0.20;
     scale_mul: f32 = 0.66;
+    enter_scale_start: f32 = 0.66;
+    return_scale_end: f32 = 0.66;
     opacity: f32 = 1.0;
     merged: bool = false;
+    befriended: bool = false;
+    from_map_escort: bool = false;
+    is_locked_return: bool = false;
+    enter_landing_started: bool = false;
+    enter_cam_k: f32 = 1.0;
+    return_can_merge: bool = true;
 }
 
 HudFlockEvents :: struct {
@@ -237,7 +285,7 @@ private record_hud_pioneer_trail :: (p: *HudPioneerSparrow, vis_pos: Point, dt: 
         idx := (p.trail_head - p.trail_count + i + HUD_PIONEER_TRAIL_MAX * 2) % HUD_PIONEER_TRAIL_MAX;
         p.trail[idx].age += dt;
     }
-    if p.state != .entering_hud and p.state != .returning_to_map return;
+    if p.state != .entering_hud and p.state != .taking_off and p.state != .returning_to_map return;
     p.trail_accum += dt;
     if p.trail_accum < HUD_PIONEER_TRAIL_DT return;
     p.trail_accum -= HUD_PIONEER_TRAIL_DT;
@@ -297,6 +345,9 @@ BoardHudFlock :: struct {
         for k in 0..3 {
             self.slots[k].roost_idx = k;
             self.slots[k].scale_mul = MAP_LEVEL_SCALES[k];
+            self.slots[k].enter_scale_start = MAP_LEVEL_SCALES[k];
+            self.slots[k].return_scale_end = MAP_LEVEL_SCALES[k];
+            self.slots[k].befriended = k < (old_stars as i64);
             self.slots[k].body.rng = 0x517CC1B7 ^ (((lv * 5 + k + 1) as u32) * 0x9E3779B9);
         }
         if preserve_pioneer {
@@ -315,7 +366,7 @@ BoardHudFlock :: struct {
 
     owns_pioneer :: (self: *BoardHudFlock) -> bool {
         st := self.pioneer.state;
-        st == .entering_hud or st == .perched_hud or st == .returning_to_map
+        st == .entering_hud or st == .perched_hud or st == .taking_off or st == .returning_to_map
     }
 
     pioneer_returning :: (self: *BoardHudFlock) -> bool => self.pioneer.state == .returning_to_map;
@@ -323,11 +374,22 @@ BoardHudFlock :: struct {
     pioneer_perched :: (self: *BoardHudFlock) -> bool => self.pioneer.state == .perched_hud;
 
     pioneer_live_screen_pos :: (self: *BoardHudFlock) -> Point {
-        cs := math.max(20.0 as f32, self.last_layout.star_diam * 1.15);
+        cs := math.max(24.0 as f32, self.last_layout.star_diam * HUD_SPARROW_CS_MUL);
         Point{
             x = self.pioneer.body.pos.x,
             y = self.pioneer.body.pos.y - 0.42 * cs * self.pioneer.body.z,
         }
+    }
+
+    pioneer_live_scale_mul :: (self: *BoardHudFlock) -> f32 {
+        p := self.pioneer;
+        if p.state == .entering_hud {
+            return math.lerp(p.enter_scale_start, 1.14 as f32, smoothstep(0.0, 0.65, p.age));
+        }
+        if p.state == .returning_to_map {
+            return math.lerp(1.14 as f32, p.return_scale_end, smoothstep(0.0, 0.55, p.age));
+        }
+        1.14
     }
 
     seed_pioneer_perched_hud :: (self: *BoardHudFlock, layout: *HudRoostLayout) {
@@ -335,7 +397,7 @@ BoardHudFlock :: struct {
         self.has_layout = true;
         p : *HudPioneerSparrow = *self.pioneer;
         p.state = .perched_hud;
-        p.age = 0.0;
+        p.age = 0.25;
         p.body.pos = layout.pioneer_roost;
         p.body.z = 0.14;
         p.body.heading = layout.pioneer_outlook_yaw;
@@ -354,6 +416,7 @@ BoardHudFlock :: struct {
         start_wph: f32,
         layout: *HudRoostLayout,
         reduce_motion: bool,
+        start_scale_mul: ?f32 = null,
     ) {
         self.last_layout = layout.*;
         self.has_layout = true;
@@ -362,13 +425,14 @@ BoardHudFlock :: struct {
             return;
         }
         s := math.clamp(layout.star_diam / 24.0, 0.72 as f32, 1.55 as f32);
-        cs := math.max(20.0 as f32, layout.star_diam * 1.15);
+        cs := math.max(24.0 as f32, layout.star_diam * HUD_SPARROW_CS_MUL);
         z0 := math.clamp(start_z, 0.24 as f32, 1.45 as f32);
         p : *HudPioneerSparrow = *self.pioneer;
         p.state = .entering_hud;
         p.age = 0.0;
         p.enter_start = Point{ x = start_vis.x, y = start_vis.y + 0.42 * cs * z0 };
         p.enter_start_z = z0;
+        p.enter_scale_start = math.clamp(start_scale_mul ?? 1.00 as f32, 0.45 as f32, 1.60 as f32);
         p.body.pos = p.enter_start;
         p.body.z = z0;
         p.body.heading = start_heading;
@@ -405,6 +469,7 @@ BoardHudFlock :: struct {
             p.body.z = 0.16;
             p.body.heading = self.last_layout.pioneer_outlook_yaw;
         }
+        was_taking_off := p.state == .taking_off;
         p.state = .returning_to_map;
         p.age = 0.0;
         p.return_level = cl_lv;
@@ -413,25 +478,153 @@ BoardHudFlock :: struct {
         p.return_start = p.body.pos;
         p.return_start_z = p.body.z;
         p.return_cam_k = 1.0;
+        p.return_scale_end = 1.0;
         p.return_merge_age = 0.0;
         p.body.land_phase = .none;
         p.body.is_tucking = false;
         p.body.speed = math.max(p.body.speed, 195.0 * s);
-        p.body.vz = 1.38;
-        clear_hud_pioneer_trail(p);
+        if !was_taking_off {
+            p.body.vz = 1.38;
+            clear_hud_pioneer_trail(p);
+        }
     }
 
     cancel_pioneer_return_to_map :: (self: *BoardHudFlock, layout: *HudRoostLayout, reduce_motion: bool) {
         p : *HudPioneerSparrow = *self.pioneer;
         if p.state != .returning_to_map return;
         vis := self.pioneer_live_screen_pos();
-        self.begin_pioneer_enter_hud(vis, p.body.z, p.body.heading, p.body.speed, p.body.wing_phase, layout, reduce_motion);
+        cur_sc := math.lerp(1.14 as f32, p.return_scale_end, smoothstep(0.0, 0.55, p.age));
+        self.begin_pioneer_enter_hud(vis, p.body.z, p.body.heading, p.body.speed, p.body.wing_phase, layout, reduce_motion, cur_sc);
     }
 
     slot_occupied :: (self: *BoardHudFlock, idx: i64) -> bool {
         if idx < 0 or idx > 2 return false;
         st := self.slots[idx].state;
         st == .perched or st == .sleeping or st == .ruffling
+    }
+
+    slot_befriended :: (self: *BoardHudFlock, idx: i64) -> bool {
+        if idx < 0 or idx > 2 return false;
+        sp := self.slots[idx];
+        sp.befriended and (sp.state == .perched or sp.state == .ruffling or sp.state == .arriving)
+    }
+
+    has_escaping_slots :: (self: *BoardHudFlock) -> bool {
+        for k in 0..3 {
+            st := self.slots[k].state;
+            if st == .camera_dive or st == .flushing_up return true;
+        }
+        false
+    }
+
+    seed_locked_shy_slot :: (self: *BoardHudFlock, k: i64, layout: *HudRoostLayout) {
+        if k < 0 or k > 2 return;
+        sp : *HudSparrow = *self.slots[k];
+        sp.roost_idx = k;
+        sp.scale_mul = MAP_LEVEL_SCALES[k];
+        sp.befriended = false;
+        sp.from_map_escort = false;
+        sp.is_locked_return = false;
+        sp.enter_landing_started = false;
+        sp.age = 0.25;
+        sp.spawn_delay = 0.0;
+        sp.opacity = 1.0;
+        sp.merged = false;
+        sp.body.pos = layout.roosts[k];
+        sp.body.z = 0.14;
+        sp.body.heading = layout.outlook_yaws[k];
+        sp.body.speed = 0.0;
+        sp.body.land_phase = .sleeping;
+        sp.state = .locked_shy;
+    }
+
+    // Launches already-befriended level sparrows from the map alongside Black Pioneer and seeds locked slots shyly on their roosts.
+    begin_escort_enter_hud :: (
+        self: *BoardHudFlock,
+        old_stars: u8,
+        snaps: *[3]PioneerScreenSnapshot,
+        layout: *HudRoostLayout,
+        reduce_motion: bool,
+        enter_cs_map: ?f32 = null,
+    ) {
+        self.last_layout = layout.*;
+        self.has_layout = true;
+        escort_n := math.clamp(old_stars as i64, 0, 3);
+        s := math.clamp(layout.star_diam / 24.0, 0.72 as f32, 1.55 as f32);
+        cs := math.max(24.0 as f32, layout.star_diam * HUD_SPARROW_CS_MUL);
+
+        for k in 0..3 {
+            sp : *HudSparrow = *self.slots[k];
+            if k < escort_n {
+                sp.roost_idx = k;
+                sp.scale_mul = MAP_LEVEL_SCALES[k];
+                sp.befriended = true;
+                sp.is_locked_return = false;
+                sp.opacity = 1.0;
+                sp.merged = false;
+                sp.age = 0.0;
+                roost := layout.roosts[k];
+                out_yaw := layout.outlook_yaws[k];
+                if reduce_motion {
+                    sp.from_map_escort = false;
+                    sp.enter_landing_started = true;
+                    sp.spawn_delay = 0.0;
+                    sp.age = 0.25;
+                    sp.body.pos = roost;
+                    sp.body.z = 0.14;
+                    sp.body.heading = out_yaw;
+                    sp.body.speed = 0.0;
+                    sp.body.land_phase = .perched;
+                    sp.state = .perched;
+                } else {
+                    sn := snaps.*[k];
+                    start_vis := if sn.valid then sn.screen_pos else self.pioneer_live_screen_pos();
+                    z0 := math.clamp(if sn.valid then sn.z else 0.75 as f32, 0.24 as f32, 1.45 as f32);
+                    sp.from_map_escort = true;
+                    sp.enter_landing_started = false;
+                    sp.enter_cam_k = if sn.valid then math.clamp(sn.cam_k, 0.45 as f32, 1.40 as f32) else 1.0;
+                    sp.enter_scale_start = if cm := enter_cs_map {
+                        math.clamp(sp.scale_mul * (cm * sp.enter_cam_k) / cs, 0.35 as f32, 1.40 as f32)
+                    } else {
+                        sp.scale_mul * sp.enter_cam_k
+                    };
+                    sp.spawn_delay = 0.0;
+                    sp.body.pos = Point{ x = start_vis.x, y = start_vis.y + 0.42 * cs * z0 };
+                    sp.body.z = z0;
+                    sp.body.heading = if sn.valid then sn.heading else sparrow_heading_yaw(roost.x - start_vis.x, roost.y - start_vis.y, out_yaw);
+                    sp.body.yaw_rate = 0.0;
+                    sp.body.roll = 0.0;
+                    sp.body.roll_vel = 0.0;
+                    sp.body.speed = math.max(if sn.valid then sn.speed else 140.0 * s, 140.0 * s);
+                    sp.body.vz = 1.05;
+                    sp.body.wing_phase = if sn.valid then sn.wing_phase else (k as f32) * 0.28;
+                    sp.body.land_phase = .none;
+                    sp.body.is_tucking = false;
+                    sp.body.stamina = 0.92;
+                    sp.state = .arriving;
+                }
+            } else {
+                self.seed_locked_shy_slot(k, layout);
+            }
+        }
+    }
+
+    awaken_slot_in_place :: (self: *BoardHudFlock, k: i64, layout: *HudRoostLayout) {
+        sp : *HudSparrow = *self.slots[k];
+        sp.befriended = true;
+        sp.state = if self.end_mode == .win_breath then .ruffling else .perched;
+        sp.body.pos = layout.roosts[k];
+        sp.body.z = 0.14;
+        sp.body.land_phase = .perched;
+        sp.body.wake_glint_t = 0.52;
+        sp.body.ruffle_age = 0.0;
+        sp.body.hop_active = true;
+        sp.body.hop_age = 0.0;
+        sp.body.hop_dur = 0.22;
+        sp.body.hop_off_from = Point.zero();
+        sp.body.hop_off_to = Point.zero();
+        sp.body.hop_yaw_from = sp.body.heading;
+        sp.body.hop_yaw_to = layout.outlook_yaws[k];
     }
 
     any_visible :: (self: *BoardHudFlock) -> bool {
@@ -448,6 +641,7 @@ BoardHudFlock :: struct {
         if sp.state != .hidden return;
         sp.roost_idx = k;
         sp.scale_mul = MAP_LEVEL_SCALES[k];
+        sp.enter_scale_start = 1.04;
         sp.age = 0.0;
         sp.spawn_delay = delay;
         sp.opacity = 1.0;
@@ -457,6 +651,7 @@ BoardHudFlock :: struct {
         out_yaw := layout.outlook_yaws[k];
         if reduce_motion {
             sp.spawn_delay = 0.0;
+            sp.age = 0.25;
             sp.body.pos = roost;
             sp.body.z = 0.14;
             sp.body.heading = out_yaw;
@@ -497,7 +692,7 @@ BoardHudFlock :: struct {
         if self.end_mode == .handoff_to_map return ev;
 
         s := math.clamp(layout.star_diam / 24.0, 0.72 as f32, 1.55 as f32);
-        cs := math.max(18.0 as f32, layout.star_diam * 1.15);
+        cs := math.max(24.0 as f32, layout.star_diam * HUD_SPARROW_CS_MUL);
         prof := sparrow_profile_hud();
 
         was_obj := self.objective_met;
@@ -509,18 +704,23 @@ BoardHudFlock :: struct {
             for k in 0..3 {
                 sp : *HudSparrow = *self.slots[k];
                 if sp.state == .sleeping {
-                    sp.state = .perched;
-                    sp.body.land_phase = .perched;
-                    sp.body.wake_glint_t = 0.50;
-                    sp.body.ruffle_age = 0.0;
-                    sp.body.hop_active = true;
-                    sp.body.hop_age = 0.0;
-                    sp.body.hop_dur = 0.16;
-                    sp.body.hop_off_from = Point.zero();
-                    sp.body.hop_off_to = Point.zero();
-                    sp.body.hop_yaw_from = sp.body.heading;
-                    sp.body.hop_yaw_to = layout.outlook_yaws[k];
+                    self.awaken_slot_in_place(k, layout);
                     ev.woke_up = true;
+                }
+            }
+        }
+
+        // Seed any un-befriended locked slots shyly on their roosts if still hidden (e.g. direct start).
+        if self.end_mode == .none {
+            for k in 0..3 {
+                sp : *HudSparrow = *self.slots[k];
+                if sp.state == .hidden {
+                    if k < (self.old_stars as i64) {
+                        sp.befriended = true;
+                        self.spawn_slot(k, layout, 0.0, reduce_motion, false);
+                    } else {
+                        self.seed_locked_shy_slot(k, layout);
+                    }
                 }
             }
         }
@@ -542,8 +742,20 @@ BoardHudFlock :: struct {
                 }
             }
             for k in 0..3 {
-                if want[k] and self.slots[k].state == .hidden {
+                sp : *HudSparrow = *self.slots[k];
+                if !want[k] continue;
+                if sp.state == .locked_shy {
+                    if asleep_now {
+                        sp.state = .sleeping;
+                        sp.body.land_phase = .sleeping;
+                        sp.body.wake_glint_t = 0.24;
+                    } else {
+                        self.awaken_slot_in_place(k, layout);
+                        ev.landed_mask |= ((1 as u8) << (k as u8));
+                    }
+                } else if sp.state == .hidden {
                     delay : f32 = if !self.has_twist and k == 1 then 0.11 else 0.0;
+                    sp.befriended = !asleep_now;
                     self.spawn_slot(k, layout, delay, reduce_motion, asleep_now);
                 }
             }
@@ -551,6 +763,28 @@ BoardHudFlock :: struct {
 
         if self.end_mode == .win_breath {
             self.end_age += step;
+            if !reduce_motion and self.end_age >= HUD_WIN_TAKEOFF_AT {
+                if self.pioneer.state == .perched_hud {
+                    self.pioneer.state = .taking_off;
+                    self.pioneer.age = 0.0;
+                    self.pioneer.body.land_phase = .none;
+                    self.pioneer.body.speed = math.max(self.pioneer.body.speed, 175.0 * s);
+                    self.pioneer.body.vz = 1.42;
+                    clear_hud_pioneer_trail(*self.pioneer);
+                }
+                for k in 0..3 {
+                    sp : *HudSparrow = *self.slots[k];
+                    if sp.befriended and (sp.state == .ruffling or sp.state == .perched)
+                        and self.end_age >= HUD_WIN_TAKEOFF_AT + (k as f32) * 0.075 {
+                        sp.state = .taking_off;
+                        sp.age = 0.0;
+                        sp.spawn_delay = 0.0;
+                        sp.body.land_phase = .none;
+                        sp.body.speed = math.max(sp.body.speed, 168.0 * s);
+                        sp.body.vz = 1.36;
+                    }
+                }
+            }
         } else if self.end_mode == .loss_escape {
             self.end_age += step;
             self.loss_desat = math.min(0.20 as f32, smoothstep(0.0, 0.35, self.end_age) * 0.20);
@@ -560,6 +794,28 @@ BoardHudFlock :: struct {
             self.loss_shimmer = if self.end_age < 0.50
                 then math.sin(math.PI * (self.end_age / 0.50))
                 else 0.0;
+            if !reduce_motion and self.end_age >= HUD_LOSS_TAKEOFF_AT {
+                if self.pioneer.state == .perched_hud {
+                    self.pioneer.state = .taking_off;
+                    self.pioneer.age = 0.0;
+                    self.pioneer.body.land_phase = .none;
+                    self.pioneer.body.speed = math.max(self.pioneer.body.speed, 170.0 * s);
+                    self.pioneer.body.vz = 1.38;
+                    clear_hud_pioneer_trail(*self.pioneer);
+                }
+                for k in 0..3 {
+                    sp : *HudSparrow = *self.slots[k];
+                    if sp.befriended and (sp.state == .ruffling or sp.state == .perched)
+                        and self.end_age >= HUD_LOSS_TAKEOFF_AT + (k as f32) * 0.075 {
+                        sp.state = .taking_off;
+                        sp.age = 0.0;
+                        sp.spawn_delay = 0.0;
+                        sp.body.land_phase = .none;
+                        sp.body.speed = math.max(sp.body.speed, 162.0 * s);
+                        sp.body.vz = 1.32;
+                    }
+                }
+            }
         } else {
             self.loss_desat = 0.0;
             self.loss_zero_pulse = 0.0;
@@ -581,24 +837,65 @@ BoardHudFlock :: struct {
             out_yaw := layout.outlook_yaws[k];
 
             match sp.state {
+                case .locked_shy: {
+                    sparrow_step_sleeping(*sp.body, roost, 0.14, out_yaw, step);
+                }
                 case .arriving: {
-                    just_landed := sparrow_step_landing(*sp.body, prof, roost, rvel, 0.14, out_yaw, true, s, cs, step);
-                    if just_landed or sp.body.land_phase == .perched or sp.age >= 1.65 {
-                        sp.body.pos = roost;
-                        sp.body.z = 0.14;
-                        ev.landed_mask |= ((1 as u8) << (k as u8));
-                        if asleep_now and self.end_mode == .none {
-                            sp.state = .sleeping;
-                            sp.body.land_phase = .sleeping;
-                        } else if self.end_mode == .win_breath {
-                            sp.state = .ruffling;
-                            sp.body.land_phase = .perched;
-                            sp.body.ruffle_age = 0.0;
-                            sp.body.wake_glint_t = 0.45;
-                        } else {
-                            sp.state = .perched;
-                            sp.body.land_phase = .perched;
-                            sp.body.wake_glint_t = 0.32;
+                    if sp.from_map_escort and !sp.enter_landing_started {
+                        e_prof := prof;
+                        e_prof.v_burst = 290.0;
+                        e_prof.base_omega = 5.6;
+                        dx := roost.x - sp.body.pos.x;
+                        dy := roost.y - sp.body.pos.y;
+                        dist := math.hypot(dx, dy);
+                        arc_t := 1.0 - smoothstep(0.0, 0.44, sp.age);
+                        arc_pt := Point{
+                            x = roost.x + (if layout.is_rail then -54.0 * s else ((k - 1) as f32) * 34.0 * s) * arc_t,
+                            y = roost.y + 68.0 * s * arc_t,
+                        };
+                        adx := arc_pt.x - sp.body.pos.x;
+                        ady := arc_pt.y - sp.body.pos.y;
+                        adist := math.hypot(adx, ady);
+                        want_yaw := sparrow_heading_yaw(adx, ady, sp.body.heading);
+                        slot_pace := 1.0 - 0.05 * (k as f32);
+                        spd_tgt := math.clamp(e_prof.v_cruise * 1.12 * slot_pace * s + adist * 1.28, e_prof.v_cruise * 0.85 * s, 400.0 * s);
+                        z_tgt := 0.78 + 0.28 * arc_t + 0.05 * (k as f32);
+                        sparrow_step_flight(*sp.body, e_prof, want_yaw, 1.55, spd_tgt, z_tgt, false, e_prof.flap_hz_cruise * 1.08, s, cs, step);
+                        if (sp.age >= 0.42 + 0.05 * (k as f32) and dist <= 104.0 * s) or sp.age >= 0.84 {
+                            sparrow_begin_landing(*sp.body, roost, out_yaw, null);
+                            sp.enter_landing_started = true;
+                        }
+                    } else {
+                        _ = sparrow_step_landing(*sp.body, prof, roost, rvel, 0.14, out_yaw, true, s, cs, step);
+                        if sp.body.land_phase == .perched or sp.age >= 1.65 {
+                            sp.body.pos = roost;
+                            sp.body.z = 0.14;
+                            sp.from_map_escort = false;
+                            sp.enter_landing_started = false;
+                            sp.age = 0.0;
+                            if sp.is_locked_return {
+                                sp.is_locked_return = false;
+                                sp.befriended = false;
+                                sp.state = .locked_shy;
+                                sp.body.land_phase = .sleeping;
+                            } else {
+                                ev.landed_mask |= ((1 as u8) << (k as u8));
+                                if !sp.befriended and asleep_now and self.end_mode == .none {
+                                    sp.state = .sleeping;
+                                    sp.body.land_phase = .sleeping;
+                                } else if self.end_mode == .win_breath {
+                                    sp.befriended = true;
+                                    sp.state = .ruffling;
+                                    sp.body.land_phase = .perched;
+                                    sp.body.ruffle_age = 0.0;
+                                    sp.body.wake_glint_t = 0.45;
+                                } else {
+                                    sp.befriended = true;
+                                    sp.state = .perched;
+                                    sp.body.land_phase = .perched;
+                                    sp.body.wake_glint_t = 0.32;
+                                }
+                            }
                         }
                     }
                 }
@@ -610,6 +907,13 @@ BoardHudFlock :: struct {
                 }
                 case .ruffling: {
                     _ = sparrow_step_landing(*sp.body, prof, roost, rvel, 0.14, out_yaw, true, s, cs, step);
+                }
+                case .taking_off: {
+                    // Graceful rising formation takeoff across the board sky before zooming back to the map!
+                    tx := layout.view_w * (0.28 + 0.22 * (k as f32)) + math.sin(sp.age * 3.0 + (k as f32)) * 28.0 * s;
+                    ty := math.max(36.0 as f32, layout.pioneer_roost.y + 52.0 * s + 18.0 * (k as f32) * s);
+                    want_yaw := sparrow_heading_yaw(tx - sp.body.pos.x, ty - sp.body.pos.y, sp.body.heading);
+                    sparrow_step_flight(*sp.body, prof, want_yaw, 1.55, prof.v_cruise * 1.15 * s, 1.05, false, prof.flap_hz_cruise * 1.15, s, cs, step);
                 }
                 case .camera_dive: {
                     if reduce_motion {
@@ -632,9 +936,9 @@ BoardHudFlock :: struct {
             }
         }
 
-        // Tick the Black Pioneer on the Board HUD (entering from map or perched watching play).
+        // Tick the Black Pioneer on the Board HUD (entering from map, perched, or taking flight before return).
         p : *HudPioneerSparrow = *self.pioneer;
-        if p.state == .entering_hud or p.state == .perched_hud {
+        if p.state == .entering_hud or p.state == .perched_hud or p.state == .taking_off {
             p.age += step;
             p_prof := prof;
             p_prof.v_burst = 300.0;
@@ -644,7 +948,14 @@ BoardHudFlock :: struct {
                 then Point{ x = (proost.x - prev_proost.x) / step, y = (proost.y - prev_proost.y) / step }
                 else Point.zero();
             p_out_yaw := layout.pioneer_outlook_yaw;
-            if p.state == .entering_hud {
+            if p.state == .taking_off {
+                tx := layout.view_w * 0.48 + math.cos(p.age * 2.8) * 34.0 * s;
+                ty := math.max(32.0 as f32, proost.y + 44.0 * s);
+                want_yaw := sparrow_heading_yaw(tx - p.body.pos.x, ty - p.body.pos.y, p.body.heading);
+                sparrow_step_flight(*p.body, p_prof, want_yaw, 1.60, p_prof.v_cruise * 1.18 * s, 1.12, false, p_prof.flap_hz_cruise * 1.16, s, cs, step);
+                vis := Point{ x = p.body.pos.x, y = p.body.pos.y - 0.42 * cs * p.body.z };
+                record_hud_pioneer_trail(p, vis, step);
+            } else if p.state == .entering_hud {
                 if reduce_motion {
                     self.seed_pioneer_perched_hud(layout);
                 } else {
@@ -671,8 +982,8 @@ BoardHudFlock :: struct {
                             p.enter_landing_started = true;
                         }
                     } else {
-                        just_landed := sparrow_step_landing(*p.body, p_prof, proost, pvel, 0.14, p_out_yaw, true, s, cs, step);
-                        if just_landed or p.body.land_phase == .perched or p.age >= HUD_PIONEER_ENTER_MAX {
+                        _ = sparrow_step_landing(*p.body, p_prof, proost, pvel, 0.14, p_out_yaw, true, s, cs, step);
+                        if p.body.land_phase == .perched or p.age >= HUD_PIONEER_ENTER_MAX {
                             p.body.pos = proost;
                             p.body.z = 0.14;
                             p.body.land_phase = .perched;
@@ -691,6 +1002,7 @@ BoardHudFlock :: struct {
                 if !reduce_motion and p.body.pos.distance(proost) > 64.0 * s {
                     p.state = .entering_hud;
                     p.age = 0.0;
+                    p.enter_scale_start = 1.14;
                     p.enter_landing_started = true;
                     p.body.speed = math.max(p.body.speed, 130.0 * s);
                     p.body.vz = 0.85;
@@ -709,19 +1021,34 @@ BoardHudFlock :: struct {
 
     begin_win_breath :: (self: *BoardHudFlock, run_stars: i64, layout: *HudRoostLayout, reduce_motion: bool) {
         if self.end_mode == .win_breath or self.end_mode == .handoff_to_map return;
-        n := math.clamp(run_stars, 1, 3);
+        n := math.clamp(math.max(run_stars, self.old_stars as i64), 1, 3);
         self.end_mode = .win_breath;
         self.end_age = 0.0;
         self.win_run_stars = n;
         for k in 0..n {
             sp : *HudSparrow = *self.slots[k];
+            sp.befriended = true;
             if sp.state == .hidden {
                 self.spawn_slot(k, layout, 0.0, reduce_motion, false);
-            } else if sp.state == .perched or sp.state == .sleeping {
+            } else if sp.state == .locked_shy or sp.state == .perched or sp.state == .sleeping {
                 sp.state = .ruffling;
                 sp.body.land_phase = .perched;
                 sp.body.ruffle_age = 0.0;
                 sp.body.wake_glint_t = 0.55;
+            }
+        }
+        // Any remaining locked (un-befriended) level sparrows burst startled toward the player!
+        s := math.clamp(layout.star_diam / 24.0, 0.72 as f32, 1.55 as f32);
+        for k in n..3 {
+            sp : *HudSparrow = *self.slots[k];
+            if sp.state == .hidden { self.seed_locked_shy_slot(k, layout); }
+            if sp.state == .done continue;
+            sp.befriended = false;
+            sp.state = .camera_dive;
+            sp.age = 0.0;
+            sp.spawn_delay = 0.0;
+            if !reduce_motion {
+                sparrow_start_camera_dive(*sp.body, k, s);
             }
         }
     }
@@ -742,9 +1069,19 @@ BoardHudFlock :: struct {
         self.end_mode = .loss_escape;
         self.end_age = 0.0;
         s := math.clamp(self.last_layout.star_diam / 24.0, 0.72 as f32, 1.55 as f32);
+        keep_n := math.clamp(self.old_stars as i64, 0, 3);
         for k in 0..3 {
             sp : *HudSparrow = *self.slots[k];
+            if k < keep_n and sp.befriended {
+                // Already-befriended escorts stay loyal beside Black Pioneer to fly home together.
+                if sp.state == .perched or sp.state == .sleeping {
+                    sp.state = .ruffling;
+                    sp.body.ruffle_age = 0.0;
+                }
+                continue;
+            }
             if sp.state == .hidden or sp.state == .done continue;
+            sp.befriended = false;
             sp.state = .camera_dive;
             sp.age = 0.0;
             sp.spawn_delay = 0.0;
@@ -765,9 +1102,10 @@ BoardHudFlock :: struct {
         s := math.clamp(self.last_layout.star_diam / 24.0, 0.72 as f32, 1.55 as f32);
         for k in 0..3 {
             sp : *HudSparrow = *self.slots[k];
-            if sp.state == .perched or sp.state == .sleeping or sp.state == .arriving {
+            if sp.state == .perched or sp.state == .sleeping or sp.state == .locked_shy or sp.state == .arriving {
                 sp.state = .flushing_up;
                 sp.age = 0.0;
+                sp.spawn_delay = 0.0;
                 sp.body.land_phase = .none;
                 sp.body.speed = 195.0 * s;
                 sp.body.vz = 1.40;
@@ -779,12 +1117,187 @@ BoardHudFlock :: struct {
         if self.end_mode != .none return;
         for k in 0..3 {
             sp : *HudSparrow = *self.slots[k];
-            if sp.state == .flushing_up {
+            if sp.state == .flushing_up or (sp.state == .done and !sp.merged) {
+                if sp.state == .done or sp.body.pos.y < -20.0 {
+                    sp.body.pos = hud_entry_point(layout, k);
+                    sp.body.z = 0.62;
+                }
                 sp.state = .arriving;
+                sp.from_map_escort = false;
+                sp.enter_landing_started = false;
+                sp.is_locked_return = !sp.befriended;
+                sp.spawn_delay = 0.0;
                 sp.age = 0.0;
                 sparrow_begin_landing(*sp.body, layout.roosts[k], layout.outlook_yaws[k], null);
             }
         }
+    }
+
+    // Reversible swipe-back preview: befriended escorts lift off with Pioneer (can_merge=false) while locked slots flush gently.
+    begin_swipe_back_preview :: (
+        self: *BoardHudFlock,
+        lv: i64,
+        old_stars: u8,
+        reduce_motion: bool,
+        out_handoff_mask: *[LEVEL_COUNT]u8,
+    ) {
+        cl_lv := math.clamp(lv, 1, LEVEL_COUNT);
+        bef_n := math.clamp(old_stars as i64, 0, 3);
+        s := math.clamp(self.last_layout.star_diam / 24.0, 0.72 as f32, 1.55 as f32);
+        mask : u8 = 0;
+        if bef_n > 0 {
+            self.handoff_active = true;
+            self.handoff_level = cl_lv;
+            self.handoff_run_stars = bef_n;
+            self.handoff_old_stars = bef_n;
+            self.handoff_total_stars = bef_n;
+            self.handoff_reduce_motion = reduce_motion;
+            self.zone = level(cl_lv).zone;
+        }
+        for k in 0..3 {
+            sp : *HudSparrow = *self.slots[k];
+            if k < bef_n {
+                if sp.state == .hidden or sp.state == .done {
+                    sp.body.pos = self.last_layout.roosts[k];
+                    sp.body.z = 0.18;
+                }
+                sp.befriended = true;
+                sp.is_locked_return = false;
+                sp.state = .to_map;
+                sp.spawn_delay = 0.0;
+                sp.handoff_age = 0.0;
+                sp.return_merge_age = 0.0;
+                sp.handoff_start = sp.body.pos;
+                sp.handoff_start_z = sp.body.z;
+                sp.launch_delay = 0.0;
+                sp.merged = false;
+                sp.return_can_merge = false;
+                sp.opacity = 1.0;
+                sp.body.land_phase = .none;
+                sp.body.is_tucking = false;
+                sp.body.speed = math.max(sp.body.speed, 185.0 * s);
+                sp.body.vz = 1.35;
+                mask |= ((1 as u8) << (k as u8));
+            } else if sp.state == .locked_shy or sp.state == .sleeping or sp.state == .perched or sp.state == .arriving {
+                sp.state = .flushing_up;
+                sp.age = 0.0;
+                sp.spawn_delay = 0.0;
+                sp.body.land_phase = .none;
+                sp.body.speed = 185.0 * s;
+                sp.body.vz = 1.35;
+            }
+        }
+        out_handoff_mask.*[cl_lv - 1] = mask;
+    }
+
+    cancel_swipe_back_preview :: (self: *BoardHudFlock, layout: *HudRoostLayout) {
+        self.handoff_active = false;
+        if self.end_mode == .handoff_to_map { self.end_mode = .none; }
+        for k in 0..3 {
+            sp : *HudSparrow = *self.slots[k];
+            if sp.state == .to_map {
+                cur_sc := math.lerp(1.04 as f32, sp.return_scale_end, smoothstep(0.0, 0.45, sp.handoff_age));
+                sp.state = .arriving;
+                sp.from_map_escort = false;
+                sp.enter_scale_start = cur_sc;
+                sp.enter_landing_started = false;
+                sp.is_locked_return = false;
+                sp.return_can_merge = true;
+                sp.spawn_delay = 0.0;
+                sp.age = 0.0;
+                sparrow_begin_landing(*sp.body, layout.roosts[k], layout.outlook_yaws[k], null);
+            } else if sp.state == .flushing_up or (sp.state == .done and !sp.merged) {
+                if sp.state == .done or sp.body.pos.y < -20.0 {
+                    sp.body.pos = hud_entry_point(layout, k);
+                    sp.body.z = 0.62;
+                }
+                sp.state = .arriving;
+                sp.from_map_escort = false;
+                sp.enter_scale_start = if sp.befriended then 1.04 as f32 else 0.88 as f32;
+                sp.enter_landing_started = false;
+                sp.is_locked_return = !sp.befriended;
+                sp.spawn_delay = 0.0;
+                sp.age = 0.0;
+                sparrow_begin_landing(*sp.body, layout.roosts[k], layout.outlook_yaws[k], null);
+            }
+        }
+    }
+
+    // Unified Board -> Map departure: befriended level friends fly home with Black Pioneer; locked sparrows burst startled toward the player.
+    begin_return_to_map :: (
+        self: *BoardHudFlock,
+        lv: i64,
+        committed_run_stars: i64,
+        old_stars: u8,
+        reduce_motion: bool,
+        out_handoff_mask: *[LEVEL_COUNT]u8,
+    ) {
+        cl_lv := math.clamp(lv, 1, LEVEL_COUNT);
+        bef_n := math.clamp(math.max(old_stars as i64, committed_run_stars), 0, 3);
+        self.level = cl_lv;
+        self.zone = level(cl_lv).zone;
+        self.end_mode = if bef_n > 0 then .handoff_to_map else .none;
+        self.handoff_active = bef_n > 0;
+        self.handoff_level = cl_lv;
+        self.handoff_run_stars = bef_n;
+        self.handoff_old_stars = old_stars as i64;
+        self.handoff_total_stars = bef_n;
+        self.handoff_reduce_motion = reduce_motion;
+
+        mask : u8 = 0;
+        s := math.clamp(self.last_layout.star_diam / 24.0, 0.72 as f32, 1.55 as f32);
+        for k in 0..3 {
+            sp : *HudSparrow = *self.slots[k];
+            if k < bef_n {
+                if sp.state == .hidden or sp.state == .done {
+                    sp.body.pos = self.last_layout.roosts[k];
+                    sp.body.z = 0.18;
+                }
+                sp.befriended = true;
+                sp.is_locked_return = false;
+                was_previewing := (sp.state == .to_map and !sp.return_can_merge) or sp.state == .taking_off;
+                was_airborne := sp.state == .taking_off;
+                sp.state = .to_map;
+                sp.spawn_delay = 0.0;
+                sp.launch_delay = 0.0;
+                sp.return_can_merge = true;
+                sp.return_merge_age = 0.0;
+                if !was_previewing {
+                    sp.handoff_age = 0.0;
+                    sp.handoff_start = sp.body.pos;
+                    sp.handoff_start_z = sp.body.z;
+                    sp.body.speed = math.max(sp.body.speed, 185.0 * s);
+                    sp.body.vz = 1.35;
+                } else if was_airborne {
+                    sp.handoff_age = 0.0;
+                    sp.handoff_start = sp.body.pos;
+                    sp.handoff_start_z = sp.body.z;
+                    sp.body.speed = math.max(sp.body.speed, 185.0 * s);
+                }
+                sp.merged = false;
+                sp.opacity = 1.0;
+                sp.body.land_phase = .none;
+                sp.body.is_tucking = false;
+                mask |= ((1 as u8) << (k as u8));
+            } else {
+                // Locked (un-befriended) level sparrow: burst startled toward the player and away from the game!
+                sp.befriended = false;
+                sp.is_locked_return = false;
+                if sp.state == .camera_dive or sp.state == .flushing_up or sp.state == .done continue;
+                if sp.state == .hidden {
+                    sp.body.pos = self.last_layout.roosts[k];
+                    sp.body.z = 0.16;
+                }
+                sp.state = .camera_dive;
+                sp.age = 0.0;
+                sp.spawn_delay = 0.0;
+                sp.opacity = 1.0;
+                if !reduce_motion {
+                    sparrow_start_camera_dive(*sp.body, k, s);
+                }
+            }
+        }
+        out_handoff_mask.*[cl_lv - 1] = mask;
     }
 
     begin_win_handoff :: (
@@ -795,40 +1308,37 @@ BoardHudFlock :: struct {
         reduce_motion: bool,
         out_handoff_mask: *[LEVEL_COUNT]u8,
     ) {
-        cl_lv := math.clamp(lv, 1, LEVEL_COUNT);
-        n := math.clamp(run_stars, 1, 3);
-        tot := math.max(n, old_stars as i64);
-        self.end_mode = .handoff_to_map;
-        self.handoff_active = true;
-        self.handoff_level = cl_lv;
-        self.handoff_run_stars = n;
-        self.handoff_old_stars = old_stars as i64;
-        self.handoff_total_stars = tot;
-        self.handoff_reduce_motion = reduce_motion;
-        self.zone = level(cl_lv).zone;
+        self.begin_return_to_map(lv, math.clamp(run_stars, 1, 3), old_stars, reduce_motion, out_handoff_mask);
+    }
 
-        mask : u8 = 0;
-        s := math.clamp(self.last_layout.star_diam / 24.0, 0.72 as f32, 1.55 as f32);
-        for k in 0..n {
+    // Steps startled locked sparrows (.camera_dive / .flushing_up) independently of handoff_active so they never freeze on in_menu.
+    tick_escaping_slots :: (self: *BoardHudFlock, s: f32, reduce_motion: bool, dt: f32) {
+        step := math.clamp(dt, 0.0 as f32, 0.06 as f32);
+        if step <= 0.0 return;
+        s_eff := math.max(0.1 as f32, s);
+        cs := math.max(24.0 as f32, self.last_layout.star_diam * HUD_SPARROW_CS_MUL);
+        prof := sparrow_profile_hud();
+        for k in 0..3 {
             sp : *HudSparrow = *self.slots[k];
-            if sp.state == .hidden or sp.state == .done {
-                sp.body.pos = self.last_layout.roosts[k];
-                sp.body.z = 0.18;
+            if sp.state == .camera_dive {
+                sp.age += step;
+                if reduce_motion {
+                    sp.opacity = math.max(0.0 as f32, 1.0 - sp.age / 0.30);
+                    if sp.opacity <= 0.01 { sp.state = .done; }
+                } else {
+                    if sparrow_step_camera_dive(*sp.body, s_eff, step) {
+                        sp.state = .done;
+                    }
+                }
+            } else if sp.state == .flushing_up {
+                sp.age += step;
+                want_yaw := sparrow_heading_yaw((k - 1) as f32 * 0.45, -1.0, 0.0);
+                sparrow_step_flight(*sp.body, prof, want_yaw, 1.5, prof.v_burst * 1.15 * s_eff, 1.10, false, prof.flap_hz_panic, s_eff, cs, step);
+                if sp.body.pos.y < -60.0 or sp.age > 0.85 {
+                    sp.state = .done;
+                }
             }
-            sp.state = .to_map;
-            sp.handoff_age = 0.0;
-            sp.handoff_start = sp.body.pos;
-            sp.handoff_start_z = sp.body.z;
-            sp.launch_delay = if reduce_motion then 0.0 else (k as f32) * HUD_WIN_LAUNCH_STAGGER;
-            sp.merged = false;
-            sp.opacity = 1.0;
-            sp.body.land_phase = .none;
-            sp.body.is_tucking = false;
-            sp.body.speed = math.max(sp.body.speed, 185.0 * s);
-            sp.body.vz = 1.35;
-            mask |= ((1 as u8) << (k as u8));
         }
-        out_handoff_mask.*[cl_lv - 1] = mask;
     }
 
     tick_handoff :: (
@@ -843,12 +1353,14 @@ BoardHudFlock :: struct {
         map_swift: ?*MapSwift,
         handoff_mask: ?*[LEVEL_COUNT]u8,
         dt: f32,
+        can_merge: bool = true,
     ) -> HudHandoffEvents {
         ev := HudHandoffEvents{};
         if !self.handoff_active return ev;
         step := math.clamp(dt, 0.0 as f32, 0.06 as f32);
         s_eff := math.max(0.1 as f32, s);
-        cs := MAP_SWIFT_CELL_S * s_eff;
+        cs_hud := math.max(24.0 as f32, self.last_layout.star_diam * HUD_SPARROW_CS_MUL);
+        cs_map := MAP_SWIFT_CELL_S * s_eff;
         prof := sparrow_profile_hud();
         lv_idx := self.handoff_level - 1;
 
@@ -866,26 +1378,43 @@ BoardHudFlock :: struct {
             tgt := map_swift_medallion_slot_target(
                 self.handoff_level, k, self.handoff_total_stars,
                 med_screen_pos, med_r, clock, s_eff, cam, light);
-            tgt_pt := tgt.anchor;
+            tgt_body := Point{
+                x = tgt.anchor.x,
+                y = tgt.anchor.y + 0.42 * cs_hud * math.clamp(sp.body.z, 0.24 as f32, 1.35 as f32),
+            };
+            tgt_cam_k : f32 = if c := cam {
+                if c.active then c.scale_at_screen_y(tgt.anchor.y) else 1.0 as f32
+            } else {
+                1.0 as f32
+            };
+            sp.return_scale_end = math.clamp((sp.scale_mul * cs_map * tgt_cam_k) / cs_hud, 0.35 as f32, 1.40 as f32);
+            may_merge := sp.return_can_merge and can_merge;
 
             arrived := false;
             if self.handoff_reduce_motion {
                 u := math.clamp(sp.handoff_age / HUD_HANDOFF_RM_DUR, 0.0 as f32, 1.0 as f32);
                 sp.body.pos = Point{
-                    x = math.lerp(sp.handoff_start.x, tgt_pt.x, u),
-                    y = math.lerp(sp.handoff_start.y, tgt_pt.y, u),
+                    x = math.lerp(sp.handoff_start.x, tgt_body.x, u),
+                    y = math.lerp(sp.handoff_start.y, tgt_body.y, u),
                 };
                 sp.body.z = math.lerp(sp.handoff_start_z, 0.55, u);
-                sp.body.heading = sparrow_heading_yaw(tgt_pt.x - sp.handoff_start.x, tgt_pt.y - sp.handoff_start.y, 0.0);
-                arrived = u >= 1.0;
+                sp.body.heading = sparrow_heading_yaw(tgt_body.x - sp.handoff_start.x, tgt_body.y - sp.handoff_start.y, 0.0);
+                arrived = may_merge and u >= 1.0;
             } else {
-                dx := tgt_pt.x - sp.body.pos.x;
-                dy := tgt_pt.y - sp.body.pos.y;
+                dx := tgt_body.x - sp.body.pos.x;
+                dy := tgt_body.y - sp.body.pos.y;
                 dist := math.hypot(dx, dy);
-                want_yaw := sparrow_heading_yaw(dx, dy, sp.body.heading);
-                spd_tgt := math.clamp(prof.v_burst * 1.15 * s_eff + dist * 1.45, prof.v_cruise * s_eff, 420.0 * s_eff);
-                sparrow_step_flight(*sp.body, prof, want_yaw, 1.65, spd_tgt, 0.72, false, prof.flap_hz_cruise * 1.12, s_eff, cs, step);
-                arrived = sp.body.pos.distance(tgt_pt) <= 18.0 * s_eff or sp.handoff_age >= HUD_HANDOFF_MAX_DUR;
+                want_yaw := if !may_merge and dist < 52.0 * s_eff
+                    then sparrow_heading_yaw(dx, dy, sp.body.heading) + 54.0 * DEG
+                    else sparrow_heading_yaw(dx, dy, sp.body.heading);
+                slot_pace := 1.0 - 0.05 * (k as f32);
+                spd_tgt := if !may_merge
+                    then math.clamp(prof.v_cruise * 1.05 * slot_pace * s_eff + dist * 1.10, prof.v_cruise * 0.85 * s_eff, 310.0 * s_eff)
+                    else math.clamp(prof.v_burst * 1.15 * slot_pace * s_eff + dist * 1.45, prof.v_cruise * s_eff, 420.0 * s_eff);
+                z_tgt := 0.70 + 0.07 * (k as f32);
+                sparrow_step_flight(*sp.body, prof, want_yaw, 1.65, spd_tgt, z_tgt, false, prof.flap_hz_cruise * 1.12, s_eff, cs_hud, step);
+                if may_merge { sp.return_merge_age += step; }
+                arrived = may_merge and (sp.body.pos.distance(tgt_body) <= 18.0 * s_eff or sp.return_merge_age >= HUD_HANDOFF_MAX_DUR);
             }
 
             if arrived {
@@ -897,14 +1426,10 @@ BoardHudFlock :: struct {
                     hm.*[lv_idx] &= ~((1 as u8) << (k as u8));
                 }
                 if sw := map_swift {
-                    flat_p := if c := cam {
-                        if c.active then c.unproject(sp.body.pos) else sp.body.pos
-                    } else {
-                        sp.body.pos
-                    };
-                    map_p := Point{ x = flat_p.x, y = flat_p.y + scroll_y };
+                    vis_pt := Point{ x = sp.body.pos.x, y = sp.body.pos.y - 0.42 * cs_hud * sp.body.z };
+                    map_p := unproject_bird_vis_to_map(vis_pt, sp.body.z, cs_map, scroll_y, cam);
                     sw.accept_level_sparrow_handoff(
-                        self.handoff_level, k, map_p, sp.body.z, sp.body.heading, sp.body.speed, sp.body.wing_phase);
+                        self.handoff_level, k, map_p, sp.body.z, sp.body.heading, sp.body.speed, sp.body.wing_phase, *sp.body);
                 }
             }
         }
@@ -931,12 +1456,13 @@ BoardHudFlock :: struct {
         map_swift: ?*MapSwift,
         can_merge: bool,
         dt: f32,
+        shrine_on_screen: bool = true,
     ) -> bool {
         p : *HudPioneerSparrow = *self.pioneer;
         if p.state != .returning_to_map return false;
         step := math.clamp(dt, 0.0 as f32, 0.06 as f32);
         s_eff := math.max(0.1 as f32, s);
-        cs_hud := math.max(20.0 as f32, self.last_layout.star_diam * 1.15);
+        cs_hud := math.max(24.0 as f32, self.last_layout.star_diam * HUD_SPARROW_CS_MUL);
         cs_map := MAP_SWIFT_CELL_S * s_eff;
         prof := sparrow_profile_hud();
         prof.v_burst = 320.0;
@@ -944,6 +1470,7 @@ BoardHudFlock :: struct {
 
         p.age += step;
         p.return_cam_k = math.clamp(target_cam_k, 0.40 as f32, 1.40 as f32);
+        p.return_scale_end = math.clamp((cs_map * p.return_cam_k) / cs_hud, 0.45 as f32, 1.50 as f32);
 
         z_goal : f32 = if p.age < 0.32 then 1.02 else 0.62;
         tgt_body := Point{
@@ -980,16 +1507,11 @@ BoardHudFlock :: struct {
         }
 
         if arrived {
-            if !p.return_to_shrine {
+            if !p.return_to_shrine or !shrine_on_screen {
                 if sw := map_swift {
                     vis_pt := Point{ x = p.body.pos.x, y = p.body.pos.y - 0.42 * cs_hud * p.body.z };
-                    flat_vis := if c := cam {
-                        if c.active then c.unproject(vis_pt) else vis_pt
-                    } else {
-                        vis_pt
-                    };
-                    map_p := Point{ x = flat_vis.x, y = flat_vis.y + 0.42 * cs_map * p.body.z + scroll_y };
-                    sw.accept_pioneer_handoff(map_p, p.body.z, p.body.heading, p.body.speed, p.body.wing_phase, true);
+                    map_p := unproject_bird_vis_to_map(vis_pt, p.body.z, cs_map, scroll_y, cam);
+                    sw.accept_pioneer_handoff(map_p, p.body.z, p.body.heading, p.body.speed, p.body.wing_phase, !p.return_to_shrine, *p.body);
                 }
             }
             p.state = .done;
@@ -1034,105 +1556,154 @@ BoardHudFlock :: struct {
         if !self.any_visible() return;
         vw := math.max(1.0 as f32, view_w);
         vh := math.max(1.0 as f32, view_h);
-        cs := math.max(20.0 as f32, self.last_layout.star_diam * 1.15);
+        cs := math.max(24.0 as f32, self.last_layout.star_diam * HUD_SPARROW_CS_MUL);
 
         chunks : [HUD_FLOCK_DRAW_MAX]SwiftChunkBird = ---;
         slot_ids : [HUD_FLOCK_DRAW_MAX]i64 = .[ 0, 0, 0, 0 ];
         is_pioneer : [HUD_FLOCK_DRAW_MAX]bool = .[ false, false, false, false ];
         is_sleep : [HUD_FLOCK_DRAW_MAX]bool = .[ false, false, false, false ];
         glints : [HUD_FLOCK_DRAW_MAX]f32 = .[ 0.0, 0.0, 0.0, 0.0 ];
+        alphas : [HUD_FLOCK_DRAW_MAX]f32 = .[ 1.0, 1.0, 1.0, 1.0 ];
         vis_n : i64 = 0;
         pioneer_draw_idx : ?i64 = null;
 
-        for k in 0..3 {
-            sp := self.slots[k];
-            if sp.state == .hidden or sp.state == .done or sp.spawn_delay > 0.0 or sp.opacity <= 0.01 continue;
-            use_off := sp.state == .perched or sp.state == .sleeping or sp.state == .ruffling;
-            if use_off and hud_alpha <= 0.01 continue;
-
-            off := if use_off then hud_offset else Point.zero();
-            pose := sparrow_body_to_pose(*sp.body, off, cs);
-            if use_off {
-                // Present perched/sleeping HUD sparrows in a charming 3/4 side-profile roost silhouette.
-                side_sgn : f32 = if self.last_layout.is_rail then (if self.last_layout.rail_on_left then -1.0 else 1.0)
-                    else if k == 2 then 1.0 else -1.0;
-                pose.yaw = side_sgn * 58.0 * DEG;
-                pose.roll = side_sgn * 36.0 * DEG;
-                pose.pitch = if sp.state == .sleeping then 18.0 * DEG else -14.0 * DEG;
-            }
-            // Make perched HUD sparrows crisp & readable right on the roost.
-            sc_mul : f32 = if sp.state == .to_map
-                then math.lerp(1.04 as f32, sp.scale_mul, smoothstep(0.0, 0.45, sp.handoff_age))
-                else 1.04;
-            pp := swift_proj_params_ranked(Point.zero(), cs, vw, vh, *pose, sc_mul, vis_n, HUD_FLOCK_DRAW_MAX);
-            swift_fill_bones_local(*pose, *chunks[vis_n].bones, true);
-            chunks[vis_n].proj = pp;
-
-            tints := swift_tints_zone_sparrow(self.zone, k);
-            if sp.state == .sleeping {
-                // Cool twilight slumber tint + dim crest while twist objective is unmet.
-                twi := Color.rgb(0x52, 0x58, 0x86);
-                for m in 0..SWIFT_MAT_COUNT {
-                    tints[m] = lerp_color(tints[m], twi, if m == SWIFT_MAT_GOLD then 0.55 else 0.38);
+        // Emit non-diving level sparrows FIRST, then Pioneer, then .camera_dive birds LAST so foreground lens-rushers always win front depth slabs!
+        for pass_dive in 0..2 {
+            if pass_dive == 1 {
+                // Collect Black Pioneer (#46) before foreground .camera_dive birds.
+                p := self.pioneer;
+                p_vis := p.state == .entering_hud or p.state == .perched_hud or p.state == .taking_off or p.state == .returning_to_map;
+                if p_vis {
+                    use_off := p.state == .perched_hud;
+                    p_alpha : f32 = if use_off then math.clamp(hud_alpha, 0.0 as f32, 1.0 as f32) else 1.0;
+                    if p_alpha > 0.01 {
+                        off := if use_off then hud_offset else Point.zero();
+                        pose := sparrow_body_to_pose(*p.body, off, cs);
+                        if use_off {
+                            side_sgn : f32 = if self.last_layout.is_rail
+                                then (if self.last_layout.rail_on_left then -1.0 else 1.0)
+                                else -1.0;
+                            settle_w := smoothstep(0.0, 0.22, p.age);
+                            pose.yaw = lerp_angle_local(pose.yaw, side_sgn * 58.0 * DEG, settle_w);
+                            pose.roll = math.lerp(pose.roll, side_sgn * 36.0 * DEG, settle_w);
+                            pose.pitch = math.lerp(pose.pitch, -14.0 * DEG, settle_w);
+                        }
+                        sc_mul : f32 = if p.state == .entering_hud
+                            then math.lerp(p.enter_scale_start, 1.14 as f32, smoothstep(0.0, 0.65, p.age))
+                            else if p.state == .returning_to_map
+                                then math.lerp(1.14 as f32, p.return_scale_end, smoothstep(0.0, 0.55, p.age))
+                                else 1.14;
+                        pp := swift_proj_params_ranked(Point.zero(), cs, vw, vh, *pose, sc_mul, vis_n, HUD_FLOCK_DRAW_MAX);
+                        swift_fill_bones_local(*pose, *chunks[vis_n].bones, true);
+                        chunks[vis_n].proj = pp;
+                        p_tints := swift_tints_black_pioneer(p.body.wing_phase);
+                        if p_alpha < 0.995 {
+                            for m in 0..SWIFT_MAT_COUNT {
+                                p_tints[m].a = clamp_u8((p_tints[m].a as f32) * p_alpha);
+                            }
+                        }
+                        chunks[vis_n].tints = p_tints;
+                        is_pioneer[vis_n] = true;
+                        is_sleep[vis_n] = false;
+                        glints[vis_n] = math.clamp(p.body.wake_glint_t / 0.40, 0.0 as f32, 1.0 as f32) * p_alpha;
+                        alphas[vis_n] = p_alpha;
+                        pioneer_draw_idx = vis_n;
+                        vis_n += 1;
+                    }
                 }
-                is_sleep[vis_n] = true;
-            } else {
-                is_sleep[vis_n] = false;
             }
-            chunks[vis_n].tints = tints;
-            slot_ids[vis_n] = k;
-            is_pioneer[vis_n] = false;
-            glints[vis_n] = math.clamp(sp.body.wake_glint_t / 0.45, 0.0 as f32, 1.0 as f32);
-            vis_n += 1;
-        }
+            for k in 0..3 {
+                sp := self.slots[k];
+                if sp.state == .hidden or sp.state == .done continue;
+                if sp.spawn_delay > 0.0 and sp.state == .arriving and !sp.from_map_escort continue;
+                is_dive := sp.state == .camera_dive;
+                if (pass_dive == 0 and is_dive) or (pass_dive == 1 and !is_dive) continue;
+                use_off := sp.state == .perched or sp.state == .sleeping or sp.state == .locked_shy or sp.state == .ruffling;
+                dive_fade : f32 = if is_dive then 1.0 - smoothstep(4.0, 5.6, sp.body.z) else 1.0;
+                sp_alpha := (if use_off then math.clamp(hud_alpha, 0.0 as f32, 1.0 as f32) else 1.0)
+                    * math.clamp(sp.opacity, 0.0 as f32, 1.0 as f32) * dive_fade;
+                if sp_alpha <= 0.01 continue;
 
-        // Collect Black Pioneer (#46) into the same coalesced GPU chunk pass.
-        p := self.pioneer;
-        p_vis := p.state == .entering_hud or p.state == .perched_hud or p.state == .returning_to_map;
-        if p_vis {
-            use_off := p.state == .perched_hud;
-            if !use_off or hud_alpha > 0.01 {
                 off := if use_off then hud_offset else Point.zero();
-                pose := sparrow_body_to_pose(*p.body, off, cs);
+                pose := sparrow_body_to_pose(*sp.body, off, cs);
                 if use_off {
-                    side_sgn : f32 = if self.last_layout.is_rail
-                        then (if self.last_layout.rail_on_left then -1.0 else 1.0)
-                        else -1.0;
-                    pose.yaw = side_sgn * 58.0 * DEG;
-                    pose.roll = side_sgn * 36.0 * DEG;
-                    pose.pitch = -14.0 * DEG;
+                    side_sgn : f32 = if self.last_layout.is_rail then (if self.last_layout.rail_on_left then -1.0 else 1.0)
+                        else if k == 2 then 1.0 else -1.0;
+                    settle_w := smoothstep(0.0, 0.22, sp.age);
+                    pose.yaw = lerp_angle_local(pose.yaw, side_sgn * 58.0 * DEG, settle_w);
+                    pose.roll = math.lerp(pose.roll, side_sgn * 36.0 * DEG, settle_w);
+                    if sp.state == .locked_shy {
+                        // Shy tucked silhouette: wings pulled tight, head tucked slightly down & angled away.
+                        pose.pitch = math.lerp(pose.pitch, 22.0 * DEG, settle_w);
+                        pose.head_yaw = math.lerp(pose.head_yaw, -side_sgn * 28.0 * DEG, settle_w);
+                        pose.head_pitch = math.lerp(pose.head_pitch, -18.0 * DEG, settle_w);
+                    } else {
+                        tgt_p : f32 = if sp.state == .sleeping then 18.0 * DEG else -14.0 * DEG;
+                        pose.pitch = math.lerp(pose.pitch, tgt_p, settle_w);
+                    }
                 }
-                sc_mul : f32 = if p.state == .entering_hud
-                    then math.lerp(1.00 as f32, 1.14 as f32, smoothstep(0.0, 0.65, p.age))
-                    else if p.state == .returning_to_map
-                        then math.lerp(1.14 as f32, 1.00 * p.return_cam_k, smoothstep(0.0, 0.55, p.age))
-                        else 1.14;
+                is_locked_visual := sp.state == .locked_shy
+                    or (!sp.befriended and (sp.state == .camera_dive or sp.state == .flushing_up or sp.is_locked_return));
+                sc_mul : f32 = if is_locked_visual
+                    then 0.88
+                    else if sp.state == .to_map
+                        then math.lerp(1.04 as f32, sp.return_scale_end, smoothstep(0.0, 0.45, sp.handoff_age))
+                    else if sp.state == .arriving
+                        then math.lerp(sp.enter_scale_start, 1.04 as f32, smoothstep(0.0, 0.55, sp.age))
+                    else 1.04;
                 pp := swift_proj_params_ranked(Point.zero(), cs, vw, vh, *pose, sc_mul, vis_n, HUD_FLOCK_DRAW_MAX);
                 swift_fill_bones_local(*pose, *chunks[vis_n].bones, true);
                 chunks[vis_n].proj = pp;
-                chunks[vis_n].tints = swift_tints_black_pioneer(p.body.wing_phase);
-                is_pioneer[vis_n] = true;
-                is_sleep[vis_n] = false;
-                glints[vis_n] = math.clamp(p.body.wake_glint_t / 0.40, 0.0 as f32, 1.0 as f32);
-                pioneer_draw_idx = vis_n;
+
+                tints := swift_tints_level_sparrow(self.level, k);
+                if is_locked_visual {
+                    // Cool dusk-slate locked silhouette with only a whisper (16%) of the level hue!
+                    dusk_body := Color.rgb(0x56, 0x52, 0x6B);
+                    dusk_deep := Color.rgb(0x38, 0x35, 0x4C);
+                    for m in 0..SWIFT_MAT_COUNT {
+                        base_tw := if m == SWIFT_MAT_SAPPHIRE or m == SWIFT_MAT_GOLD then dusk_deep else dusk_body;
+                        tints[m] = lerp_color(base_tw, tints[m], 0.16);
+                    }
+                    is_sleep[vis_n] = true;
+                } else if sp.state == .sleeping {
+                    twi := Color.rgb(0x52, 0x58, 0x86);
+                    for m in 0..SWIFT_MAT_COUNT {
+                        tints[m] = lerp_color(tints[m], twi, if m == SWIFT_MAT_GOLD then 0.55 else 0.38);
+                    }
+                    is_sleep[vis_n] = true;
+                } else {
+                    is_sleep[vis_n] = false;
+                }
+                if sp_alpha < 0.995 {
+                    for m in 0..SWIFT_MAT_COUNT {
+                        tints[m].a = clamp_u8((tints[m].a as f32) * sp_alpha);
+                    }
+                }
+                chunks[vis_n].tints = tints;
+                slot_ids[vis_n] = k;
+                is_pioneer[vis_n] = false;
+                glints[vis_n] = math.clamp(sp.body.wake_glint_t / 0.45, 0.0 as f32, 1.0 as f32) * sp_alpha;
+                alphas[vis_n] = sp_alpha;
                 vis_n += 1;
             }
         }
+        p := self.pioneer;
         if vis_n <= 0 return;
 
         // Pass 1: Soft roost contact shadows + subtle warm amber aura under Black Pioneer.
         for i in 0..vis_n {
             pp := chunks[i].proj;
+            al := alphas[i];
             if is_pioneer[i] {
                 sh_r := math.max(5.5 as f32, self.last_layout.star_diam * 0.40 * (1.0 - 0.30 * math.clamp(p.body.z, 0.0 as f32, 1.5 as f32)));
                 rc.addRoundedRect(
                     Frame.make(pp.ax - sh_r, pp.ay + sh_r * 0.46, sh_r * 2.0, sh_r * 0.66),
-                    Color.rgba(22, 14, 46, 84),
+                    Color.rgba(22, 14, 46, clamp_u8(84.0 * al)),
                     sh_r * 0.33,
                 );
-                if p.state == .entering_hud or p.state == .returning_to_map {
+                if p.state == .entering_hud or p.state == .taking_off or p.state == .returning_to_map {
                     lm := swift_compute_landmarks(chunks[i].bones[0..SWIFT_BONES_PER_BIRD], pp);
-                    swift_draw_contour(rc, *lm, Color.rgba(0xFF, 0xB3, 0x47, 130), 1.6);
+                    swift_draw_contour(rc, *lm, Color.rgba(0xFF, 0xB3, 0x47, clamp_u8(130.0 * al)), 1.6);
                 }
                 continue;
             }
@@ -1140,9 +1711,10 @@ BoardHudFlock :: struct {
             sp := self.slots[k];
             if sp.state == .camera_dive continue;
             sh_r := math.max(5.0 as f32, self.last_layout.star_diam * 0.36 * (1.0 - 0.30 * math.clamp(sp.body.z, 0.0 as f32, 1.5 as f32)));
+            sh_a : f32 = if is_sleep[i] then 52.0 else 74.0;
             rc.addRoundedRect(
                 Frame.make(pp.ax - sh_r, pp.ay + sh_r * 0.45, sh_r * 2.0, sh_r * 0.65),
-                Color.rgba(26, 16, 52, if is_sleep[i] then 52 else 74),
+                Color.rgba(26, 16, 52, clamp_u8(sh_a * al)),
                 sh_r * 0.32,
             );
         }
@@ -1161,7 +1733,7 @@ BoardHudFlock :: struct {
         }
 
         // Pass 3: Ember-gold Pioneer flight ribbon + wake-up / celebratory gold crest glints.
-        if pioneer_draw_idx != null and (p.state == .entering_hud or p.state == .returning_to_map) and p.trail_count >= 2 {
+        if pioneer_draw_idx != null and (p.state == .entering_hud or p.state == .taking_off or p.state == .returning_to_map) and p.trail_count >= 2 {
             pts : [HUD_PIONEER_TRAIL_MAX]Point = ---;
             cnt : i64 = 0;
             for i in 0..p.trail_count {

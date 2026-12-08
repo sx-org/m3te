@@ -1174,3 +1174,112 @@ synth_render_shrine_note_with_lh :: (
 
 synth_render_shrine_note :: (freq_hz: f32, beam_power: f32, accent: bool, sample_rate: i64, out: []f32) -> i64 =>
     synth_render_shrine_note_with_lh(freq_hz, beam_power, accent, .[ 0.0, 0.0, 0.0 ], 0, 0.0, 0.0, sample_rate, out);
+
+CORD_STRETCH_RNG_SEED :u32: 0x13579BDF;
+
+CordStretchSynth :: struct {
+    phase:       f32 = 0.0;
+    cur_tension: f32 = 0.0;
+    cur_vel:     f32 = 0.0;
+    cur_gain:    f32 = 0.0;
+    prev_noise:  f32 = 0.0;
+    rng_state:   u32 = CORD_STRETCH_RNG_SEED;
+}
+
+CordStretchCoeffs :: struct {
+    inv_sr:    f32;
+    t_alpha:   f32;
+    v_alpha:   f32;
+    atk_alpha: f32;
+    rel_alpha: f32;
+}
+
+cord_stretch_coeffs :: (sample_rate: i64) -> CordStretchCoeffs {
+    sr := math.max(sample_rate, 1) as f64;
+    CordStretchCoeffs{
+        inv_sr    = (1.0 / sr) as f32,
+        t_alpha   = (1.0 - math.exp(-1.0 / (0.010 * sr))) as f32,
+        v_alpha   = (1.0 - math.exp(-1.0 / (0.015 * sr))) as f32,
+        atk_alpha = (1.0 - math.exp(-1.0 / (0.012 * sr))) as f32,
+        rel_alpha = (1.0 - math.exp(-1.0 / (0.035 * sr))) as f32,
+    }
+}
+
+// Advances the continuous-phase harmonic cord synth by one normalized mono sample in [-1, 1].
+synth_cord_stretch_sample :: (
+    st: *CordStretchSynth,
+    target_t: f32,
+    target_v: f32,
+    gain_scale: f32,
+    c: CordStretchCoeffs,
+) -> f32 {
+    active_want := target_t > 0.005 and gain_scale > 0.0001;
+    if st.cur_gain <= 0.00005 and active_want {
+        st.cur_tension = target_t;
+    } else {
+        st.cur_tension += (target_t - st.cur_tension) * c.t_alpha;
+    }
+    st.cur_vel += (target_v - st.cur_vel) * c.v_alpha;
+
+    target_cg : f32 = if active_want then
+        (0.04 + 0.34 * math.pow(math.max(st.cur_tension, 0.0 as f32), 1.35 as f32) + 0.08 * st.cur_vel) * gain_scale
+    else
+        0.0;
+    cg_alpha := if target_cg > st.cur_gain then c.atk_alpha else c.rel_alpha;
+    st.cur_gain += (target_cg - st.cur_gain) * cg_alpha;
+
+    if st.cur_gain > 0.00002 {
+        freq := 196.0 * math.pow(2.0 as f32, 2.0 * st.cur_tension);
+        st.phase += freq * c.inv_sr;
+        if st.phase >= 1.0 { st.phase -= math.floor(st.phase); }
+
+        ang := (math.TAU as f32) * st.phase;
+        h1 := math.sin(ang);
+        h2 := 0.42 * math.sin(2.0 * ang);
+        h3 := 0.20 * math.sin(3.0 * ang);
+        h5 := 0.12 * st.cur_tension * math.sin(5.0 * ang);
+
+        rng := if st.rng_state != 0 then st.rng_state else CORD_STRETCH_RNG_SEED;
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        st.rng_state = rng;
+        white := ((rng >> 8) as f32) * (1.0 / 8388608.0) - 1.0;
+        hp_n := 0.5 * (white - st.prev_noise);
+        st.prev_noise = white * 0.72 + st.prev_noise * 0.28;
+        rosin := hp_n * (0.015 + 0.14 * st.cur_vel) * (0.25 + 0.75 * st.cur_tension);
+
+        return (h1 + h2 + h3 + h5 + rosin) * 0.65 * st.cur_gain;
+    }
+    if !active_want {
+        st.cur_gain = 0.0;
+    }
+    0.0
+}
+
+// Renders mono 16-bit PCM for the stretched globe cord and reports whether any sample was audible.
+synth_render_cord_stretch_i16 :: (
+    st: *CordStretchSynth,
+    target_t: f32,
+    target_v: f32,
+    gain_scale: f32,
+    sample_rate: i64,
+    out: []i16,
+) -> bool {
+    t := math.clamp(target_t, 0.0 as f32, 1.0 as f32);
+    v := math.clamp(math.abs(target_v), 0.0 as f32, 1.0 as f32);
+    gs := math.clamp(gain_scale, 0.0 as f32, 1.0 as f32);
+    active := (t > 0.005 and gs > 0.0001) or st.cur_gain > 0.00002;
+    if !active {
+        for *s in out { s.* = 0; }
+        return false;
+    }
+    c := cord_stretch_coeffs(sample_rate);
+    audible := false;
+    for i in 0..out.len {
+        s := synth_cord_stretch_sample(st, t, v, gs, c);
+        if s != 0.0 { audible = true; }
+        out[i] = math.clamp(s * 32767.0, i16.min as f32, i16.max as f32) as i16;
+    }
+    audible
+}

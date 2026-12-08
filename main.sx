@@ -19,6 +19,7 @@
 @import "modules/ui/fluent/input.sx";
 @import "modules/ui/fluent/focus.sx";
 @import "modules/ui/fluent/loop.sx";
+@import "modules/platform/types.sx";
 @import "modules/platform/api.sx";
 inline match @host.os {
     case .ios: {
@@ -374,6 +375,7 @@ private g_viewport_w : f32 = 800.0;
 private g_viewport_h : f32 = 600.0;
 private g_safe_insets : EdgeInsets;
 private g_in_background : bool = false;
+private g_polling_events : bool = false;
 
 private g_root : *UiRoot = null;
 private g_renderer : *UIRenderer = null;
@@ -2566,6 +2568,14 @@ private frame :: () {
         c.pthread_mutex_unlock(*gAndroidPlat.uiMutex);
     }
 
+    // Poll before beginFrame so SDL's resize event watch sees inFrame == false during macOS modal drags.
+    events : []PlatformEvent = .[];
+    if !g_polling_events {
+        g_polling_events = true;
+        events = plat.pollEvents();
+        g_polling_events = false;
+    }
+
     fc := plat.beginFrame();
     g_delta_time = math.clamp(fc.deltaTime, 0.0, 0.1);
     raw_vp_w := fc.viewportW;
@@ -2839,7 +2849,7 @@ private frame :: () {
     ev_scale_y : f32 = if raw_vp_h > 0.0 then proj_h / raw_vp_h else 1.0;
     need_ev_scale := ev_scale_x != 1.0 or ev_scale_y != 1.0;
 
-    for *ev in plat.pollEvents() {
+    for *ev in events {
         match ev {
             case .quit: {
                 flush_hinge_log_if_needed(true);
@@ -3505,15 +3515,19 @@ private frame :: () {
             gev := g_map_state.globes.step(g_delta_time, root_frame, motion_s, g_reduce_motion);
             pull := globes_pull_volume(*g_map_state.globes);
             if pull.active and !g_capture {
+                prev_sfx_on := g_session.save.sfx_on;
+                prev_music_on := g_session.save.music_on;
                 if pull.globe == GLOBE_SFX {
                     g_session.set_sfx_volume(pull.volume, false);
                 } else {
                     g_session.set_music_volume(pull.volume, false);
                 }
                 audio_set_volumes(g_session.save.sfx_volume, g_session.save.music_volume);
-                audio_apply_settings(
-                    g_session.save.sfx_on and !g_capture,
-                    g_session.save.music_on and !g_capture);
+                if g_session.save.sfx_on != prev_sfx_on or g_session.save.music_on != prev_music_on {
+                    audio_apply_settings(
+                        g_session.save.sfx_on and !g_capture,
+                        g_session.save.music_on and !g_capture);
+                }
                 gain_scale : f32 = if pull.globe == GLOBE_SFX then math.max(0.18, pull.volume) else 0.55;
                 audio_set_cord_stretch(pull.tension, pull.pull_vel, gain_scale);
             } else {
@@ -3708,13 +3722,13 @@ private frame :: () {
         case .macos: {
             if gSdlPlat.gpuMode == .metal {
                 layer := SDL_Metal_GetLayer(gSdlPlat.metalView);
-                if layer == null return;
+                if layer == null { gSdlPlat.inFrame = false; return; }
                 if g_metal_gpu.layer == null {
                     g_metal_gpu.init(layer, fc.pixelW, fc.pixelH);
                 } else if g_metal_gpu.pixelW != fc.pixelW or g_metal_gpu.pixelH != fc.pixelH {
                     g_metal_gpu.resize(fc.pixelW, fc.pixelH);
                 }
-                if !g_metal_gpu.beginFrame(CLEAR_COLOR) return;
+                if !g_metal_gpu.beginFrame(CLEAR_COLOR) { gSdlPlat.inFrame = false; return; }
                 render_scene(proj_w, proj_h);
                 g_metal_gpu.endFrame(0.0);
             } else {
@@ -5501,6 +5515,7 @@ private shutdown_globals :: () {
     g_trans_curve = .timed;
     g_back_last_w = 0.0;
     g_back_last_h = 0.0;
+    g_polling_events = false;
     if g_conductor != null {
         g_conductor.deinit();
         context.allocator.free(g_conductor);
@@ -5558,6 +5573,7 @@ private shutdown_globals :: () {
                 g_metal_gpu = null;
             }
             if gUikitPlat != null {
+                gUikitPlat.shutdown();
                 context.allocator.free(gUikitPlat);
                 gUikitPlat = null;
             }
@@ -5569,6 +5585,7 @@ private shutdown_globals :: () {
                 g_metal_gpu = null;
             }
             if gSdlPlat != null {
+                gSdlPlat.shutdown();
                 context.allocator.free(gSdlPlat);
                 gSdlPlat = null;
             }
@@ -5578,6 +5595,9 @@ private shutdown_globals :: () {
                 g_gles3_gpu.shutdown();
                 context.allocator.free(g_gles3_gpu);
                 g_gles3_gpu = null;
+            }
+            if p := g_plat {
+                p.shutdown();
             }
             if sc := g_android_scene {
                 context.allocator.free(sc);
@@ -5615,6 +5635,7 @@ private shutdown_globals :: () {
         }
         else: {
             if gSdlPlat != null {
+                gSdlPlat.shutdown();
                 context.allocator.free(gSdlPlat);
                 gSdlPlat = null;
             }
@@ -5639,7 +5660,6 @@ main :: () {
             g_metal_gpu = context.allocator.make(MetalGPU{});
             if !g_metal_gpu.init(null, 0, 0) {
                 print("metal init failed\n");
-                u.shutdown();
                 shutdown_globals();
                 return;
             }
@@ -5688,7 +5708,6 @@ main :: () {
             if s.gpuMode == .metal {
                 g_metal_gpu = context.allocator.make(MetalGPU{});
                 if !g_metal_gpu.init(null, 0, 0) {
-                    s.shutdown();
                     shutdown_globals();
                     return;
                 }
@@ -5724,6 +5743,16 @@ main :: () {
 
     plat := g_plat ?? return;
     fc := plat.beginFrame();
+    inline match @host.os {
+        case .macos: {
+            if gSdlPlat != null { gSdlPlat.inFrame = false; }
+        }
+        case .ios: {}
+        case .android: {}
+        else: {
+            if gSdlPlat != null { gSdlPlat.inFrame = false; }
+        }
+    }
     if ov := g_display_override {
         g_viewport_w = ov.width;
         g_viewport_h = ov.height;
@@ -6144,7 +6173,5 @@ main :: () {
     g_session = sess;
 
     plat.runFrameLoop(frame);
-    hinge_ios_detach();
-    plat.shutdown();
     shutdown_globals();
 }

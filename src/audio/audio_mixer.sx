@@ -315,15 +315,6 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         fade_total: i64;
     }
 
-    private CordStretchVoice :: struct {
-        phase:       f32 = 0.0;
-        cur_tension: f32 = 0.0;
-        cur_vel:     f32 = 0.0;
-        cur_gain:    f32 = 0.0;
-        prev_noise:  f32 = 0.0;
-        rng_state:   u32 = 0x13579BDF;
-    }
-
     private MUSIC_TRACK_COUNT :: 2;
     private MUSIC_XFADE_SEC   :f64: 0.6;
     private MUSIC_TRACK_PATHS : [MUSIC_TRACK_COUNT]string : .[
@@ -395,7 +386,7 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
     private g_cord_tension_q16 : atomic.Atomic(i64) = .{ value = 0 };
     private g_cord_vel_q16     : atomic.Atomic(i64) = .{ value = 0 };
     private g_cord_gain_q16    : atomic.Atomic(i64) = .{ value = 65536 };
-    private g_cord_voice       : CordStretchVoice = .{};
+    private g_cord_voice       : CordStretchSynth = .{};
 
     private g_sfx_vol_q16      : atomic.Atomic(i64) = .{ value = 65536 };
     private g_music_vol_q16    : atomic.Atomic(i64) = .{ value = 65536 };
@@ -625,7 +616,7 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         g_cord_tension_q16.store(0, .relaxed);
         g_cord_vel_q16.store(0, .relaxed);
         g_cord_gain_q16.store(65536, .relaxed);
-        g_cord_voice = CordStretchVoice{};
+        g_cord_voice = CordStretchSynth{};
         g_breath_theta_q16.store(0, .relaxed);
         g_breath_omega_q16.store(0, .relaxed);
         g_breath_filter = PageBreathFilter{};
@@ -1179,17 +1170,9 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         cord_target_t := (g_cord_tension_q16.load(.acquire) as f32) / 65536.0;
         cord_target_v := (g_cord_vel_q16.load(.acquire) as f32) / 65536.0;
         cord_gain_sc  := (g_cord_gain_q16.load(.acquire) as f32) / 65536.0;
-        cord_phase      := g_cord_voice.phase;
-        cord_tension    := g_cord_voice.cur_tension;
-        cord_vel        := g_cord_voice.cur_vel;
-        cord_gain       := g_cord_voice.cur_gain;
-        cord_prev_noise := g_cord_voice.prev_noise;
-        cord_rng        := if g_cord_voice.rng_state != 0 then g_cord_voice.rng_state else 0x13579BDF as u32;
-        cord_active     := (cord_target_t > 0.005 and cord_gain_sc > 0.0001) or cord_gain > 0.00002;
-        cord_t_alpha    := (1.0 - math.exp(-1.0 / (0.010 * out_rate_f))) as f32;
-        cord_v_alpha    := (1.0 - math.exp(-1.0 / (0.015 * out_rate_f))) as f32;
-        cord_atk_alpha  := (1.0 - math.exp(-1.0 / (0.012 * out_rate_f))) as f32;
-        cord_rel_alpha  := (1.0 - math.exp(-1.0 / (0.035 * out_rate_f))) as f32;
+        cord_state    := g_cord_voice;
+        cord_active   := (cord_target_t > 0.005 and cord_gain_sc > 0.0001) or cord_state.cur_gain > 0.00002;
+        cord_coeffs   := cord_stretch_coeffs(out_rate);
 
         b_theta := (g_breath_theta_q16.load(.acquire) as f32) / 65536.0;
         b_omega : f32 = if sfx_on then (g_breath_omega_q16.load(.acquire) as f32) / 65536.0 else 0.0;
@@ -1376,44 +1359,7 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
 
             cord_mono : f32 = 0.0;
             if cord_active {
-                if cord_gain <= 0.00005 and cord_target_t > 0.005 {
-                    cord_tension = cord_target_t;
-                } else {
-                    cord_tension += (cord_target_t - cord_tension) * cord_t_alpha;
-                }
-                cord_vel += (cord_target_v - cord_vel) * cord_v_alpha;
-
-                target_cg : f32 = if cord_target_t > 0.005 {
-                    (0.04 + 0.34 * math.pow(math.max(cord_tension, 0.0 as f32), 1.35 as f32) + 0.08 * cord_vel) * cord_gain_sc
-                } else {
-                    0.0
-                };
-                cg_alpha := if target_cg > cord_gain then cord_atk_alpha else cord_rel_alpha;
-                cord_gain += (target_cg - cord_gain) * cg_alpha;
-
-                if cord_gain > 0.00002 {
-                    freq := 196.0 * math.pow(2.0 as f32, 2.0 * cord_tension);
-                    cord_phase += freq * inv_out_rate;
-                    if cord_phase >= 1.0 { cord_phase -= math.floor(cord_phase); }
-
-                    ang := (math.TAU as f32) * cord_phase;
-                    h1 := math.sin(ang);
-                    h2 := 0.42 * math.sin(2.0 * ang);
-                    h3 := 0.20 * math.sin(3.0 * ang);
-                    h5 := 0.12 * cord_tension * math.sin(5.0 * ang);
-
-                    cord_rng ^= cord_rng << 13;
-                    cord_rng ^= cord_rng >> 17;
-                    cord_rng ^= cord_rng << 5;
-                    white := ((cord_rng >> 8) as f32) * (1.0 / 8388608.0) - 1.0;
-                    hp_n := 0.5 * (white - cord_prev_noise);
-                    cord_prev_noise = white * 0.72 + cord_prev_noise * 0.28;
-                    rosin := hp_n * (0.015 + 0.14 * cord_vel) * (0.25 + 0.75 * cord_tension);
-
-                    cord_mono = (h1 + h2 + h3 + h5 + rosin) * 0.65 * cord_gain * FULL_SCALE;
-                } else if cord_target_t <= 0.005 {
-                    cord_gain = 0.0;
-                }
+                cord_mono = synth_cord_stretch_sample(*cord_state, cord_target_t, cord_target_v, cord_gain_sc, cord_coeffs) * FULL_SCALE;
             }
 
             bus_l := mus + (hinge_mono + sfx_l * density_gain) * sfx_vol + cord_mono;
@@ -1476,12 +1422,7 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         }
         g_music_gain = music_gain;
         g_sfx_vol_cur = sfx_vol;
-        g_cord_voice.phase = cord_phase;
-        g_cord_voice.cur_tension = cord_tension;
-        g_cord_voice.cur_vel = cord_vel;
-        g_cord_voice.cur_gain = cord_gain;
-        g_cord_voice.prev_noise = cord_prev_noise;
-        g_cord_voice.rng_state = cord_rng;
+        g_cord_voice = cord_state;
         g_density_gain = density_gain;
         g_lim_pos = lim_pos;
         g_lim_gain = lim_gain;

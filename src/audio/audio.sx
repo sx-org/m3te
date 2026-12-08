@@ -15,6 +15,7 @@ inline match @host.os {
         @import "modules/std/endian.sx";
         @import "qoa.sx";
         @framework "CoreFoundation";
+        @framework "AudioToolbox";
     }
     case .android: {
         @import "audio_android.sx";
@@ -50,9 +51,52 @@ inline if @host.os == .ios {
         setVolume              :: (self: *Self, volume: f32);
         setVolume_fadeDuration :: (self: *Self, volume: f32, duration: f64);
         setPan                 :: (self: *Self, pan: f32);
-        setEnableRate          :: (self: *Self, enableRate: BOOL);
-        setRate                :: (self: *Self, rate: f32);
     }
+
+    private AudioStreamBasicDescription :: struct {
+        sample_rate:        f64;
+        format_id:          u32;
+        format_flags:       u32;
+        bytes_per_packet:   u32;
+        frames_per_packet:  u32;
+        bytes_per_frame:    u32;
+        channels_per_frame: u32;
+        bits_per_channel:   u32;
+        reserved:           u32;
+    }
+
+    private AudioQueueBuffer :: struct {
+        audio_data_bytes_capacity:   u32;
+        audio_data:                  *void;
+        audio_data_byte_size:        u32;
+        user_data:                   ?*void;
+        packet_description_capacity: u32;
+        packet_descriptions:         ?*void;
+        packet_description_count:    u32;
+    }
+
+    private AudioQueueNewOutput :: (
+        in_format: *AudioStreamBasicDescription,
+        in_cb: (?*void, *void, *AudioQueueBuffer) -> void @abi(.c),
+        in_user_data: ?*void,
+        in_run_loop: ?*void,
+        in_run_loop_mode: ?*void,
+        in_flags: u32,
+        out_aq: *?*void,
+    ) -> i32 @extern();
+    private AudioQueueAllocateBuffer :: (in_aq: *void, in_bytes: u32, out_buf: *?*AudioQueueBuffer) -> i32 @extern();
+    private AudioQueueEnqueueBuffer :: (in_aq: *void, in_buf: *AudioQueueBuffer, in_num_pkts: u32, in_pkts: ?*void) -> i32 @extern();
+    private AudioQueueStart :: (in_aq: *void, in_start_time: ?*void) -> i32 @extern();
+    private AudioQueuePause :: (in_aq: *void) -> i32 @extern();
+    private AudioQueueStop :: (in_aq: *void, in_immediate: u8) -> i32 @extern();
+    private AudioQueueDispose :: (in_aq: *void, in_immediate: u8) -> i32 @extern();
+
+    private AUDIO_FORMAT_LPCM        :u32: 0x6C70636D;
+    private AUDIO_FLAG_SIGNED_PACKED :u32: 0x0C;
+    private IOS_CORD_RATE            :: 48000;
+    private IOS_CORD_BUF_COUNT       :: 3;
+    private IOS_CORD_BUF_FRAMES      :: 512;
+    private IOS_CORD_SILENT_PAUSE    :: 4;
 
     private IOS_SFX_VOICES :: 4;
     private IOS_SFX_VOLUME :f32: 0.60;
@@ -69,13 +113,21 @@ inline if @host.os == .ios {
     private g_ios_music_atmo   : ?*AVAudioPlayer = null;
     private g_ios_music_upbeat : ?*AVAudioPlayer = null;
     private g_ios_music_track  : MusicTrack = .atmosphere;
-    private g_ios_music_duck   : f32 = 1.0;
-    private g_ios_sfx_vol      : f32 = 1.0;
-    private g_ios_music_vol    : f32 = 1.0;
-    private g_ios_hinge_voices : [PCM_MAX_VOICES]?*AVAudioPlayer;
-    private g_ios_hinge_next   : i64 = 0;
-    private g_ios_breath       : ?*AVAudioPlayer = null;
-    private g_ios_cord         : ?*AVAudioPlayer = null;
+    private g_ios_music_duck        : f32 = 1.0;
+    private g_ios_sfx_vol           : f32 = 1.0;
+    private g_ios_music_vol         : f32 = 1.0;
+    private g_ios_music_applied_vol : ?f32 = null;
+    private g_ios_hinge_voices      : [PCM_MAX_VOICES]?*AVAudioPlayer;
+    private g_ios_hinge_next        : i64 = 0;
+    private g_ios_breath            : ?*AVAudioPlayer = null;
+    private g_ios_cord_q            : ?*void = null;
+    private g_ios_cord_running      : bool = false;
+    private g_ios_cord_synth        : CordStretchSynth = .{};
+    private g_ios_cord_tension_q16  : atomic.Atomic(i64) = .{ value = 0 };
+    private g_ios_cord_vel_q16      : atomic.Atomic(i64) = .{ value = 0 };
+    private g_ios_cord_gain_q16     : atomic.Atomic(i64) = .{ value = 0 };
+    private g_ios_cord_silent_bufs  : atomic.Atomic(i64) = .{ value = 0 };
+    private g_ios_cord_stopping     : atomic.Atomic(i64) = .{ value = 0 };
 }
 
 private HINGE_AUDIO_RATE       :: 44100;
@@ -219,6 +271,7 @@ audio_on_background :: () {
         case .ios: {
             ios_stop_all_sfx();
             ios_cord_silence();
+            g_ios_music_applied_vol = null;
             if p := g_ios_music_atmo { p.pause(); }
             if p := g_ios_music_upbeat { p.pause(); }
         }
@@ -289,11 +342,7 @@ audio_shutdown :: () {
                 b.release();
                 g_ios_breath = null;
             }
-            if c := g_ios_cord {
-                c.stop();
-                c.release();
-                g_ios_cord = null;
-            }
+            ios_cord_shutdown();
             if player := g_ios_music_atmo {
                 player.stop();
                 player.release();
@@ -308,6 +357,7 @@ audio_shutdown :: () {
             g_ios_music_duck = 1.0;
             g_ios_sfx_vol = 1.0;
             g_ios_music_vol = 1.0;
+            g_ios_music_applied_vol = null;
         }
         case .android: android_audio_shutdown();
         case .macos:   sdl_audio_shutdown();
@@ -610,68 +660,121 @@ inline if @host.os == .ios {
         }
     }
 
+    private ios_cord_aq_cb :: (userdata: ?*void, aq: *void, buf: *AudioQueueBuffer) @abi(.c) {
+        _ = userdata;
+        if g_ios_cord_stopping.load(.acquire) != 0 return;
+        raw := buf.audio_data as [*]i16;
+        out := raw[0..IOS_CORD_BUF_FRAMES];
+        target_t := (g_ios_cord_tension_q16.load(.acquire) as f32) / 65536.0;
+        target_v := (g_ios_cord_vel_q16.load(.acquire) as f32) / 65536.0;
+        gain_sc  := (g_ios_cord_gain_q16.load(.acquire) as f32) / 65536.0;
+        audible := synth_render_cord_stretch_i16(*g_ios_cord_synth, target_t, target_v, gain_sc, IOS_CORD_RATE, out);
+        if audible {
+            g_ios_cord_silent_bufs.store(0, .release);
+        } else {
+            prev := g_ios_cord_silent_bufs.load(.relaxed);
+            if prev < IOS_CORD_SILENT_PAUSE {
+                g_ios_cord_silent_bufs.store(prev + 1, .release);
+            }
+        }
+        buf.audio_data_byte_size = (IOS_CORD_BUF_FRAMES * 2) as u32;
+        _ = AudioQueueEnqueueBuffer(aq, buf, 0, null);
+    }
+
+    private ios_cord_shutdown :: () {
+        g_ios_cord_tension_q16.store(0, .release);
+        g_ios_cord_vel_q16.store(0, .release);
+        g_ios_cord_gain_q16.store(0, .release);
+        g_ios_cord_stopping.store(1, .release);
+        if q := g_ios_cord_q {
+            _ = AudioQueueStop(q, 1);
+            _ = AudioQueueDispose(q, 1);
+            g_ios_cord_q = null;
+        }
+        g_ios_cord_running = false;
+        g_ios_cord_synth = CordStretchSynth{};
+        g_ios_cord_silent_bufs.store(0, .release);
+        g_ios_cord_stopping.store(0, .release);
+    }
+
     private ios_cord_init :: () {
-        pool := objc_autoreleasePoolPush();
-        defer objc_autoreleasePoolPop(pool);
-        if prev := g_ios_cord {
-            prev.stop();
-            prev.release();
-            g_ios_cord = null;
+        ios_cord_shutdown();
+        fmt := AudioStreamBasicDescription{
+            sample_rate        = IOS_CORD_RATE as f64,
+            format_id          = AUDIO_FORMAT_LPCM,
+            format_flags       = AUDIO_FLAG_SIGNED_PACKED,
+            bytes_per_packet   = 2,
+            frames_per_packet  = 1,
+            bytes_per_frame    = 2,
+            channels_per_frame = 1,
+            bits_per_channel   = 16,
+            reserved           = 0,
+        };
+        q_opt : ?*void = null;
+        if AudioQueueNewOutput(*fmt, ios_cord_aq_cb, null, null, null, 0, *q_opt) != 0 return;
+        q := q_opt ?? return;
+        byte_len : u32 = (IOS_CORD_BUF_FRAMES * 2) as u32;
+        for bi in 0..IOS_CORD_BUF_COUNT {
+            _ = bi;
+            b_opt : ?*AudioQueueBuffer = null;
+            if AudioQueueAllocateBuffer(q, byte_len, *b_opt) != 0 {
+                _ = AudioQueueDispose(q, 1);
+                return;
+            }
+            buf := b_opt ?? {
+                _ = AudioQueueDispose(q, 1);
+                return;
+            };
+            raw := buf.audio_data as [*]i16;
+            for j in 0..IOS_CORD_BUF_FRAMES { raw[j] = 0; }
+            buf.audio_data_byte_size = byte_len;
+            if AudioQueueEnqueueBuffer(q, buf, 0, null) != 0 {
+                _ = AudioQueueDispose(q, 1);
+                return;
+            }
         }
-        // 1.0 s at 44100 Hz holds exactly 392 integer cycles of G4 (392 Hz) for a seamless loop.
-        n : i64 = HINGE_AUDIO_RATE;
-        buf := context.allocator.alloc(f32, n);
-        if buf.ptr == null return;
-        defer context.allocator.free(buf);
-        sr := HINGE_AUDIO_RATE as f64;
-        for i in 0..n {
-            ang := math.TAU * 392.0 * ((i as f64) / sr);
-            s := (math.sin(ang)
-                + 0.42 * math.sin(2.0 * ang)
-                + 0.20 * math.sin(3.0 * ang)
-                + 0.08 * math.sin(5.0 * ang)) * 0.65;
-            buf[i] = s as f32;
-        }
-        wav := ios_pcm_to_wav(buf, HINGE_AUDIO_RATE as u32);
-        if wav.len == 0 return;
-        defer context.allocator.free(wav);
-        cfdata := CFDataCreate(null, wav.ptr, wav.len) ?? return;
-        defer CFRelease(cfdata);
-        player := AVAudioPlayer.alloc().initWithData_error(cfdata, null) ?? return;
-        player.setEnableRate(1);
-        player.setNumberOfLoops(-1);
-        player.setVolume(0.0);
-        player.prepareToPlay();
-        g_ios_cord = player;
+        g_ios_cord_q = q;
+        g_ios_cord_running = false;
     }
 
     private ios_cord_silence :: () {
-        p := g_ios_cord ?? return;
-        p.setVolume(0.0);
-        if p.isPlaying() != 0 { p.pause(); }
+        g_ios_cord_tension_q16.store(0, .release);
+        g_ios_cord_vel_q16.store(0, .release);
+        g_ios_cord_gain_q16.store(0, .release);
+        if g_ios_cord_running {
+            if q := g_ios_cord_q {
+                _ = AudioQueuePause(q);
+            }
+            g_ios_cord_running = false;
+        }
     }
 
     private ios_set_cord_stretch :: (tension: f32, pull_vel: f32, gain_scale: f32) {
-        p := g_ios_cord ?? return;
+        q := g_ios_cord_q ?? return;
         t := math.clamp(tension, 0.0 as f32, 1.0 as f32);
         v := math.clamp(math.abs(pull_vel), 0.0 as f32, 1.0 as f32);
         gs := math.clamp(gain_scale, 0.0 as f32, 1.0 as f32);
         if t <= 0.005 or gs <= 0.0001 {
-            if p.isPlaying() != 0 {
-                p.setVolume_fadeDuration(0.0, 0.035);
-                p.pause();
+            g_ios_cord_tension_q16.store(0, .release);
+            g_ios_cord_vel_q16.store(0, .release);
+            g_ios_cord_gain_q16.store(0, .release);
+            if g_ios_cord_running and g_ios_cord_silent_bufs.load(.acquire) >= IOS_CORD_SILENT_PAUSE {
+                _ = AudioQueuePause(q);
+                g_ios_cord_running = false;
             }
             return;
         }
-        rate := math.clamp(0.5 * math.pow(2.0 as f32, 2.0 * t), 0.5 as f32, 2.0 as f32);
-        gain := math.clamp((0.04 + 0.34 * math.pow(t, 1.35 as f32) + 0.08 * v) * gs, 0.0 as f32, 1.0 as f32);
-        p.setRate(rate);
-        if p.isPlaying() == 0 {
-            p.setVolume(0.0);
-            _ = p.play();
-            p.setVolume_fadeDuration(gain, 0.012);
-        } else {
-            p.setVolume(gain);
+        g_ios_cord_silent_bufs.store(0, .release);
+        g_ios_cord_tension_q16.store(math.round((t as f64) * 65536.0) as i64, .release);
+        g_ios_cord_vel_q16.store(math.round((v as f64) * 65536.0) as i64, .release);
+        g_ios_cord_gain_q16.store(math.round((gs as f64) * 65536.0) as i64, .release);
+        if !g_ios_cord_running {
+            err := AudioQueueStart(q, null);
+            if err != 0 {
+                ios_audio_session_activate();
+                err = AudioQueueStart(q, null);
+            }
+            if err == 0 { g_ios_cord_running = true; }
         }
     }
 
@@ -712,7 +815,16 @@ inline if @host.os == .ios {
 
     private ios_music_sync_volume :: () {
         if player := ios_active_music_player() {
-            player.setVolume(ios_music_target_vol());
+            target := ios_music_target_vol();
+            if prev := g_ios_music_applied_vol {
+                if math.abs(target - prev) <= 0.001 return;
+            }
+            g_ios_music_applied_vol = target;
+            if player.isPlaying() != 0 {
+                player.setVolume_fadeDuration(target, 0.025);
+            } else {
+                player.setVolume(target);
+            }
         }
     }
 
@@ -722,7 +834,9 @@ inline if @host.os == .ios {
             if other.isPlaying() != 0 { other.pause(); }
         }
         if player := ios_active_music_player() {
-            player.setVolume(ios_music_target_vol());
+            target := ios_music_target_vol();
+            g_ios_music_applied_vol = target;
+            player.setVolume(target);
             if player.isPlaying() == 0 { _ = player.play(); }
         }
     }
@@ -756,6 +870,7 @@ inline if @host.os == .ios {
         if on {
             ios_music_resume_active();
         } else {
+            g_ios_music_applied_vol = null;
             if p := g_ios_music_atmo { p.pause(); }
             if p := g_ios_music_upbeat { p.pause(); }
         }
@@ -764,6 +879,7 @@ inline if @host.os == .ios {
     private ios_set_music_track :: (track: MusicTrack) {
         if track == g_ios_music_track return;
         g_ios_music_track = track;
+        g_ios_music_applied_vol = null;
         if g_music_enabled.load(.acquire) == 0 {
             if p := g_ios_music_atmo { p.pause(); }
             if p := g_ios_music_upbeat { p.pause(); }
@@ -775,11 +891,13 @@ inline if @host.os == .ios {
             }
         }
         if player := ios_active_music_player() {
+            target := ios_music_target_vol();
+            g_ios_music_applied_vol = target;
             if player.isPlaying() == 0 {
                 player.setVolume(0.0);
                 _ = player.play();
             }
-            player.setVolume_fadeDuration(ios_music_target_vol(), 0.6);
+            player.setVolume_fadeDuration(target, 0.6);
         }
     }
 }

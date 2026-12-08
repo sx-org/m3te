@@ -572,6 +572,10 @@ MapState :: struct {
     shrine_anim: ShrineAnimState = .{};
     shrine_awaken: ShrineAwakenState = .{};
     shrine_choir: ShrineChoirState = .{};
+    // Per-level bitmask hiding permanent level sparrows while returning Board HUD sparrows fly across zoom.
+    level_handoff_mask: [LEVEL_COUNT]u8 = .[ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+    recent_level: ?i64 = null;
+    star_tally_ruffle_since: ?f32 = null;
     // Screen-space finger ring point for pull capture inspection.
     pull_finger_marker: ?Point = null;
 
@@ -1271,16 +1275,8 @@ MapState :: struct {
         sin := build_map_swift_input(*pts, *radii, spec.scale_s, clock, reduce_motion, session, self, guide);
         ev := self.swift.tick(*sin, self.scroll_y, dt);
 
-        if si := self.star_improve {
-            if !self.star_improve_pending {
-                roost_lv := if sin.all_cleared then LEVEL_COUNT else math.clamp(sin.frontier, 1, LEVEL_COUNT);
-                roost_g := map_swift_roost_ground(pts[roost_lv - 1], radii[roost_lv - 1], spec.scale_s);
-                t_idx := math.clamp(si.level, 1, LEVEL_COUNT) - 1;
-                timings := map_swift_polish_timings(roost_g, pts[t_idx], si.level, si.new_stars, spec.scale_s, reduce_motion);
-                if star_improve_age(self, clock) >= timings.t_total {
-                    self.star_improve = null;
-                }
-            }
+        if self.star_improve != null and !self.star_improve_pending and star_improve_age(self, clock) >= 0.40 {
+            self.star_improve = null;
         }
         ev
     }
@@ -1320,8 +1316,17 @@ MapState :: struct {
         cam := self.camera_for(frame, *m);
         cam_ptr : ?*MapCamera = if cam.active then *cam else null;
         shrine_lit := session != null and session.all_cleared() and self.shrine_awaken.lit;
+        if session != null and session.shrine_mate_unlocked() {
+            self.shrine_choir.sync_mate_unlocked(true, clock, reduce_motion);
+        }
 
         self.shrine_choir.tick(dt, clock, *self.shrine_anim, shrine_lit, reduce_motion, results_flight_active);
+        if self.shrine_choir.hosts_pioneer() {
+            self.swift.mark_member_shrine_hosted(0);
+        } else if self.swift.sim_initialized and self.swift.pioneer.state == .shrine_hosted {
+            self.swift.pioneer.state = .cruise;
+            self.swift.pioneer.state_age = 0.0;
+        }
 
         shrine_cfg := ShrineDrawConfig{
             col_x = m.col_x,
@@ -1338,14 +1343,15 @@ MapState :: struct {
             sensor_roll = self.persp.sensor_roll,
             sensor_pitch = self.persp.sensor_pitch,
             lit = shrine_lit,
+            mate_unlocked = session != null and session.shrine_mate_unlocked(),
         };
         rig := shrine_compute_camera(*shrine_cfg, cam_ptr);
         s_eff := math.max(0.1, spec.scale_s);
 
-        // Reconcile seamless 2.5D <-> 3D handoffs for Map Family sparrows (choir slots 1..4).
-        for ci in 1..5 {
+        // Reconcile seamless 2.5D <-> 3D handoffs for Summit Star-Sparrow choir recruits.
+        for ci in SHRINE_IDX_SUMMIT_0..SHRINE_CHOIR_MAX {
             b : *ShrineChoirBird = *self.shrine_choir.birds[ci];
-            mm := ci - 1;
+            mm := b.map_member ?? continue;
             if b.join_state == .summoning {
                 if self.swift.busy_celebration or self.swift.is_dancing() continue;
                 anc_3d := self.shrine_choir.entry_anchor_3d(ci);
@@ -1358,11 +1364,9 @@ MapState :: struct {
                     fwd2 := Point{ x = 0.0, y = -1.0 };
                     wph : f32 = 0.0;
                     if self.swift.sim_initialized {
-                        hdg := self.swift.agents[mm].heading;
-                        fwd2 = Point{ x = -math.sin(hdg), y = -math.cos(hdg) };
-                        wph = self.swift.agents[mm].wing_phase;
+                        self.swift.recruit_heading_and_phase(mm, *fwd2, *wph);
                     }
-                    self.shrine_choir.complete_map_handoff_in(ci, fwd2, wph, ci == 1 and self.shrine_choir.combo_stage <= 1);
+                    self.shrine_choir.complete_map_handoff_in(ci, fwd2, wph, ci == SHRINE_IDX_SUMMIT_0 and self.shrine_choir.combo_stage <= 1);
                     self.swift.mark_member_shrine_hosted(mm);
                 }
             } else if b.handed_back {
@@ -1445,10 +1449,34 @@ private build_map_swift_input :: (
         then guide_swift_rebound_glint(guide)
         else 0.0;
 
+    level_stars : [LEVEL_COUNT]u8 = .[ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+    med_offsets : [LEVEL_COUNT]Point = .[
+        .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{},
+    ];
+    handoff_mask : [LEVEL_COUNT]u8 = .[ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+    recent_lv : ?i64 = null;
+    if session != null {
+        for i in 0..LEVEL_COUNT {
+            level_stars[i] = save_level_stars(session.save, i + 1);
+        }
+    }
+    if map_state != null {
+        for i in 0..LEVEL_COUNT {
+            med_offsets[i] = map_state.medallions.nodes[i].u;
+            handoff_mask[i] = map_state.level_handoff_mask[i];
+        }
+        recent_lv = map_state.recent_level;
+    }
+
+    pioneer_at_shrine := all_cleared and (map_state == null or map_state.shrine_awaken.lit or map_state.shrine_awaken.active or map_state.shrine_choir.hosts_pioneer());
     unlocked : ?i64 = if session != null then session.unlocked() else null;
     MapSwiftInput{
         node_pts = pts,
         node_radii = radii,
+        med_offsets = med_offsets,
+        level_stars = level_stars,
+        focused_level = roost_lv,
+        recent_level = recent_lv,
         roost_med_offset = roost_off,
         pull_tau = pull_tau,
         frontier = frontier,
@@ -1466,6 +1494,8 @@ private build_map_swift_input :: (
         star_improve_pending = si_pend,
         flutter_age = fl_age,
         unlocked = unlocked,
+        pioneer_skip = pioneer_at_shrine,
+        level_handoff_mask = handoff_mask,
     }
 }
 
@@ -3428,6 +3458,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
                 then Point{ x = proj_pts[m15_idx].x, y = proj_pts[m15_idx].y - 0.55 * proj_radii[m15_idx] }
                 else null;
             shrine_lit := if self.session != null then self.session.all_cleared() else true;
+            shrine_mate := if self.session != null then self.session.shrine_mate_unlocked() else false;
             shrine_cfg := ShrineDrawConfig{
                 col_x = m.col_x,
                 col_w = m.col_w,
@@ -3449,6 +3480,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
                 rim_glint_alpha = light.rim_glint_alpha,
                 key_dir = light.key_dir,
                 lit = shrine_lit,
+                mate_unlocked = shrine_mate,
                 awaken_origin_screen = m15_origin,
             };
             shrine_guardian_draw(
@@ -3524,7 +3556,8 @@ private WorldMapCanvas :: @OpenVariant(View) {
                     self.map_state.unlock_anim_level,
                     unlock_anim_age(self.map_state, self.clock),
                     self.map_state.unlock_anim_pending,
-                    self.reduce_motion)
+                    self.reduce_motion,
+                    *self.map_state.swift)
                 else MapGemPop{};
             boundary_segs : [4]i64 = .[2, 5, 8, 11];
             boundary_zones : [4]Zone = .[.clover_glade, .amethyst_grove, .ruby_cliffs, .star_summit];
@@ -3596,41 +3629,11 @@ private WorldMapCanvas :: @OpenVariant(View) {
             swift_springs := if self.map_state != null
                 then self.map_state.swift.springs(self.reduce_motion)
                 else MapSwiftSprings{};
-            swift_frame := map_swift_frame(*swift_in, swift_springs);
+            sw_ptr_pre : ?*MapSwift = if self.map_state != null then *self.map_state.swift else null;
+            swift_frame := map_swift_frame(*swift_in, swift_springs, sw_ptr_pre);
             if self.map_state != null and !self.map_state.swift.last_family_valid {
                 self.map_state.swift.last_bird_pt = swift_frame.bird_pt;
                 self.map_state.swift.last_bird_valid = swift_frame.pose.visible;
-            }
-
-            for i in 0..LEVEL_COUNT {
-                if !proj_vis[i] continue;
-                if proj_pts[i].y < mask_box.origin.y - cull_pad or proj_pts[i].y > mask_box.maxY() + cull_pad continue;
-                lv := i + 1;
-                if lv > unlocked or map_node_is_current(self.session, lv) continue;
-                stars := save_level_stars(self.session.save, lv) as i64;
-                if stars <= 0 continue;
-                studs : [3]MedStarStud;
-                stud_n : i64 = 0;
-                staged := false;
-                if self.map_state != null {
-                    if si := self.map_state.star_improve {
-                        if si.level == lv {
-                            stud_n = map_swift_staged_studs(
-                                si,
-                                star_improve_age(self.map_state, self.clock),
-                                swift_frame.polish_timings,
-                                self.reduce_motion,
-                                *studs);
-                            staged = true;
-                        }
-                    }
-                }
-                if !staged {
-                    stud_n = med_default_star_studs(stars, *studs);
-                }
-                if stud_n > 0 {
-                    draw_done_star_studs(rc, level(lv).zone, proj_pts[i], proj_radii[i], studs[0..stud_n], poses[i].offset, poses[i].tau);
-                }
             }
 
             for i in 0..LEVEL_COUNT {
@@ -3759,6 +3762,12 @@ private StarTotalReadout :: @OpenVariant(View) {
     val_em: f32 = 0.0;
     tot_em: f32 = 0.0;
     opacity: f32 = 1.0;
+    clock: f32 = 0.0;
+    reduce_motion: bool = false;
+    view_w: f32 = 402.0;
+    view_h: f32 = 874.0;
+    swift_state: *SwiftRenderState = null;
+    ruffle_t: f32 = 0.0;
 
     fit :: (self: *StarTotalReadout, proposal: ProposedSize) -> Size =>
         .{ width = proposal.width ?? 160.0, height = proposal.height ?? 36.0 };
@@ -3771,11 +3780,19 @@ private StarTotalReadout :: @OpenVariant(View) {
         use_op := self.opacity < 0.999;
         if use_op { rc.pushOpacity(self.opacity); }
         defer { if use_op { rc.popOpacity(prev_op); } }
-        val_em := if self.val_em > 0.0 then self.val_em else tier_star_val_em(self.tier);
+        pop_k := if self.ruffle_t > 0.0 and !self.reduce_motion
+            then 1.0 + 0.12 * math.sin(math.PI * math.clamp(self.ruffle_t, 0.0 as f32, 1.0 as f32))
+            else 1.0;
+        val_em := (if self.val_em > 0.0 then self.val_em else tier_star_val_em(self.tier)) * pop_k;
         tot_em := if self.tot_em > 0.0 then self.tot_em else tier_star_tot_em(self.tier);
-        star_sz := val_em * 1.12;
+        star_sz := val_em * 1.18;
         cy := frame.midY();
-        draw_chrome_star(rc, frame.origin.x + star_sz * 0.5, cy, star_sz, true, self.chrome_tex);
+
+        sw_bank : ?*SwiftMeshBank = if self.swift_state != null then self.swift_state.bank else null;
+        sw_gpu := self.swift_state != null and self.swift_state.gpu_ready;
+        map_swift_draw_hud_tally_sparrow(
+            rc, frame.origin.x + star_sz * 0.55, cy, star_sz * 1.10,
+            self.view_w, self.view_h, self.clock, self.reduce_motion, sw_bank, sw_gpu, self.ruffle_t);
 
         num_font := font_display();
         den_font := font_hud();
@@ -4020,6 +4037,15 @@ build_menu :: (
             zoom_level = zoom_level,
         }, frame);
 
+        tally_ruffle : f32 = 0.0;
+        if map_state != null {
+            if rs := map_state.star_tally_ruffle_since {
+                age := clock - rs;
+                if age >= 0.0 and age < 0.42 {
+                    tally_ruffle = age / 0.42;
+                }
+            }
+        }
         at(StarTotalReadout{
             stars = session.total_stars(),
             max_stars = save_max_stars(),
@@ -4028,6 +4054,12 @@ build_menu :: (
             val_em = val_em,
             tot_em = tot_em,
             opacity = chrome_alpha,
+            clock = clock,
+            reduce_motion = reduce_motion,
+            view_w = frame.size.width,
+            view_h = frame.size.height,
+            swift_state = swift_state,
+            ruffle_t = tally_ruffle,
         }, star_rect);
 
         at(GlobeOverlayView{

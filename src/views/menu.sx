@@ -574,6 +574,8 @@ MapState :: struct {
     shrine_choir: ShrineChoirState = .{};
     // Per-level bitmask hiding permanent level sparrows while returning Board HUD sparrows fly across zoom.
     level_handoff_mask: [LEVEL_COUNT]u8 = .[ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+    pioneer_owned_by_hud: bool = false;
+    shrine_on_screen: bool = true;
     recent_level: ?i64 = null;
     star_tally_ruffle_since: ?f32 = null;
     // Screen-space finger ring point for pull capture inspection.
@@ -1246,6 +1248,23 @@ MapState :: struct {
         sfx_on: bool = true,
     ) -> MapSwiftEvents {
         spec := self.resolve_layout(frame, safe, fold);
+        m := map_metrics_for_spec(spec, frame);
+        cam := self.camera_for(frame, *m);
+        cam_ptr : ?*MapCamera = if cam.active then *cam else null;
+        shrine_probe_cfg := ShrineDrawConfig{
+            col_x = m.col_x,
+            col_w = m.col_w,
+            art_y = frame.origin.y + m.top_pad - self.scroll_y,
+            art_h = m.art_h,
+            scale_s = spec.scale_s,
+            view_w = math.max(1.0, frame.size.width),
+            view_h = math.max(1.0, frame.size.height),
+            landscape_t = self.persp.landscape_sp.val,
+            sensor_roll = self.persp.sensor_roll,
+            sensor_pitch = self.persp.sensor_pitch,
+        };
+        self.shrine_on_screen = shrine_is_on_screen(*shrine_probe_cfg, cam_ptr);
+
         anchors_map : [LEVEL_COUNT]Point;
         radii : [LEVEL_COUNT]f32;
         map_node_anchors_for_spec(spec, frame, *anchors_map, *radii, session);
@@ -1273,6 +1292,7 @@ MapState :: struct {
             }
         }
         sin := build_map_swift_input(*pts, *radii, spec.scale_s, clock, reduce_motion, session, self, guide);
+        fill_map_swift_view_bounds(*sin, frame, safe, spec, *m, *cam);
         ev := self.swift.tick(*sin, self.scroll_y, dt);
 
         if self.star_improve != null and !self.star_improve_pending and star_improve_age(self, clock) >= 0.40 {
@@ -1320,14 +1340,6 @@ MapState :: struct {
             self.shrine_choir.sync_mate_unlocked(true, clock, reduce_motion);
         }
 
-        self.shrine_choir.tick(dt, clock, *self.shrine_anim, shrine_lit, reduce_motion, results_flight_active);
-        if self.shrine_choir.hosts_pioneer() {
-            self.swift.mark_member_shrine_hosted(0);
-        } else if self.swift.sim_initialized and self.swift.pioneer.state == .shrine_hosted {
-            self.swift.pioneer.state = .cruise;
-            self.swift.pioneer.state_age = 0.0;
-        }
-
         shrine_cfg := ShrineDrawConfig{
             col_x = m.col_x,
             col_w = m.col_w,
@@ -1344,9 +1356,32 @@ MapState :: struct {
             sensor_pitch = self.persp.sensor_pitch,
             lit = shrine_lit,
             mate_unlocked = session != null and session.shrine_mate_unlocked(),
+            hide_pioneer = self.pioneer_owned_by_hud,
         };
         rig := shrine_compute_camera(*shrine_cfg, cam_ptr);
         s_eff := math.max(0.1, spec.scale_s);
+        self.shrine_on_screen = shrine_is_on_screen(*shrine_cfg, cam_ptr);
+
+        was_hosting_pioneer := self.shrine_choir.hosts_pioneer();
+        pioneer_allowed := !self.pioneer_owned_by_hud
+            and (self.shrine_on_screen or self.shrine_awaken.active or self.shrine_choir.mate_ceremony_active);
+        self.shrine_choir.tick(dt, clock, *self.shrine_anim, shrine_lit, reduce_motion, results_flight_active, pioneer_allowed);
+
+        if !self.pioneer_owned_by_hud {
+            if was_hosting_pioneer and !self.shrine_choir.hosts_pioneer() and self.swift.sim_initialized {
+                // Player scrolled down away from the lit Shrine: release Pioneer seamlessly to follow on screen.
+                top_scr := Point{ x = m.path_cx, y = map_mask_bounds(frame, safe).origin.y + 38.0 * s_eff };
+                top_flat := if cam.active then cam.unproject(top_scr) else top_scr;
+                rel_map := Point{ x = top_flat.x, y = top_flat.y + 12.6 * s_eff * 1.12 + self.scroll_y };
+                self.swift.accept_pioneer_handoff(rel_map, 1.12, math.PI, 132.0 * s_eff, 0.20, false);
+                self.swift.pioneer.state = .follow_viewport;
+            } else if self.shrine_choir.hosts_pioneer() {
+                self.swift.mark_member_shrine_hosted(0);
+            } else if self.swift.sim_initialized and self.swift.pioneer.state == .shrine_hosted {
+                self.swift.pioneer.state = .cruise;
+                self.swift.pioneer.state_age = 0.0;
+            }
+        }
 
         // Reconcile seamless 2.5D <-> 3D handoffs for Summit Star-Sparrow choir recruits.
         for ci in SHRINE_IDX_SUMMIT_0..SHRINE_CHOIR_MAX {
@@ -1468,7 +1503,10 @@ private build_map_swift_input :: (
         recent_lv = map_state.recent_level;
     }
 
-    pioneer_at_shrine := all_cleared and (map_state == null or map_state.shrine_awaken.lit or map_state.shrine_awaken.active or map_state.shrine_choir.hosts_pioneer());
+    shrine_vis := map_state == null or map_state.shrine_on_screen;
+    shrine_ceremony := map_state != null and (map_state.shrine_awaken.active or map_state.shrine_choir.mate_ceremony_active);
+    pioneer_at_shrine := all_cleared and (shrine_ceremony or (shrine_vis and (map_state == null or map_state.shrine_awaken.lit or map_state.shrine_choir.hosts_pioneer())));
+    pioneer_hud := map_state != null and map_state.pioneer_owned_by_hud;
     unlocked : ?i64 = if session != null then session.unlocked() else null;
     MapSwiftInput{
         node_pts = pts,
@@ -1494,9 +1532,176 @@ private build_map_swift_input :: (
         star_improve_pending = si_pend,
         flutter_age = fl_age,
         unlocked = unlocked,
-        pioneer_skip = pioneer_at_shrine,
+        pioneer_skip = pioneer_at_shrine or pioneer_hud,
         level_handoff_mask = handoff_mask,
     }
+}
+
+private fill_map_swift_view_bounds :: (
+    sin: *MapSwiftInput,
+    frame: Frame,
+    safe: EdgeInsets,
+    spec: MapLayoutSpec,
+    m: *MapMetrics,
+    cam: *MapCamera,
+) {
+    if frame.size.width <= 0.0 or frame.size.height <= 0.0 return;
+    plate_f := Frame.make(
+        frame.origin.x + spec.plate_rect.origin.x,
+        frame.origin.y,
+        spec.plate_rect.size.width,
+        frame.size.height,
+    );
+    mask_box := map_mask_bounds(frame, safe).intersection(plate_f);
+    if mask_box.size.height <= 4.0 or mask_box.size.width <= 4.0 return;
+    s := math.max(0.1 as f32, spec.scale_s);
+    vis_top := mask_box.origin.y + 30.0 * s;
+    vis_bot := mask_box.maxY() - 26.0 * s;
+    if vis_bot <= vis_top + 16.0 * s {
+        mid := mask_box.midY();
+        vis_top = mid - 8.0 * s;
+        vis_bot = mid + 8.0 * s;
+    }
+    sin.view_top_y = if cam.active then cam.unproject_y(vis_top) else vis_top;
+    sin.view_bot_y = if cam.active then cam.unproject_y(vis_bot) else vis_bot;
+    vl := math.max(plate_f.origin.x + 22.0 * s, m.col_x + 14.0 * s);
+    vr := math.min(plate_f.maxX() - 22.0 * s, m.col_x + m.col_w - 14.0 * s);
+    if vr <= vl + 24.0 * s {
+        vl = plate_f.origin.x + 16.0 * s;
+        vr = plate_f.maxX() - 16.0 * s;
+    }
+    sin.view_left_x = vl;
+    sin.view_right_x = vr;
+    sin.view_bounds_valid = true;
+}
+
+// Captures Black Pioneer's live screen-space pose on the World Map or lit Shrine for Map -> Board HUD handoff.
+map_pioneer_live_screen_snapshot :: (
+    map_state: *MapState,
+    session: *Session,
+    frame: Frame,
+    clock: f32,
+    safe: EdgeInsets = .{},
+    fold: FoldInfo = .{},
+    reduce_motion: bool = false,
+    guide: *GuideState = null,
+) -> PioneerScreenSnapshot {
+    if map_state == null or frame.size.width <= 0.0 or frame.size.height <= 0.0 return .{};
+    spec := map_state.resolve_layout(frame, safe, fold, reduce_motion);
+    m := map_metrics_for_spec(spec, frame);
+    s := spec.scale_s;
+    cam := map_state.camera_for(frame, *m);
+    cam_ptr : ?*MapCamera = if cam.active then *cam else null;
+
+    shrine_lit := session != null and session.all_cleared() and map_state.shrine_awaken.lit;
+    if shrine_lit and map_state.shrine_choir.hosts_pioneer() and map_state.shrine_on_screen {
+        scfg := ShrineDrawConfig{
+            col_x = m.col_x,
+            col_w = m.col_w,
+            art_y = frame.origin.y + m.top_pad - map_state.scroll_y,
+            art_h = m.art_h,
+            scale_s = s,
+            view_w = frame.size.width,
+            view_h = frame.size.height,
+            clock = clock,
+            reduce_motion = reduce_motion,
+            landscape_t = map_state.persp.landscape_sp.val,
+            sensor_roll = map_state.persp.sensor_roll,
+            sensor_pitch = map_state.persp.sensor_pitch,
+            lit = true,
+            mate_unlocked = session != null and session.shrine_mate_unlocked(),
+        };
+        rig := shrine_compute_camera(*scfg, cam_ptr);
+        if rig.visible {
+            pb := map_state.shrine_choir.birds[SHRINE_IDX_PIONEER];
+            scr := shrine_project_3d(*rig, pb.pos);
+            return PioneerScreenSnapshot{
+                screen_pos = scr,
+                z = 0.85,
+                heading = 0.0,
+                speed = 128.0 * s,
+                wing_phase = pb.wing_phase,
+                valid = true,
+            };
+        }
+    }
+
+    anchors_map : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    map_node_anchors_for_spec(spec, frame, *anchors_map, *radii, session);
+    pts : [LEVEL_COUNT]Point;
+    for i in 0..LEVEL_COUNT {
+        pts[i] = Point{ x = anchors_map[i].x, y = anchors_map[i].y - map_state.scroll_y };
+    }
+    sin := build_map_swift_input(*pts, *radii, s, clock, reduce_motion, session, map_state, guide);
+    sin.pioneer_skip = false;
+    fill_map_swift_view_bounds(*sin, frame, safe, spec, *m, *cam);
+    map_swift_pioneer_snapshot(*map_state.swift, *sin, cam_ptr)
+}
+
+// Computes the live screen-space destination for Black Pioneer returning from Board HUD to the current level (or Shrine).
+map_pioneer_return_screen_target :: (
+    map_state: *MapState,
+    session: *Session,
+    target_lv: i64,
+    to_shrine: bool,
+    frame: Frame,
+    clock: f32,
+    safe: EdgeInsets = .{},
+    fold: FoldInfo = .{},
+    reduce_motion: bool = false,
+    out_cam_k: *f32,
+) -> Point {
+    out_cam_k.* = 1.0;
+    if map_state == null or frame.size.width <= 0.0 or frame.size.height <= 0.0 {
+        return Point{ x = frame.midX(), y = frame.midY() };
+    }
+    spec := map_state.resolve_layout(frame, safe, fold, reduce_motion);
+    m := map_metrics_for_spec(spec, frame);
+    s := spec.scale_s;
+    cam := map_state.camera_for(frame, *m);
+    cam_ptr : ?*MapCamera = if cam.active then *cam else null;
+
+    if to_shrine and map_state.shrine_on_screen {
+        scfg := ShrineDrawConfig{
+            col_x = m.col_x,
+            col_w = m.col_w,
+            art_y = frame.origin.y + m.top_pad - map_state.scroll_y,
+            art_h = m.art_h,
+            scale_s = s,
+            view_w = frame.size.width,
+            view_h = frame.size.height,
+            clock = clock,
+            reduce_motion = reduce_motion,
+            landscape_t = map_state.persp.landscape_sp.val,
+            sensor_roll = map_state.persp.sensor_roll,
+            sensor_pitch = map_state.persp.sensor_pitch,
+            lit = true,
+            mate_unlocked = session != null and session.shrine_mate_unlocked(),
+        };
+        rig := shrine_compute_camera(*scfg, cam_ptr);
+        if rig.visible {
+            perch := if scfg.mate_unlocked then PIONEER_LINTEL_POS else PIONEER_DAIS_POS;
+            out_cam_k.* = math.clamp(rig.proj_params.sc / math.max(1.0 as f32, SHRINE_UNIT_PX * s), 0.55 as f32, 1.25 as f32);
+            return shrine_project_3d(*rig, perch);
+        }
+    }
+
+    cl_lv := math.clamp(target_lv, 1, LEVEL_COUNT);
+    med_flat := map_level_node_screen_pos(cl_lv, frame, map_state.scroll_y, safe, fold);
+    med_r := map_node_radius(session, cl_lv, s);
+    plate_f := Frame.make(
+        frame.origin.x + spec.plate_rect.origin.x,
+        frame.origin.y,
+        spec.plate_rect.size.width,
+        frame.size.height,
+    );
+    mask_box := map_mask_bounds(frame, safe).intersection(plate_f);
+    vis_top := mask_box.origin.y + 30.0 * s;
+    vis_bot := mask_box.maxY() - 26.0 * s;
+    vt : f32 = if cam.active then cam.unproject_y(vis_top) else vis_top;
+    vb : f32 = if cam.active then cam.unproject_y(vis_bot) else vis_bot;
+    map_swift_pioneer_return_target(cl_lv, med_flat, med_r, s, cam_ptr, out_cam_k, vt, vb)
 }
 
 map_mask_bounds :: (frame: Frame, safe: EdgeInsets) -> Frame {
@@ -1806,6 +2011,7 @@ map_compute_family_targets :: (
     }
 
     swift_in := build_map_swift_input(*pts, *radii, s, clock, reduce_motion, session, map_state, guide);
+    fill_map_swift_view_bounds(*swift_in, frame, safe, spec, *m, *cam);
     fallback_sw := MapSwift{};
     sw_ptr := if map_state != null then *map_state.swift else *fallback_sw;
     springs := if map_state != null then map_state.swift.springs(reduce_motion) else MapSwiftSprings{};
@@ -3481,6 +3687,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
                 key_dir = light.key_dir,
                 lit = shrine_lit,
                 mate_unlocked = shrine_mate,
+                hide_pioneer = self.map_state != null and self.map_state.pioneer_owned_by_hud,
                 awaken_origin_screen = m15_origin,
             };
             shrine_guardian_draw(
@@ -3626,6 +3833,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
             }
 
             swift_in := build_map_swift_input(*pts, *radii, s, self.clock, self.reduce_motion, self.session, self.map_state, self.guide);
+            fill_map_swift_view_bounds(*swift_in, b, self.safe, spec_eff, *m, *cam);
             swift_springs := if self.map_state != null
                 then self.map_state.swift.springs(self.reduce_motion)
                 else MapSwiftSprings{};

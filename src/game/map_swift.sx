@@ -113,6 +113,11 @@ MapSwiftInput :: struct {
     level_handoff_mask: [LEVEL_COUNT]u8 = .[ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
     level_shrine_mask: [LEVEL_COUNT]u8 = .[ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
     pioneer_skip: bool = false;
+    view_bounds_valid: bool = false;
+    view_top_y: f32 = 0.0;
+    view_bot_y: f32 = 874.0;
+    view_left_x: f32 = 0.0;
+    view_right_x: f32 = 402.0;
 }
 
 MapSwiftFrame :: struct {
@@ -213,6 +218,7 @@ SwiftPerch :: struct {
 
 PioneerState :: enum {
     cruise;
+    follow_viewport;
     landing;
     perched;
     migrate_trail;
@@ -314,6 +320,9 @@ PioneerSparrow :: struct {
     shrine_target: Point = .{ x = 0.0, y = 0.0 };
     shrine_shy_cd: f32 = 0.0;
 
+    scroll_dist_perched: f32 = 0.0;
+    follow_weave_ph: f32 = 0.0;
+
     trail: [MAP_SWIFT_TRAIL_MAX]SwiftTrailSample;
     trail_head: i64 = 0;
     trail_count: i64 = 0;
@@ -368,6 +377,9 @@ MapSwift :: struct {
     scroll_v: f32 = 0.0;
     prev_scroll_y: f32 = 0.0;
     has_prev_scroll: bool = false;
+    scroll_vel_y: f32 = 0.0;
+    scroll_active_t: f32 = 0.0;
+    last_d_scroll: f32 = 0.0;
 
     flutter_since: ?f32 = null;
     pending_flutter_cue: bool = false;
@@ -510,6 +522,44 @@ MapSwift :: struct {
                 level_sparrow_launch_orbit(ls, self.sim_scale_s);
             }
         }
+    }
+
+    // Resumes Black Pioneer directly from a returning Board HUD flight with zero visual pop.
+    accept_pioneer_handoff :: (
+        self: *MapSwift,
+        map_pos: Point,
+        z: f32,
+        heading: f32,
+        speed: f32,
+        wing_phase: f32,
+        prefer_settle: bool = true,
+    ) {
+        s_eff := math.max(0.1 as f32, self.sim_scale_s);
+        p : *PioneerSparrow = *self.pioneer;
+        p.state = .cruise;
+        p.state_age = 0.0;
+        p.perch_id = null;
+        p.perch_medallion_lv = null;
+        p.target_perch_id = null;
+        p.migrate_active = false;
+        p.scroll_dist_perched = 0.0;
+        p.body.pos = map_pos;
+        p.body.z = math.clamp(z, 0.24 as f32, 1.55 as f32);
+        p.body.heading = heading;
+        p.body.yaw_rate = 0.0;
+        p.body.roll = 0.0;
+        p.body.roll_vel = 0.0;
+        p.body.speed = math.max(76.0 * s_eff, speed);
+        p.body.vz = 0.15;
+        p.body.wing_phase = wing_phase;
+        p.body.land_phase = .none;
+        p.body.is_tucking = false;
+        p.body.stamina = if prefer_settle then 0.22 else 0.78;
+        p.perch_cd = if prefer_settle then 0.35 else 1.4;
+        p.wp = map_pos;
+        p.wp_timer = 0.0;
+        p.glint_t = 0.16;
+        clear_pioneer_trail(p);
     }
 
     // Seeds a permanent level star-sparrow directly from an arriving BoardToMapHandoff bird (zero pop!).
@@ -912,6 +962,7 @@ MapSwift :: struct {
         if self.has_prev_scroll {
             d_scroll = scroll_y - self.prev_scroll_y;
         }
+        self.last_d_scroll = d_scroll;
 
         if input.reduce_motion {
             self.pull_x = 0.0;
@@ -920,6 +971,8 @@ MapSwift :: struct {
             self.pull_vy = 0.0;
             self.scroll_off = 0.0;
             self.scroll_v = 0.0;
+            self.scroll_vel_y = 0.0;
+            self.scroll_active_t = 0.0;
             self.prev_scroll_y = scroll_y;
             self.has_prev_scroll = true;
         } else if step > 0.0 {
@@ -928,6 +981,14 @@ MapSwift :: struct {
             if self.has_prev_scroll {
                 cap := 6.0 * s;
                 self.scroll_off = math.clamp(self.scroll_off + d_scroll, -cap, cap);
+                inst_vel := math.clamp(d_scroll / step, -2400.0 * s, 2400.0 * s);
+                a_vel := 1.0 - math.exp(-step / 0.075);
+                self.scroll_vel_y += (inst_vel - self.scroll_vel_y) * a_vel;
+                if math.abs(d_scroll) > 0.45 * s or math.abs(self.scroll_vel_y) > 28.0 * s {
+                    self.scroll_active_t = 0.48;
+                } else {
+                    self.scroll_active_t = math.max(0.0 as f32, self.scroll_active_t - step);
+                }
             }
             self.prev_scroll_y = scroll_y;
             self.has_prev_scroll = true;
@@ -1730,6 +1791,72 @@ private swift_apply_noise :: (self: *MapSwift, ev: MapNoiseEvent, now_s: f32, s:
     }
 }
 
+private PioneerViewBand :: struct {
+    valid: bool = false;
+    top_y: f32 = 0.0;
+    bot_y: f32 = 874.0;
+    safe_top: f32 = 28.0;
+    safe_bot: f32 = 846.0;
+    safe_left: f32 = 16.0;
+    safe_right: f32 = 386.0;
+    mid_y: f32 = 437.0;
+    cx: f32 = 201.0;
+    span_h: f32 = 818.0;
+    half_w: f32 = 185.0;
+}
+
+private pioneer_view_band :: (input: *MapSwiftInput, scroll_y: f32, s: f32) -> PioneerViewBand {
+    if !input.view_bounds_valid return .{};
+    v_top := input.view_top_y + scroll_y;
+    v_bot := input.view_bot_y + scroll_y;
+    if v_bot < v_top {
+        tmp := v_top;
+        v_top = v_bot;
+        v_bot = tmp;
+    }
+    raw_h := math.max(84.0 as f32 * s, v_bot - v_top);
+    pad_y := math.min(28.0 * s, raw_h * 0.22);
+    st := v_top + pad_y;
+    sb := v_bot - pad_y;
+    if sb <= st + 12.0 * s {
+        m := (v_top + v_bot) * 0.5;
+        st = m - 6.0 * s;
+        sb = m + 6.0 * s;
+    }
+    v_l := input.view_left_x;
+    v_r := input.view_right_x;
+    if v_r < v_l {
+        tmp := v_l;
+        v_l = v_r;
+        v_r = tmp;
+    }
+    raw_w := math.max(72.0 as f32 * s, v_r - v_l);
+    pad_x := math.min(16.0 * s, raw_w * 0.16);
+    sl := v_l + pad_x;
+    sr := v_r - pad_x;
+    PioneerViewBand{
+        valid = true,
+        top_y = v_top,
+        bot_y = v_bot,
+        safe_top = st,
+        safe_bot = sb,
+        safe_left = sl,
+        safe_right = sr,
+        mid_y = (st + sb) * 0.5,
+        cx = (sl + sr) * 0.5,
+        span_h = math.max(60.0 as f32 * s, sb - st),
+        half_w = math.max(32.0 as f32 * s, (sr - sl) * 0.5),
+    }
+}
+
+private pioneer_home_on_screen :: (input: *MapSwiftInput, s: f32) -> bool {
+    if !input.view_bounds_valid return true;
+    cur_y : f32 = if input.all_cleared
+        then input.node_pts[LEVEL_COUNT - 1].y - 68.0 * s
+        else input.node_pts[math.clamp(input.frontier, 1, LEVEL_COUNT) - 1].y;
+    cur_y >= input.view_top_y - 8.0 * s and cur_y <= input.view_bot_y + 20.0 * s
+}
+
 private pioneer_home_map :: (input: *MapSwiftInput, scroll_y: f32, s: f32) -> Point {
     if input.all_cleared {
         top := input.node_pts[LEVEL_COUNT - 1];
@@ -1740,21 +1867,33 @@ private pioneer_home_map :: (input: *MapSwiftInput, scroll_y: f32, s: f32) -> Po
     Point{ x = c.x, y = c.y + scroll_y - input.node_radii[lv - 1] - 18.0 * s }
 }
 
-private pick_pioneer_waypoint :: (p: *PioneerSparrow, home: Point, s: f32) {
+private pick_pioneer_waypoint :: (p: *PioneerSparrow, home: Point, s: f32, vb: PioneerViewBand = .{}) {
     ang := sparrow_rand_range(*p.body.rng, 0.0, math.TAU);
-    rad := sparrow_rand_range(*p.body.rng, 44.0 * s, 96.0 * s);
-    p.wp = Point{ x = home.x + math.cos(ang) * rad, y = home.y + math.sin(ang) * rad * 0.72 };
-    p.wp_timer = sparrow_rand_range(*p.body.rng, 1.4, 2.8);
+    rad := sparrow_rand_range(*p.body.rng, 26.0 * s, 68.0 * s);
+    wx := home.x + math.cos(ang) * rad;
+    wy := home.y + math.sin(ang) * rad * 0.72;
+    if vb.valid {
+        wx = math.clamp(wx, vb.safe_left + 8.0 * s, vb.safe_right - 8.0 * s);
+        wy = math.clamp(wy, vb.safe_top + 10.0 * s, vb.safe_bot - 10.0 * s);
+    }
+    p.wp = Point{ x = wx, y = wy };
+    p.wp_timer = sparrow_rand_range(*p.body.rng, 1.3, 2.5);
 }
 
 private seed_world_sparrows :: (self: *MapSwift, input: *MapSwiftInput, scroll_y: f32, s: f32) {
     home := pioneer_home_map(input, scroll_y, s);
+    vb := pioneer_view_band(input, scroll_y, s);
+    start_pos := Point{ x = home.x - 24.0 * s, y = home.y - 12.0 * s };
+    if vb.valid {
+        start_pos.x = math.clamp(start_pos.x, vb.safe_left + 12.0 * s, vb.safe_right - 12.0 * s);
+        start_pos.y = math.clamp(start_pos.y, vb.safe_top + 14.0 * s, vb.safe_bot - 14.0 * s);
+    }
     p : *PioneerSparrow = *self.pioneer;
     p.* = PioneerSparrow{
-        state = .cruise,
+        state = if vb.valid and !pioneer_home_on_screen(input, s) then .follow_viewport else .cruise,
         ribbon_zone = level(math.clamp(input.frontier, 1, LEVEL_COUNT)).zone,
         body = SparrowBody{
-            pos = Point{ x = home.x - 24.0 * s, y = home.y - 12.0 * s },
+            pos = start_pos,
             z = 0.88,
             heading = 0.25,
             speed = 104.0 * s,
@@ -1762,7 +1901,7 @@ private seed_world_sparrows :: (self: *MapSwift, input: *MapSwiftInput, scroll_y
             rng = 0x243F6A88,
         },
     };
-    pick_pioneer_waypoint(p, home, s);
+    pick_pioneer_waypoint(p, home, s, vb);
 
     for lv in 0..LEVEL_COUNT {
         stars := math.clamp(input.level_stars[lv] as i64, 0, MAP_LEVEL_FLOCK_SLOTS);
@@ -1867,6 +2006,52 @@ private step_pioneer :: (
     if p.shrine_shy_cd > 0.0 { p.shrine_shy_cd = math.max(0.0 as f32, p.shrine_shy_cd - dt); }
     if pa := p.migrate_gem_pop_age {
         p.migrate_gem_pop_age = pa + dt;
+    }
+
+    vb := pioneer_view_band(input, scroll_y, s);
+    home := pioneer_home_map(input, scroll_y, s);
+    home_on_screen := pioneer_home_on_screen(input, s);
+    can_escort := vb.valid and !input.pioneer_skip and !p.migrate_active
+        and p.state != .shrine_hosted and p.state != .shrine_summon and p.state != .dancing;
+
+    if can_escort {
+        scrolling_fast := self.scroll_active_t > 0.02 and (math.abs(self.scroll_vel_y) > 72.0 * s or math.abs(self.last_d_scroll) > 3.2 * s);
+        if p.state == .perched or p.state == .landing {
+            if math.abs(self.last_d_scroll) > 0.25 * s {
+                p.scroll_dist_perched += math.abs(self.last_d_scroll);
+            } else {
+                p.scroll_dist_perched = math.max(0.0 as f32, p.scroll_dist_perched - 28.0 * s * dt);
+            }
+            perch_leaving := p.body.pos.y < vb.safe_top + 12.0 * s or p.body.pos.y > vb.safe_bot - 12.0 * s;
+            should_rise := !home_on_screen or perch_leaving or scrolling_fast or p.scroll_dist_perched > 22.0 * s;
+            if should_rise {
+                p.last_perch_id = p.perch_id;
+                p.perch_id = null;
+                p.perch_medallion_lv = null;
+                p.target_perch_id = null;
+                p.scroll_dist_perched = 0.0;
+                p.body.land_phase = .none;
+                p.body.is_tucking = false;
+                rise_dy : f32 = if math.abs(self.scroll_vel_y) > 18.0 * s then self.scroll_vel_y
+                    else (vb.mid_y - p.body.pos.y);
+                p.body.heading = sparrow_heading_yaw(vb.cx - p.body.pos.x, rise_dy, p.body.heading);
+                p.body.speed = math.max(p.body.speed, prof.v_cruise * 1.16 * s);
+                p.body.vz = math.max(p.body.vz, 1.48);
+                p.body.z = math.max(p.body.z, 0.36);
+                p.startle_ribbon_t = 0.30;
+                p.perch_cd = 1.65;
+                p.state = .follow_viewport;
+                p.state_age = 0.0;
+                spawn_flush_motes(self, p.body.pos, p.body.z, p.body.heading, true, s);
+            }
+        } else if p.state == .cruise {
+            if !home_on_screen or scrolling_fast {
+                p.state = .follow_viewport;
+                p.state_age = 0.0;
+                p.body.vz = math.max(p.body.vz, 0.92);
+                if scrolling_fast { p.startle_ribbon_t = math.max(p.startle_ribbon_t, 0.24); }
+            }
+        }
     }
 
     match p.state {
@@ -2068,7 +2253,7 @@ private step_pioneer :: (
                     p.body.vz = 1.20;
                     p.state = .cruise;
                     p.state_age = 0.0;
-                    pick_pioneer_waypoint(p, pioneer_home_map(input, scroll_y, s), s);
+                    pick_pioneer_waypoint(p, home, s, vb);
                 }
             }
         }
@@ -2077,9 +2262,9 @@ private step_pioneer :: (
             away := sparrow_heading_yaw(p.body.pos.x - p.startle_src.x, p.body.pos.y - p.startle_src.y, p.body.heading);
             sparrow_step_flight(*p.body, prof, wrap_pi(away + 24.0 * DEG), 1.45, prof.v_burst * 1.24 * s, prof.z_max + 0.15, false, prof.flap_hz_panic, s, cs, dt);
             if p.state_age >= p.evade_dur {
-                p.state = .cruise;
+                p.state = if vb.valid and !home_on_screen then .follow_viewport else .cruise;
                 p.state_age = 0.0;
-                pick_pioneer_waypoint(p, pioneer_home_map(input, scroll_y, s), s);
+                pick_pioneer_waypoint(p, home, s, vb);
             }
         }
 
@@ -2090,21 +2275,115 @@ private step_pioneer :: (
             want_yaw := wrap_pi(to_yaw + (if math.hypot(dx, dy) < 62.0 * s then 50.0 * DEG else 22.0 * DEG));
             sparrow_step_flight(*p.body, prof, want_yaw, 1.15, prof.v_cruise * 1.02 * s, 0.90, false, prof.flap_hz_cruise * 1.04, s, cs, dt);
             if p.state_age >= p.curious_dur {
+                p.state = if vb.valid and !home_on_screen then .follow_viewport else .cruise;
+                p.state_age = 0.0;
+                pick_pioneer_waypoint(p, home, s, vb);
+            }
+        }
+
+        case .follow_viewport: {
+            if !vb.valid {
                 p.state = .cruise;
                 p.state_age = 0.0;
-                pick_pioneer_waypoint(p, pioneer_home_map(input, scroll_y, s), s);
+                pick_pioneer_waypoint(p, home, s, vb);
+            } else {
+                p.follow_weave_ph += dt;
+                // Aerodynamic slipstream carry keeps Pioneer smoothly on-screen during fast scroll flings.
+                if math.abs(self.last_d_scroll) > 1e-4 {
+                    if math.abs(self.last_d_scroll) > 220.0 * s {
+                        p.body.pos.y = math.clamp(p.body.pos.y + self.last_d_scroll, vb.safe_top + 12.0 * s, vb.safe_bot - 12.0 * s);
+                        clear_pioneer_trail(p);
+                    } else {
+                        u_y := math.clamp((p.body.pos.y - vb.safe_top) / math.max(1.0 as f32, vb.safe_bot - vb.safe_top), 0.0 as f32, 1.0 as f32);
+                        edge_t : f32 = if self.last_d_scroll > 0.0
+                            then 1.0 - smoothstep(0.24, 0.56, u_y)
+                            else smoothstep(0.44, 0.76, u_y);
+                        carry_k := math.lerp(0.76 as f32, 1.0 as f32, edge_t);
+                        p.body.pos.y += self.last_d_scroll * carry_k;
+                    }
+                }
+
+                scroll_boost := math.clamp(math.abs(self.scroll_vel_y) / (420.0 * s), 0.0 as f32, 1.0 as f32);
+                lead_y := math.clamp(self.scroll_vel_y * 0.16, -vb.span_h * 0.16, vb.span_h * 0.16);
+                weave_x := math.sin(p.follow_weave_ph * 0.92) * vb.half_w * 0.54;
+                weave_y := math.cos(p.follow_weave_ph * 1.24) * vb.span_h * 0.10;
+
+                escort_tgt := Point.zero();
+                if home_on_screen {
+                    sw_w := math.clamp(self.scroll_active_t / 0.48, 0.0 as f32, 1.0 as f32);
+                    escort_tgt = Point{
+                        x = math.lerp(home.x, vb.cx + weave_x * 0.45, sw_w * 0.55),
+                        y = math.lerp(home.y, vb.mid_y + lead_y * 0.45 + weave_y * 0.5, sw_w * 0.55),
+                    };
+                } else {
+                    home_bias_y : f32 = if home.y < vb.top_y then -vb.span_h * 0.10
+                        else if home.y > vb.bot_y then vb.span_h * 0.10
+                        else 0.0;
+                    escort_tgt = Point{
+                        x = vb.cx + weave_x,
+                        y = vb.mid_y + home_bias_y + lead_y + weave_y,
+                    };
+                }
+                escort_tgt.x = math.clamp(escort_tgt.x, vb.safe_left + 12.0 * s, vb.safe_right - 12.0 * s);
+                escort_tgt.y = math.clamp(escort_tgt.y, vb.safe_top + 16.0 * s, vb.safe_bot - 16.0 * s);
+
+                d_tgt := p.body.pos.distance(escort_tgt);
+                want_yaw := sparrow_heading_yaw(escort_tgt.x - p.body.pos.x, escort_tgt.y - p.body.pos.y, p.body.heading);
+                z_tgt := 1.18 + 0.24 * scroll_boost + 0.08 * math.sin(input.clock * 0.85);
+                spd_tgt := math.clamp(
+                    prof.v_cruise * s * (1.08 + 0.42 * scroll_boost) + d_tgt * 1.45,
+                    prof.v_cruise * 0.94 * s,
+                    prof.v_burst * 1.65 * s,
+                );
+                flap_hz := math.lerp(prof.flap_hz_cruise, prof.flap_hz_panic * 0.92, scroll_boost);
+                allow_bound := scroll_boost < 0.22 and d_tgt < 88.0 * s;
+                sparrow_step_flight(*p.body, prof, want_yaw, 1.32, spd_tgt, z_tgt, allow_bound, flap_hz, s, cs, dt);
+                if scroll_boost > 0.18 {
+                    p.startle_ribbon_t = math.max(p.startle_ribbon_t, 0.22);
+                }
+
+                if home_on_screen and self.scroll_active_t <= 0.01 {
+                    p.state = .cruise;
+                    p.state_age = 0.0;
+                    pick_pioneer_waypoint(p, home, s, vb);
+                } else if !home_on_screen and self.scroll_active_t <= 0.01 {
+                    p.body.stamina = math.max(0.0 as f32, p.body.stamina - 0.075 * dt);
+                    if p.perch_cd <= 0.0 and p.body.stamina <= 0.22 {
+                        best_id : ?i64 = null;
+                        best_score : f32 = 1e9;
+                        for pid in 0..perch_n {
+                            pr := perches[pid];
+                            if p.avoid_med_lv != null and pr.medallion_lv == p.avoid_med_lv continue;
+                            if pr.pos.y < vb.safe_top + 18.0 * s or pr.pos.y > vb.safe_bot - 18.0 * s continue;
+                            score := pr.pos.distance(p.body.pos) + pr.pos.distance(home) * 0.18;
+                            if p.last_perch_id == pid { score += 36.0 * s; }
+                            if score < best_score {
+                                best_score = score;
+                                best_id = pid;
+                            }
+                        }
+                        if pid := best_id {
+                            p.target_perch_id = pid;
+                            p.scroll_dist_perched = 0.0;
+                            sparrow_begin_landing(*p.body, perches[pid].pos, perches[pid].outlook_yaw, null);
+                            p.state = .landing;
+                            p.state_age = 0.0;
+                        }
+                    }
+                }
             }
         }
 
         case .cruise: {
-            home := pioneer_home_map(input, scroll_y, s);
             p.wp_timer -= dt;
-            if p.body.pos.distance(p.wp) < 42.0 * s or p.wp_timer <= 0.0 {
-                pick_pioneer_waypoint(p, home, s);
+            if p.body.pos.distance(p.wp) < 34.0 * s or p.wp_timer <= 0.0 {
+                pick_pioneer_waypoint(p, home, s, vb);
             }
             want_yaw := sparrow_heading_yaw(p.wp.x - p.body.pos.x, p.wp.y - p.body.pos.y, p.body.heading);
-            z_tgt := 0.95 + 0.15 * math.sin(input.clock * 0.55);
-            sparrow_step_flight(*p.body, prof, want_yaw, 1.0, prof.v_cruise * 1.04 * s, z_tgt, true, prof.flap_hz_cruise, s, cs, dt);
+            z_tgt := 0.94 + 0.14 * math.sin(input.clock * 0.55);
+            d_home := p.body.pos.distance(home);
+            spd_tgt := if d_home > 120.0 * s then prof.v_burst * 1.06 * s else prof.v_cruise * 1.02 * s;
+            sparrow_step_flight(*p.body, prof, want_yaw, 1.12, spd_tgt, z_tgt, d_home < 130.0 * s, prof.flap_hz_cruise, s, cs, dt);
             p.body.stamina = math.max(0.0 as f32, p.body.stamina - 0.085 * dt);
 
             want_guide := input.frontier == 1 and !input.all_cleared and input.guide_dip > 0.5 * s and p.perch_cd <= 0.0;
@@ -2116,8 +2395,9 @@ private step_pioneer :: (
                     pr := perches[pid];
                     if p.avoid_med_lv != null and pr.medallion_lv == p.avoid_med_lv continue;
                     if want_guide and pr.medallion_lv != 1 continue;
-                    score := pr.pos.distance(home) + pr.pos.distance(p.body.pos) * 0.35;
-                    if pr.preferred_lv == pref_lv { score -= 45.0 * s; }
+                    if vb.valid and (pr.pos.y < vb.safe_top + 14.0 * s or pr.pos.y > vb.safe_bot - 14.0 * s) continue;
+                    score := pr.pos.distance(home) + pr.pos.distance(p.body.pos) * 0.30;
+                    if pr.preferred_lv == pref_lv { score -= 95.0 * s; }
                     if p.last_perch_id == pid { score += 40.0 * s; }
                     if score < best_score {
                         best_score = score;
@@ -2126,11 +2406,30 @@ private step_pioneer :: (
                 }
                 if pid := best_id {
                     p.target_perch_id = pid;
+                    p.scroll_dist_perched = 0.0;
                     sparrow_begin_landing(*p.body, perches[pid].pos, perches[pid].outlook_yaw, null);
                     p.state = .landing;
                     p.state_age = 0.0;
                 }
             }
+        }
+    }
+
+    // Hard always-on-screen boundary invariant for Black Pioneer on the World Map.
+    if can_escort {
+        clamped_y := math.clamp(p.body.pos.y, vb.safe_top, vb.safe_bot);
+        clamped_x := math.clamp(p.body.pos.x, vb.safe_left, vb.safe_right);
+        hit_edge := math.abs(clamped_y - p.body.pos.y) > 0.5 or math.abs(clamped_x - p.body.pos.x) > 0.5;
+        p.body.pos.x = clamped_x;
+        p.body.pos.y = clamped_y;
+        if hit_edge and (p.state == .perched or p.state == .landing) {
+            p.perch_id = null;
+            p.perch_medallion_lv = null;
+            p.target_perch_id = null;
+            p.body.land_phase = .none;
+            p.body.z = math.max(p.body.z, 0.72);
+            p.state = .follow_viewport;
+            p.state_age = 0.0;
         }
     }
     record_pioneer_trail(p, dt);
@@ -2368,9 +2667,93 @@ map_swift_frame :: (input: *MapSwiftInput, springs: MapSwiftSprings, swift: ?*Ma
     c := input.node_pts[lv - 1];
     r := input.node_radii[lv - 1];
     pt := Point{ x = c.x + input.med_offsets[lv - 1].x, y = c.y + input.med_offsets[lv - 1].y - r * 0.96 };
+    if input.view_bounds_valid {
+        pad_y := math.min(28.0 * s, math.max(12.0 * s, (input.view_bot_y - input.view_top_y) * 0.18));
+        pt.y = math.clamp(pt.y, input.view_top_y + pad_y, input.view_bot_y - pad_y);
+        pt.x = math.clamp(pt.x, input.view_left_x + 16.0 * s, input.view_right_x - 16.0 * s);
+    }
     pose := rm_seated_pose(pt, 0.14, 0.0, cs);
     pose.visible = !input.pioneer_skip;
     build_frame_from_pose(if input.all_cleared then .summit else .hover, pose, cs)
+}
+
+PioneerScreenSnapshot :: struct {
+    screen_pos: Point = .{ x = 0.0, y = 0.0 };
+    z: f32 = 0.85;
+    heading: f32 = 0.0;
+    speed: f32 = 110.0;
+    wing_phase: f32 = 0.15;
+    valid: bool = false;
+}
+
+// Captures Black Pioneer's live screen position and kinematics for seamless Map -> Board HUD flight.
+map_swift_pioneer_snapshot :: (
+    sw: *MapSwift,
+    input: *MapSwiftInput,
+    cam: ?*MapCamera,
+) -> PioneerScreenSnapshot {
+    s := math.max(0.1 as f32, input.scale_s);
+    cs := MAP_SWIFT_CELL_S * s;
+    fr := map_swift_frame(input, sw.springs(input.reduce_motion), sw);
+    pose := fr.pose;
+    pose.visible = true;
+    pm := project_member_for_cam(pose, cs, cam);
+    if !pm.visible return .{};
+    scr := Point{
+        x = pm.cs_eff * pm.pose.gx + pm.par_x,
+        y = pm.cs_eff * (pm.pose.gy - 0.42 * pm.pose.z),
+    };
+    hdg : f32 = if sw.sim_initialized then sw.pioneer.body.heading else 0.0;
+    spd : f32 = if sw.sim_initialized then math.max(95.0 * s, sw.pioneer.body.speed) else 112.0 * s;
+    wph : f32 = if sw.sim_initialized then sw.pioneer.body.wing_phase else 0.15;
+    PioneerScreenSnapshot{
+        screen_pos = scr,
+        z = math.clamp(pm.pose.z, 0.16 as f32, 1.45 as f32),
+        heading = hdg,
+        speed = spd,
+        wing_phase = wph,
+        valid = true,
+    }
+}
+
+// Projects Black Pioneer's return destination (current level crown or visible viewport) to screen space.
+map_swift_pioneer_return_target :: (
+    lv: i64,
+    med_flat: Point,
+    med_r: f32,
+    s: f32,
+    cam: ?*MapCamera,
+    out_cam_k: *f32,
+    view_top_y: ?f32 = null,
+    view_bot_y: ?f32 = null,
+) -> Point {
+    _ = lv;
+    s_eff := math.max(0.1 as f32, s);
+    cs := MAP_SWIFT_CELL_S * s_eff;
+    flat_pt := Point{ x = med_flat.x, y = med_flat.y - med_r * 0.96 - 10.0 * s_eff };
+    if vt := view_top_y {
+        if vb := view_bot_y {
+            pad := math.min(34.0 * s_eff, math.max(12.0 * s_eff, (vb - vt) * 0.16));
+            flat_pt.y = math.clamp(flat_pt.y, vt + pad, vb - pad);
+        }
+    }
+    pose := SwiftPose{
+        gx = flat_pt.x / cs,
+        gy = flat_pt.y / cs,
+        z = 0.56,
+        yaw = 0.0, pitch = 0.0, roll = 0.0, body_scale_y = 1.0,
+        head_yaw = 0.0, head_pitch = 0.0,
+        wing_in_flap = 0.12, wing_in_sweep = 0.10, wing_in_twist = 0.0,
+        wing_out_flap = 0.05, wing_out_sweep = 0.08,
+        tail_spread = 0.18, tail_steer = 0.0, tail_lift = 0.05,
+        visible = true,
+    };
+    pm := project_member_for_cam(pose, cs, cam);
+    out_cam_k.* = math.max(0.35 as f32, pm.cam_k);
+    Point{
+        x = pm.cs_eff * pm.pose.gx + pm.par_x,
+        y = pm.cs_eff * (pm.pose.gy - 0.42 * pm.pose.z),
+    }
 }
 
 map_swift_family_frame :: (

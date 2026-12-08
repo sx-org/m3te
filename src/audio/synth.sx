@@ -1283,3 +1283,157 @@ synth_render_cord_stretch_i16 :: (
     }
     audible
 }
+
+BIRD_FLUTTER_DUR_S      :f64: 0.26;
+BIRD_FLUTTER_PEAK       :f64: 0.126; // -18 dBFS
+BIRD_CHIRP_PEAK         :f64: 0.100; // -20 dBFS
+BIRD_FLUTTER_MAX_PEAK   :f64: 0.200;
+
+synth_bird_flutter_frames :: (sample_rate: i64) -> i64 {
+    sr := math.max(sample_rate, 1) as f64;
+    math.max(1 as i64, math.round(BIRD_FLUTTER_DUR_S * sr) as i64)
+}
+
+// Renders whisper-soft multi-beat feather flutter with an optional two-syllable sparrow trill.
+synth_render_bird_flutter :: (gain: f32, with_chirp: bool, bird_idx: i64, sample_rate: i64, out: []f32) -> i64 {
+    if out.len <= 0 return 0;
+    g := math.clamp(gain as f64, 0.0, 1.0);
+    if g <= 0.001 return 0;
+    sr := math.max(sample_rate, 1) as f64;
+    inv_sr := 1.0 / sr;
+    total := synth_bird_flutter_frames(sample_rate);
+    frames := math.min(total, out.len);
+
+    pulse_t0   : [4]f64 = .[ 0.000, 0.054, 0.112, 0.174 ];
+    pulse_dur  : [4]f64 = .[ 0.068, 0.064, 0.060, 0.058 ];
+    pulse_gain : [4]f64 = .[ 1.00,  0.84,  0.60,  0.34  ];
+
+    bidx := math.clamp(bird_idx, 0 as i64, 3 as i64);
+    rng : u32 = 0x5A3C7E19 ^ ((bidx as u32) * 0x27D4EB2D);
+    if rng == 0 { rng = 0x5A3C7E19; }
+
+    // Cytomic SVF states for band 1 (sweeping 720->520 Hz air-rush) and band 2 (2350 Hz feather rustle).
+    ic1_a : f64 = 0.0;
+    ic2_a : f64 = 0.0;
+    k_a   : f64 = 1.0 / 1.15;
+
+    fc_b := math.min(2350.0, sr * 0.42);
+    g_b  := math.tan(math.PI * fc_b * inv_sr);
+    k_b  := 1.0 / 1.65;
+    a1_b := 1.0 / (1.0 + g_b * (g_b + k_b));
+    a2_b := g_b * a1_b;
+    a3_b := g_b * a2_b;
+    ic1_b : f64 = 0.0;
+    ic2_b : f64 = 0.0;
+
+    lp_a := 1.0 - math.exp(-math.TAU * math.min(4000.0, sr * 0.44) * inv_sr);
+    lp_y : f64 = 0.0;
+
+    flut_peak : f64 = 0.0;
+    for i in 0..frames {
+        t := (i as f64) * inv_sr;
+        env : f64 = 0.0;
+        for p in 0..4 {
+            dt_p := t - pulse_t0[p];
+            if dt_p > 0.0 and dt_p < pulse_dur[p] {
+                u := dt_p / pulse_dur[p];
+                env += pulse_gain[p] * 0.5 * (1.0 - math.cos(math.TAU * u));
+            }
+        }
+
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        white := ((rng >> 8) as f64) * (1.0 / 8388608.0) - 1.0;
+        x := white * env;
+
+        u_sweep := math.clamp(t / BIRD_FLUTTER_DUR_S, 0.0, 1.0);
+        fc_a := math.min(720.0 - 200.0 * u_sweep, sr * 0.42);
+        g_a  := math.tan(math.PI * fc_a * inv_sr);
+        a1_a := 1.0 / (1.0 + g_a * (g_a + k_a));
+        a2_a := g_a * a1_a;
+        a3_a := g_a * a2_a;
+        v3_a := x - ic2_a;
+        v1_a := a1_a * ic1_a + a2_a * v3_a;
+        v2_a := ic2_a + a2_a * ic1_a + a3_a * v3_a;
+        ic1_a = 2.0 * v1_a - ic1_a;
+        ic2_a = 2.0 * v2_a - ic2_a;
+        bp_a := k_a * v1_a;
+
+        v3_b := x - ic2_b;
+        v1_b := a1_b * ic1_b + a2_b * v3_b;
+        v2_b := ic2_b + a2_b * ic1_b + a3_b * v3_b;
+        ic1_b = 2.0 * v1_b - ic1_b;
+        ic2_b = 2.0 * v2_b - ic2_b;
+        bp_b := k_b * v1_b;
+
+        comb := bp_a * 0.78 + bp_b * 0.30;
+        lp_y += (comb - lp_y) * lp_a;
+        ay := math.abs(lp_y);
+        if ay > flut_peak { flut_peak = ay; }
+        out[i] = lp_y as f32;
+    }
+
+    flut_scale := if flut_peak > 1e-6 then (BIRD_FLUTTER_PEAK * g) / flut_peak else 0.0;
+    for i in 0..frames {
+        out[i] = ((out[i] as f64) * flut_scale) as f32;
+    }
+
+    if with_chirp {
+        chirp_f0 : [4]f64 = .[ 2650.0, 2820.0, 3040.0, 3220.0 ];
+        f0 := chirp_f0[bidx];
+        nyq := sr * 0.44;
+        ph1 : f64 = 0.0;
+        ph2 : f64 = 0.0;
+        for i in 0..frames {
+            t := (i as f64) * inv_sr;
+            c_val : f64 = 0.0;
+            if t >= 0.020 and t <= 0.072 {
+                u := (t - 0.020) / 0.052;
+                s_env := math.pow(math.max(0.0, math.sin(math.PI * u)), 1.4);
+                freq := math.min(f0 * (0.94 + 0.12 * math.sin(math.PI * u)), nyq);
+                ph1 += math.TAU * freq * inv_sr;
+                h2 := if freq * 2.0 < nyq then 0.07 * math.sin(2.0 * ph1) else 0.0;
+                c_val += (math.sin(ph1) + h2) * s_env;
+            }
+            if t >= 0.095 and t <= 0.138 {
+                u := (t - 0.095) / 0.043;
+                s_env := math.pow(math.max(0.0, math.sin(math.PI * u)), 1.4);
+                freq := math.min(f0 * (1.03 + 0.09 * math.sin(math.PI * u)), nyq);
+                ph2 += math.TAU * freq * inv_sr;
+                h2 := if freq * 2.0 < nyq then 0.06 * math.sin(2.0 * ph2) else 0.0;
+                c_val += 0.55 * (math.sin(ph2) + h2) * s_env;
+            }
+            if c_val != 0.0 {
+                out[i] = ((out[i] as f64) + c_val * (BIRD_CHIRP_PEAK * g)) as f32;
+            }
+        }
+    }
+
+    dc_r := math.clamp(1.0 - math.TAU * MAP_NOTE_DC_CUT_HZ * inv_sr, 0.9, 0.9999);
+    dc_x1 : f64 = 0.0;
+    dc_y1 : f64 = 0.0;
+    fade_n := math.min(frames, math.max(1 as i64, math.round(0.012 * sr) as i64));
+    fade_start := frames - fade_n;
+    peak : f64 = 0.0;
+    for i in 0..frames {
+        x := out[i] as f64;
+        y := x - dc_x1 + dc_r * dc_y1;
+        dc_x1 = x;
+        dc_y1 = y;
+        if i >= fade_start {
+            k := (i - fade_start + 1) as f64;
+            y *= 0.5 * (1.0 + math.cos(math.PI * k / (fade_n as f64)));
+        }
+        out[i] = y as f32;
+        ay := math.abs(y);
+        if ay > peak { peak = ay; }
+    }
+    if peak > BIRD_FLUTTER_MAX_PEAK {
+        sc := BIRD_FLUTTER_MAX_PEAK / peak;
+        for i in 0..frames {
+            out[i] = ((out[i] as f64) * sc) as f32;
+        }
+    }
+    frames
+}

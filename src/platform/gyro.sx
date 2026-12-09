@@ -11,6 +11,7 @@
 
 MOTION_ACCEL_CLAMP :f32: 3.0;
 ANDROID_STD_GRAVITY :f32: 9.80665;
+GYRO_IDLE_AFTER_S :f32: 0.75;
 private GYRO_PI :f32: math.PI as f32;
 
 // Named by where hardware top (+Y) sits on screen: UIInterfaceOrientation 3 is LandscapeRight, 4 is LandscapeLeft.
@@ -30,6 +31,17 @@ MotionSample :: struct {
     omega_y: f32 = 0.0;
     omega_z: f32 = 0.0;
     active: bool = false;
+}
+
+// The IMU idles once the globes stay asleep for GYRO_IDLE_AFTER_S, and runs at the active rate
+// again on the first frame that a globe is awake.
+GyroIdleTimer :: struct {
+    asleep_s: f32 = 0.0;
+
+    tick :: (self: *GyroIdleTimer, dt: f32, globes_asleep: bool) -> bool {
+        self.asleep_s = if globes_asleep then math.min(self.asleep_s + dt, GYRO_IDLE_AFTER_S) else 0.0;
+        self.asleep_s >= GYRO_IDLE_AFTER_S
+    }
 }
 
 MotionScript :: enum {
@@ -291,10 +303,14 @@ inline if @host.os == .ios and !@host.isSimulator {
         }
     }
 
+    private IOS_MOTION_INTERVAL_ACTIVE_S :f64: 1.0 / 60.0;
+    private IOS_MOTION_INTERVAL_IDLE_S   :f64: 1.0 / 20.0;
+
     private g_motion_mgr            : ?*CMMotionManager = null;
     private g_motion_running        : bool = false;
     private g_foreground            : bool = true;
     private g_map_visible           : bool = false;
+    private g_idle                  : bool = false;
     private g_orient                : ScreenOrient = .portrait;
     private g_latest_sample         : MotionSample = .{};
     private g_ios_motion_view         : ?*void = null;
@@ -323,12 +339,15 @@ inline if @host.os == .ios and !@host.isSimulator {
         }
     }
 
+    private ios_motion_interval :: () -> f64 =>
+        if g_idle then IOS_MOTION_INTERVAL_IDLE_S else IOS_MOTION_INTERVAL_ACTIVE_S;
+
     private gyro_sync_running :: () {
         mgr := g_motion_mgr ?? return;
         want := g_foreground and g_map_visible;
         if want and !g_motion_running {
             if mgr.isDeviceMotionAvailable() != 0 {
-                mgr.setDeviceMotionUpdateInterval(1.0 / 120.0);
+                mgr.setDeviceMotionUpdateInterval(ios_motion_interval());
                 mgr.startDeviceMotionUpdates();
                 g_motion_running = true;
             }
@@ -348,7 +367,10 @@ inline if @host.os == .android {
     private ASENSOR_TYPE_GRAVITY             :i32: 9;
     private ASENSOR_TYPE_LINEAR_ACCELERATION :i32: 10;
     private ALOOPER_PREPARE_ALLOW_NON_CALLBACKS :i32: 1;
-    private ANDROID_SENSOR_PERIOD_US         :i32: 8333;
+    private ANDROID_SENSOR_PERIOD_ACTIVE_US  :i32: 16667;
+    private ANDROID_SENSOR_BATCH_ACTIVE_US   :i64: 16000;
+    private ANDROID_SENSOR_PERIOD_IDLE_US    :i32: 50000;
+    private ANDROID_SENSOR_BATCH_IDLE_US     :i64: 50000;
 
     // Matches NDK <android/sensor.h> ASensorEvent (104 bytes on aarch64).
     private ASensorEvent :: struct {
@@ -380,6 +402,8 @@ inline if @host.os == .android {
     private g_and_s_accel    : ?*void = null;
     private g_and_running    : bool = false;
     private g_and_map_vis    : bool = false;
+    private g_and_idle       : bool = false;
+    private g_and_rate_idle  : bool = false;
     private g_and_fg         : atomic.Atomic(i64) = .{ value = 1 };
     private g_and_rot        : atomic.Atomic(i64) = .{ value = 0 };
     private g_and_rot_dirty  : atomic.Atomic(i64) = .{ value = 0 };
@@ -414,16 +438,43 @@ inline if @host.os == .android {
         g_and_gyro_mu.unlock();
     }
 
+    private android_sensor_period_us :: () -> i32 =>
+        if g_and_rate_idle then ANDROID_SENSOR_PERIOD_IDLE_US else ANDROID_SENSOR_PERIOD_ACTIVE_US;
+
     private android_enable_sensor :: (q: *void, s_opt: ?*void) {
         s := s_opt ?? return;
+        period_us := android_sensor_period_us();
+        batch_us := if g_and_rate_idle then ANDROID_SENSOR_BATCH_IDLE_US else ANDROID_SENSOR_BATCH_ACTIVE_US;
         min_us := ASensor_getMinDelay(s);
-        rate := if min_us > ANDROID_SENSOR_PERIOD_US then min_us else ANDROID_SENSOR_PERIOD_US;
-        _ = ASensorEventQueue_registerSensor(q, s, rate, 0);
+        rate := if min_us > period_us then min_us else period_us;
+        _ = ASensorEventQueue_registerSensor(q, s, rate, batch_us);
     }
 
     private android_disable_sensor :: (q: *void, s_opt: ?*void) {
         s := s_opt ?? return;
         _ = ASensorEventQueue_disableSensor(q, s);
+    }
+
+    // The idle rate keeps every sensor registered, so a lateral jerk still reaches the globes.
+    private android_enable_sensors :: (q: *void) {
+        g_and_rate_idle = g_and_idle;
+        if g_and_s_grav != null {
+            android_enable_sensor(q, g_and_s_grav);
+            android_enable_sensor(q, g_and_s_lin);
+        } else {
+            android_enable_sensor(q, g_and_s_accel);
+        }
+        android_enable_sensor(q, g_and_s_gyro);
+    }
+
+    private android_disable_sensors :: (q: *void) {
+        if g_and_s_grav != null {
+            android_disable_sensor(q, g_and_s_grav);
+            android_disable_sensor(q, g_and_s_lin);
+        } else {
+            android_disable_sensor(q, g_and_s_accel);
+        }
+        android_disable_sensor(q, g_and_s_gyro);
     }
 
     private android_flush_queue :: (q: *void) {
@@ -438,22 +489,14 @@ inline if @host.os == .android {
         want := g_and_fg.load(.acquire) != 0 and g_and_map_vis;
         if want and !g_and_running {
             android_flush_queue(q);
-            if g_and_s_grav != null {
-                android_enable_sensor(q, g_and_s_grav);
-                android_enable_sensor(q, g_and_s_lin);
-            } else {
-                android_enable_sensor(q, g_and_s_accel);
-            }
-            android_enable_sensor(q, g_and_s_gyro);
+            android_enable_sensors(q);
             g_and_running = true;
+        } else if want and g_and_rate_idle != g_and_idle {
+            // Only registerSensor sets the batch latency, so a rate change registers each sensor again.
+            android_disable_sensors(q);
+            android_enable_sensors(q);
         } else if !want and g_and_running {
-            if g_and_s_grav != null {
-                android_disable_sensor(q, g_and_s_grav);
-                android_disable_sensor(q, g_and_s_lin);
-            } else {
-                android_disable_sensor(q, g_and_s_accel);
-            }
-            android_disable_sensor(q, g_and_s_gyro);
+            android_disable_sensors(q);
             android_flush_queue(q);
             g_and_running = false;
             g_and_has_grav = false;
@@ -533,9 +576,6 @@ gyro_init :: () {
         if g_ios_motion_view != null {
             ios_apply_motion_body(mgr, g_ios_motion_view);
         }
-        if mgr.isDeviceMotionAvailable() != 0 {
-            mgr.setDeviceMotionUpdateInterval(1.0 / 120.0);
-        }
         gyro_sync_running();
     }
     inline if @host.os == .android {
@@ -607,6 +647,25 @@ gyro_set_map_visible :: (visible: bool) {
         defer and_gyro_unlock();
         g_and_map_vis = visible;
         android_gyro_sync();
+    }
+}
+
+gyro_set_idle :: (idle: bool) {
+    inline if @host.os == .ios and !@host.isSimulator {
+        if g_idle == idle return;
+        g_idle = idle;
+        if !g_motion_running return;
+        mgr := g_motion_mgr ?? return;
+        mgr.setDeviceMotionUpdateInterval(ios_motion_interval());
+    } else {
+        inline if @host.os == .android {
+            and_gyro_lock();
+            defer and_gyro_unlock();
+            g_and_idle = idle;
+            android_gyro_sync();
+        } else {
+            _ = idle;
+        }
     }
 }
 
@@ -731,7 +790,7 @@ gyro_tick :: (dt: f32) {
                         g_and_has_grav = true;
                         g_and_accel_prev_ns = ev.timestamp;
                     } else {
-                        dt_s : f32 = 1.0 / 120.0;
+                        dt_s : f32 = (android_sensor_period_us() as f32) * 1e-6;
                         if prev_ns := g_and_accel_prev_ns {
                             if ev.timestamp > prev_ns {
                                 dt_s = math.clamp(((ev.timestamp - prev_ns) as f64) * 1e-9, 0.001, 0.25) as f32;

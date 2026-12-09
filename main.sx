@@ -34,6 +34,7 @@ inline match @host.os {
     }
     case .android: {
         @import "modules/std/atomic.sx";
+        @import "modules/std/thread.sx";
         @import "modules/gpu/gles3.sx";
         @import "modules/platform/android.sx";
         @import "modules/platform/android_app.sx";
@@ -41,6 +42,7 @@ inline match @host.os {
         @import "src/audio/audio_android.sx";
         @import "src/audio/audio_mixer.sx";
         private g_android_pause_reset : atomic.Atomic(i64) = .{ value = 0 };
+        private g_android_has_display_override : atomic.Atomic(i64) = .{ value = 0 };
         private g_android_density_x1000 : atomic.Atomic(i64) = .{ value = 2625 };
         private g_android_rotation : atomic.Atomic(i64) = .{ value = 0 };
         private g_android_scene : ?string = null;
@@ -67,19 +69,42 @@ inline match @host.os {
         private g_android_back_progress_q : atomic.Atomic(i64) = .{ value = 0 };
         private g_android_back_tick_req   : atomic.Atomic(i64) = .{ value = 0 };
 
-        private g_android_back_ref_mutex  : c.MutexBuf = .{};
-        private g_android_vm              : ?*void = null;
-        private g_android_activity_ref    : ?*void = null;
-        private g_android_back_view_ref   : ?*void = null;
-        private g_android_back_runnable   : ?*void = null;
-        private g_android_back_cb_ref     : ?*void = null;
-        private g_android_back_sdk        : i32 = 0;
-        private g_android_back_registered : bool = false;
-        private g_android_render_attached : bool = false;
-        private g_android_back_seen_start : i64 = 0;
-        private g_android_back_seen_inv   : i64 = 0;
-        private g_android_back_seen_can   : i64 = 0;
-        private g_android_back_last_want  : ?bool = null;
+        private g_android_back_ref_mu       : thread.Mutex = .{};
+        private g_android_back_ref_mu_state : atomic.Atomic(u32) = .{ value = 0 };
+        private g_android_vm                : ?*void = null;
+        private g_android_activity_ref      : ?*void = null;
+        private g_android_back_view_ref     : ?*void = null;
+        private g_android_back_runnable     : ?*void = null;
+        private g_android_back_cb_ref       : ?*void = null;
+        private g_android_back_sdk          : i32 = 0;
+        private g_android_back_registered   : bool = false;
+        private g_android_render_attached   : bool = false;
+        private g_android_back_seen_start   : i64 = 0;
+        private g_android_back_seen_inv     : i64 = 0;
+        private g_android_back_seen_can     : i64 = 0;
+        private g_android_back_last_want    : ?bool = null;
+
+        private android_back_ref_lock :: () {
+            if g_android_back_ref_mu_state.load(.acquire) != 2 {
+                if g_android_back_ref_mu_state.compareExchange(0, 1, .acquire, .acquire) == null {
+                    g_android_back_ref_mu.setup() catch {};
+                    g_android_back_ref_mu_state.store(2, .release);
+                } else {
+                    while g_android_back_ref_mu_state.load(.acquire) != 2 {}
+                }
+            }
+            g_android_back_ref_mu.lock();
+        }
+
+        private android_back_ref_unlock :: () {
+            g_android_back_ref_mu.unlock();
+        }
+
+        private android_is_same_jobject :: (env: *void, a: *void, b: *void) -> bool {
+            table : [*]*void = (env as *[*]*void).*;
+            is_same := table[24] as (*void, *void, *void) -> u8 @abi(.c);
+            is_same(env, a, b) != 0
+        }
 
         private JRunnable :: @JniClass("java/lang/Runnable") @extern() { }
 
@@ -227,12 +252,6 @@ inline match @host.os {
             g_android_back_registered = false;
         }
 
-        private android_ui_unregister_back_current :: (env: *void) {
-            if act_ref := g_android_activity_ref {
-                android_ui_unregister_back(env, act_ref as *BackActivity);
-            }
-        }
-
         private android_ui_sync_back_and_tick :: (env: *void) {
             push .{ jni = env } {
                 if g_android_back_tick_req.swap(0, .acqRel) != 0 {
@@ -280,9 +299,10 @@ inline match @host.os {
                 env = existing;
             } else {
                 env = jniAttachThread(vm);
+                if env == null return;
                 g_android_render_attached = true;
             }
-            c.pthread_mutex_lock(*g_android_back_ref_mutex);
+            android_back_ref_lock();
             if act_ref := g_android_activity_ref {
                 if run_ref := g_android_back_runnable {
                     if jniPushLocalFrame(env, 8) {
@@ -294,7 +314,7 @@ inline match @host.os {
                     }
                 }
             }
-            c.pthread_mutex_unlock(*g_android_back_ref_mutex);
+            android_back_ref_unlock();
         }
 
         private android_sync_back_want :: (want_board: bool) {
@@ -343,6 +363,7 @@ inline match @host.os {
 @import "src/game/map_zoom.sx";
 @import "src/game/swipe_back.sx";
 @import "src/game/map_swift.sx";
+@import "src/game/sparrow_sim.sx";
 @import "src/game/sparrow_handoff.sx";
 @import "src/game/shrine3d.sx";
 @import "src/game/shrine_guardian.sx";
@@ -381,7 +402,6 @@ private g_root : *UiRoot = null;
 private g_renderer : *UIRenderer = null;
 private g_glyphs : *GlyphCache = null;
 
-private FPS_DT_SMOOTH :f32: 0.9;
 private g_fps_on : bool = false;
 private g_fps_avg_dt : f32 = 0.016;
 private g_show_frame_ms : bool = false;
@@ -423,6 +443,62 @@ private g_map_state : *MapState = null;
 private g_map_seeded : bool = false;
 private g_prev_map_scroll_y : ?f32 = null;
 private g_initial_map_focus : i64 = 1;
+private g_map_move_last_ptr : ?u64 = null;
+private g_map_move_last_ns : i64 = 0;
+
+inline if @host.os == .android {
+    private g_android_save_mu       : thread.Mutex = .{};
+    private g_android_save_mu_state : atomic.Atomic(u32) = .{ value = 0 };
+    private g_android_save_snap     : ?SaveData = null;
+    private g_android_save_dirty    : bool = false;
+    private g_android_save_synced   : bool = false;
+    private g_android_last_save_rev : u64 = 0;
+    private g_android_last_save_dirty : bool = false;
+
+    private android_save_lock :: () {
+        if g_android_save_mu_state.load(.acquire) != 2 {
+            if g_android_save_mu_state.compareExchange(0, 1, .acquire, .acquire) == null {
+                g_android_save_mu.setup() catch {};
+                g_android_save_mu_state.store(2, .release);
+            } else {
+                while g_android_save_mu_state.load(.acquire) != 2 {}
+            }
+        }
+        g_android_save_mu.lock();
+    }
+
+    private android_save_unlock :: () {
+        g_android_save_mu.unlock();
+    }
+
+    private android_sync_save_snapshot :: (snap: ?SaveData, dirty: bool) {
+        android_save_lock();
+        g_android_save_snap = snap;
+        g_android_save_dirty = snap != null and dirty;
+        android_save_unlock();
+    }
+
+    private android_flush_save_snapshot :: () {
+        snap_out : ?SaveData = null;
+        android_save_lock();
+        if g_android_save_dirty {
+            if s := g_android_save_snap {
+                snap_out = s;
+                g_android_save_dirty = false;
+            }
+        }
+        android_save_unlock();
+        if s := snap_out {
+            if !save_store(s) {
+                android_save_lock();
+                if g_android_save_snap != null {
+                    g_android_save_dirty = true;
+                }
+                android_save_unlock();
+            }
+        }
+    }
+}
 
 private g_anim_prev_active : bool = false;
 private g_round_sfx_fired : i64 = 0;
@@ -461,7 +537,7 @@ private ShrineLiveMode :: enum {
 }
 
 private g_shrine_live_mode    : ShrineLiveMode = .none;
-private g_shrine_live_next_t  : f32 = 0.0;
+private g_shrine_live_next_t  : ?f32 = null;
 private g_shrine_live_taps    : i64 = 0;
 private g_shrine_telem_on     : bool = false;
 private g_shrine_telem_next_t : f32 = 0.0;
@@ -721,14 +797,11 @@ private maybe_print_duo_metrics :: (w: f32, h: f32, safe: EdgeInsets, fold: Fold
 private fire_swift_dance_cue :: (kind: SwiftDanceKind) {
     if kind == .none return;
     if !g_capture { haptic_soft(0.45); }
-    freq : f32 = match kind {
-        case .ribbon_waltz:     1567.98;
-        case .melody_cascade:   1174.66;
-        case .starlight_spiral: 1975.53;
-        case .none:             0.0;
-    };
-    if freq > 0.0 {
-        audio_play_hinge_tine(freq, 0.14, 0.22);
+    match kind {
+        case .ribbon_waltz:     audio_play_hinge_tine(note_hz(.g6), 0.14, 0.22);
+        case .melody_cascade:   audio_play_hinge_tine(note_hz(.d6), 0.14, 0.22);
+        case .starlight_spiral: audio_play_hinge_tine(note_hz(.b6), 0.14, 0.22);
+        case .none: {}
     }
 }
 
@@ -898,12 +971,12 @@ private round_has_finale_convert :: (rd: *AnimRound) -> bool {
 }
 
 // Evaluates each wave independently by its earliest event start; null clear_elapsed flushes all unfired waves.
-private fire_ready_round_waves :: (rd: *AnimRound, clear_elapsed: ?f32) {
+private fire_ready_round_waves :: (rd: *AnimRound, tl: ?*RoundTimeline, clear_elapsed: ?f32) {
     wave_earliest : [64]?f32;
     for *ev, ei in rd.events, 0.. {
         w := ev.wave;
         if w < 0 or w >= 64 or g_wave_sfx_fired[w] continue;
-        t0 := event_start_time(rd, ei);
+        t0 := if t := tl { t.event_start.items[ei] } else { event_start_time(rd, ei) };
         if prev := wave_earliest[w] {
             if t0 < prev { wave_earliest[w] = t0; }
         } else {
@@ -1009,7 +1082,7 @@ private step_board_simulation :: (real_dt: f32, play_audio: bool) {
                 for *ev, ei in rd.events, 0.. {
                     if ei >= 64 break;
                     if g_event_impact_fired[ei] continue;
-                    trigger_at := event_impact_offset(rd, ei);
+                    trigger_at := event_impact_offset_tl(rd, tl, ei);
                     if clear_e >= trigger_at {
                         g_event_impact_fired[ei] = true;
                         oc := (ev.origin % BOARD_COLS) as f32;
@@ -1263,9 +1336,10 @@ private fire_med_haptic :: (h: MedHapticEvent) {
     }
 }
 
-private sync_music_track :: () {
-    if g_session == null return;
-    audio_set_music_track(if g_session.all_levels_completed() then .upbeat else .atmosphere);
+private sync_music_track :: (sess: ?*Session = null) {
+    s := sess ?? g_session;
+    if s == null return;
+    audio_set_music_track(if s.all_levels_completed() then .upbeat else .atmosphere);
 }
 
 private play_reject_bounce :: (sw: Swap, silent_sfx: bool) {
@@ -1534,16 +1608,29 @@ private current_preview_stars :: () -> u8 {
     old_s
 }
 
-private refresh_map_shrine_visibility :: (root_frame: Frame, clock: f32) {
+private sync_pioneer_owned_by_hud :: () {
+    if g_map_state != null {
+        rm_crossfading_in := g_reduce_motion and g_trans_dir == .to_game;
+        g_map_state.pioneer_owned_by_hud = !rm_crossfading_in and g_hud_flock != null and g_hud_flock.owns_pioneer();
+    }
+}
+
+private refresh_map_shrine_visibility :: (
+    root_frame: Frame,
+    clock: f32,
+    pre_spec: ?*MapLayoutSpec = null,
+    pre_m: ?*MapMetrics = null,
+    pre_cam: ?*MapCamera = null,
+) {
     if g_map_state == null or root_frame.size.width <= 0.0 or root_frame.size.height <= 0.0 return;
-    spec := g_map_state.resolve_layout(root_frame, g_safe_insets, g_fold, g_reduce_motion);
-    m := map_metrics_for_spec(spec, root_frame);
-    cam := g_map_state.camera_for(root_frame, *m);
+    spec := if ps := pre_spec { ps.* } else { g_map_state.resolve_layout(root_frame, g_safe_insets, g_fold, g_reduce_motion) };
+    m := if pm := pre_m { pm.* } else { map_metrics_for_spec(spec, root_frame) };
+    cam := if pc := pre_cam { pc.* } else { g_map_state.camera_for(root_frame, *m) };
     cam_ptr : ?*MapCamera = if cam.active then *cam else null;
     scfg := ShrineDrawConfig{
         col_x = m.col_x,
         col_w = m.col_w,
-        art_y = root_frame.origin.y + m.top_pad - g_map_state.scroll_y,
+        art_y = map_shrine_art_y(root_frame.origin.y, *m, g_map_state.scroll_y, g_map_state.overscroll_stretch_band, g_assets != null and g_assets.map_top_ext_tex != 0),
         art_h = m.art_h,
         scale_s = spec.scale_s,
         view_w = math.max(1.0, root_frame.size.width),
@@ -1602,7 +1689,7 @@ private apply_swipe_back_out :: (out: SwipeBackOut, root_frame: Frame, cancel_ev
             ret_shrine := false;
             ret_lv := pioneer_return_target_level(*ret_shrine);
             g_hud_flock.begin_pioneer_return_to_map(ret_lv, ret_shrine, g_reduce_motion);
-            g_map_state.pioneer_owned_by_hud = g_hud_flock.owns_pioneer();
+            sync_pioneer_owned_by_hud();
         }
         g_prev_map_scroll_y = g_map_state.scroll_y;
         g_trans_dir = .to_menu;
@@ -1629,15 +1716,22 @@ private apply_swipe_back_out :: (out: SwipeBackOut, root_frame: Frame, cancel_ev
         g_pending_post_zoom_at = clock + 0.10;
         flush_deferred_board_clear();
     }
-    if out.restored {
-        g_trans_dir = .idle;
-        g_trans_curve = .timed;
+    if out.cancelled or out.restored {
         if g_hud_flock != null {
             clock := if g_motion != null then g_motion.clock else 0.0;
             rl := current_hud_roost_layout(root_frame, clock);
-            g_hud_flock.cancel_swipe_back_preview(*rl);
+            g_hud_flock.cancel_swipe_back_preview(*rl, g_reduce_motion);
             g_hud_flock.cancel_pioneer_return_to_map(*rl, g_reduce_motion);
+            sync_pioneer_owned_by_hud();
         }
+    }
+    if out.restored {
+        if g_map_state != null {
+            cl_lv := math.clamp(g_session.level, 1, LEVEL_COUNT);
+            g_map_state.level_handoff_mask[cl_lv - 1] = 0;
+        }
+        g_trans_dir = .idle;
+        g_trans_curve = .timed;
     }
 }
 
@@ -1688,7 +1782,7 @@ private drain_android_back :: (root_frame: Frame) {
                     apply_swipe_back_out(g_back.system_cancel(g_reduce_motion), root_frame);
                 }
             }
-        } else if has_inv {
+        } else if has_inv and g_trans_dir == .idle {
             apply_swipe_back_out(g_back.system_invoke(g_reduce_motion), root_frame);
         }
     } else {
@@ -1711,7 +1805,9 @@ private current_hud_roost_layout :: (root_frame: Frame, clock: f32) -> HudRoostL
     spec : BoardLayoutSpec;
     metrics : BoardRenderMetrics;
     if g_board_trans != null {
-        g_board_trans.sync_clock(root_frame, g_safe_insets, g_fold, clock, g_reduce_motion, hinge_ptr);
+        if !g_board_trans.seeded {
+            g_board_trans.sync_clock(root_frame, g_safe_insets, g_fold, clock, g_reduce_motion, hinge_ptr);
+        }
         spec = g_board_trans.disp_spec;
         metrics = g_board_trans.disp_metrics;
     } else {
@@ -1724,11 +1820,11 @@ private current_hud_roost_layout :: (root_frame: Frame, clock: f32) -> HudRoostL
 
 private pioneer_return_target_level :: (out_to_shrine: *bool) -> i64 {
     out_to_shrine.* = false;
-    if g_pending_unlock_level != null or (g_session != null and g_session.just_unlocked_level != null) {
+    if !g_reduce_motion and (g_pending_unlock_level != null or (g_session != null and g_session.just_unlocked_level != null)) {
         return math.clamp(g_session.level, 1, LEVEL_COUNT);
     }
     if g_session != null and g_session.all_cleared() {
-        if g_map_state != null and g_map_state.shrine_awaken.lit and g_map_state.shrine_on_screen {
+        if g_map_state != null and (g_map_state.shrine_awaken.lit or g_session.shrine_mate_unlocked()) and g_map_state.shrine_on_screen {
             out_to_shrine.* = true;
             return LEVEL_COUNT;
         }
@@ -1761,7 +1857,230 @@ private launch_hud_to_map_handoff :: (root_frame: Frame, clock: f32) {
     ret_shrine := false;
     ret_lv := pioneer_return_target_level(*ret_shrine);
     g_hud_flock.begin_pioneer_return_to_map(ret_lv, ret_shrine, g_reduce_motion);
-    g_map_state.pioneer_owned_by_hud = g_hud_flock.owns_pioneer();
+    sync_pioneer_owned_by_hud();
+}
+
+private handle_menu_transition :: (root_frame: Frame, clock: f32, hinge_ptr: ?*HingeState) {
+    if g_session.in_menu == g_prev_in_menu return;
+    g_map_state.stop_all_pointers(map_med_scale(root_frame, g_safe_insets, g_fold));
+    g_drag.clear();
+    g_sel.clear();
+    if g_tactical != null { g_tactical.reset(); }
+    sfx_stop_tac_tension();
+
+    from_swipe := g_session.in_menu and g_back.phase == .settle_commit;
+    if !from_swipe {
+        if g_session.in_menu and g_back.phase != .idle { g_back.reset(); }
+        g_trans_dir = if g_session.in_menu then .to_menu else .to_game;
+        g_trans_curve = .timed;
+        g_trans_dur = active_zoom_dur(g_trans_dir, g_reduce_motion);
+        g_trans_t0 = clock;
+    }
+    g_prev_in_menu = g_session.in_menu;
+    if g_session.in_menu {
+        g_pending_shrine_clear = false;
+        cancel_endgame_combo_and_commit();
+        g_pending_board_clear = true;
+        if g_conductor != null {
+            g_conductor.foresight_expired();
+            g_conductor.begin_turn();
+        }
+        g_banner_prev_up = true;
+        if u := g_session.just_unlocked_level {
+            g_pending_unlock_level = u;
+            g_map_state.arm_pending_unlock(u);
+            g_session.just_unlocked_level = null;
+            g_session.just_improved = null;
+        } else if si := g_session.just_improved {
+            g_pending_star_improve = si;
+            g_map_state.arm_pending_star_improve(si);
+            g_session.just_improved = null;
+        }
+        if g_session.all_cleared() and !save_tip_seen(g_session.save, TIP_SHRINE_AWAKENED) {
+            g_map_state.shrine_awaken.arm();
+        }
+        if !from_swipe {
+            g_pending_post_zoom_at = clock + g_trans_dur + 0.10;
+            _ = g_map_state.snap_layout(root_frame, g_safe_insets, g_fold);
+            g_map_state.focus_level(g_session.level, root_frame, false, g_safe_insets, g_fold, g_session);
+            refresh_map_shrine_visibility(root_frame, clock);
+            capture_map_zoom_start(g_session.level, root_frame);
+            g_prev_map_scroll_y = g_map_state.scroll_y;
+        } else {
+            g_pending_post_zoom_at = null;
+        }
+        launch_hud_to_map_handoff(root_frame, clock);
+        if g_guide != null { g_guide.on_map_entered(); }
+        return;
+    }
+
+    g_pending_board_clear = false;
+    audio_set_cord_stretch(0.0, 0.0, 0.0);
+    pioneer_snap := PioneerScreenSnapshot{};
+    pioneer_from_hud := g_hud_flock != null and g_hud_flock.owns_pioneer();
+    pioneer_hud_sc : f32 = 1.14;
+    if pioneer_from_hud {
+        pioneer_hud_sc = g_hud_flock.pioneer_live_scale_mul();
+        pioneer_snap = PioneerScreenSnapshot{
+            screen_pos = g_hud_flock.pioneer_live_screen_pos(),
+            z = g_hud_flock.pioneer.body.z,
+            heading = g_hud_flock.pioneer.body.heading,
+            speed = g_hud_flock.pioneer.body.speed,
+            wing_phase = g_hud_flock.pioneer.body.wing_phase,
+            src_body = g_hud_flock.pioneer.body,
+            valid = true,
+        };
+    } else if g_map_state != null {
+        pioneer_snap = map_pioneer_live_screen_snapshot(
+            g_map_state, g_session, root_frame, clock, g_safe_insets, g_fold, g_reduce_motion, g_guide);
+    }
+    cl_lv := math.clamp(g_session.level, 1, LEVEL_COUNT);
+    old_s := save_level_stars(g_session.save, cl_lv);
+    cl_s := math.clamp(old_s as i64, 0, 3) as u8;
+    level_snaps : [3]PioneerScreenSnapshot;
+    escort_hud_sc : [3]?f32 = .[ null, null, null ];
+    for k in 0..3 { level_snaps[k] = .{}; }
+    if g_map_state != null and cl_s > 0 {
+        map_level_sparrows_screen_snapshots(
+            g_map_state, g_session, cl_lv, cl_s as i64,
+            root_frame, clock, g_safe_insets, g_fold, g_reduce_motion, g_guide, *level_snaps);
+        // Detach any Shrine-hosted chromatic friend recruited from cl_lv so no duplicate renders during zoom.
+        if g_map_state.shrine_choir.initialized {
+            rig_sh_ready := false;
+            rig_sh := ShrineCameraRig{};
+            sh_scale_s : f32 = 1.0;
+            for r in 0..MAP_SHRINE_RECRUIT_MAX {
+                if rec := g_map_state.swift.shrine_recruits[r] {
+                    if rec.level_idx == cl_lv - 1 {
+                        det_r := g_map_state.shrine_choir.detach_level_friend(r + 1);
+                        g_map_state.shrine_choir.birds[SHRINE_IDX_FRIEND_0 + r].handed_back = false;
+                        g_map_state.swift.shrine_recruits[r] = null;
+                        if rec.slot_idx >= 0 and rec.slot_idx < MAP_LEVEL_FLOCK_SLOTS {
+                            g_map_state.swift.level_flocks[rec.level_idx][rec.slot_idx].state = .perched;
+                        }
+                        if !g_reduce_motion {
+                            if b := det_r {
+                                if rec.slot_idx >= 0 and rec.slot_idx < (cl_s as i64) {
+                                    if !rig_sh_ready {
+                                        spec_sh := g_map_state.resolve_layout(root_frame, g_safe_insets, g_fold, g_reduce_motion);
+                                        m_sh := map_metrics_for_spec(spec_sh, root_frame);
+                                        cam_sh := g_map_state.camera_for(root_frame, *m_sh);
+                                        cam_p_sh : ?*MapCamera = if cam_sh.active then *cam_sh else null;
+                                        sh_scale_s = spec_sh.scale_s;
+                                        scfg_sh := ShrineDrawConfig{
+                                            col_x = m_sh.col_x,
+                                            col_w = m_sh.col_w,
+                                            art_y = map_shrine_art_y(
+                                                root_frame.origin.y, *m_sh, g_map_state.scroll_y,
+                                                g_map_state.overscroll_stretch_band,
+                                                g_assets != null and g_assets.map_top_ext_tex != 0),
+                                            art_h = m_sh.art_h,
+                                            scale_s = spec_sh.scale_s,
+                                            view_w = math.max(1.0, root_frame.size.width),
+                                            view_h = math.max(1.0, root_frame.size.height),
+                                            clock = clock,
+                                            reduce_motion = g_reduce_motion,
+                                            landscape_t = g_map_state.persp.landscape_sp.val,
+                                            sensor_roll = g_map_state.persp.sensor_roll,
+                                            sensor_pitch = g_map_state.persp.sensor_pitch,
+                                            lit = g_session.all_cleared() and g_map_state.shrine_awaken.lit,
+                                            mate_unlocked = g_session.shrine_mate_unlocked(),
+                                        };
+                                        rig_sh = shrine_compute_camera(*scfg_sh, cam_p_sh);
+                                        rig_sh_ready = true;
+                                    }
+                                    if rig_sh.visible {
+                                        scr0 := shrine_project_3d(*rig_sh, b.pos);
+                                        scr1 := shrine_project_3d(*rig_sh, b.pos.add(b.vel.scale(0.08)));
+                                        dx_s := scr1.x - scr0.x;
+                                        dy_s := scr1.y - scr0.y;
+                                        yaw_s := if math.hypot(dx_s, dy_s) > 1e-2 then math.atan2(-dx_s, -dy_s) else 0.0;
+                                        sh_k := math.clamp(rig_sh.proj_params.sc / math.max(1.0 as f32, SHRINE_UNIT_PX * sh_scale_s), 0.55 as f32, 1.25 as f32);
+                                        level_snaps[rec.slot_idx] = PioneerScreenSnapshot{
+                                            screen_pos = scr0,
+                                            z = 0.85,
+                                            heading = yaw_s,
+                                            speed = 135.0 * sh_scale_s,
+                                            wing_phase = b.wing_phase,
+                                            cam_k = sh_k,
+                                            valid = true,
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if g_hud_flock != null and g_hud_flock.handoff_active {
+        if g_hud_flock.handoff_level == cl_lv {
+            for k in 0..math.min(cl_s as i64, 3) {
+                sp := g_hud_flock.slots[k];
+                if sp.state == .to_map and !sp.merged {
+                    level_snaps[k] = PioneerScreenSnapshot{
+                        screen_pos = g_hud_flock.slot_live_screen_pos(k),
+                        z = sp.body.z,
+                        heading = sp.body.heading,
+                        speed = sp.body.speed,
+                        wing_phase = sp.body.wing_phase,
+                        src_body = sp.body,
+                        valid = true,
+                    };
+                    escort_hud_sc[k] = g_hud_flock.slot_live_scale_mul(k);
+                }
+            }
+        } else if g_map_state != null {
+            spec_fl := g_map_state.resolve_layout(root_frame, g_safe_insets, g_fold, g_reduce_motion);
+            m_fl := map_metrics_for_spec(spec_fl, root_frame);
+            cam_fl := g_map_state.camera_for(root_frame, *m_fl);
+            cam_p_fl : ?*MapCamera = if cam_fl.active then *cam_fl else null;
+            g_hud_flock.flush_returning_slots_to_map(spec_fl.scale_s, g_map_state.scroll_y, cam_p_fl, *g_map_state.swift);
+        }
+    }
+    if g_map_state != null {
+        for i in 0..LEVEL_COUNT { g_map_state.level_handoff_mask[i] = 0; }
+        if cl_s > 0 and !g_reduce_motion {
+            g_map_state.level_handoff_mask[cl_lv - 1] = (((1 as u8) << cl_s) - 1);
+        }
+        g_map_state.globes.clear_vol_indicators();
+    }
+    if g_back.phase != .idle { g_back.reset(); }
+    capture_map_zoom_start(cl_lv, root_frame);
+    g_pending_post_zoom_at = null;
+    g_pending_unlock_level = null;
+    g_pending_star_improve = null;
+    g_map_state.clear_star_improve();
+    g_map_state.swift.reset_events();
+    g_pending_shrine_clear = true;
+    if g_orient != null { g_orient.seeded = false; }
+    if g_board_trans != null {
+        g_board_trans.reset();
+        g_board_trans.update(root_frame, g_safe_insets, g_fold, 0.0, g_reduce_motion, hinge_ptr);
+    }
+    if g_hud_flock != null {
+        g_hud_flock.reset_for_level(cl_lv, cl_s, g_board.twist.total > 0);
+        rl := current_hud_roost_layout(root_frame, clock);
+        cs_hud := math.max(24.0 as f32, rl.star_diam * HUD_SPARROW_CS_MUL);
+        cs_map := MAP_SWIFT_CELL_S * math.max(0.1 as f32, map_med_scale(root_frame, g_safe_insets, g_fold));
+        if pioneer_snap.valid {
+            p_start_sc : f32 = if pioneer_from_hud then pioneer_hud_sc else (cs_map * pioneer_snap.cam_k) / cs_hud;
+            p_sb_val := SparrowBody{};
+            p_sb_ptr : ?*SparrowBody = null;
+            if sb := pioneer_snap.src_body {
+                p_sb_val = sb;
+                p_sb_ptr = *p_sb_val;
+            }
+            g_hud_flock.begin_pioneer_enter_hud(
+                pioneer_snap.screen_pos, pioneer_snap.z, pioneer_snap.heading,
+                pioneer_snap.speed, pioneer_snap.wing_phase, *rl, g_reduce_motion, p_start_sc, p_sb_ptr);
+        } else {
+            g_hud_flock.seed_pioneer_perched_hud(*rl);
+        }
+        g_hud_flock.begin_escort_enter_hud(cl_s, *level_snaps, *rl, g_reduce_motion, cs_map, escort_hud_sc);
+        sync_pioneer_owned_by_hud();
+    }
 }
 
 private try_shrine_tap :: (
@@ -1776,28 +2095,10 @@ private try_shrine_tap :: (
     if g_map_state.drag_moved > DRAG_TAP_SLOP or g_map_state.drag_max_disp > DRAG_TAP_SLOP return false;
     if flat_pos.distance(Point{ x = g_map_state.drag_start_x, y = g_map_state.drag_start_y }) > DRAG_TAP_SLOP return false;
 
-    scroll_y := g_map_state.scroll_y;
-    art_y := root_frame.origin.y + map_m.top_pad - scroll_y;
-    top_over : f32 = if scroll_y < 0.0 then -scroll_y else 0.0;
-    stretch_band_h := math.clamp(g_map_state.overscroll_stretch_band * scale_s, 0.0, map_m.art_h * 0.45);
     has_top_ext := g_assets != null and g_assets.map_top_ext_tex != 0;
-    art_top_over : f32 = 0.0;
-    if top_over > 0.01 {
-        if has_top_ext {
-            art_top_over = top_over * MAP_OVERSCROLL_ELASTIC_FRAC;
-        } else {
-            top_zone := map_m.top_pad + stretch_band_h;
-            art_top_over = if top_zone > 1e-4 then top_over * (stretch_band_h / top_zone) else 0.0;
-        }
-    }
-    shrine_art_y := art_y;
-    if art_top_over > 0.01 and stretch_band_h > 1.0 and map_m.art_h > 1e-4 {
-        band_uv := stretch_band_h / map_m.art_h;
-        if SHRINE_MAP_V < band_uv {
-            t_top := 1.0 - SHRINE_MAP_V / band_uv;
-            shrine_art_y -= art_top_over * map_overscroll_stretch_curve(t_top);
-        }
-    }
+    shrine_art_y := map_shrine_art_y(
+        root_frame.origin.y, map_m, g_map_state.scroll_y,
+        g_map_state.overscroll_stretch_band, has_top_ext);
     scfg := ShrineDrawConfig{
         col_x = map_m.col_x,
         col_w = map_m.col_w,
@@ -1823,10 +2124,8 @@ private build_app :: (root_frame: Frame) -> AppZoom {
     clock : f32 = if g_motion != null then g_motion.clock else 0.0;
 
     if g_capture_mode != .normal {
-        if g_map_state != null {
-        g_map_state.pioneer_owned_by_hud = g_hud_flock != null and g_hud_flock.owns_pioneer();
-    }
-    pages := List(ZoomPage){};
+        sync_pioneer_owned_by_hud();
+        pages := List(ZoomPage){};
         board_update_orient(g_orient, root_frame, g_safe_insets, clock);
         match g_capture_mode {
             case .specimen_f1: {
@@ -1909,7 +2208,9 @@ private build_app :: (root_frame: Frame) -> AppZoom {
             root_frame.size.height,
         );
         node_r := map_node_radius(g_session, g_trans_level, map_m.scale_s);
-        b_spec := solve_map_layout(root_frame.size.width, root_frame.size.height, g_safe_insets, g_fold);
+        b_spec := if g_map_state.trans.seeded
+            then g_map_state.trans.target_spec
+            else solve_map_layout(root_frame.size.width, root_frame.size.height, g_safe_insets, g_fold);
         b_m := map_metrics_for_spec(b_spec, root_frame);
         b_rect := board_pano_rect(root_frame, current_board_focus(root_frame), g_trans_level, b_m.pano_w, b_m.art_h);
         tc := math.clamp(t, 0.0, 1.0);
@@ -1921,9 +2222,7 @@ private build_app :: (root_frame: Frame) -> AppZoom {
         want_board = true;
     }
 
-    if g_map_state != null {
-        g_map_state.pioneer_owned_by_hud = g_hud_flock != null and g_hud_flock.owns_pioneer();
-    }
+    sync_pioneer_owned_by_hud();
     pages := List(ZoomPage){};
     if want_map {
         pages.append(ZoomPage{
@@ -1935,8 +2234,6 @@ private build_app :: (root_frame: Frame) -> AppZoom {
         });
     }
     if want_board {
-        b_age : f32 = 0.0;
-        if s := g_banner_since { b_age = math.max(0.0, clock - s); }
         readout_opt : ?FrameReadout = if g_show_frame_ms
             then FrameReadout{
                 frame_ms = g_last_frame_ms,
@@ -1948,7 +2245,7 @@ private build_app :: (root_frame: Frame) -> AppZoom {
             view = build_board_screen(
                 g_board, g_assets, g_sel, g_anim, g_fx, g_motion, g_orient,
                 g_safe_insets, g_session, g_fps_on, fps,
-                root_frame, !zooming and !g_session.in_menu, b_age, g_drag, g_ripples,
+                root_frame, !zooming and !g_session.in_menu, g_drag, g_ripples,
                 *g_hitstop, *g_rumble, g_swift_state, readout_opt, g_tactical, g_guide,
                 g_fold, hinge_ptr, g_along, g_across, g_reduce_motion, g_board_trans, zoom_frame,
                 g_hud_flock),
@@ -1960,14 +2257,34 @@ private build_app :: (root_frame: Frame) -> AppZoom {
             then g_swift_state.bank else null;
         fl_gpu := g_swift_state != null and g_swift_state.gpu_ready;
         hud_off := Point.zero();
-        hud_a : f32 = 1.0;
+        zoom_hud_a : f32 = 1.0;
         if zf := zoom_frame {
-            hud_a = zf.hud_alpha;
+            zoom_hud_a = zf.hud_alpha;
             if g_hud_flock.last_layout.is_rail {
                 hud_off.x = if g_hud_flock.last_layout.rail_on_left then -zf.hud_shift else zf.hud_shift;
             } else {
-                hud_off.y = -zf.hud_shift;
+                hud_off.y = if g_hud_flock.last_layout.gauge_below_board then zf.hud_shift else -zf.hud_shift;
             }
+        }
+        hud_a := zoom_hud_a;
+        if g_board_trans != null and g_board_trans.crossfade_active {
+            cf_t := math.clamp(g_board_trans.crossfade_t, 0.0 as f32, 1.0 as f32);
+            prev_spec_off := offset_board_spec(g_board_trans.prev_spec, root_frame.origin);
+            prev_m := BoardRenderMetrics.from_spec(*prev_spec_off);
+            prev_roost := board_hud_roost_layout(*prev_spec_off, *prev_m, g_fx, root_frame);
+            pages.append(ZoomPage{
+                view = SparrowHandoffOverlay{
+                    flock = g_hud_flock,
+                    bank = fl_bank,
+                    gpu_ready = fl_gpu,
+                    clock = clock,
+                    hud_offset = hud_off,
+                    hud_alpha = zoom_hud_a * (1.0 - cf_t),
+                    roost_override = prev_roost,
+                },
+                clip = page_clip,
+            });
+            hud_a = zoom_hud_a * cf_t;
         }
         pages.append(ZoomPage{
             view = SparrowHandoffOverlay{
@@ -1986,9 +2303,7 @@ private build_app :: (root_frame: Frame) -> AppZoom {
 
 // Returns true when the event is consumed and must not reach the UI tree.
 private board_gesture :: (ev: *InputEvent) -> bool {
-    if g_map_state != null {
-        g_map_state.pioneer_owned_by_hud = g_hud_flock != null and g_hud_flock.owns_pioneer();
-    }
+    sync_pioneer_owned_by_hud();
     if g_session.in_menu or g_trans_dir != .idle {
         g_drag.clear();
         g_sel.clear();
@@ -2486,7 +2801,7 @@ private finalize_deferred_scene :: (root_frame: Frame) {
                 g_hud_flock.reset_for_level(6, 1, false);
                 g_hud_flock.last_layout = rl;
                 g_hud_flock.has_layout = true;
-                g_hud_flock.begin_win_handoff(6, 3, 1, g_reduce_motion, *g_map_state.level_handoff_mask);
+                g_hud_flock.begin_return_to_map(6, 3, 1, g_reduce_motion, *g_map_state.level_handoff_mask);
                 target_s := (g_capture_t_ms ?? 320.0) / 1000.0;
                 spec_rf := g_map_state.resolve_layout(root_frame, g_safe_insets, g_fold, g_reduce_motion);
                 m_rf := map_metrics_for_spec(spec_rf, root_frame);
@@ -2596,15 +2911,7 @@ private finalize_deferred_scene :: (root_frame: Frame) {
         }
         case .map_46_sparrows: {
             g_map_state.globes.reset(root_frame);
-            spec_m := g_map_state.resolve_layout(root_frame, g_safe_insets, g_fold, g_reduce_motion);
-            m_m := map_metrics_for_spec(spec_m, root_frame);
-            anchors_m : [LEVEL_COUNT]Point;
-            radii_m : [LEVEL_COUNT]f32;
-            map_node_anchors_for_spec(spec_m, root_frame, *anchors_m, *radii_m, g_session);
-            pts_m : [LEVEL_COUNT]Point;
-            for i in 0..LEVEL_COUNT {
-                pts_m[i] = Point{ x = anchors_m[i].x, y = anchors_m[i].y - g_map_state.scroll_y };
-            }
+            _ = g_map_state.resolve_layout(root_frame, g_safe_insets, g_fold, g_reduce_motion);
             for step in 0..90 {
                 tc := (step as f32) * (1.0 / 60.0);
                 g_map_state.tick_swift(
@@ -2612,8 +2919,6 @@ private finalize_deferred_scene :: (root_frame: Frame) {
                     g_reduce_motion, g_session, g_guide,
                 );
             }
-            _ = pts_m;
-            _ = m_m;
         }
         case .none: {}
     }
@@ -2758,9 +3063,6 @@ private emit_g3_layout_dump :: (root_frame: Frame, dpi: f32) {
 
 private render_scene :: (proj_w: f32, proj_h: f32) {
     if g_swift_state != null {
-        if g_swift_gpu_ready and (g_swift_state.active_slots > 0 or g_swift_state.map_live) {
-            g_renderer.setBonePalette(g_swift_palette[0..GPU_MAX_BONES]);
-        }
         g_swift_state.map_live = false;
     }
     g_renderer.begin(proj_w, proj_h, g_glyphs.textureId());
@@ -2800,7 +3102,13 @@ private frame :: () {
     }
 
     fc := plat.beginFrame();
-    g_delta_time = math.clamp(fc.deltaTime, 0.0, 0.1);
+    g_delta_time = if math.isFinite(fc.deltaTime) then math.clamp(fc.deltaTime, 0.0 as f32, 0.05 as f32) else 0.0;
+    for *ev in events {
+        match ev {
+            case .foreground: { g_delta_time = 0.0; }
+            else: {}
+        }
+    }
     raw_vp_w := fc.viewportW;
     raw_vp_h := fc.viewportH;
 
@@ -2907,7 +3215,8 @@ private frame :: () {
     if g_guide != null { g_guide.reduce_motion = g_reduce_motion; }
 
     if g_fps_on and g_delta_time > 0.0 {
-        g_fps_avg_dt = g_fps_avg_dt * FPS_DT_SMOOTH + g_delta_time * (1.0 - FPS_DT_SMOOTH);
+        a := 1.0 - math.exp(-g_delta_time / 0.16);
+        g_fps_avg_dt += (g_delta_time - g_fps_avg_dt) * a;
     }
 
     g_root.viewport = Size{ width = g_viewport_w, height = g_viewport_h };
@@ -2934,6 +3243,9 @@ private frame :: () {
 
     inline if @host.os == .android {
         if g_android_pause_reset.swap(0, .acqRel) != 0 {
+            g_delta_time = 0.0;
+            g_map_move_last_ptr = null;
+            haptic_reset();
             if g_back.phase != .idle {
                 apply_swipe_back_out(g_back.abort(), root_frame);
             }
@@ -2942,6 +3254,14 @@ private frame :: () {
             g_sel.clear();
             if g_tactical != null { g_tactical.reset(); }
             sfx_stop_tac_tension();
+            if g_session != null and !g_capture {
+                android_save_lock();
+                if !g_android_save_dirty {
+                    g_session.save_dirty = false;
+                    g_android_last_save_dirty = false;
+                }
+                android_save_unlock();
+            }
         }
     }
 
@@ -3071,15 +3391,21 @@ private frame :: () {
     ev_scale_y : f32 = if raw_vp_h > 0.0 then proj_h / raw_vp_h else 1.0;
     need_ev_scale := ev_scale_x != 1.0 or ev_scale_y != 1.0;
 
+    ev_map_ready := false;
+    ev_map_spec : MapLayoutSpec;
+    ev_map_m : MapMetrics;
+    ev_map_cam : MapCamera;
+
     for *ev in events {
         match ev {
             case .quit: {
                 flush_hinge_log_if_needed(true);
-                if g_session != null and !g_capture { g_session.flush_save(); }
+                if g_session != null and !g_capture { _ = g_session.flush_save_if_dirty(); }
                 plat.stop();
             }
             case .background: {
                 inline if @host.os == .ios { g_in_background = true; }
+                g_map_move_last_ptr = null;
                 flush_hinge_log_if_needed(true);
                 if g_back.phase != .idle {
                     apply_swipe_back_out(g_back.abort(), root_frame);
@@ -3089,15 +3415,17 @@ private frame :: () {
                 g_sel.clear();
                 if g_tactical != null { g_tactical.reset(); }
                 sfx_stop_tac_tension();
+                haptic_reset();
                 audio_on_background();
                 gyro_on_background();
                 hinge_android_on_background();
-                if g_session != null and !g_capture { g_session.flush_save(); }
+                if g_session != null and !g_capture { _ = g_session.flush_save_if_dirty(); }
             }
             case .foreground: {
                 g_in_background = false;
                 audio_on_foreground();
                 gyro_on_foreground();
+                hinge_ios_invalidate_cache();
                 hinge_android_on_foreground();
             }
             case .input: |ie| {
@@ -3119,7 +3447,6 @@ private frame :: () {
                 swipe_swallowed := false;
                 if !g_session.in_menu or g_back.phase != .idle {
                     back_grid := current_board_grid_frame(root_frame);
-                    back_banner := false;
                     back_guarded := board_input_guarded(hinge_ptr, g_board_trans);
                     if back_guarded and g_back.phase != .idle {
                         apply_swipe_back_out(g_back.abort(), root_frame);
@@ -3131,7 +3458,7 @@ private frame :: () {
                                     ev_ns : u64 = if d.header.timeNs > 0 then d.header.timeNs as u64 else 0;
                                     bout := g_back.on_pointer_down(
                                         d.pointer.value, d.position, ev_ns,
-                                        g_safe_insets.left, g_viewport_w, back_grid, back_banner);
+                                        g_safe_insets.left, g_viewport_w, back_grid, false);
                                     apply_swipe_back_out(bout, root_frame);
                                 }
                             }
@@ -3171,7 +3498,7 @@ private frame :: () {
                     }
                 }
                 if swipe_swallowed {
-                } else if g_trans_dir != .idle {
+                } else if g_trans_dir != .idle or g_session.in_menu != g_prev_in_menu or g_applied_seq != g_session.level_seq {
                     match input_ev {
                         case .pointerUp:     g_root.queue.push(input_ev);
                         case .pointerCancel: g_root.queue.push(input_ev);
@@ -3181,7 +3508,7 @@ private frame :: () {
                     map_clock := if g_motion != null then g_motion.clock else 0.0;
                     match input_ev {
                         case .pointerDown: |d| {
-                            if g_ripples != null and !g_capture {
+                            if g_ripples != null and !g_capture and !g_reduce_motion {
                                 g_ripples.spawn(d.position, map_clock);
                             }
                         }
@@ -3189,272 +3516,301 @@ private frame :: () {
                     }
                     push_to_ui := true;
                     if g_session.in_menu {
-                        map_spec := g_map_state.resolve_layout(root_frame, g_safe_insets, g_fold);
-                        map_m := map_metrics_for_spec(map_spec, root_frame);
-                        map_cam := g_map_state.camera_for(root_frame, *map_m);
-                        if !is_m3_globe_regression_scene() and g_bench_mode == .none {
-                            g_map_state.globes.configure_map_hud(
-                                map_spec.globe_right_x, map_spec.globe_diam, map_spec.globe_k, root_frame);
-                        }
-                        med_s := map_spec.scale_s;
-                        match input_ev {
-                            case .pointerDown: |d| {
-                                if g_map_state.globes.on_pointer_down(d.pointer.value, d.position, map_clock, root_frame) {
-                                    push_to_ui = false;
-                                } else {
-                                    flat_pos := map_cam.unproject(d.position);
-                                    mask := map_mask_bounds(root_frame, g_safe_insets);
-                                    plate_l := root_frame.origin.x + map_spec.plate_rect.origin.x;
-                                    plate_r := plate_l + map_spec.plate_rect.size.width;
-                                    in_mask := d.position.y >= mask.origin.y and d.position.y <= mask.maxY()
-                                        and d.position.x >= plate_l and d.position.x <= plate_r;
-                                    if in_mask {
-                                        anchors_map : [LEVEL_COUNT]Point;
-                                        radii : [LEVEL_COUNT]f32;
-                                        map_node_anchors_for_spec(map_spec, root_frame, *anchors_map, *radii, g_session);
-                                        down_out := g_map_state.medallions.on_pointer_down(
-                                            d.pointer.value, flat_pos,
-                                            g_map_state.scroll_y, g_map_state.scroll_vel,
-                                            anchors_map[0..LEVEL_COUNT], radii[0..LEVEL_COUNT],
-                                            g_session.unlocked(), med_s);
-                                        match down_out {
-                                            case .caught_scroll: {
-                                                if !g_map_state.dragging {
-                                                    g_map_state.on_catch_scroll_down(d.pointer.value, flat_pos.y);
-                                                }
-                                                push_to_ui = false;
-                                            }
-                                            case .claimed_press: {
-                                                if !g_map_state.dragging {
-                                                    g_map_state.auto_scroll_target = null;
-                                                    g_map_state.auto_scroll_level = null;
-                                                    g_map_state.scroll_vel = 0.0;
-                                                }
-                                                push_to_ui = false;
-                                            }
-                                            case .not_medallion: {
-                                                if !g_map_state.dragging and g_map_state.medallions.can_background_scroll() {
-                                                    g_map_state.on_pointer_down(d.pointer.value, flat_pos.y, flat_pos.x);
-                                                } else {
+                        needs_map_geom := match input_ev {
+                            case .pointerDown:   true;
+                            case .pointerMove:   true;
+                            case .pointerUp:     true;
+                            case .pointerCancel: true;
+                            case .scroll:        true;
+                            else:                false;
+                        };
+                        if needs_map_geom {
+                            if !ev_map_ready {
+                                ev_map_spec = g_map_state.resolve_layout(root_frame, g_safe_insets, g_fold, g_reduce_motion);
+                                ev_map_m = map_metrics_for_spec(ev_map_spec, root_frame);
+                                ev_map_cam = g_map_state.camera_for(root_frame, *ev_map_m);
+                                if !is_m3_globe_regression_scene() and g_bench_mode == .none {
+                                    g_map_state.globes.configure_map_hud(
+                                        ev_map_spec.globe_right_x, ev_map_spec.globe_diam, ev_map_spec.globe_k, root_frame);
+                                }
+                                ev_map_ready = true;
+                            }
+                            map_spec := ev_map_spec;
+                            map_m := ev_map_m;
+                            map_cam := ev_map_cam;
+                            med_s := map_spec.scale_s;
+                            match input_ev {
+                                case .pointerDown: |d| {
+                                    g_map_move_last_ptr = d.pointer.value;
+                                    g_map_move_last_ns = d.header.timeNs;
+                                    if g_map_state.globes.on_pointer_down(d.pointer.value, d.position, map_clock, root_frame) {
+                                        push_to_ui = false;
+                                    } else {
+                                        flat_pos := map_cam.unproject(d.position);
+                                        mask := map_mask_bounds(root_frame, g_safe_insets);
+                                        plate_l := root_frame.origin.x + map_spec.plate_rect.origin.x;
+                                        plate_r := plate_l + map_spec.plate_rect.size.width;
+                                        in_mask := d.position.y >= mask.origin.y and d.position.y <= mask.maxY()
+                                            and d.position.x >= plate_l and d.position.x <= plate_r;
+                                        if in_mask {
+                                            anchors_map : [LEVEL_COUNT]Point;
+                                            radii : [LEVEL_COUNT]f32;
+                                            map_node_anchors_for_spec(map_spec, root_frame, *anchors_map, *radii, g_session);
+                                            down_out := g_map_state.medallions.on_pointer_down(
+                                                d.pointer.value, flat_pos,
+                                                g_map_state.scroll_y, g_map_state.scroll_vel,
+                                                anchors_map[0..LEVEL_COUNT], radii[0..LEVEL_COUNT],
+                                                g_session.unlocked(), med_s);
+                                            match down_out {
+                                                case .caught_scroll: {
+                                                    if !g_map_state.dragging {
+                                                        g_map_state.on_catch_scroll_down(d.pointer.value, flat_pos.y);
+                                                    }
                                                     push_to_ui = false;
                                                 }
-                                            }
-                                        }
-                                    } else {
-                                        can_scroll := !g_map_state.dragging and g_map_state.medallions.can_background_scroll();
-                                        if can_scroll and math.abs(g_map_state.scroll_vel) > MED_CATCH_VEL * med_s {
-                                            g_map_state.on_catch_scroll_down(d.pointer.value, flat_pos.y);
-                                            push_to_ui = false;
-                                        } else if can_scroll {
-                                            g_map_state.on_pointer_down(d.pointer.value, flat_pos.y, flat_pos.x);
-                                        } else {
-                                            push_to_ui = false;
-                                        }
-                                    }
-                                }
-                            }
-                            case .pointerMove: |d| {
-                                if g_map_state.globes.on_pointer_move(d.pointer.value, d.position, map_clock) {
-                                    push_to_ui = false;
-                                } else {
-                                    flat_pos := map_cam.unproject(d.position);
-                                    if g_map_state.medallions.captures_pointer(d.pointer.value) {
-                                        mov := g_map_state.medallions.on_pointer_move(
-                                            d.pointer.value, flat_pos, g_map_state.scroll_y, 0.0, med_s);
-                                        if pl := mov.pluck { fire_med_pluck(pl); }
-                                        if ha := mov.haptic { fire_med_haptic(ha); }
-                                        match mov.kind {
-                                            case .handoff_to_scroll: {
-                                                g_map_state.map_scroll_to_medallion_handoff(
-                                                    d.pointer.value, flat_pos.y, mov.total_dy,
-                                                    g_delta_time, mov.press_elapsed);
-                                                g_map_state.medallions.sync_pull_scroll(g_map_state.scroll_y, med_s);
-                                            }
-                                            case .scroll_active: {
-                                                g_map_state.on_pointer_move(d.pointer.value, flat_pos.y, g_delta_time, flat_pos.x);
-                                                g_map_state.medallions.sync_pull_scroll(g_map_state.scroll_y, med_s);
-                                            }
-                                            else: {}
-                                        }
-                                        push_to_ui = false;
-                                    } else {
-                                        g_map_state.on_pointer_move(d.pointer.value, flat_pos.y, g_delta_time, flat_pos.x);
-                                        if g_map_state.dragging and g_map_state.pointer == d.pointer.value {
-                                            g_map_state.medallions.sync_pull_scroll(g_map_state.scroll_y, med_s);
-                                        }
-                                    }
-                                }
-                            }
-                            case .pointerUp: |d| {
-                                grev := g_map_state.globes.on_pointer_up(d.pointer.value, d.position, map_clock);
-                                match grev {
-                                    case .toggle: |gidx| {
-                                        if gidx == GLOBE_SFX {
-                                            g_session.toggle_sfx();
-                                        } else {
-                                            g_session.toggle_music();
-                                        }
-                                        audio_set_volumes(g_session.save.sfx_volume, g_session.save.music_volume);
-                                        audio_apply_settings(
-                                            g_session.save.sfx_on and !g_capture,
-                                            g_session.save.music_on and !g_capture);
-                                        audio_set_cord_stretch(0.0, 0.0, 0.0);
-                                        if !g_capture { haptic_tap(); }
-                                        sfx_ui_tap();
-                                        g_pos := map_cam.unproject(g_map_state.globes.globes[gidx].pos);
-                                        g_map_state.notify_swift_noise(
-                                            .globe_mute, g_pos, 0.64, false, null,
-                                            map_clock, med_s, g_session.save.sfx_on and !g_capture, g_reduce_motion,
-                                        );
-                                        push_to_ui = false;
-                                    }
-                                    case .catch_release: {
-                                        audio_set_cord_stretch(0.0, 0.0, 0.0);
-                                        push_to_ui = false;
-                                    }
-                                    case .drag_release: |gidx| {
-                                        if gidx == GLOBE_SFX {
-                                            g_session.set_sfx_volume(g_session.save.sfx_volume, !g_capture);
-                                        } else {
-                                            g_session.set_music_volume(g_session.save.music_volume, !g_capture);
-                                        }
-                                        audio_set_volumes(g_session.save.sfx_volume, g_session.save.music_volume);
-                                        audio_apply_settings(
-                                            g_session.save.sfx_on and !g_capture,
-                                            g_session.save.music_on and !g_capture);
-                                        audio_set_cord_stretch(0.0, 0.0, 0.0);
-                                        push_to_ui = false;
-                                    }
-                                    case .none: {
-                                        if g_map_state.medallions.captures_pointer(d.pointer.value) {
-                                            was_scroll_owner := g_map_state.pointer == d.pointer.value;
-                                            unlocked_lv := g_session.unlocked();
-                                            uout := g_map_state.medallions.on_pointer_up(
-                                                d.pointer.value, unlocked_lv, med_s);
-                                            if was_scroll_owner {
-                                                _ = g_map_state.on_pointer_up(d.pointer.value);
-                                            }
-                                            if disp := map_dispatch_medallion_up_note(
-                                                g_map_state, uout, unlocked_lv,
-                                                root_frame, map_clock, g_safe_insets, g_fold, g_reduce_motion,
-                                                g_session.save.sfx_on and !g_capture,
-                                            ) {
-                                                audio_play_map_note(
-                                                    disp.note.level_idx, disp.note.instrument,
-                                                    disp.note.unlocked, disp.note.pull_strength);
-                                                if disp.dance != .none {
-                                                    _ = g_map_state.swift.consume_dance_started();
-                                                    fire_swift_dance_cue(disp.dance);
+                                                case .claimed_press: {
+                                                    if !g_map_state.dragging {
+                                                        g_map_state.auto_scroll_target = null;
+                                                        g_map_state.auto_scroll_level = null;
+                                                        g_map_state.scroll_vel = 0.0;
+                                                    }
+                                                    push_to_ui = false;
+                                                }
+                                                case .not_medallion: {
+                                                    if !g_map_state.dragging and g_map_state.medallions.can_background_scroll() {
+                                                        g_map_state.on_pointer_down(d.pointer.value, flat_pos.y, flat_pos.x);
+                                                    } else {
+                                                        push_to_ui = false;
+                                                    }
                                                 }
                                             }
-                                            match uout {
-                                                case .launch: |lv| {
-                                                    if !g_capture { haptic_tap(); }
-                                                    if lv == g_session.frontier() {
-                                                        fl_busy := g_map_state.unlock_anim_level != null;
-                                                        pl_busy := g_map_state.star_improve != null;
-                                                        _ = g_map_state.swift.trigger_flutter(map_clock, false, fl_busy, pl_busy);
-                                                        if tip_mark_bit(*g_session.save.seen_tips, TIP_MAP_START) and !g_capture {
-                                                            g_session.flush_save();
+                                        } else {
+                                            can_scroll := !g_map_state.dragging and g_map_state.medallions.can_background_scroll();
+                                            if can_scroll and math.abs(g_map_state.scroll_vel) > MED_CATCH_VEL * med_s {
+                                                g_map_state.on_catch_scroll_down(d.pointer.value, flat_pos.y);
+                                                push_to_ui = false;
+                                            } else if can_scroll {
+                                                g_map_state.on_pointer_down(d.pointer.value, flat_pos.y, flat_pos.x);
+                                            } else {
+                                                push_to_ui = false;
+                                            }
+                                        }
+                                    }
+                                }
+                                case .pointerMove: |d| {
+                                    move_dt : f32 = if g_map_move_last_ptr == d.pointer.value and g_map_move_last_ns > 0 and d.header.timeNs > g_map_move_last_ns
+                                        then math.clamp((((d.header.timeNs - g_map_move_last_ns) as f64) / 1_000_000_000.0) as f32, 0.001 as f32, 0.05 as f32)
+                                        else math.max(g_delta_time, 0.001 as f32);
+                                    g_map_move_last_ptr = d.pointer.value;
+                                    g_map_move_last_ns = d.header.timeNs;
+                                    if g_map_state.globes.on_pointer_move(d.pointer.value, d.position, map_clock) {
+                                        push_to_ui = false;
+                                    } else {
+                                        flat_pos := map_cam.unproject(d.position);
+                                        if g_map_state.medallions.captures_pointer(d.pointer.value) {
+                                            mov := g_map_state.medallions.on_pointer_move(
+                                                d.pointer.value, flat_pos, g_map_state.scroll_y, 0.0, med_s);
+                                            if pl := mov.pluck { fire_med_pluck(pl); }
+                                            if ha := mov.haptic { fire_med_haptic(ha); }
+                                            match mov.kind {
+                                                case .handoff_to_scroll: {
+                                                    g_map_state.map_scroll_to_medallion_handoff(
+                                                        d.pointer.value, flat_pos.y, mov.total_dy,
+                                                        move_dt, mov.press_elapsed);
+                                                    g_map_state.medallions.sync_pull_scroll(g_map_state.scroll_y, med_s);
+                                                }
+                                                case .scroll_active: {
+                                                    g_map_state.on_pointer_move(d.pointer.value, flat_pos.y, move_dt, flat_pos.x);
+                                                    g_map_state.medallions.sync_pull_scroll(g_map_state.scroll_y, med_s);
+                                                }
+                                                else: {}
+                                            }
+                                            push_to_ui = false;
+                                        } else {
+                                            g_map_state.on_pointer_move(d.pointer.value, flat_pos.y, move_dt, flat_pos.x);
+                                            if g_map_state.dragging and g_map_state.pointer == d.pointer.value {
+                                                g_map_state.medallions.sync_pull_scroll(g_map_state.scroll_y, med_s);
+                                            }
+                                        }
+                                    }
+                                }
+                                case .pointerUp: |d| {
+                                    if g_map_move_last_ptr == d.pointer.value {
+                                        g_map_move_last_ptr = null;
+                                    }
+                                    grev := g_map_state.globes.on_pointer_up(d.pointer.value, d.position, map_clock, g_reduce_motion);
+                                    match grev {
+                                        case .toggle: |gidx| {
+                                            if gidx == GLOBE_SFX {
+                                                g_session.toggle_sfx();
+                                            } else {
+                                                g_session.toggle_music();
+                                            }
+                                            audio_set_volumes(g_session.save.sfx_volume, g_session.save.music_volume);
+                                            audio_apply_settings(
+                                                g_session.save.sfx_on and !g_capture,
+                                                g_session.save.music_on and !g_capture);
+                                            audio_set_cord_stretch(0.0, 0.0, 0.0);
+                                            if !g_capture { haptic_tap(); }
+                                            sfx_ui_tap();
+                                            g_pos := map_cam.unproject(g_map_state.globes.globes[gidx].pos);
+                                            g_map_state.notify_swift_noise(
+                                                .globe_mute, g_pos, 0.64, false, null,
+                                                map_clock, med_s, g_session.save.sfx_on and !g_capture, g_reduce_motion,
+                                            );
+                                            push_to_ui = false;
+                                        }
+                                        case .catch_release: {
+                                            audio_set_cord_stretch(0.0, 0.0, 0.0);
+                                            push_to_ui = false;
+                                        }
+                                        case .drag_release: |gidx| {
+                                            if gidx == GLOBE_SFX {
+                                                g_session.set_sfx_volume(g_session.save.sfx_volume, !g_capture);
+                                            } else {
+                                                g_session.set_music_volume(g_session.save.music_volume, !g_capture);
+                                            }
+                                            audio_set_volumes(g_session.save.sfx_volume, g_session.save.music_volume);
+                                            audio_apply_settings(
+                                                g_session.save.sfx_on and !g_capture,
+                                                g_session.save.music_on and !g_capture);
+                                            audio_set_cord_stretch(0.0, 0.0, 0.0);
+                                            push_to_ui = false;
+                                        }
+                                        case .none: {
+                                            if g_map_state.medallions.captures_pointer(d.pointer.value) {
+                                                was_scroll_owner := g_map_state.pointer == d.pointer.value;
+                                                unlocked_lv := g_session.unlocked();
+                                                uout := g_map_state.medallions.on_pointer_up(
+                                                    d.pointer.value, unlocked_lv, med_s, g_reduce_motion);
+                                                if was_scroll_owner {
+                                                    _ = g_map_state.on_pointer_up(d.pointer.value);
+                                                }
+                                                if disp := map_dispatch_medallion_up_note(
+                                                    g_map_state, uout, unlocked_lv,
+                                                    root_frame, map_clock, g_safe_insets, g_fold, g_reduce_motion,
+                                                    g_session.save.sfx_on and !g_capture,
+                                                ) {
+                                                    audio_play_map_note(
+                                                        disp.note.level_idx, disp.note.instrument,
+                                                        disp.note.unlocked, disp.note.pull_strength);
+                                                    if disp.dance != .none {
+                                                        _ = g_map_state.swift.consume_dance_started();
+                                                        fire_swift_dance_cue(disp.dance);
+                                                    }
+                                                }
+                                                match uout {
+                                                    case .launch: |lv| {
+                                                        if !g_capture { haptic_tap(); }
+                                                        if lv == g_session.frontier() {
+                                                            fl_busy := g_map_state.unlock_anim_level != null;
+                                                            pl_busy := g_map_state.star_improve != null;
+                                                            _ = g_map_state.swift.trigger_flutter(map_clock, false, fl_busy, pl_busy);
+                                                            if tip_mark_bit(*g_session.save.seen_tips, TIP_MAP_START) and !g_capture {
+                                                                g_session.flush_save();
+                                                            }
+                                                        }
+                                                        g_map_state.stop_all_pointers(med_s);
+                                                        _ = g_session.play_level(lv);
+                                                    }
+                                                    case .note_tap: |lv| {
+                                                        if !g_capture { haptic_soft(0.22); }
+                                                        if lv == g_session.frontier() {
+                                                            fl_busy := g_map_state.unlock_anim_level != null;
+                                                            pl_busy := g_map_state.star_improve != null;
+                                                            _ = g_map_state.swift.trigger_flutter(map_clock, false, fl_busy, pl_busy);
                                                         }
                                                     }
-                                                    g_map_state.stop_all_pointers(med_s);
-                                                    _ = g_session.play_level(lv);
-                                                }
-                                                case .note_tap: |lv| {
-                                                    if !g_capture { haptic_soft(0.22); }
-                                                    if lv == g_session.frontier() {
-                                                        fl_busy := g_map_state.unlock_anim_level != null;
-                                                        pl_busy := g_map_state.star_improve != null;
-                                                        _ = g_map_state.swift.trigger_flutter(map_clock, false, fl_busy, pl_busy);
+                                                    case .locked_shake: |lv| {
+                                                        if !g_capture { haptic_soft(0.35); }
+                                                        mpos := map_level_node_screen_pos(lv, root_frame, g_map_state.scroll_y, g_safe_insets, g_fold);
+                                                        g_map_state.notify_swift_noise(
+                                                            .medallion_locked, mpos, 0.68, false, lv,
+                                                            map_clock, med_s, g_session.save.sfx_on and !g_capture, g_reduce_motion,
+                                                        );
                                                     }
+                                                    case .pull_released: {}
+                                                    case .none: {}
                                                 }
-                                                case .locked_shake: |lv| {
-                                                    if !g_capture { haptic_soft(0.35); }
-                                                    mpos := map_level_node_screen_pos(lv, root_frame, g_map_state.scroll_y, g_safe_insets, g_fold);
+                                                push_to_ui = false;
+                                            } else {
+                                                flat_pos := map_cam.unproject(d.position);
+                                                was_map_drag := g_map_state.dragging and g_map_state.pointer == d.pointer.value;
+                                                if g_map_state.on_pointer_up(d.pointer.value) {
+                                                    g_root.queue.push(.pointerCancel(d));
+                                                    push_to_ui = false;
+                                                } else if was_map_drag
+                                                    and g_session.all_cleared()
+                                                    and !g_map_state.shrine_awaken.is_blocking_tap()
+                                                    and g_map_state.shrine_choir.victory_phase == .none
+                                                    and !g_map_state.shrine_choir.mate_ceremony_active
+                                                    and try_shrine_tap(d.position, flat_pos, root_frame, *map_m, *map_cam, med_s)
+                                                {
+                                                    tap_res := g_map_state.shrine_anim.trigger_sun_beam(map_clock, g_session.completed_count());
+                                                    lh_hz : [3]f32 = .[ 0.0, 0.0, 0.0 ];
+                                                    for j in 0..math.clamp(tap_res.lh_count, 0 as i64, 3 as i64) {
+                                                        lh_hz[j] = shrine_midi_to_hz(tap_res.lh_notes[j]);
+                                                    }
+                                                    audio_play_shrine_note(
+                                                        tap_res.freq_hz, tap_res.beam_power,
+                                                        tap_res.motif_complete or tap_res.cadence_hit,
+                                                        lh_hz, tap_res.lh_count, tap_res.lh_step_s, tap_res.lh_gain,
+                                                    );
+                                                    if !g_capture {
+                                                        haptic_soft(if tap_res.mistake == .ominous_break then 0.55 else 0.45);
+                                                    }
+                                                    g_map_state.shrine_choir.on_shrine_tap(
+                                                        tap_res, *g_map_state.shrine_anim.rhythm, map_clock, g_reduce_motion,
+                                                    );
+                                                    if g_map_state.shrine_choir.victory_phase != .none {
+                                                        g_map_state.shrine_anim.rhythm = .{};
+                                                    }
+                                                    if g_map_state.shrine_choir.consume_mate_unlocked() {
+                                                        g_map_state.shrine_anim.rhythm = .{};
+                                                        if g_capture {
+                                                            g_session.save.shrine_mate_unlocked = true;
+                                                        } else {
+                                                            _ = g_session.unlock_shrine_mate();
+                                                            haptic_soft(0.65);
+                                                        }
+                                                    }
+                                                    push_to_ui = false;
+                                                } else if was_map_drag and g_map_state.try_bird_tap(flat_pos, d.position, map_clock, med_s) {
+                                                    push_to_ui = false;
+                                                } else if was_map_drag
+                                                    and g_map_state.drag_moved <= DRAG_TAP_SLOP
+                                                    and g_map_state.drag_max_disp <= DRAG_TAP_SLOP
+                                                {
                                                     g_map_state.notify_swift_noise(
-                                                        .medallion_locked, mpos, 0.68, false, lv,
+                                                        .map_tap, flat_pos, 0.62, false, null,
                                                         map_clock, med_s, g_session.save.sfx_on and !g_capture, g_reduce_motion,
                                                     );
                                                 }
-                                                case .pull_released: {}
-                                                case .none: {}
-                                            }
-                                            push_to_ui = false;
-                                        } else {
-                                            flat_pos := map_cam.unproject(d.position);
-                                            was_map_drag := g_map_state.dragging and g_map_state.pointer == d.pointer.value;
-                                            if g_map_state.on_pointer_up(d.pointer.value) {
-                                                g_root.queue.push(.pointerCancel(d));
-                                                push_to_ui = false;
-                                            } else if was_map_drag
-                                                and g_session.all_cleared()
-                                                and !g_map_state.shrine_awaken.is_blocking_tap()
-                                                and g_map_state.shrine_choir.victory_phase == .none
-                                                and !g_map_state.shrine_choir.mate_ceremony_active
-                                                and try_shrine_tap(d.position, flat_pos, root_frame, *map_m, *map_cam, med_s)
-                                            {
-                                                tap_res := g_map_state.shrine_anim.trigger_sun_beam(map_clock, g_session.completed_count());
-                                                lh_hz : [3]f32 = .[ 0.0, 0.0, 0.0 ];
-                                                for j in 0..math.clamp(tap_res.lh_count, 0 as i64, 3 as i64) {
-                                                    lh_hz[j] = shrine_midi_to_hz(tap_res.lh_notes[j]);
-                                                }
-                                                audio_play_shrine_note(
-                                                    tap_res.freq_hz, tap_res.beam_power,
-                                                    tap_res.motif_complete or tap_res.cadence_hit,
-                                                    lh_hz, tap_res.lh_count, tap_res.lh_step_s, tap_res.lh_gain,
-                                                );
-                                                if !g_capture {
-                                                    haptic_soft(if tap_res.mistake == .ominous_break then 0.55 else 0.45);
-                                                }
-                                                g_map_state.shrine_choir.on_shrine_tap(
-                                                    tap_res, *g_map_state.shrine_anim.rhythm, map_clock, g_reduce_motion,
-                                                );
-                                                if g_map_state.shrine_choir.victory_phase != .none {
-                                                    g_map_state.shrine_anim.rhythm = .{};
-                                                }
-                                                if g_map_state.shrine_choir.consume_mate_unlocked() {
-                                                    g_map_state.shrine_anim.rhythm = .{};
-                                                    if g_capture {
-                                                        g_session.save.shrine_mate_unlocked = true;
-                                                    } else {
-                                                        _ = g_session.unlock_shrine_mate();
-                                                        haptic_soft(0.65);
-                                                    }
-                                                }
-                                                push_to_ui = false;
-                                            } else if was_map_drag and g_map_state.try_bird_tap(flat_pos, map_clock, med_s) {
-                                                push_to_ui = false;
-                                            } else if was_map_drag
-                                                and g_map_state.drag_moved <= DRAG_TAP_SLOP
-                                                and g_map_state.drag_max_disp <= DRAG_TAP_SLOP
-                                            {
-                                                g_map_state.notify_swift_noise(
-                                                    .map_tap, flat_pos, 0.62, false, null,
-                                                    map_clock, med_s, g_session.save.sfx_on and !g_capture, g_reduce_motion,
-                                                );
                                             }
                                         }
                                     }
                                 }
-                            }
-                            case .pointerCancel: |d| {
-                                if g_map_state.globes.on_pointer_cancel(d.pointer.value) {
-                                    push_to_ui = false;
-                                } else if g_map_state.medallions.captures_pointer(d.pointer.value) {
-                                    g_map_state.medallions.on_pointer_cancel(d.pointer.value, med_s);
-                                    g_map_state.on_pointer_cancel(d.pointer.value);
-                                    push_to_ui = false;
-                                } else {
-                                    g_map_state.on_pointer_cancel(d.pointer.value);
+                                case .pointerCancel: |d| {
+                                    if g_map_move_last_ptr == d.pointer.value {
+                                        g_map_move_last_ptr = null;
+                                    }
+                                    if g_map_state.globes.on_pointer_cancel(d.pointer.value) {
+                                        push_to_ui = false;
+                                    } else if g_map_state.medallions.captures_pointer(d.pointer.value) {
+                                        g_map_state.medallions.on_pointer_cancel(d.pointer.value, med_s);
+                                        g_map_state.on_pointer_cancel(d.pointer.value);
+                                        push_to_ui = false;
+                                    } else {
+                                        g_map_state.on_pointer_cancel(d.pointer.value);
+                                    }
                                 }
+                                case .scroll: |s| {
+                                    if g_guide != null { g_guide.yield(); }
+                                    g_map_state.on_wheel(s.delta.y, root_frame, g_safe_insets, g_fold);
+                                    g_map_state.medallions.sync_pull_scroll(g_map_state.scroll_y, med_s);
+                                }
+                                else: {}
                             }
-                            case .scroll: |s| {
-                                if g_guide != null { g_guide.yield(); }
-                                g_map_state.on_wheel(s.delta.y, root_frame, g_safe_insets, g_fold);
-                                g_map_state.medallions.sync_pull_scroll(g_map_state.scroll_y, med_s);
-                            }
-                            else: {}
                         }
                     } else {
                         if board_gesture(*input_ev) {
@@ -3500,6 +3856,7 @@ private frame :: () {
         start_level(g_session.level);
     }
 
+    audio_tick();
     inline if @host.os == .android {
         android_audio_watchdog(g_delta_time);
     }
@@ -3528,6 +3885,9 @@ private frame :: () {
             }
             if g_back.phase != .tracking {
                 step_board_simulation(g_delta_time, true);
+            } else {
+                if g_motion != null { g_motion.clock += g_delta_time; }
+                if g_conductor != null { g_conductor.tick(g_delta_time, 0.0); }
             }
             ce := g_fx.tactical.poll_events();
             if ce.pip_1 {
@@ -3540,6 +3900,7 @@ private frame :: () {
         }
 
         if g_anim != null and (g_anim.active or g_anim_prev_active) and g_anim.move.rounds.len > 0 {
+            has_tl_sfx := g_anim.move.timelines.len == g_anim.move.rounds.len and g_anim.move.total_dur > 0.0;
             started := if !g_anim.active
                 then g_anim.move.rounds.len
                 else move_rounds_started(*g_anim.move, g_anim.elapsed);
@@ -3547,7 +3908,8 @@ private frame :: () {
                 if prev_r := g_sfx_wave_round {
                     if prev_r < g_anim.move.rounds.len {
                         prev_rd : *AnimRound = *g_anim.move.rounds.items[prev_r];
-                        fire_ready_round_waves(prev_rd, null);
+                        prev_tl : ?*RoundTimeline = if has_tl_sfx then *g_anim.move.timelines.items[prev_r] else null;
+                        fire_ready_round_waves(prev_rd, prev_tl, null);
                     }
                 }
                 ridx := g_round_sfx_fired;
@@ -3571,8 +3933,10 @@ private frame :: () {
             if wr := g_sfx_wave_round {
                 if wr < g_anim.move.rounds.len {
                     rd : *AnimRound = *g_anim.move.rounds.items[wr];
-                    clear_e := g_anim.elapsed - round_start_time(*g_anim.move, wr);
-                    fire_ready_round_waves(rd, if !g_anim.active then null else clear_e);
+                    wr_tl : ?*RoundTimeline = if has_tl_sfx then *g_anim.move.timelines.items[wr] else null;
+                    wr_t0 := if t := wr_tl { t.start_time } else { round_start_time(*g_anim.move, wr) };
+                    clear_e := g_anim.elapsed - wr_t0;
+                    fire_ready_round_waves(rd, wr_tl, if !g_anim.active then null else clear_e);
                 }
             }
             if !g_anim.active {
@@ -3613,126 +3977,7 @@ private frame :: () {
 
     clock := if g_motion != null then g_motion.clock else 0.0;
 
-    if g_session.in_menu != g_prev_in_menu {
-        g_map_state.stop_all_pointers(map_med_scale(root_frame, g_safe_insets, g_fold));
-        g_drag.clear();
-        g_sel.clear();
-        if g_tactical != null { g_tactical.reset(); }
-        sfx_stop_tac_tension();
-
-        from_swipe := g_session.in_menu and g_back.phase == .settle_commit;
-        if !from_swipe {
-            if g_session.in_menu and g_back.phase != .idle { g_back.reset(); }
-            g_trans_dir = if g_session.in_menu then .to_menu else .to_game;
-            g_trans_curve = .timed;
-            g_trans_dur = active_zoom_dur(g_trans_dir, g_reduce_motion);
-            g_trans_t0 = clock;
-        }
-        g_prev_in_menu = g_session.in_menu;
-        if g_session.in_menu {
-            g_pending_shrine_clear = false;
-            cancel_endgame_combo_and_commit();
-            g_pending_board_clear = true;
-            if g_conductor != null {
-                g_conductor.foresight_expired();
-                g_conductor.begin_turn();
-            }
-            g_banner_prev_up = true;
-            if u := g_session.just_unlocked_level {
-                g_pending_unlock_level = u;
-                g_map_state.arm_pending_unlock(u);
-                g_session.just_unlocked_level = null;
-                g_session.just_improved = null;
-            } else if si := g_session.just_improved {
-                g_pending_star_improve = si;
-                g_map_state.arm_pending_star_improve(si);
-                g_session.just_improved = null;
-            }
-            if g_session.all_cleared() and !save_tip_seen(g_session.save, TIP_SHRINE_AWAKENED) {
-                g_map_state.shrine_awaken.arm();
-            }
-            if !from_swipe {
-                g_pending_post_zoom_at = clock + g_trans_dur + 0.10;
-                _ = g_map_state.snap_layout(root_frame, g_safe_insets, g_fold);
-                g_map_state.focus_level(g_session.level, root_frame, false, g_safe_insets, g_fold, g_session);
-                refresh_map_shrine_visibility(root_frame, clock);
-                capture_map_zoom_start(g_session.level, root_frame);
-                g_prev_map_scroll_y = g_map_state.scroll_y;
-            } else {
-                g_pending_post_zoom_at = null;
-            }
-            launch_hud_to_map_handoff(root_frame, clock);
-            if g_guide != null { g_guide.on_map_entered(); }
-        } else {
-            g_pending_board_clear = false;
-            audio_set_cord_stretch(0.0, 0.0, 0.0);
-            pioneer_snap := PioneerScreenSnapshot{};
-            pioneer_from_hud := g_hud_flock != null and g_hud_flock.owns_pioneer();
-            pioneer_hud_sc : f32 = 1.14;
-            if pioneer_from_hud {
-                pioneer_hud_sc = g_hud_flock.pioneer_live_scale_mul();
-                pioneer_snap = PioneerScreenSnapshot{
-                    screen_pos = g_hud_flock.pioneer_live_screen_pos(),
-                    z = g_hud_flock.pioneer.body.z,
-                    heading = g_hud_flock.pioneer.body.heading,
-                    speed = g_hud_flock.pioneer.body.speed,
-                    wing_phase = g_hud_flock.pioneer.body.wing_phase,
-                    valid = true,
-                };
-            } else if g_map_state != null {
-                pioneer_snap = map_pioneer_live_screen_snapshot(
-                    g_map_state, g_session, root_frame, clock, g_safe_insets, g_fold, g_reduce_motion, g_guide);
-            }
-            cl_lv := math.clamp(g_session.level, 1, LEVEL_COUNT);
-            old_s := save_level_stars(g_session.save, cl_lv);
-            cl_s := math.clamp(old_s as i64, 0, 3) as u8;
-            level_snaps : [3]PioneerScreenSnapshot;
-            for k in 0..3 { level_snaps[k] = .{}; }
-            if g_map_state != null and cl_s > 0 {
-                map_level_sparrows_screen_snapshots(
-                    g_map_state, g_session, cl_lv, cl_s as i64,
-                    root_frame, clock, g_safe_insets, g_fold, g_reduce_motion, g_guide, *level_snaps);
-            }
-            if g_map_state != null {
-                for i in 0..LEVEL_COUNT { g_map_state.level_handoff_mask[i] = 0; }
-                if cl_s > 0 {
-                    g_map_state.level_handoff_mask[cl_lv - 1] = (((1 as u8) << cl_s) - 1);
-                }
-                g_map_state.globes.clear_vol_indicators();
-            }
-            if g_back.phase != .idle { g_back.reset(); }
-            capture_map_zoom_start(cl_lv, root_frame);
-            g_pending_post_zoom_at = null;
-            g_pending_unlock_level = null;
-            g_pending_star_improve = null;
-            g_map_state.clear_star_improve();
-            g_map_state.swift.reset_events();
-            g_pending_shrine_clear = true;
-            if g_orient != null { g_orient.seeded = false; }
-            if g_board_trans != null {
-                g_board_trans.reset();
-                g_board_trans.update(root_frame, g_safe_insets, g_fold, 0.0, g_reduce_motion, hinge_ptr);
-            }
-            if g_hud_flock != null {
-                g_hud_flock.reset_for_level(cl_lv, cl_s, g_board.twist.total > 0);
-                rl := current_hud_roost_layout(root_frame, clock);
-                cs_hud := math.max(24.0 as f32, rl.star_diam * HUD_SPARROW_CS_MUL);
-                cs_map := MAP_SWIFT_CELL_S * math.max(0.1 as f32, map_med_scale(root_frame, g_safe_insets, g_fold));
-                if pioneer_snap.valid {
-                    p_start_sc : f32 = if pioneer_from_hud then pioneer_hud_sc else (cs_map * pioneer_snap.cam_k) / cs_hud;
-                    g_hud_flock.begin_pioneer_enter_hud(
-                        pioneer_snap.screen_pos, pioneer_snap.z, pioneer_snap.heading,
-                        pioneer_snap.speed, pioneer_snap.wing_phase, *rl, g_reduce_motion, p_start_sc);
-                } else {
-                    g_hud_flock.seed_pioneer_perched_hud(*rl);
-                }
-                g_hud_flock.begin_escort_enter_hud(cl_s, *level_snaps, *rl, g_reduce_motion, cs_map);
-                if g_map_state != null {
-                    g_map_state.pioneer_owned_by_hud = g_hud_flock.owns_pioneer();
-                }
-            }
-        }
-    }
+    handle_menu_transition(root_frame, clock, hinge_ptr);
 
     if !pinned and g_back.is_active() {
         apply_swipe_back_out(g_back.tick(g_delta_time), root_frame);
@@ -3763,7 +4008,7 @@ private frame :: () {
     if pz := g_pending_post_zoom_at {
         post_zoom_ready = clock >= pz;
     }
-    pioneer_busy_ret := g_hud_flock != null and g_hud_flock.pioneer_returning();
+    pioneer_busy_ret := g_hud_flock != null and (g_hud_flock.pioneer_returning() or g_hud_flock.handoff_active);
     if g_session.in_menu and g_trans_dir == .idle and post_zoom_ready and !pioneer_busy_ret {
         g_pending_post_zoom_at = null;
         if g_pending_unlock_level != null {
@@ -3778,12 +4023,18 @@ private frame :: () {
         }
     }
 
+    board_ticked_this_frame := false;
     if !g_session.in_menu and g_hud_flock != null and !pinned {
+        board_ticked_this_frame = true;
         roost_lay := current_hud_roost_layout(root_frame, clock);
         if g_hud_flock.pioneer.state == .hidden {
             g_hud_flock.seed_pioneer_perched_hud(*roost_lay);
         }
+        done_now := banner_up(g_board, g_anim);
         disp_score := if g_fx != null then g_fx.arch.display_score else g_board.score;
+        if done_now and level_status(g_board) == .won {
+            disp_score = math.max(disp_score, g_board.score);
+        }
         obj_met := g_board.twist.total <= 0 or (if g_fx != null then g_fx.arch.objective_remaining <= 0 else objective_remaining(*g_board.twist) <= 0);
         hf_ev := g_hud_flock.sync_and_tick_board(
             *roost_lay, disp_score, g_board.target_2, g_board.target_3, obj_met, g_reduce_motion, g_delta_time);
@@ -3802,8 +4053,7 @@ private frame :: () {
             }
         }
 
-        // Zero-modal end-of-level flow: brief celebratory ruffle breath on win, hectic camera-dive on loss, then smooth zoom to map!
-        done_now := banner_up(g_board, g_anim);
+        // Zero-modal end-of-level flow: celebratory ruffle on win, camera-dive on loss, then zoom to map.
         if done_now and !g_banner_prev_up {
             if level_status(g_board) == .won {
                 sfx_win();
@@ -3822,14 +4072,13 @@ private frame :: () {
         if done_now and !g_capture {
             if g_hud_flock.win_breath_ready(g_reduce_motion) or g_hud_flock.loss_escape_ready(g_reduce_motion) {
                 g_session.to_menu();
+                handle_menu_transition(root_frame, clock, hinge_ptr);
             }
         }
         g_banner_prev_up = done_now;
     }
 
-    if g_map_state != null {
-        g_map_state.pioneer_owned_by_hud = g_hud_flock != null and g_hud_flock.owns_pioneer();
-    }
+    sync_pioneer_owned_by_hud();
     if g_session.in_menu or g_trans_dir != .idle {
         map_spec_now := g_map_state.resolve_layout(root_frame, g_safe_insets, g_fold, g_reduce_motion);
         if !pinned {
@@ -3849,24 +4098,41 @@ private frame :: () {
             if g_hinge.is_active() and g_fold.orientation != .none {
                 g_map_state.globes.step_hinge(g_delta_time, *g_hinge, motion_s.g2.x, -motion_s.g2.y, -1.0, g_reduce_motion);
             }
-            gev := g_map_state.globes.step(g_delta_time, root_frame, motion_s, g_reduce_motion);
-            pull := globes_pull_volume(*g_map_state.globes);
-            if pull.active and !g_capture {
-                prev_sfx_on := g_session.save.sfx_on;
-                prev_music_on := g_session.save.music_on;
-                if pull.globe == GLOBE_SFX {
-                    g_session.set_sfx_volume(pull.volume, false);
-                } else {
-                    g_session.set_music_volume(pull.volume, false);
+            gev := g_map_state.globes.step(
+                g_delta_time, root_frame, motion_s, g_reduce_motion,
+                null, g_session.save.sfx_on, g_session.save.music_on);
+            any_pull := false;
+            best_pull := GlobePullVolume{};
+            prev_sfx_on := g_session.save.sfx_on;
+            prev_music_on := g_session.save.music_on;
+            for gi in 0..GLOBE_COUNT {
+                if gp := globe_pull_volume(*g_map_state.globes, gi) {
+                    if !g_capture {
+                        if gi == GLOBE_SFX {
+                            g_session.set_sfx_volume(gp.volume, false);
+                        } else {
+                            g_session.set_music_volume(gp.volume, false);
+                        }
+                    }
+                    if !any_pull or gp.tension > best_pull.tension {
+                        best_pull = gp;
+                    }
+                    any_pull = true;
                 }
+            }
+            if any_pull and !g_capture {
                 audio_set_volumes(g_session.save.sfx_volume, g_session.save.music_volume);
                 if g_session.save.sfx_on != prev_sfx_on or g_session.save.music_on != prev_music_on {
                     audio_apply_settings(
                         g_session.save.sfx_on and !g_capture,
                         g_session.save.music_on and !g_capture);
                 }
-                gain_scale : f32 = if pull.globe == GLOBE_SFX then math.max(0.18, pull.volume) else 0.55;
-                audio_set_cord_stretch(pull.tension, pull.pull_vel, gain_scale);
+                if g_session.save.sfx_on {
+                    gain_scale : f32 = if best_pull.globe == GLOBE_SFX then 1.0 else 0.55;
+                    audio_set_cord_stretch(best_pull.tension, best_pull.pull_vel, gain_scale);
+                } else {
+                    audio_set_cord_stretch(0.0, 0.0, 0.0);
+                }
             } else {
                 audio_set_cord_stretch(0.0, 0.0, 0.0);
             }
@@ -3910,11 +4176,14 @@ private frame :: () {
                 g_map_state.globes.globes[GLOBE_MUSIC].vel = Point{ x = -380.0 * s, y = -30.0 * s };
                 g_map_state.globes.globes[GLOBE_MUSIC].asleep = false;
             }
-            mev := g_map_state.medallions.tick(g_delta_time, med_s, g_map_state.scroll_y);
+            mev := g_map_state.medallions.tick(g_delta_time, med_s, g_map_state.scroll_y, g_reduce_motion);
             for k in 0..mev.pluck_count { fire_med_pluck(mev.plucks[k]); }
             for k in 0..mev.haptic_count { fire_med_haptic(mev.haptics[k]); }
 
-            sev := g_map_state.tick_swift(g_delta_time, root_frame, clock, g_safe_insets, g_fold, g_reduce_motion, g_session, g_guide, sfx_live);
+            sev := g_map_state.tick_swift(
+                g_delta_time, root_frame, clock, g_safe_insets, g_fold,
+                g_reduce_motion, g_session, g_guide, sfx_live,
+                *map_spec_now, *map_m_now, *map_cam_now);
             if sev.arrived and !g_capture { haptic_soft(0.35); }
             if sev.gem_pass and !g_capture { haptic_medium_at(0.6); }
             for k in 0..sev.star_lit_count {
@@ -3962,8 +4231,13 @@ private frame :: () {
             }
             rf_active := g_hud_flock != null and g_hud_flock.handoff_active;
             if rf_active {
-                hlv := g_hud_flock.handoff_level;
-                med_pt := map_level_node_screen_pos(hlv, root_frame, g_map_state.scroll_y, g_safe_insets, g_fold);
+                hlv := math.clamp(g_hud_flock.handoff_level, 1, LEVEL_COUNT);
+                ho_anchors : [LEVEL_COUNT]Point;
+                ho_radii : [LEVEL_COUNT]f32;
+                map_node_anchors_for_metrics(map_m_now, root_frame, *ho_anchors, *ho_radii, g_session);
+                med_base := Point{ x = ho_anchors[hlv - 1].x, y = ho_anchors[hlv - 1].y - g_map_state.scroll_y };
+                med_off := g_map_state.medallions.nodes[hlv - 1].u;
+                med_pt := Point{ x = med_base.x + med_off.x, y = med_base.y + med_off.y };
                 med_r := map_node_radius(g_session, hlv, med_s);
                 cam_p_ho : ?*MapCamera = if map_cam_now.active then *map_cam_now else null;
                 can_merge_ho := g_session.in_menu and g_trans_dir == .idle;
@@ -3981,24 +4255,64 @@ private frame :: () {
                     }
                 }
             }
-            if g_session.in_menu and g_hud_flock != null and g_hud_flock.has_escaping_slots() {
+            if !board_ticked_this_frame and g_session.in_menu and g_hud_flock != null and g_hud_flock.has_escaping_slots() {
                 g_hud_flock.tick_escaping_slots(med_s, g_reduce_motion, g_delta_time);
             }
             pioneer_ret_active := g_hud_flock != null and g_hud_flock.pioneer_returning();
             if pioneer_ret_active {
+                can_host_shrine := g_map_state.shrine_on_screen
+                    and g_session != null
+                    and ((g_session.all_cleared() and g_map_state.shrine_awaken.lit) or g_session.shrine_mate_unlocked());
+                if can_host_shrine and !g_hud_flock.pioneer.return_to_shrine
+                    and g_pending_unlock_level == null
+                    and (g_session.just_unlocked_level == null)
+                {
+                    g_hud_flock.pioneer.return_to_shrine = true;
+                }
+                to_shrine_now := g_hud_flock.pioneer.return_to_shrine and can_host_shrine;
                 ret_cam_k : f32 = 1.0;
                 ret_tgt := map_pioneer_return_screen_target(
                     g_map_state, g_session,
                     g_hud_flock.pioneer.return_level,
-                    g_hud_flock.pioneer.return_to_shrine,
-                    root_frame, clock, g_safe_insets, g_fold, g_reduce_motion, *ret_cam_k);
+                    to_shrine_now,
+                    root_frame, clock, g_safe_insets, g_fold, g_reduce_motion, *ret_cam_k,
+                    *map_spec_now, *map_m_now, *map_cam_now);
                 cam_p_pr : ?*MapCamera = if map_cam_now.active then *map_cam_now else null;
                 can_merge_pioneer := g_session.in_menu and g_trans_dir == .idle;
                 if g_hud_flock.tick_pioneer_return(
                     ret_tgt, ret_cam_k, med_s, g_map_state.scroll_y,
-                    cam_p_pr, *g_map_state.swift, can_merge_pioneer, g_delta_time, g_map_state.shrine_on_screen)
+                    cam_p_pr, *g_map_state.swift, can_merge_pioneer, g_delta_time, can_host_shrine)
                 {
-                    g_map_state.pioneer_owned_by_hud = false;
+                    if to_shrine_now {
+                        p_vis_post := g_hud_flock.pioneer_live_screen_pos();
+                        p_head_post := g_hud_flock.pioneer.body.heading;
+                        p_wph_post := g_hud_flock.pioneer.body.wing_phase;
+                        scfg_pr := ShrineDrawConfig{
+                            col_x = map_m_now.col_x,
+                            col_w = map_m_now.col_w,
+                            art_y = map_shrine_art_y(
+                                root_frame.origin.y, *map_m_now, g_map_state.scroll_y,
+                                g_map_state.overscroll_stretch_band,
+                                g_assets != null and g_assets.map_top_ext_tex != 0),
+                            art_h = map_m_now.art_h,
+                            scale_s = med_s,
+                            view_w = math.max(1.0, root_frame.size.width),
+                            view_h = math.max(1.0, root_frame.size.height),
+                            clock = clock,
+                            reduce_motion = g_reduce_motion,
+                            landscape_t = g_map_state.persp.landscape_sp.val,
+                            sensor_roll = g_map_state.persp.sensor_roll,
+                            sensor_pitch = g_map_state.persp.sensor_pitch,
+                            lit = g_session.all_cleared() and g_map_state.shrine_awaken.lit,
+                            mate_unlocked = g_session.shrine_mate_unlocked(),
+                        };
+                        rig_pr := shrine_compute_camera(*scfg_pr, cam_p_pr);
+                        fwd_pr := Point{ x = -math.sin(p_head_post), y = -math.cos(p_head_post) };
+                        g_map_state.shrine_choir.accept_pioneer_handoff(
+                            *rig_pr, p_vis_post, fwd_pr, p_wph_post, clock, g_reduce_motion);
+                        g_map_state.swift.mark_member_shrine_hosted(0);
+                    }
+                    sync_pioneer_owned_by_hud();
                     if !g_capture { haptic_soft(0.25); }
                 }
             }
@@ -4007,27 +4321,30 @@ private frame :: () {
                 battle_ready := g_shrine_live_taps > 0
                     or (choir_b.act == .standoff and choir_b.standoff_phase == .chase_evade and choir_b.standoff_t >= 0.34)
                     or clock >= 4.20;
-                if g_shrine_live_mode == .battle and battle_ready and clock >= g_shrine_live_next_t {
-                    r := *g_map_state.shrine_anim.rhythm;
-                    tap_res := g_map_state.shrine_anim.trigger_sun_beam(clock, LEVEL_COUNT);
-                    g_map_state.shrine_choir.on_shrine_tap(tap_res, r, clock, g_reduce_motion);
-                    g_shrine_live_taps += 1;
-                    // Let the first 9 taps play solo so the 1.05 s 3-beat turning point plays cleanly before Wave 1 arrives!
-                    if g_shrine_live_taps >= 9 and r.mode == .fur_elise and r.fe_idx < 214 {
-                        r.fe_idx = math.min(214, r.fe_idx + 4);
+                if next_t := g_shrine_live_next_t {
+                    if g_shrine_live_mode == .battle and battle_ready and clock >= next_t {
+                        r := *g_map_state.shrine_anim.rhythm;
+                        tap_res := g_map_state.shrine_anim.trigger_sun_beam(clock, LEVEL_COUNT);
+                        g_map_state.shrine_choir.on_shrine_tap(tap_res, r, clock, g_reduce_motion);
+                        g_shrine_live_taps += 1;
+                        // Advance through Fur Elise after the opening solo so Wave 1 enters cleanly.
+                        if g_shrine_live_taps >= 9 and r.mode == .fur_elise and r.fe_idx < 214 {
+                            r.fe_idx = math.min(214, r.fe_idx + 4);
+                        }
+                        g_shrine_live_next_t = clock + (if g_shrine_live_taps == 1 then 0.145 as f32 else shrine_rhythm_next_interval(r));
+                    } else if g_shrine_live_mode == .victory and g_map_state.shrine_choir.victory_phase == .none and !g_map_state.shrine_choir.mate_ceremony_active and clock >= next_t {
+                        r := *g_map_state.shrine_anim.rhythm;
+                        tap_res := g_map_state.shrine_anim.trigger_sun_beam(clock, LEVEL_COUNT);
+                        g_map_state.shrine_choir.on_shrine_tap(tap_res, r, clock, g_reduce_motion);
+                        g_shrine_live_taps += 1;
+                        g_shrine_live_next_t = clock + shrine_rhythm_next_interval(r);
                     }
-                    g_shrine_live_next_t = clock + (if g_shrine_live_taps == 1 then 0.145 as f32 else shrine_rhythm_next_interval(r));
-                } else if g_shrine_live_mode == .victory and g_map_state.shrine_choir.victory_phase == .none and !g_map_state.shrine_choir.mate_ceremony_active and clock >= g_shrine_live_next_t {
-                    r := *g_map_state.shrine_anim.rhythm;
-                    tap_res := g_map_state.shrine_anim.trigger_sun_beam(clock, LEVEL_COUNT);
-                    g_map_state.shrine_choir.on_shrine_tap(tap_res, r, clock, g_reduce_motion);
-                    g_shrine_live_taps += 1;
-                    g_shrine_live_next_t = clock + shrine_rhythm_next_interval(r);
                 }
             }
             if g_map_state.tick_shrine_choir(
                 g_delta_time, root_frame, clock, g_safe_insets, g_fold,
-                g_reduce_motion, g_session, rf_active or pioneer_ret_active,
+                g_reduce_motion, g_session, g_trans_dir != .to_game,
+                *map_spec_now, *map_m_now, *map_cam_now, g_shrine_telem_on,
             ) {
                 if sfx_live {
                     audio_play_bird_flutter(0.72, false, 0);
@@ -4186,6 +4503,19 @@ private frame :: () {
         }
     }
     plat.endFrame();
+    inline if @host.os == .android {
+        if g_session != null and !g_capture {
+            if !g_android_save_synced
+                or g_session.save_rev != g_android_last_save_rev
+                or g_session.save_dirty != g_android_last_save_dirty
+            {
+                android_sync_save_snapshot(g_session.save, g_session.save_dirty);
+                g_android_last_save_rev = g_session.save_rev;
+                g_android_last_save_dirty = g_session.save_dirty;
+                g_android_save_synced = true;
+            }
+        }
+    }
     if g_layout_dump and !g_layout_dumped and g_map_seeded {
         g_layout_dumped = true;
         emit_g3_layout_dump(root_frame, fc.dpiScale);
@@ -4238,7 +4568,6 @@ inline if @host.os == .android {
 
         onBackInvoked :: (self: *Self) {
             _ = g_android_back_invoked.fetchAdd(1, .acqRel);
-            android_ui_unregister_back_current(context.jni);
         }
 
         onBackCancelled :: (self: *Self) {
@@ -4251,7 +4580,6 @@ inline if @host.os == .android {
 
         onBackInvoked :: (self: *Self) {
             _ = g_android_back_invoked.fetchAdd(1, .acqRel);
-            android_ui_unregister_back_current(context.jni);
         }
     }
 
@@ -4477,12 +4805,17 @@ inline if @host.os == .android {
                     g_android_back_runnable = jniNewGlobalRef(context.jni, r as *void);
                 }
             }
-            c.pthread_mutex_lock(*g_android_back_ref_mutex);
-            if old_a := g_android_activity_ref { jniDeleteGlobalRef(context.jni, old_a); }
-            if old_v := g_android_back_view_ref { jniDeleteGlobalRef(context.jni, old_v); }
+            android_back_ref_lock();
+            old_a := g_android_activity_ref;
+            old_v := g_android_back_view_ref;
             g_android_activity_ref = jniNewGlobalRef(context.jni, self);
             g_android_back_view_ref = jniNewGlobalRef(context.jni, view);
-            c.pthread_mutex_unlock(*g_android_back_ref_mutex);
+            android_back_ref_unlock();
+            if oa := old_a {
+                android_ui_unregister_back(context.jni, oa as *BackActivity);
+                jniDeleteGlobalRef(context.jni, oa);
+            }
+            if ov := old_v { jniDeleteGlobalRef(context.jni, ov); }
             g_android_back_registered = false;
             android_ui_sync_back_and_tick(context.jni);
         }
@@ -4512,25 +4845,33 @@ inline if @host.os == .android {
             sxAndroidPause(gAndroidPlat);
             hinge_android_on_background();
             gyro_on_background();
-            mixer_clear_voices();
             audio_on_background();
-            if g_session != null and !g_capture { g_session.flush_save(); }
+            android_flush_save_snapshot();
             super.onPause();
         }
 
         onDestroy :: (self: *Self) {
-            android_ui_unregister_back(context.jni, self as *BackActivity);
-            c.pthread_mutex_lock(*g_android_back_ref_mutex);
-            if old_a := g_android_activity_ref {
-                jniDeleteGlobalRef(context.jni, old_a);
+            android_back_ref_lock();
+            is_current := if cur_a := g_android_activity_ref {
+                android_is_same_jobject(context.jni, self, cur_a)
+            } else {
+                false
+            };
+            old_a : ?*void = null;
+            old_v : ?*void = null;
+            if is_current {
+                old_a = g_android_activity_ref;
                 g_android_activity_ref = null;
-            }
-            if old_v := g_android_back_view_ref {
-                jniDeleteGlobalRef(context.jni, old_v);
+                old_v = g_android_back_view_ref;
                 g_android_back_view_ref = null;
             }
-            c.pthread_mutex_unlock(*g_android_back_ref_mutex);
-            if g_session != null and !g_capture { g_session.flush_save(); }
+            android_back_ref_unlock();
+            if is_current {
+                android_ui_unregister_back(context.jni, self as *BackActivity);
+                if oa := old_a { jniDeleteGlobalRef(context.jni, oa); }
+                if ov := old_v { jniDeleteGlobalRef(context.jni, ov); }
+            }
+            android_flush_save_snapshot();
             super.onDestroy();
         }
 
@@ -4552,7 +4893,7 @@ inline if @host.os == .android {
             android_update_display_rotation(context.jni, a);
             if gAndroidPlat != null {
                 c.pthread_mutex_lock(*gAndroidPlat.uiMutex);
-                if g_display_override == null and w > 0 {
+                if g_android_has_display_override.load(.acquire) == 0 and w > 0 {
                     gAndroidPlat.logicalW = (w as f32) / android_display_density();
                 }
                 gAndroidPlat.pixelW = w;
@@ -5512,7 +5853,7 @@ private apply_verification_scene :: (
         g_map_state.shrine_choir.ensure_init(0.0, g_reduce_motion);
         if scene == "shrine_standoff_live" {
             g_shrine_live_mode = .standoff;
-            g_shrine_live_next_t = 999.0;
+            g_shrine_live_next_t = null;
         } else if scene == "shrine_battle_live" {
             g_shrine_live_mode = .battle;
             g_shrine_live_next_t = 0.0;
@@ -5581,7 +5922,7 @@ private apply_verification_scene :: (
             h := math.min(1.0 / 60.0 as f32, cer_t - sim_t);
             sim_t += h;
             g_map_state.shrine_anim.tick(h, 0.0, false, g_reduce_motion);
-            g_map_state.shrine_choir.tick(h, sim_t, *g_map_state.shrine_anim, true, g_reduce_motion, false);
+            g_map_state.shrine_choir.tick(h, sim_t, *g_map_state.shrine_anim, true, g_reduce_motion, true, true, true, null, g_shrine_telem_on);
         }
         if scene == "shrine_mate_paired" {
             sess.save.shrine_mate_unlocked = true;
@@ -6055,15 +6396,24 @@ private read_android_capture_hook :: () -> AndroidCaptureHook {
     hook
 }
 
+private set_display_override :: (ov: ?DisplayOverride) {
+    g_display_override = ov;
+    inline if @host.os == .android {
+        g_android_has_display_override.store(if ov != null then 1 else 0, .release);
+    }
+}
+
 private shutdown_globals :: () {
     flush_hinge_log_if_needed(!g_hinge_log_flushed);
     if lp := g_hinge_log_path {
         context.allocator.free(lp);
         g_hinge_log_path = null;
     }
+    gyro_shutdown();
     hinge_ios_detach();
+    hinge_android_shutdown();
     g_hinge_attached = false;
-    g_display_override = null;
+    set_display_override(null);
     g_hinge_script = null;
     g_hinge_target_t = null;
     g_hinge_log_flushed = false;
@@ -6089,10 +6439,59 @@ private shutdown_globals :: () {
     g_onboarding_scene = false;
     g_onboarding_fold_orient = .none;
     g_back.reset();
+    g_trans_dir = .idle;
     g_trans_curve = .timed;
+    g_trans_t0 = 0.0;
+    g_trans_dur = ZOOM_IN_DUR;
+    g_trans_level = 1;
+    g_trans_has_snap = false;
+    g_pending_post_zoom_at = null;
+    g_prev_in_menu = true;
+    g_pending_unlock_level = null;
+    g_pending_star_improve = null;
     g_back_last_w = 0.0;
     g_back_last_h = 0.0;
     g_polling_events = false;
+    g_delta_time = 0.016;
+    g_in_background = false;
+    g_fps_on = false;
+    g_fps_avg_dt = 0.016;
+    g_show_frame_ms = false;
+    g_last_frame_ms = 0.0;
+    g_last_skinned_draws = 0;
+    g_last_path_count = 0;
+    g_x1_frames = 0;
+    g_hitstop.reset();
+    g_rumble.reset();
+    g_swift_gpu_ready = false;
+    g_map_seeded = false;
+    g_initial_map_focus = 1;
+    g_map_move_last_ptr = null;
+    g_map_move_last_ns = 0;
+    g_anim_prev_active = false;
+    reset_move_trackers();
+    g_banner_prev_up = false;
+    g_banner_since = null;
+    g_applied_seq = null;
+    g_capture = false;
+    g_capture_mode = .normal;
+    g_capture_t_ms = null;
+    g_layout_dump = false;
+    g_layout_dumped = false;
+    g_shrine_live_mode = .none;
+    g_shrine_live_next_t = null;
+    g_shrine_live_taps = 0;
+    g_shrine_telem_on = false;
+    g_shrine_telem_next_t = 0.0;
+    g_pending_board_clear = false;
+    g_pending_shrine_clear = false;
+    g_deferred_scene = .none;
+    g_bench_mode = .none;
+    g_bench_seeded = false;
+    g_bench_warmup = 0;
+    g_bench_count = 0;
+    g_bench_done = false;
+    haptic_shutdown();
     if g_conductor != null {
         g_conductor.deinit();
         context.allocator.free(g_conductor);
@@ -6104,6 +6503,16 @@ private shutdown_globals :: () {
         context.allocator.free(g_audio);
         g_audio = null;
     }
+    if g_session != null and !g_capture {
+        _ = g_session.flush_save_if_dirty();
+    }
+    inline if @host.os == .android {
+        android_sync_save_snapshot(null, false);
+        g_android_save_synced = false;
+        g_android_last_save_rev = 0;
+        g_android_last_save_dirty = false;
+    }
+    save_init_dir("");
     if g_session != null { context.allocator.free(g_session); g_session = null; }
     if sc := g_capture_scene_name {
         context.allocator.free(sc);
@@ -6129,7 +6538,18 @@ private shutdown_globals :: () {
     }
     if g_drag != null { context.allocator.free(g_drag); g_drag = null; }
     if g_sel != null { context.allocator.free(g_sel); g_sel = null; }
-    if g_assets != null { context.allocator.free(g_assets); g_assets = null; }
+    if g_assets != null {
+        cur_gpu : ?GPU = null;
+        inline match @host.os {
+            case .ios:     if g_metal_gpu != null { cur_gpu = g_metal_gpu as GPU; }
+            case .macos:   if g_metal_gpu != null { cur_gpu = g_metal_gpu as GPU; }
+            case .android: if g_gles3_gpu != null { cur_gpu = g_gles3_gpu as GPU; }
+            else: {}
+        }
+        g_assets.deinit(cur_gpu);
+        context.allocator.free(g_assets);
+        g_assets = null;
+    }
     if g_board != null { context.allocator.free(g_board); g_board = null; }
     if g_root != null {
         g_root.deinit();
@@ -6139,6 +6559,9 @@ private shutdown_globals :: () {
     if g_swift_state != null { context.allocator.free(g_swift_state); g_swift_state = null; }
     if g_shrine_mesh != null { context.allocator.free(g_shrine_mesh); g_shrine_mesh = null; }
     if g_swift_bank != null { context.allocator.free(g_swift_bank); g_swift_bank = null; }
+    candy_reset_caches();
+    board_view_reset_caches();
+    menu_reset_caches();
     setGlobalFont(null);
     if g_glyphs != null { context.allocator.free(g_glyphs); g_glyphs = null; }
     if g_renderer != null { context.allocator.free(g_renderer); g_renderer = null; }
@@ -6222,7 +6645,7 @@ private shutdown_globals :: () {
 }
 
 main :: () {
-    g_display_override = display_override_from_env();
+    set_display_override(display_override_from_env());
     inline match @host.os {
         case .ios: {
             u := context.allocator.make(UIKitPlatform{});
@@ -6433,7 +6856,7 @@ main :: () {
 
     if g_display_override == null {
         if ad := android_hook.display {
-            g_display_override = parse_display_override(ad);
+            set_display_override(parse_display_override(ad));
         }
     }
     if ov := g_display_override {
@@ -6534,7 +6957,7 @@ main :: () {
     audio_apply_settings(false, false);
     g_audio.init();
     audio_set_volumes(sess.save.sfx_volume, sess.save.music_volume);
-    sync_music_track();
+    sync_music_track(sess);
     audio_apply_settings(sess.save.sfx_on and !g_capture, sess.save.music_on and !g_capture);
     gyro_init();
     hinge_android_init();
@@ -6752,7 +7175,13 @@ main :: () {
     }
 
     // Publish only after save load and hook overrides so Android onPause never flushes defaults.
+    sync_music_track(sess);
     g_session = sess;
+    inline if @host.os == .android {
+        if !g_capture {
+            android_sync_save_snapshot(sess.save, sess.save_dirty);
+        }
+    }
 
     plat.runFrameLoop(frame);
     shutdown_globals();

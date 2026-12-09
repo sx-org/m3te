@@ -75,7 +75,10 @@ Rng :: struct {
         self.state
     }
 
-    next_range :: (self: *Rng, n: i64) -> i64 => (self.next_u32() >> 16) % n;
+    next_range :: (self: *Rng, n: i64) -> i64 {
+        if n <= 0 return 0;
+        (self.next_u32() >> 16) % n
+    }
 }
 
 rng_seeded :: (seed: i64) -> Rng => Rng{ state = seed & RNG_MASK32 };
@@ -416,6 +419,7 @@ pick_gem :: (board: *Board, rng: *Rng, col: i64, row: i64) -> Gem {
 }
 
 private lock_cell :: (board: *Board, locked: *[BOARD_CELLS]bool, col: i64, row: i64, g: Gem) {
+    if !board.is_active_cell(col, row) return;
     i := Board.idx(col, row);
     board.cells[i] = g;
     locked[i] = true;
@@ -455,7 +459,7 @@ private cell_makes_match :: (board: *Board, col: i64, row: i64) -> bool {
 }
 
 private sanitize_unlocked :: (board: *Board, locked: *[BOARD_CELLS]bool) {
-    ncolors := board.color_count;
+    ncolors := math.clamp(board.color_count, 4, GEM_COUNT);
     pass : i64 = 0;
     while pass < 8 {
         m := find_matches(board);
@@ -1060,7 +1064,7 @@ private record_fall_src :: (board: *Board, src: *[BOARD_CELLS]i64) {
 
 refill :: (board: *Board) -> i64 {
     rng := *board.rng;
-    ncolors := board.color_count;
+    ncolors := math.clamp(board.color_count, 4, GEM_COUNT);
     filled : i64 = 0;
     for row in 0..BOARD_ROWS {
         for col in 0..BOARD_COLS {
@@ -1156,12 +1160,16 @@ seeker_target :: (board: *Board, reserved: *[BOARD_CELLS]bool, rng: *Rng) -> ?i6
     tie_count : i64 = 0;
 
     saved : [BOARD_ROWS]Gem;
+    col_bounds : [BOARD_COLS]?ColBounds;
+    for col in 0..BOARD_COLS {
+        col_bounds[col] = col_active_bounds(board, col);
+    }
 
     for i in 0..BOARD_CELLS {
         if !board.active[i] or reserved[i] or !gem_is_normal(board.cells[i]) continue;
         col := i % BOARD_COLS;
         row := i / BOARD_COLS;
-        b := col_active_bounds(board, col) ?? continue;
+        b := col_bounds[col] ?? continue;
 
         for r in b.top..=b.bot {
             saved[r] = board.at(col, r);
@@ -1182,9 +1190,20 @@ seeker_target :: (board: *Board, reserved: *[BOARD_CELLS]bool, rng: *Rng) -> ?i6
             board.set(col, fill, .empty);
         }
 
-        mr := plan_matches(board, null, null);
-        tier := mr.best_tier;
-        matched := mr.matched_count;
+        has_local := false;
+        for cr in b.top..=b.bot {
+            if cell_makes_match(board, col, cr) {
+                has_local = true;
+                break;
+            }
+        }
+        tier : MatchTier = .none;
+        matched : i64 = 0;
+        if has_local {
+            mr := plan_matches(board, null, null);
+            tier = mr.best_tier;
+            matched = mr.matched_count;
+        }
 
         for rr in b.top..=b.bot {
             board.set(col, rr, saved[rr]);
@@ -1213,19 +1232,37 @@ seeker_target :: (board: *Board, reserved: *[BOARD_CELLS]bool, rng: *Rng) -> ?i6
 
     if best_cell != null return best_cell;
 
-    target_color := most_common_color(board, reserved) ?? return null;
-    target_gem := target_color as Gem;
-    picked : ?i64 = null;
-    seen : i64 = 0;
-    for i in 0..BOARD_CELLS {
-        if board.active[i] and !reserved[i] and board.cells[i] == target_gem {
-            seen += 1;
-            if rng.next_range(seen) == 0 {
-                picked = i;
+    if target_color := most_common_color(board, reserved) {
+        target_gem := target_color as Gem;
+        picked : ?i64 = null;
+        seen : i64 = 0;
+        for i in 0..BOARD_CELLS {
+            if board.active[i] and !reserved[i] and board.cells[i] == target_gem {
+                seen += 1;
+                if rng.next_range(seen) == 0 {
+                    picked = i;
+                }
             }
         }
+        if picked != null return picked;
     }
-    picked
+
+    // Fallback when no unreserved normal gems remain: chain an active special, else any active cell.
+    picked_sp : ?i64 = null;
+    seen_sp : i64 = 0;
+    picked_any : ?i64 = null;
+    seen_any : i64 = 0;
+    for i in 0..BOARD_CELLS {
+        if !board.active[i] or reserved[i] continue;
+        if gem_is_special(board.cells[i]) {
+            seen_sp += 1;
+            if rng.next_range(seen_sp) == 0 { picked_sp = i; }
+        }
+        seen_any += 1;
+        if rng.next_range(seen_any) == 0 { picked_any = i; }
+    }
+    if picked_sp != null return picked_sp;
+    picked_any
 }
 
 private best_rocket_target :: (board: *Board, is_vertical: bool, rng: *Rng) -> ?i64 {
@@ -1768,8 +1805,10 @@ private blast_bomb :: (
 }
 
 private fire_eruption :: (board: *Board, st: *StepState, er: GeodeEruption) {
+    base_before := st.link_base_points;
     er_hits : [BOARD_CELLS]bool;
     blast_orthogonal_neighbors(board, st, er.cell, null, er.wave, er.score_wave, .eruption, false, *er_hits);
+    record_link_event(st, er.cell, st.link_base_points - base_before);
 }
 
 private fire_single_entry :: (board: *Board, st: *StepState, e: ChainEntry) {
@@ -2343,6 +2382,8 @@ private apply_match_plan :: (board: *Board, st: *StepState, mr: *MatchResolution
     }
 }
 
+private CASCADE_MAX_STEPS :: 64;
+
 private run_cascade_loop :: (
     board: *Board,
     start_depth: i64,
@@ -2350,13 +2391,14 @@ private run_cascade_loop :: (
     link_offset: i64,
     is_finale: bool,
     out_rounds: ?*List(AnimRound),
-    report: *MoveReport
+    report: *MoveReport,
+    out_depth: ?*i64 = null,
 ) -> i64 {
     depth := start_depth;
     cur_link := start_link;
     total_pts : i64 = 0;
 
-    while true {
+    for _ in 0..CASCADE_MAX_STEPS {
         mr := plan_matches(board, null, null);
         if mr.matched_count == 0 break;
         depth += 1;
@@ -2385,6 +2427,7 @@ private run_cascade_loop :: (
         board.score += st.round_score;
         total_pts += st.round_score;
         report.created_specials += st.created_specials;
+        report.fired_specials += st.fired_specials;
         report.len4 += mr.len4;
         report.len5_plus += mr.len5_plus;
         if !is_finale {
@@ -2415,6 +2458,7 @@ private run_cascade_loop :: (
             te_list.deinit();
         }
     }
+    if od := out_depth { od.* = depth; }
     total_pts
 }
 
@@ -2458,7 +2502,7 @@ private run_finale :: (board: *Board, out_rounds: ?*List(AnimRound), report: *Mo
                 cell = finale_cells[k],
                 piece = finale_pieces[k],
                 wave = k,
-                score_wave = 0,
+                score_wave = k,
                 disco_color = null,
                 fired = false,
             });
@@ -2496,7 +2540,7 @@ private run_finale :: (board: *Board, out_rounds: ?*List(AnimRound), report: *Mo
             det_te.deinit();
         }
 
-        casc_pts := run_cascade_loop(board, wave_depth, wave_depth, 0, true, out_rounds, report);
+        casc_pts := run_cascade_loop(board, wave_depth, wave_depth, 0, true, out_rounds, report, *wave_depth);
         report.finale_awarded += casc_pts;
     }
 }

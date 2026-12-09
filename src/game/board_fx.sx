@@ -462,6 +462,10 @@ ArchPulseState :: struct {
     last_moves_seen: ?i64 = null;
     bead_pop_slot: ?i64 = null;
     bead_pop_age: ?f32 = null;
+    bead_caut_blend: f32 = 0.0;
+    bead_crit_blend: f32 = 0.0;
+    bead_pulse_phase: f32 = 0.0;
+    bead_lead_phase: f32 = 0.0;
 
     reset :: (self: *ArchPulseState, score: i64, t2: i64, t3: i64, total: i64) {
         self.* = .{};
@@ -504,6 +508,9 @@ ArchPulseState :: struct {
                 self.bead_pop_slot = rem;
                 self.bead_pop_age = 0.0;
             }
+        } else {
+            self.bead_caut_blend = if rem > 0 and rem <= 5 then 1.0 else 0.0;
+            self.bead_crit_blend = if rem > 0 and rem <= 3 then 1.0 else 0.0;
         }
         self.last_moves_seen = rem;
     }
@@ -590,13 +597,8 @@ ArchPulseState :: struct {
     }
 
     tick :: (self: *ArchPulseState, dt: f32) {
-        if dt <= 0.0 return;
-        rem := dt;
-        while rem > 0.00001 {
-            h := math.min(rem, 1.0 / 120.0);
-            arch_step_fixed(self, h);
-            rem -= h;
-        }
+        if !math.isFinite(dt) or dt <= 0.0 return;
+        arch_step_exact(self, dt);
     }
 
     stroke_width_pt :: (self: *ArchPulseState) -> f32 =>
@@ -667,30 +669,42 @@ private arch_trigger_pluck :: (self: *ArchPulseState, want: f32) {
     }
 }
 
-private arch_step_fixed :: (self: *ArchPulseState, h: f32) {
-    w0 := math.TAU * ARCH_FILL_SPRING_HZ;
-    k_stiff := w0 * w0;
-    c_damp := 2.0 * ARCH_FILL_SPRING_DAMP * w0;
+private arch_dho_step :: (x: *f32, v: *f32, target: f32, w0: f32, zeta: f32, h: f32) {
+    wd := w0 * math.sqrt(1.0 - zeta * zeta);
+    x0 := x.* - target;
+    v0 := v.*;
+    e := math.exp(-zeta * w0 * h);
+    c := math.cos(wd * h);
+    s := math.sin(wd * h);
+    k := (v0 + zeta * w0 * x0) / wd;
+    x.* = target + e * (x0 * c + k * s);
+    v.* = e * ((k * wd - zeta * w0 * x0) * c - (x0 * wd + zeta * w0 * k) * s);
+}
 
-    p_acc := -k_stiff * (self.display_progress - self.target_progress) - c_damp * self.progress_vel;
-    self.progress_vel += p_acc * h;
-    self.display_progress = math.clamp(self.display_progress + self.progress_vel * h, 0.0, 1.0);
+private arch_step_exact :: (self: *ArchPulseState, h: f32) {
+    w0 := math.TAU * ARCH_FILL_SPRING_HZ;
+    zeta := ARCH_FILL_SPRING_DAMP;
+
+    arch_dho_step(*self.display_progress, *self.progress_vel, self.target_progress, w0, zeta, h);
+    if self.display_progress < 0.0 {
+        self.display_progress = 0.0;
+        self.progress_vel = math.max(0.0 as f32, self.progress_vel);
+    } else if self.display_progress > 1.0 {
+        self.display_progress = 1.0;
+        self.progress_vel = math.min(0.0 as f32, self.progress_vel);
+    }
     if math.abs(self.display_progress - self.target_progress) < 0.0002 and math.abs(self.progress_vel) < 0.001 {
         self.display_progress = self.target_progress;
         self.progress_vel = 0.0;
     }
 
-    s_acc := -k_stiff * self.stroke_pulse - c_damp * self.stroke_pulse_vel;
-    self.stroke_pulse_vel += s_acc * h;
-    self.stroke_pulse += self.stroke_pulse_vel * h;
+    arch_dho_step(*self.stroke_pulse, *self.stroke_pulse_vel, 0.0, w0, zeta, h);
     if math.abs(self.stroke_pulse) < 0.005 and math.abs(self.stroke_pulse_vel) < 0.01 {
         self.stroke_pulse = 0.0;
         self.stroke_pulse_vel = 0.0;
     }
 
-    sc_acc := -k_stiff * self.score_punch - c_damp * self.score_punch_vel;
-    self.score_punch_vel += sc_acc * h;
-    self.score_punch += self.score_punch_vel * h;
+    arch_dho_step(*self.score_punch, *self.score_punch_vel, 0.0, w0, zeta, h);
     if math.abs(self.score_punch) < 0.0005 and math.abs(self.score_punch_vel) < 0.002 {
         self.score_punch = 0.0;
         self.score_punch_vel = 0.0;
@@ -751,6 +765,20 @@ private arch_step_fixed :: (self: *ArchPulseState, h: f32) {
         } else {
             self.bead_pop_age = nb;
         }
+    }
+    if rem := self.last_moves_seen {
+        tgt_caut : f32 = if rem > 0 and rem <= 5 then 1.0 else 0.0;
+        tgt_crit : f32 = if rem > 0 and rem <= 3 then 1.0 else 0.0;
+        a_u := 1.0 - math.exp(-h / 0.16);
+        self.bead_caut_blend = math.lerp(self.bead_caut_blend, tgt_caut, a_u);
+        self.bead_crit_blend = math.lerp(self.bead_crit_blend, tgt_crit, a_u);
+        freq := math.lerp(math.TAU / 1.40, math.TAU / 0.75, self.bead_crit_blend);
+        bp := self.bead_pulse_phase + freq * h;
+        if bp >= math.TAU { bp -= math.floor(bp / math.TAU) * math.TAU; }
+        self.bead_pulse_phase = bp;
+        bl := self.bead_lead_phase + 3.8 * h;
+        if bl >= math.TAU { bl -= math.floor(bl / math.TAU) * math.TAU; }
+        self.bead_lead_phase = bl;
     }
 }
 
@@ -946,52 +974,72 @@ private fx_rand_range :: (rng: *Rng, lo: f32, hi: f32) -> f32 =>
 
 private push_shard :: (self: *BoardFx, item: Shard) {
     if self.shards.len < FX_MAX_SHARDS {
-        if self.shards.len == 0 { self.shard_cursor = 0; }
         self.shards.append(item);
         return;
     }
-    self.shards.items[self.shard_cursor] = item;
-    self.shard_cursor = (self.shard_cursor + 1) % FX_MAX_SHARDS;
+    best : ?i64 = null;
+    best_u : f32 = 0.0;
+    for *s, i in self.shards, 0.. {
+        u := (s.age - s.delay) / math.max(s.life, 0.001 as f32);
+        if best == null or u > best_u { best_u = u; best = i; }
+    }
+    if idx := best { self.shards.items[idx] = item; }
 }
 
 private push_glint :: (self: *BoardFx, item: Glint) {
     if self.glints.len < FX_MAX_GLINTS {
-        if self.glints.len == 0 { self.glint_cursor = 0; }
         self.glints.append(item);
         return;
     }
-    self.glints.items[self.glint_cursor] = item;
-    self.glint_cursor = (self.glint_cursor + 1) % FX_MAX_GLINTS;
+    best : ?i64 = null;
+    best_u : f32 = 0.0;
+    for *g, i in self.glints, 0.. {
+        u := (g.age - g.delay) / math.max(g.life, 0.001 as f32);
+        if best == null or u > best_u { best_u = u; best = i; }
+    }
+    if idx := best { self.glints.items[idx] = item; }
 }
 
 private push_ring :: (self: *BoardFx, item: FxRing) {
     if self.rings.len < FX_MAX_RINGS {
-        if self.rings.len == 0 { self.ring_cursor = 0; }
         self.rings.append(item);
         return;
     }
-    self.rings.items[self.ring_cursor] = item;
-    self.ring_cursor = (self.ring_cursor + 1) % FX_MAX_RINGS;
+    best : ?i64 = null;
+    best_u : f32 = 0.0;
+    for *r, i in self.rings, 0.. {
+        u := (r.age - r.delay) / math.max(r.life, 0.001 as f32);
+        if best == null or u > best_u { best_u = u; best = i; }
+    }
+    if idx := best { self.rings.items[idx] = item; }
 }
 
 private push_spark :: (self: *BoardFx, item: Spark) {
     if self.sparks.len < FX_MAX_SPARKS {
-        if self.sparks.len == 0 { self.spark_cursor = 0; }
         self.sparks.append(item);
         return;
     }
-    self.sparks.items[self.spark_cursor] = item;
-    self.spark_cursor = (self.spark_cursor + 1) % FX_MAX_SPARKS;
+    best : ?i64 = null;
+    best_u : f32 = 0.0;
+    for *sp, i in self.sparks, 0.. {
+        u := (sp.age - sp.delay) / math.max(sp.life, 0.001 as f32);
+        if best == null or u > best_u { best_u = u; best = i; }
+    }
+    if idx := best { self.sparks.items[idx] = item; }
 }
 
 private push_hairline :: (self: *BoardFx, item: FxHairline) {
     if self.hairlines.len < FX_MAX_FILAMENTS {
-        if self.hairlines.len == 0 { self.hairline_cursor = 0; }
         self.hairlines.append(item);
         return;
     }
-    self.hairlines.items[self.hairline_cursor] = item;
-    self.hairline_cursor = (self.hairline_cursor + 1) % FX_MAX_FILAMENTS;
+    best : ?i64 = null;
+    best_u : f32 = 0.0;
+    for *hl, i in self.hairlines, 0.. {
+        u := (hl.age - hl.delay) / math.max(hl.life, 0.001 as f32);
+        if best == null or u > best_u { best_u = u; best = i; }
+    }
+    if idx := best { self.hairlines.items[idx] = item; }
 }
 
 private push_mote :: (self: *BoardFx, item: ScoreMote) {
@@ -2162,11 +2210,7 @@ BoardFx :: struct {
     hairlines: List(FxHairline);
     popups: List(ScorePopup);
     pending: List(PendingFxCue);
-    shard_cursor: i64 = 0;
-    glint_cursor: i64 = 0;
-    ring_cursor: i64 = 0;
-    spark_cursor: i64 = 0;
-    hairline_cursor: i64 = 0;
+    pending_cursor: i64 = 0;
     arch: ArchPulseState;
     tactical: TacticalCounterFx;
     foresight: ForesightFx = .{};
@@ -2198,11 +2242,7 @@ BoardFx :: struct {
         self.hairlines.len = 0;
         self.popups.len = 0;
         self.pending.len = 0;
-        self.shard_cursor = 0;
-        self.glint_cursor = 0;
-        self.ring_cursor = 0;
-        self.spark_cursor = 0;
-        self.hairline_cursor = 0;
+        self.pending_cursor = 0;
         self.tactical.reset();
         self.foresight = .{};
         self.elapsed = 0.0;
@@ -2211,7 +2251,7 @@ BoardFx :: struct {
     has_active :: (self: *BoardFx) -> bool =>
         self.shards.len > 0 or self.glints.len > 0 or self.rings.len > 0
         or self.sparks.len > 0 or self.motes.len > 0 or self.hairlines.len > 0
-        or self.popups.len > 0 or self.pending.len > 0 or self.tactical.is_active()
+        or self.popups.len > 0 or self.pending_cursor < self.pending.len or self.tactical.is_active()
         or self.foresight.callout != null or self.foresight.fade_age != null;
 
     emit_twist_event :: (
@@ -2243,6 +2283,7 @@ BoardFx :: struct {
 
     begin :: (self: *BoardFx, mv: *AnimMove) {
         self.pending.len = 0;
+        self.pending_cursor = 0;
         self.elapsed = 0.0;
         if !mv.legal return;
         if mv.tactical {
@@ -2438,8 +2479,9 @@ BoardFx :: struct {
                 }
             }
 
-            for *te in rd.twist_events {
-                te_at := t_round + twist_event_rel_time_tl(rd, tl, te);
+            has_pre_tw := if t := tl { t.twist_event_time.len == rd.twist_events.len } else { false };
+            for *te, ti in rd.twist_events, 0.. {
+                te_at := t_round + (if has_pre_tw then (tl ?? continue).twist_event_time.items[ti] else twist_event_rel_time_tl(rd, tl, te));
                 match te.kind {
                     case .dew_clear: {
                         self.pending.append(PendingFxCue{ at = te_at, kind = .twist_dew, cell = te.cell });
@@ -2482,7 +2524,9 @@ BoardFx :: struct {
                 row := idx / BOARD_COLS;
                 gem_idx := gem_color_index(g) ?? FX_TINT_GOLD;
 
+                later := if t := tl { t.cell_later_origin[idx] } else { null };
                 earliest := if t := tl { t.cell_earliest_event[idx] } else { earliest_hit_event(rd, idx) };
+                if later != null and earliest != later continue;
                 if ei := earliest {
                     ev : *SpecialEvent = *rd.events.items[ei];
                     ev_t0 := t_round + (if t := tl { t.event_start.items[ei] } else { event_start_time(rd, ei) });
@@ -2699,6 +2743,19 @@ BoardFx :: struct {
                 }
             }
         }
+
+        // Insertion-sort pending cues by timestamp so fx_fire_pending advances O(1) without self-copying.
+        for a in 1..self.pending.len {
+            cur := self.pending.items[a];
+            j := a;
+            while j > 0 and self.pending.items[j - 1].at > cur.at {
+                self.pending.items[j] = self.pending.items[j - 1];
+                j -= 1;
+            }
+            if j != a {
+                self.pending.items[j] = cur;
+            }
+        }
     }
 
     tick_split :: (self: *BoardFx, real_dt: f32, board_dt: f32) {
@@ -2723,23 +2780,22 @@ private fx_fire_pending :: (self: *BoardFx, h: f32) {
     if h <= 0.0 return;
     self.elapsed += h;
 
-    pw : i64 = 0;
-    for *cue in self.pending {
-        if cue.at <= self.elapsed {
-            fire_cue(self, cue);
-        } else {
-            self.pending.items[pw] = cue.*;
-            pw += 1;
-        }
+    while self.pending_cursor < self.pending.len and self.pending.items[self.pending_cursor].at <= self.elapsed {
+        cue : *PendingFxCue = *self.pending.items[self.pending_cursor];
+        self.pending_cursor += 1;
+        fire_cue(self, cue);
     }
-    self.pending.len = pw;
+    if self.pending_cursor >= self.pending.len {
+        self.pending.len = 0;
+        self.pending_cursor = 0;
+    }
 }
 
 private fx_step_board :: (self: *BoardFx, h: f32) {
     if h <= 0.0 return;
 
     sw : i64 = 0;
-    for *s in self.shards {
+    for *s, ri in self.shards, 0.. {
         prev_age := s.age;
         s.age += h;
         if s.age < s.delay + s.life {
@@ -2752,15 +2808,14 @@ private fx_step_board :: (self: *BoardFx, h: f32) {
                 s.y += s.vy * step_h;
                 s.angle += s.spin * step_h;
             }
-            self.shards.items[sw] = s.*;
+            if sw != ri { self.shards.items[sw] = s.*; }
             sw += 1;
         }
     }
     self.shards.len = sw;
-    if sw < FX_MAX_SHARDS { self.shard_cursor = 0; }
 
     kw : i64 = 0;
-    for *sp in self.sparks {
+    for *sp, ri in self.sparks, 0.. {
         prev_age := sp.age;
         sp.age += h;
         if sp.age < sp.delay + sp.life {
@@ -2772,72 +2827,68 @@ private fx_step_board :: (self: *BoardFx, h: f32) {
                 sp.x += sp.vx * step_h;
                 sp.y += sp.vy * step_h;
             }
-            self.sparks.items[kw] = sp.*;
+            if kw != ri { self.sparks.items[kw] = sp.*; }
             kw += 1;
         }
     }
     self.sparks.len = kw;
-    if kw < FX_MAX_SPARKS { self.spark_cursor = 0; }
 }
 
 private fx_step_realtime :: (self: *BoardFx, h: f32) {
     if h <= 0.0 return;
 
     gw : i64 = 0;
-    for *g in self.glints {
+    for *g, ri in self.glints, 0.. {
         g.age += h;
         if g.age < g.delay + g.life {
-            self.glints.items[gw] = g.*;
+            if gw != ri { self.glints.items[gw] = g.*; }
             gw += 1;
         }
     }
     self.glints.len = gw;
-    if gw < FX_MAX_GLINTS { self.glint_cursor = 0; }
 
     rw : i64 = 0;
-    for *r in self.rings {
+    for *r, ri in self.rings, 0.. {
         r.age += h;
         if r.age < r.delay + r.life {
-            self.rings.items[rw] = r.*;
+            if rw != ri { self.rings.items[rw] = r.*; }
             rw += 1;
         }
     }
     self.rings.len = rw;
-    if rw < FX_MAX_RINGS { self.ring_cursor = 0; }
 
     hw : i64 = 0;
-    for *hl in self.hairlines {
+    for *hl, ri in self.hairlines, 0.. {
         hl.age += h;
         if hl.age < hl.delay + hl.life {
-            self.hairlines.items[hw] = hl.*;
+            if hw != ri { self.hairlines.items[hw] = hl.*; }
             hw += 1;
         }
     }
     self.hairlines.len = hw;
-    if hw < FX_MAX_FILAMENTS { self.hairline_cursor = 0; }
 
     pw : i64 = 0;
-    for *p in self.popups {
+    for *p, ri in self.popups, 0.. {
         p.age += h;
         if p.age >= p.hold_dur and !p.motes_sent {
             dispatch_popup_exit_motes(self, p);
         }
         if p.age < p.hold_dur + p.exit_dur {
-            self.popups.items[pw] = p.*;
+            if pw != ri { self.popups.items[pw] = p.*; }
             pw += 1;
         }
     }
     self.popups.len = pw;
 
     mw : i64 = 0;
-    for *m in self.motes {
+    for *m, ri in self.motes, 0.. {
         m.age += h;
         if m.age >= m.delay + m.dur {
             if m.points > 0 or m.is_primary {
                 self.arch.on_score_impact(m.points, m.tier, m.is_primary);
             }
         } else {
-            self.motes.items[mw] = m.*;
+            if mw != ri { self.motes.items[mw] = m.*; }
             mw += 1;
         }
     }

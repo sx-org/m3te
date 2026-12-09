@@ -98,29 +98,66 @@ inline if @host.os == .ios {
     private IOS_CORD_BUF_FRAMES      :: 512;
     private IOS_CORD_SILENT_PAUSE    :: 4;
 
+    private IOS_PCM_RATE             :: 44100;
+    private IOS_PCM_BUF_COUNT        :: 3;
+    private IOS_PCM_BUF_FRAMES       :: 512;
+    private IOS_PCM_SILENT_PAUSE     :: 4;
+    private IOS_PCM_SLOTS            :: 16;
+    private IOS_PCM_FADE_VOICES      :: 6;
+    private IOS_PCM_RING_CAP         :: 32;
+    private IOS_PCM_FADE_FRAMES      :: 176;
+    private IOS_PCM_SLOT_FREE        :: 0;
+    private IOS_PCM_SLOT_QUEUED      :: 1;
+    private IOS_PCM_SLOT_PLAYING     :: 2;
+
     private IOS_SFX_VOICES :: 4;
     private IOS_SFX_VOLUME :f32: 0.60;
     private IOS_BGM_VOLUME :f32: 0.28;
 
     private IosCuePool :: struct {
-        voices: [IOS_SFX_VOICES]?*AVAudioPlayer;
-        count:  i64;
-        next:   i64;
-        loop:   bool;
+        voices:     [IOS_SFX_VOICES]?*AVAudioPlayer;
+        stop_at_ns: [IOS_SFX_VOICES]?i64;
+        count:      i64;
+        next:       i64;
+        loop:       bool;
     }
 
-    private g_ios_sfx          : [AUDIO_CUE_COUNT]IosCuePool;
-    private g_ios_music_atmo   : ?*AVAudioPlayer = null;
-    private g_ios_music_upbeat : ?*AVAudioPlayer = null;
-    private g_ios_music_track  : MusicTrack = .atmosphere;
+    private IosPcmSlot :: struct {
+        buf:   []i16 = .[];
+        len:   i64;
+        state: atomic.Atomic(i64) = .{ value = IOS_PCM_SLOT_FREE };
+    }
+
+    private IosPcmVoice :: struct {
+        active:    bool;
+        slot:      i64;
+        pos:       i64;
+        start_seq: i64;
+    }
+
+    private IosPcmFadeVoice :: struct {
+        active:     bool;
+        slot:       i64;
+        pos:        i64;
+        fade_rem:   i64;
+        fade_total: i64;
+    }
+
+    private g_ios_sfx               : [AUDIO_CUE_COUNT]IosCuePool;
+    private g_ios_music_atmo        : ?*AVAudioPlayer = null;
+    private g_ios_music_upbeat      : ?*AVAudioPlayer = null;
+    private g_ios_music_track       : MusicTrack = .atmosphere;
     private g_ios_music_duck        : f32 = 1.0;
     private g_ios_sfx_vol           : f32 = 1.0;
     private g_ios_music_vol         : f32 = 1.0;
     private g_ios_music_applied_vol : ?f32 = null;
-    private g_ios_hinge_voices      : [PCM_MAX_VOICES]?*AVAudioPlayer;
-    private g_ios_hinge_next        : i64 = 0;
+    private g_ios_music_xfade_end_ns : ?i64 = null;
+    private g_ios_music_mute_pause_ns : ?i64 = null;
     private g_ios_breath            : ?*AVAudioPlayer = null;
+    private g_ios_breath_applied_vol : f32 = 0.0;
+    private g_ios_breath_pause_ns   : ?i64 = null;
     private g_ios_cord_q            : ?*void = null;
+    private g_ios_cord_bufs         : [IOS_CORD_BUF_COUNT]?*AudioQueueBuffer;
     private g_ios_cord_running      : bool = false;
     private g_ios_cord_synth        : CordStretchSynth = .{};
     private g_ios_cord_tension_q16  : atomic.Atomic(i64) = .{ value = 0 };
@@ -128,6 +165,21 @@ inline if @host.os == .ios {
     private g_ios_cord_gain_q16     : atomic.Atomic(i64) = .{ value = 0 };
     private g_ios_cord_silent_bufs  : atomic.Atomic(i64) = .{ value = 0 };
     private g_ios_cord_stopping     : atomic.Atomic(i64) = .{ value = 0 };
+    private g_ios_pcm_q             : ?*void = null;
+    private g_ios_pcm_bufs          : [IOS_PCM_BUF_COUNT]?*AudioQueueBuffer;
+    private g_ios_pcm_running       : bool = false;
+    private g_ios_pcm_pool          : [IOS_PCM_SLOTS]IosPcmSlot;
+    private g_ios_pcm_voices        : [PCM_MAX_VOICES]IosPcmVoice;
+    private g_ios_pcm_fades         : [IOS_PCM_FADE_VOICES]IosPcmFadeVoice;
+    private g_ios_pcm_seq           : i64 = 0;
+    private g_ios_pcm_ring          : [IOS_PCM_RING_CAP]i64;
+    private g_ios_pcm_head          : atomic.Atomic(i64) = .{ value = 0 };
+    private g_ios_pcm_tail          : atomic.Atomic(i64) = .{ value = 0 };
+    private g_ios_pcm_clear         : atomic.Atomic(i64) = .{ value = 0 };
+    private g_ios_pcm_vol_q16       : atomic.Atomic(i64) = .{ value = 65536 };
+    private g_ios_pcm_vol_cur       : f32 = 1.0;
+    private g_ios_pcm_silent_bufs   : atomic.Atomic(i64) = .{ value = 0 };
+    private g_ios_pcm_stopping      : atomic.Atomic(i64) = .{ value = 0 };
 }
 
 private HINGE_AUDIO_RATE       :: 44100;
@@ -148,8 +200,12 @@ GameAudio :: struct {
             case .ios: {
                 ios_audio_session_activate();
                 self.loaded = ios_sfx_init();
-                ios_music_init();
-                ios_cord_init();
+                if self.loaded {
+                    ios_music_init();
+                    ios_cord_init();
+                    ios_pcm_init();
+                    ios_breath_init();
+                }
             }
             case .android: self.loaded = android_audio_init();
             case .macos:   self.loaded = sdl_audio_init();
@@ -244,23 +300,40 @@ audio_apply_settings :: (sfx_on: bool, music_on: bool) {
     g_music_enabled.store(if music_on then 1 else 0, .release);
     inline match @host.os {
         case .ios: {
-            if !sfx_on { ios_stop_all_sfx(); }
+            if !sfx_on {
+                ios_stop_all_sfx();
+                g_ios_cord_tension_q16.store(0, .release);
+                g_ios_cord_vel_q16.store(0, .release);
+                g_ios_cord_gain_q16.store(0, .release);
+            }
             ios_music_set_on(music_on);
         }
         case .android: {
             mixer_set_sfx_on(sfx_on);
             mixer_set_music_on(music_on);
-            if !sfx_on { mixer_stop_pcm(); mixer_set_page_breath(0.0, 0.0); }
+            if !sfx_on {
+                mixer_stop_pcm();
+                mixer_set_page_breath(0.0, 0.0);
+                mixer_set_cord_stretch(0.0, 0.0, 0.0);
+            }
         }
         case .macos: {
             mixer_set_sfx_on(sfx_on);
             mixer_set_music_on(music_on);
-            if !sfx_on { mixer_stop_pcm(); mixer_set_page_breath(0.0, 0.0); }
+            if !sfx_on {
+                mixer_stop_pcm();
+                mixer_set_page_breath(0.0, 0.0);
+                mixer_set_cord_stretch(0.0, 0.0, 0.0);
+            }
         }
         case .wasm: {
             mixer_set_sfx_on(sfx_on);
             mixer_set_music_on(music_on);
-            if !sfx_on { mixer_stop_pcm(); mixer_set_page_breath(0.0, 0.0); }
+            if !sfx_on {
+                mixer_stop_pcm();
+                mixer_set_page_breath(0.0, 0.0);
+                mixer_set_cord_stretch(0.0, 0.0, 0.0);
+            }
         }
         else: {}
     }
@@ -269,9 +342,13 @@ audio_apply_settings :: (sfx_on: bool, music_on: bool) {
 audio_on_background :: () {
     inline match @host.os {
         case .ios: {
-            ios_stop_all_sfx();
+            ios_stop_all_sfx_immediate();
             ios_cord_silence();
             g_ios_music_applied_vol = null;
+            g_ios_music_xfade_end_ns = null;
+            g_ios_music_mute_pause_ns = null;
+            g_ios_breath_pause_ns = null;
+            g_ios_breath_applied_vol = 0.0;
             if p := g_ios_music_atmo { p.pause(); }
             if p := g_ios_music_upbeat { p.pause(); }
         }
@@ -287,16 +364,20 @@ audio_on_background :: () {
         case .macos: {
             mixer_set_sfx_on(false);
             mixer_set_music_on(false);
+            mixer_clear_voices();
             mixer_stop_pcm();
             mixer_set_page_breath(0.0, 0.0);
             mixer_set_cord_stretch(0.0, 0.0, 0.0);
+            sdl_audio_pause();
         }
         case .wasm: {
             mixer_set_sfx_on(false);
             mixer_set_music_on(false);
+            mixer_clear_voices();
             mixer_stop_pcm();
             mixer_set_page_breath(0.0, 0.0);
             mixer_set_cord_stretch(0.0, 0.0, 0.0);
+            sdl_audio_pause();
         }
         else: {}
     }
@@ -318,12 +399,20 @@ audio_on_foreground :: () {
         case .macos: {
             mixer_set_sfx_on(g_sfx_enabled.load(.acquire) != 0);
             mixer_set_music_on(g_music_enabled.load(.acquire) != 0);
+            sdl_audio_resume();
         }
         case .wasm: {
             mixer_set_sfx_on(g_sfx_enabled.load(.acquire) != 0);
             mixer_set_music_on(g_music_enabled.load(.acquire) != 0);
+            sdl_audio_resume();
         }
         else: {}
+    }
+}
+
+audio_tick :: () {
+    inline if @host.os == .ios {
+        ios_audio_tick();
     }
 }
 
@@ -336,12 +425,14 @@ audio_shutdown :: () {
     inline match @host.os {
         case .ios: {
             for i in 0..AUDIO_CUE_COUNT { ios_release_cue(i as AudioCue); }
-            ios_stop_all_hinge();
+            ios_pcm_shutdown();
             if b := g_ios_breath {
                 b.stop();
                 b.release();
                 g_ios_breath = null;
             }
+            g_ios_breath_applied_vol = 0.0;
+            g_ios_breath_pause_ns = null;
             ios_cord_shutdown();
             if player := g_ios_music_atmo {
                 player.stop();
@@ -358,6 +449,8 @@ audio_shutdown :: () {
             g_ios_sfx_vol = 1.0;
             g_ios_music_vol = 1.0;
             g_ios_music_applied_vol = null;
+            g_ios_music_xfade_end_ns = null;
+            g_ios_music_mute_pause_ns = null;
         }
         case .android: android_audio_shutdown();
         case .macos:   sdl_audio_shutdown();
@@ -394,6 +487,7 @@ inline if @host.os == .ios {
                 prev.release();
                 g_ios_sfx[cue].voices[j] = null;
             }
+            g_ios_sfx[cue].stop_at_ns[j] = null;
         }
         g_ios_sfx[cue].count = 0;
         g_ios_sfx[cue].next = 0;
@@ -449,11 +543,27 @@ inline if @host.os == .ios {
         ios_play_cue_at(cue, gain, pan, 0.0);
     }
 
-    private ios_stop_cue :: (cue: AudioCue) {
+    private ios_stop_cue_immediate :: (cue: AudioCue) {
         pool_n := g_ios_sfx[cue].count;
         for j in 0..pool_n {
             if p := g_ios_sfx[cue].voices[j] {
                 if p.isPlaying() != 0 { p.stop(); }
+            }
+            g_ios_sfx[cue].stop_at_ns[j] = null;
+        }
+    }
+
+    private ios_stop_cue :: (cue: AudioCue) {
+        pool_n := g_ios_sfx[cue].count;
+        stop_ns := time.monoNs() + 12_000_000;
+        for j in 0..pool_n {
+            if p := g_ios_sfx[cue].voices[j] {
+                if p.isPlaying() != 0 {
+                    p.setVolume_fadeDuration(0.0, 0.008);
+                    g_ios_sfx[cue].stop_at_ns[j] = stop_ns;
+                } else {
+                    g_ios_sfx[cue].stop_at_ns[j] = null;
+                }
             }
         }
     }
@@ -474,13 +584,17 @@ inline if @host.os == .ios {
         slot := idle_slot ?? (g_ios_sfx[cue].next % pool_n);
         g_ios_sfx[cue].next = (slot + 1) % pool_n;
         p := g_ios_sfx[cue].voices[slot] ?? return;
+        g_ios_sfx[cue].stop_at_ns[slot] = null;
         if p.isPlaying() != 0 { p.stop(); }
+        g_clean := if math.isFinite(gain) then math.max(gain, 0.0 as f32) else 0.0;
+        pan_clean := if math.isFinite(pan) then math.clamp(pan, -1.0 as f32, 1.0 as f32) else 0.0;
+        dms_clean := if math.isFinite(delay_ms) then math.max(delay_ms, 0.0 as f32) else 0.0;
         p.setNumberOfLoops(if g_ios_sfx[cue].loop then -1 else 0);
-        p.setVolume(math.clamp(IOS_SFX_VOLUME * gain * g_ios_sfx_vol, 0.0 as f32, 1.0 as f32));
-        p.setPan(math.clamp(pan, -1.0 as f32, 1.0 as f32));
+        p.setVolume(math.clamp(IOS_SFX_VOLUME * g_clean * g_ios_sfx_vol, 0.0 as f32, 1.0 as f32));
+        p.setPan(pan_clean);
         p.setCurrentTime(0.0);
-        if delay_ms > 0.0 {
-            _ = p.playAtTime(p.deviceCurrentTime() + (delay_ms as f64) / 1000.0);
+        if dms_clean > 0.0 {
+            _ = p.playAtTime(p.deviceCurrentTime() + (dms_clean as f64) / 1000.0);
         } else {
             _ = p.play();
         }
@@ -489,15 +603,21 @@ inline if @host.os == .ios {
     private ios_stop_cue_faded :: (cue: AudioCue, fade_ms: f32) {
         g_ios_sfx[cue].loop = false;
         pool_n := g_ios_sfx[cue].count;
+        fms := if math.isFinite(fade_ms) then math.clamp(fade_ms, 0.0 as f32, 60000.0 as f32) else 0.0;
+        stop_ns := time.monoNs() + ((fms as f64) * 1_000_000.0) as i64 + 8_000_000;
         for j in 0..pool_n {
             if p := g_ios_sfx[cue].voices[j] {
                 p.setNumberOfLoops(0);
                 if p.isPlaying() != 0 {
-                    if fade_ms > 0.0 {
-                        p.setVolume_fadeDuration(0.0, (fade_ms as f64) / 1000.0);
+                    if fms > 0.0 {
+                        p.setVolume_fadeDuration(0.0, (fms as f64) / 1000.0);
+                        g_ios_sfx[cue].stop_at_ns[j] = stop_ns;
                     } else {
                         p.stop();
+                        g_ios_sfx[cue].stop_at_ns[j] = null;
                     }
+                } else {
+                    g_ios_sfx[cue].stop_at_ns[j] = null;
                 }
             }
         }
@@ -515,17 +635,13 @@ inline if @host.os == .ios {
     }
 
     private ios_stop_all_hinge :: () {
-        for i in 0..PCM_MAX_VOICES {
-            if p := g_ios_hinge_voices[i] {
-                p.stop();
-                p.release();
-                g_ios_hinge_voices[i] = null;
-            }
-        }
-        g_ios_hinge_next = 0;
+        g_ios_pcm_clear.store(1, .release);
         if b := g_ios_breath {
-            b.setVolume(0.0);
-            if b.isPlaying() != 0 { b.pause(); }
+            if b.isPlaying() != 0 and g_ios_breath_pause_ns == null {
+                b.setVolume_fadeDuration(0.0, 0.025);
+                g_ios_breath_applied_vol = 0.0;
+                g_ios_breath_pause_ns = time.monoNs() + 30_000_000;
+            }
         }
     }
 
@@ -534,6 +650,262 @@ inline if @host.os == .ios {
             ios_stop_cue(i as AudioCue);
         }
         ios_stop_all_hinge();
+    }
+
+    private ios_stop_all_sfx_immediate :: () {
+        for i in 0..AUDIO_CUE_COUNT {
+            ios_stop_cue_immediate(i as AudioCue);
+        }
+        ios_pcm_silence();
+        if b := g_ios_breath {
+            b.setVolume(0.0);
+            if b.isPlaying() != 0 { b.pause(); }
+        }
+        g_ios_breath_applied_vol = 0.0;
+        g_ios_breath_pause_ns = null;
+    }
+
+    private ios_pcm_retire_to_fade :: (v: *IosPcmVoice) {
+        if !v.active return;
+        si := v.slot;
+        plen := g_ios_pcm_pool[si].len;
+        if v.pos > 0 and v.pos < plen {
+            slot_opt : ?i64 = null;
+            quiet_slot : i64 = 0;
+            quiet_rem := g_ios_pcm_fades[0].fade_rem;
+            for fv, i in g_ios_pcm_fades, 0.. {
+                if !fv.active { slot_opt = i; break; }
+                if fv.fade_rem < quiet_rem {
+                    quiet_rem = fv.fade_rem;
+                    quiet_slot = i;
+                }
+            }
+            slot := slot_opt ?? quiet_slot;
+            if g_ios_pcm_fades[slot].active {
+                g_ios_pcm_pool[g_ios_pcm_fades[slot].slot].state.store(IOS_PCM_SLOT_FREE, .release);
+            }
+            g_ios_pcm_fades[slot] = .{
+                active     = true,
+                slot       = si,
+                pos        = v.pos,
+                fade_rem   = IOS_PCM_FADE_FRAMES,
+                fade_total = IOS_PCM_FADE_FRAMES,
+            };
+        } else {
+            g_ios_pcm_pool[si].state.store(IOS_PCM_SLOT_FREE, .release);
+        }
+        v.active = false;
+    }
+
+    private ios_pcm_activate_slot :: (slot_idx: i64) {
+        free_v : ?i64 = null;
+        oldest_v : i64 = 0;
+        oldest_seq := g_ios_pcm_voices[0].start_seq;
+        for v, i in g_ios_pcm_voices, 0.. {
+            if !v.active { free_v = i; break; }
+            if v.start_seq < oldest_seq {
+                oldest_seq = v.start_seq;
+                oldest_v = i;
+            }
+        }
+        vi := free_v ?? {
+            ios_pcm_retire_to_fade(*g_ios_pcm_voices[oldest_v]);
+            oldest_v
+        };
+        g_ios_pcm_pool[slot_idx].state.store(IOS_PCM_SLOT_PLAYING, .release);
+        g_ios_pcm_seq += 1;
+        g_ios_pcm_voices[vi] = .{ active = true, slot = slot_idx, pos = 0, start_seq = g_ios_pcm_seq };
+    }
+
+    private ios_pcm_aq_cb :: (userdata: ?*void, aq: *void, buf: *AudioQueueBuffer) @abi(.c) {
+        _ = userdata;
+        if g_ios_pcm_stopping.load(.acquire) != 0 return;
+        clear := g_ios_pcm_clear.swap(0, .acqRel) != 0;
+        head := g_ios_pcm_head.load(.acquire);
+        tail := g_ios_pcm_tail.load(.relaxed);
+        if clear {
+            for *v in g_ios_pcm_voices { ios_pcm_retire_to_fade(v); }
+            while tail != head {
+                g_ios_pcm_pool[g_ios_pcm_ring[tail]].state.store(IOS_PCM_SLOT_FREE, .release);
+                tail = (tail + 1) % IOS_PCM_RING_CAP;
+            }
+            g_ios_pcm_tail.store(tail, .release);
+        } else {
+            while tail != head {
+                ios_pcm_activate_slot(g_ios_pcm_ring[tail]);
+                tail = (tail + 1) % IOS_PCM_RING_CAP;
+            }
+            g_ios_pcm_tail.store(tail, .release);
+        }
+
+        target_vol := (g_ios_pcm_vol_q16.load(.acquire) as f32) / 65536.0;
+        vol := g_ios_pcm_vol_cur;
+        vol_step : f32 = 1.0 / 220.0;
+        knee : f32 = 0.95 * 32767.0;
+        headroom : f32 = (0.992 - 0.95) * 32767.0;
+        raw := buf.audio_data as [*]i16;
+        any_active := false;
+        for f in 0..IOS_PCM_BUF_FRAMES {
+            acc : f32 = 0.0;
+            for *v in g_ios_pcm_voices {
+                if !v.active continue;
+                any_active = true;
+                slot : *IosPcmSlot = *g_ios_pcm_pool[v.slot];
+                if v.pos < slot.len {
+                    acc += slot.buf[v.pos] as f32;
+                    v.pos += 1;
+                }
+                if v.pos >= slot.len {
+                    slot.state.store(IOS_PCM_SLOT_FREE, .release);
+                    v.active = false;
+                }
+            }
+            for *fv in g_ios_pcm_fades {
+                if !fv.active continue;
+                any_active = true;
+                slot : *IosPcmSlot = *g_ios_pcm_pool[fv.slot];
+                if fv.pos < slot.len and fv.fade_rem > 0 {
+                    w := (fv.fade_rem as f32) / (fv.fade_total as f32);
+                    acc += (slot.buf[fv.pos] as f32) * w;
+                    fv.pos += 1;
+                    fv.fade_rem -= 1;
+                }
+                if fv.pos >= slot.len or fv.fade_rem <= 0 {
+                    slot.state.store(IOS_PCM_SLOT_FREE, .release);
+                    fv.active = false;
+                }
+            }
+            if vol < target_vol {
+                vol = math.min(vol + vol_step, target_vol);
+            } else if vol > target_vol {
+                vol = math.max(vol - vol_step, target_vol);
+            }
+            x := acc * vol;
+            ax := math.abs(x);
+            guarded := if ax <= knee then x else {
+                excess := ax - knee;
+                mag := knee + (headroom * excess) / (headroom + excess);
+                if x < 0.0 then -mag else mag
+            };
+            scaled := math.clamp(guarded, -32767.0 as f32, 32767.0 as f32);
+            raw[f] = scaled as i16;
+        }
+        g_ios_pcm_vol_cur = vol;
+        if any_active {
+            g_ios_pcm_silent_bufs.store(0, .release);
+        } else {
+            _ = g_ios_pcm_silent_bufs.fetchAdd(1, .acqRel);
+        }
+        buf.audio_data_byte_size = (IOS_PCM_BUF_FRAMES * 2) as u32;
+        _ = AudioQueueEnqueueBuffer(aq, buf, 0, null);
+    }
+
+    private ios_pcm_shutdown :: () {
+        g_ios_pcm_stopping.store(1, .release);
+        if q := g_ios_pcm_q {
+            _ = AudioQueueStop(q, 1);
+            _ = AudioQueueDispose(q, 1);
+            g_ios_pcm_q = null;
+        }
+        for i in 0..IOS_PCM_BUF_COUNT { g_ios_pcm_bufs[i] = null; }
+        g_ios_pcm_running = false;
+        mem.zero(g_ios_pcm_voices[..]);
+        mem.zero(g_ios_pcm_fades[..]);
+        g_ios_pcm_seq = 0;
+        g_ios_pcm_head.store(0, .release);
+        g_ios_pcm_tail.store(0, .release);
+        g_ios_pcm_clear.store(0, .release);
+        g_ios_pcm_vol_cur = 1.0;
+        g_ios_pcm_silent_bufs.store(0, .release);
+        for *s in g_ios_pcm_pool {
+            if s.buf.len > 0 {
+                context.allocator.free(s.buf);
+                s.buf = .[];
+            }
+            s.len = 0;
+            s.state.store(IOS_PCM_SLOT_FREE, .relaxed);
+        }
+        g_ios_pcm_stopping.store(0, .release);
+    }
+
+    private ios_pcm_init :: () {
+        ios_pcm_shutdown();
+        fmt := AudioStreamBasicDescription{
+            sample_rate        = IOS_PCM_RATE as f64,
+            format_id          = AUDIO_FORMAT_LPCM,
+            format_flags       = AUDIO_FLAG_SIGNED_PACKED,
+            bytes_per_packet   = 2,
+            frames_per_packet  = 1,
+            bytes_per_frame    = 2,
+            channels_per_frame = 1,
+            bits_per_channel   = 16,
+            reserved           = 0,
+        };
+        q_opt : ?*void = null;
+        if AudioQueueNewOutput(*fmt, ios_pcm_aq_cb, null, null, null, 0, *q_opt) != 0 return;
+        q := q_opt ?? return;
+        byte_len : u32 = (IOS_PCM_BUF_FRAMES * 2) as u32;
+        for bi in 0..IOS_PCM_BUF_COUNT {
+            b_opt : ?*AudioQueueBuffer = null;
+            if AudioQueueAllocateBuffer(q, byte_len, *b_opt) != 0 {
+                _ = AudioQueueDispose(q, 1);
+                for j in 0..IOS_PCM_BUF_COUNT { g_ios_pcm_bufs[j] = null; }
+                return;
+            }
+            buf := b_opt ?? {
+                _ = AudioQueueDispose(q, 1);
+                for j in 0..IOS_PCM_BUF_COUNT { g_ios_pcm_bufs[j] = null; }
+                return;
+            };
+            raw := buf.audio_data as [*]i16;
+            for j in 0..IOS_PCM_BUF_FRAMES { raw[j] = 0; }
+            buf.audio_data_byte_size = byte_len;
+            if AudioQueueEnqueueBuffer(q, buf, 0, null) != 0 {
+                _ = AudioQueueDispose(q, 1);
+                for j in 0..IOS_PCM_BUF_COUNT { g_ios_pcm_bufs[j] = null; }
+                return;
+            }
+            g_ios_pcm_bufs[bi] = buf;
+        }
+        for *s in g_ios_pcm_pool {
+            buf := context.allocator.alloc(i16, HINGE_AUDIO_MAX_FRAMES);
+            if buf.ptr != null { s.buf = buf; }
+            s.len = 0;
+            s.state.store(IOS_PCM_SLOT_FREE, .relaxed);
+        }
+        g_ios_pcm_vol_cur = (g_ios_pcm_vol_q16.load(.acquire) as f32) / 65536.0;
+        g_ios_pcm_q = q;
+        g_ios_pcm_running = false;
+    }
+
+    private ios_pcm_silence :: () {
+        g_ios_pcm_stopping.store(1, .release);
+        if q := g_ios_pcm_q {
+            _ = AudioQueueStop(q, 1);
+        }
+        g_ios_pcm_running = false;
+        mem.zero(g_ios_pcm_voices[..]);
+        mem.zero(g_ios_pcm_fades[..]);
+        g_ios_pcm_head.store(0, .release);
+        g_ios_pcm_tail.store(0, .release);
+        g_ios_pcm_clear.store(0, .release);
+        g_ios_pcm_vol_cur = 1.0;
+        g_ios_pcm_silent_bufs.store(0, .release);
+        for *s in g_ios_pcm_pool {
+            s.state.store(IOS_PCM_SLOT_FREE, .release);
+        }
+        g_ios_pcm_stopping.store(0, .release);
+        if q := g_ios_pcm_q {
+            byte_len : u32 = (IOS_PCM_BUF_FRAMES * 2) as u32;
+            for b_opt in g_ios_pcm_bufs {
+                if buf := b_opt {
+                    raw := buf.audio_data as [*]i16;
+                    for j in 0..IOS_PCM_BUF_FRAMES { raw[j] = 0; }
+                    buf.audio_data_byte_size = byte_len;
+                    _ = AudioQueueEnqueueBuffer(q, buf, 0, null);
+                }
+            }
+        }
     }
 
     private ios_pcm_to_wav :: (samples: []f32, sample_rate: u32) -> []u8 {
@@ -553,45 +925,48 @@ inline if @host.os == .ios {
         _ = mem.copy(buf[36..40], "data");
         endian.write(buf[40..], pcm_bytes as u32, .little);
         for s, i in samples, 0.. {
-            v := math.clamp(s * 32767.0, i16.min as f32, i16.max as f32) as i16;
+            sc := if math.isFinite(s) then s else 0.0;
+            v := math.clamp(sc * 32767.0, i16.min as f32, i16.max as f32) as i16;
             endian.write(buf[44 + i * 2..], v, .little);
         }
         buf
     }
 
     private ios_play_hinge_pcm :: (samples: []f32, sample_rate: u32) {
-        if samples.len <= 0 return;
-        pool := objc_autoreleasePoolPush();
-        defer objc_autoreleasePoolPop(pool);
-        wav := ios_pcm_to_wav(samples, sample_rate);
-        if wav.len == 0 return;
-        defer context.allocator.free(wav);
-        cfdata := CFDataCreate(null, wav.ptr, wav.len) ?? return;
-        defer CFRelease(cfdata);
-        player := AVAudioPlayer.alloc().initWithData_error(cfdata, null) ?? return;
-
-        slot_opt : ?i64 = null;
-        for i in 0..PCM_MAX_VOICES {
-            if p := g_ios_hinge_voices[i] {
-                if p.isPlaying() == 0 { slot_opt = i; break; }
-            } else {
-                slot_opt = i;
+        _ = sample_rate;
+        if samples.len <= 0 or g_sfx_enabled.load(.acquire) == 0 return;
+        q := g_ios_pcm_q ?? return;
+        free_slot : ?i64 = null;
+        for i in 0..IOS_PCM_SLOTS {
+            if g_ios_pcm_pool[i].buf.len > 0 and g_ios_pcm_pool[i].state.load(.acquire) == IOS_PCM_SLOT_FREE {
+                free_slot = i;
                 break;
             }
         }
-        slot := slot_opt ?? {
-            idx := g_ios_hinge_next % PCM_MAX_VOICES;
-            g_ios_hinge_next = (idx + 1) % PCM_MAX_VOICES;
-            idx
-        };
-        if prev := g_ios_hinge_voices[slot] {
-            prev.stop();
-            prev.release();
+        slot_idx := free_slot ?? return;
+        head := g_ios_pcm_head.load(.relaxed);
+        next_head := (head + 1) % IOS_PCM_RING_CAP;
+        if next_head == g_ios_pcm_tail.load(.acquire) return;
+
+        slot : *IosPcmSlot = *g_ios_pcm_pool[slot_idx];
+        n := math.min(samples.len, slot.buf.len);
+        for i in 0..n {
+            sc := if math.isFinite(samples[i]) then samples[i] else 0.0;
+            slot.buf[i] = math.clamp(sc * 32767.0, i16.min as f32, i16.max as f32) as i16;
         }
-        player.setVolume(math.clamp(g_ios_sfx_vol, 0.0 as f32, 1.0 as f32));
-        player.prepareToPlay();
-        player.play();
-        g_ios_hinge_voices[slot] = player;
+        slot.len = n;
+        slot.state.store(IOS_PCM_SLOT_QUEUED, .release);
+        g_ios_pcm_ring[head] = slot_idx;
+        g_ios_pcm_head.store(next_head, .release);
+        g_ios_pcm_silent_bufs.store(0, .release);
+        if !g_ios_pcm_running {
+            err := AudioQueueStart(q, null);
+            if err != 0 {
+                ios_audio_session_activate();
+                err = AudioQueueStart(q, null);
+            }
+            if err == 0 { g_ios_pcm_running = true; }
+        }
     }
 
     private ios_breath_init :: () {
@@ -603,10 +978,11 @@ inline if @host.os == .ios {
             g_ios_breath = null;
         }
         n : i64 = HINGE_AUDIO_RATE;
+        xfade : i64 = 2048;
         warm : [2048]f32;
         flt := PageBreathFilter{};
         _ = synth_render_page_breath_chunk((math.PI as f32) * 0.5, 5.0, *flt, HINGE_AUDIO_RATE, warm[..]);
-        buf := context.allocator.alloc(f32, n);
+        buf := context.allocator.alloc(f32, n + xfade);
         if buf.ptr == null return;
         defer context.allocator.free(buf);
         _ = synth_render_page_breath_chunk((math.PI as f32) * 0.5, 5.0, *flt, HINGE_AUDIO_RATE, buf);
@@ -620,12 +996,11 @@ inline if @host.os == .ios {
             inv := 0.9 / peak;
             for *s in buf { s.* *= inv; }
         }
-        xfade : i64 = 2048;
         for i in 0..xfade {
-            t := (i as f32) / (xfade as f32);
-            buf[n - xfade + i] = buf[n - xfade + i] * (1.0 - t) + buf[i] * t;
+            a := ((i as f32) / (xfade as f32)) * ((math.PI as f32) * 0.5);
+            buf[i] = buf[i] * math.sin(a) + buf[n + i] * math.cos(a);
         }
-        wav := ios_pcm_to_wav(buf, HINGE_AUDIO_RATE as u32);
+        wav := ios_pcm_to_wav(buf[0..n], HINGE_AUDIO_RATE as u32);
         if wav.len == 0 return;
         defer context.allocator.free(wav);
         cfdata := CFDataCreate(null, wav.ptr, wav.len) ?? return;
@@ -639,23 +1014,28 @@ inline if @host.os == .ios {
 
     private ios_set_page_breath :: (theta: f32, omega_abs: f32) {
         _ = theta;
-        if g_sfx_enabled.load(.acquire) == 0 {
-            if b := g_ios_breath {
-                if b.isPlaying() != 0 { b.setVolume(0.0); b.pause(); }
-            }
-            return;
-        }
-        vol := 0.08 * math.clamp(math.abs(omega_abs) / 5.0, 0.0 as f32, 1.0 as f32) * g_ios_sfx_vol;
+        w := if math.isFinite(omega_abs) then math.abs(omega_abs) else 0.0;
+        vol : f32 = if g_sfx_enabled.load(.acquire) != 0
+            then 0.08 * math.clamp(w / 5.0, 0.0 as f32, 1.0 as f32) * g_ios_sfx_vol
+            else 0.0;
         if vol > 0.001 {
-            if g_ios_breath == null { ios_breath_init(); }
             b := g_ios_breath ?? return;
-            b.setVolume(vol);
-            if b.isPlaying() == 0 { b.play(); }
+            g_ios_breath_pause_ns = null;
+            if b.isPlaying() == 0 {
+                b.setVolume(0.0);
+                _ = b.play();
+                g_ios_breath_applied_vol = 0.0;
+            }
+            if math.abs(vol - g_ios_breath_applied_vol) > 0.0005 {
+                b.setVolume_fadeDuration(vol, 0.025);
+                g_ios_breath_applied_vol = vol;
+            }
         } else {
             b := g_ios_breath ?? return;
-            if b.isPlaying() != 0 {
-                b.setVolume(0.0);
-                b.pause();
+            if b.isPlaying() != 0 and g_ios_breath_pause_ns == null {
+                b.setVolume_fadeDuration(0.0, 0.025);
+                g_ios_breath_applied_vol = 0.0;
+                g_ios_breath_pause_ns = time.monoNs() + 30_000_000;
             }
         }
     }
@@ -672,10 +1052,7 @@ inline if @host.os == .ios {
         if audible {
             g_ios_cord_silent_bufs.store(0, .release);
         } else {
-            prev := g_ios_cord_silent_bufs.load(.relaxed);
-            if prev < IOS_CORD_SILENT_PAUSE {
-                g_ios_cord_silent_bufs.store(prev + 1, .release);
-            }
+            _ = g_ios_cord_silent_bufs.fetchAdd(1, .acqRel);
         }
         buf.audio_data_byte_size = (IOS_CORD_BUF_FRAMES * 2) as u32;
         _ = AudioQueueEnqueueBuffer(aq, buf, 0, null);
@@ -691,6 +1068,7 @@ inline if @host.os == .ios {
             _ = AudioQueueDispose(q, 1);
             g_ios_cord_q = null;
         }
+        for i in 0..IOS_CORD_BUF_COUNT { g_ios_cord_bufs[i] = null; }
         g_ios_cord_running = false;
         g_ios_cord_synth = CordStretchSynth{};
         g_ios_cord_silent_bufs.store(0, .release);
@@ -715,14 +1093,15 @@ inline if @host.os == .ios {
         q := q_opt ?? return;
         byte_len : u32 = (IOS_CORD_BUF_FRAMES * 2) as u32;
         for bi in 0..IOS_CORD_BUF_COUNT {
-            _ = bi;
             b_opt : ?*AudioQueueBuffer = null;
             if AudioQueueAllocateBuffer(q, byte_len, *b_opt) != 0 {
                 _ = AudioQueueDispose(q, 1);
+                for j in 0..IOS_CORD_BUF_COUNT { g_ios_cord_bufs[j] = null; }
                 return;
             }
             buf := b_opt ?? {
                 _ = AudioQueueDispose(q, 1);
+                for j in 0..IOS_CORD_BUF_COUNT { g_ios_cord_bufs[j] = null; }
                 return;
             };
             raw := buf.audio_data as [*]i16;
@@ -730,8 +1109,10 @@ inline if @host.os == .ios {
             buf.audio_data_byte_size = byte_len;
             if AudioQueueEnqueueBuffer(q, buf, 0, null) != 0 {
                 _ = AudioQueueDispose(q, 1);
+                for j in 0..IOS_CORD_BUF_COUNT { g_ios_cord_bufs[j] = null; }
                 return;
             }
+            g_ios_cord_bufs[bi] = buf;
         }
         g_ios_cord_q = q;
         g_ios_cord_running = false;
@@ -741,19 +1122,33 @@ inline if @host.os == .ios {
         g_ios_cord_tension_q16.store(0, .release);
         g_ios_cord_vel_q16.store(0, .release);
         g_ios_cord_gain_q16.store(0, .release);
-        if g_ios_cord_running {
-            if q := g_ios_cord_q {
-                _ = AudioQueuePause(q);
+        g_ios_cord_stopping.store(1, .release);
+        if q := g_ios_cord_q {
+            _ = AudioQueueStop(q, 1);
+        }
+        g_ios_cord_running = false;
+        g_ios_cord_synth = CordStretchSynth{};
+        g_ios_cord_silent_bufs.store(0, .release);
+        g_ios_cord_stopping.store(0, .release);
+        if q := g_ios_cord_q {
+            byte_len : u32 = (IOS_CORD_BUF_FRAMES * 2) as u32;
+            for b_opt in g_ios_cord_bufs {
+                if buf := b_opt {
+                    raw := buf.audio_data as [*]i16;
+                    for j in 0..IOS_CORD_BUF_FRAMES { raw[j] = 0; }
+                    buf.audio_data_byte_size = byte_len;
+                    _ = AudioQueueEnqueueBuffer(q, buf, 0, null);
+                }
             }
-            g_ios_cord_running = false;
         }
     }
 
     private ios_set_cord_stretch :: (tension: f32, pull_vel: f32, gain_scale: f32) {
         q := g_ios_cord_q ?? return;
-        t := math.clamp(tension, 0.0 as f32, 1.0 as f32);
-        v := math.clamp(math.abs(pull_vel), 0.0 as f32, 1.0 as f32);
-        gs := math.clamp(gain_scale, 0.0 as f32, 1.0 as f32);
+        t := if math.isFinite(tension) then math.clamp(tension, 0.0 as f32, 1.0 as f32) else 0.0;
+        v := if math.isFinite(pull_vel) then math.clamp(math.abs(pull_vel), 0.0 as f32, 1.0 as f32) else 0.0;
+        gs_raw := if math.isFinite(gain_scale) then math.clamp(gain_scale, 0.0 as f32, 1.0 as f32) else 0.0;
+        gs := if g_sfx_enabled.load(.acquire) != 0 then gs_raw * g_ios_sfx_vol else 0.0;
         if t <= 0.005 or gs <= 0.0001 {
             g_ios_cord_tension_q16.store(0, .release);
             g_ios_cord_vel_q16.store(0, .release);
@@ -764,10 +1159,10 @@ inline if @host.os == .ios {
             }
             return;
         }
-        g_ios_cord_silent_bufs.store(0, .release);
         g_ios_cord_tension_q16.store(math.round((t as f64) * 65536.0) as i64, .release);
         g_ios_cord_vel_q16.store(math.round((v as f64) * 65536.0) as i64, .release);
         g_ios_cord_gain_q16.store(math.round((gs as f64) * 65536.0) as i64, .release);
+        g_ios_cord_silent_bufs.store(0, .release);
         if !g_ios_cord_running {
             err := AudioQueueStart(q, null);
             if err != 0 {
@@ -813,7 +1208,58 @@ inline if @host.os == .ios {
     private ios_music_target_vol :: () -> f32 =>
         math.clamp(IOS_BGM_VOLUME * g_ios_music_duck * g_ios_music_vol, 0.0 as f32, 1.0 as f32);
 
+    private ios_audio_tick :: () {
+        now := time.monoNs();
+        if end_ns := g_ios_music_xfade_end_ns {
+            if now >= end_ns {
+                if other := ios_inactive_music_player() {
+                    if other.isPlaying() != 0 { other.pause(); }
+                }
+                g_ios_music_xfade_end_ns = null;
+            }
+        }
+        if pause_ns := g_ios_music_mute_pause_ns {
+            if now >= pause_ns {
+                if g_music_enabled.load(.acquire) == 0 {
+                    if p := g_ios_music_atmo { if p.isPlaying() != 0 { p.pause(); } }
+                    if p := g_ios_music_upbeat { if p.isPlaying() != 0 { p.pause(); } }
+                }
+                g_ios_music_mute_pause_ns = null;
+            }
+        }
+        if bp_ns := g_ios_breath_pause_ns {
+            if now >= bp_ns {
+                if b := g_ios_breath {
+                    if g_ios_breath_applied_vol <= 0.001 and b.isPlaying() != 0 { b.pause(); }
+                }
+                g_ios_breath_pause_ns = null;
+            }
+        }
+        for c in 0..AUDIO_CUE_COUNT {
+            pool_n := g_ios_sfx[c].count;
+            for j in 0..pool_n {
+                if st_ns := g_ios_sfx[c].stop_at_ns[j] {
+                    if now >= st_ns {
+                        if p := g_ios_sfx[c].voices[j] {
+                            if p.isPlaying() != 0 { p.stop(); }
+                        }
+                        g_ios_sfx[c].stop_at_ns[j] = null;
+                    }
+                }
+            }
+        }
+        if g_ios_pcm_running and g_ios_pcm_silent_bufs.load(.acquire) >= IOS_PCM_SILENT_PAUSE {
+            if q := g_ios_pcm_q { _ = AudioQueuePause(q); }
+            g_ios_pcm_running = false;
+        }
+        if g_ios_cord_running and g_ios_cord_silent_bufs.load(.acquire) >= IOS_CORD_SILENT_PAUSE {
+            if q := g_ios_cord_q { _ = AudioQueuePause(q); }
+            g_ios_cord_running = false;
+        }
+    }
+
     private ios_music_sync_volume :: () {
+        if g_music_enabled.load(.acquire) == 0 return;
         if player := ios_active_music_player() {
             target := ios_music_target_vol();
             if prev := g_ios_music_applied_vol {
@@ -821,7 +1267,19 @@ inline if @host.os == .ios {
             }
             g_ios_music_applied_vol = target;
             if player.isPlaying() != 0 {
-                player.setVolume_fadeDuration(target, 0.025);
+                fade_s : f64 = 0.025;
+                if end_ns := g_ios_music_xfade_end_ns {
+                    rem_ns := end_ns - time.monoNs();
+                    if rem_ns > 0 {
+                        fade_s = math.max(0.025, (rem_ns as f64) / 1_000_000_000.0);
+                    } else {
+                        if other := ios_inactive_music_player() {
+                            if other.isPlaying() != 0 { other.pause(); }
+                        }
+                        g_ios_music_xfade_end_ns = null;
+                    }
+                }
+                player.setVolume_fadeDuration(target, fade_s);
             } else {
                 player.setVolume(target);
             }
@@ -829,6 +1287,8 @@ inline if @host.os == .ios {
     }
 
     private ios_music_resume_active :: () {
+        g_ios_music_xfade_end_ns = null;
+        g_ios_music_mute_pause_ns = null;
         if other := ios_inactive_music_player() {
             other.setVolume(0.0);
             if other.isPlaying() != 0 { other.pause(); }
@@ -836,8 +1296,11 @@ inline if @host.os == .ios {
         if player := ios_active_music_player() {
             target := ios_music_target_vol();
             g_ios_music_applied_vol = target;
-            player.setVolume(target);
-            if player.isPlaying() == 0 { _ = player.play(); }
+            if player.isPlaying() == 0 {
+                player.setVolume(0.0);
+                _ = player.play();
+            }
+            player.setVolume_fadeDuration(target, 0.025);
         }
     }
 
@@ -871,8 +1334,23 @@ inline if @host.os == .ios {
             ios_music_resume_active();
         } else {
             g_ios_music_applied_vol = null;
-            if p := g_ios_music_atmo { p.pause(); }
-            if p := g_ios_music_upbeat { p.pause(); }
+            g_ios_music_xfade_end_ns = null;
+            any_playing := false;
+            if p := g_ios_music_atmo {
+                if p.isPlaying() != 0 {
+                    p.setVolume_fadeDuration(0.0, 0.025);
+                    any_playing = true;
+                }
+            }
+            if p := g_ios_music_upbeat {
+                if p.isPlaying() != 0 {
+                    p.setVolume_fadeDuration(0.0, 0.025);
+                    any_playing = true;
+                }
+            }
+            if any_playing {
+                g_ios_music_mute_pause_ns = time.monoNs() + 30_000_000;
+            }
         }
     }
 
@@ -881,6 +1359,7 @@ inline if @host.os == .ios {
         g_ios_music_track = track;
         g_ios_music_applied_vol = null;
         if g_music_enabled.load(.acquire) == 0 {
+            g_ios_music_xfade_end_ns = null;
             if p := g_ios_music_atmo { p.pause(); }
             if p := g_ios_music_upbeat { p.pause(); }
             return;
@@ -899,22 +1378,18 @@ inline if @host.os == .ios {
             }
             player.setVolume_fadeDuration(target, 0.6);
         }
+        g_ios_music_xfade_end_ns = time.monoNs() + 620_000_000;
     }
 }
 
 g_audio : *GameAudio = null;
 
 sfx_swap           :: ()           { if g_audio != null { g_audio.play(.swap); } }
-sfx_match          :: ()           { if g_audio != null { g_audio.play(.match); } }
 sfx_win            :: ()           { if g_audio != null { g_audio.play(.win); } }
 sfx_lose           :: ()           { if g_audio != null { g_audio.play(.lose); } }
 sfx_ui_tap         :: ()           { if g_audio != null { g_audio.play(.ui_tap); } }
 sfx_bad_swap       :: ()           { if g_audio != null { g_audio.play(.bad_swap); } }
 sfx_special_create :: ()           { if g_audio != null { g_audio.play(.special_create); } }
-sfx_rocket         :: ()           { if g_audio != null { g_audio.play(.rocket); } }
-sfx_bomb           :: ()           { if g_audio != null { g_audio.play(.bomb); } }
-sfx_seeker         :: ()           { if g_audio != null { g_audio.play(.seeker); } }
-sfx_disco          :: ()           { if g_audio != null { g_audio.play(.disco); } }
 sfx_star           :: (idx: i64)   { if g_audio != null { g_audio.play_star(idx); } }
 sfx_unlock         :: ()           { if g_audio != null { g_audio.play(.unlock); } }
 sfx_select         :: ()           { if g_audio != null { g_audio.play(.select); } }
@@ -932,7 +1407,6 @@ audio_stop_cue_faded :: (cue: AudioCue, fade_ms: f32) { if g_audio != null { g_a
 audio_set_cue_loop   :: (cue: AudioCue, on: bool) { if g_audio != null { g_audio.set_loop(cue, on); } }
 sfx_globe_edge       :: ()                { if g_audio != null { g_audio.play(.globe_edge); } }
 sfx_med_pluck        :: (gain: f32 = 1.0) { if g_audio != null { g_audio.play_scaled(.med_pluck, gain, 0.0); } }
-sfx_med_snap         :: (gain: f32 = 1.0) { if g_audio != null { g_audio.play_scaled(.med_snap, gain, 0.0); } }
 
 sfx_globe_clink :: (vn_abs: f32) {
     if g_audio == null return;
@@ -964,46 +1438,53 @@ private submit_hinge_pcm :: (samples: []f32) {
 
 audio_play_hinge_tine :: (freq_hz: f32, gain: f32, decay_tau: f32) {
     if g_audio == null or !g_audio.loaded or g_sfx_enabled.load(.acquire) == 0 or g_hinge_scratch.len == 0 return;
-    n := synth_render_hinge_tine(freq_hz, gain, decay_tau, null, HINGE_AUDIO_RATE, g_hinge_scratch);
+    natural := synth_hinge_tine_frames(decay_tau, HINGE_AUDIO_RATE);
+    if natural <= 0 return;
+    dst := g_hinge_scratch[0..math.min(g_hinge_scratch.len, natural)];
+    n := synth_render_hinge_tine(freq_hz, gain, decay_tau, null, HINGE_AUDIO_RATE, dst);
     if n <= 0 return;
-    fade_hinge_tail_if_clamped(g_hinge_scratch, n, synth_hinge_tine_frames(decay_tau, HINGE_AUDIO_RATE));
-    submit_hinge_pcm(g_hinge_scratch[0..n]);
+    fade_hinge_tail_if_clamped(dst, n, natural);
+    submit_hinge_pcm(dst[0..n]);
 }
 
 audio_play_hinge_open :: () {
     if g_audio == null or !g_audio.loaded or g_sfx_enabled.load(.acquire) == 0 or g_hinge_scratch.len == 0 return;
-    n := synth_render_hinge_open_chord(HINGE_AUDIO_RATE, g_hinge_scratch);
+    natural := synth_hinge_open_frames(HINGE_AUDIO_RATE);
+    if natural <= 0 return;
+    dst := g_hinge_scratch[0..math.min(g_hinge_scratch.len, natural)];
+    n := synth_render_hinge_open_chord(HINGE_AUDIO_RATE, dst);
     if n <= 0 return;
-    fade_hinge_tail_if_clamped(g_hinge_scratch, n, synth_hinge_open_frames(HINGE_AUDIO_RATE));
-    submit_hinge_pcm(g_hinge_scratch[0..n]);
+    fade_hinge_tail_if_clamped(dst, n, natural);
+    submit_hinge_pcm(dst[0..n]);
 }
 
 audio_play_hinge_close :: () {
     if g_audio == null or !g_audio.loaded or g_sfx_enabled.load(.acquire) == 0 or g_hinge_scratch.len == 0 return;
-    n := synth_render_hinge_closed_chord(HINGE_AUDIO_RATE, g_hinge_scratch);
+    natural := synth_hinge_closed_frames(HINGE_AUDIO_RATE);
+    if natural <= 0 return;
+    dst := g_hinge_scratch[0..math.min(g_hinge_scratch.len, natural)];
+    n := synth_render_hinge_closed_chord(HINGE_AUDIO_RATE, dst);
     if n <= 0 return;
-    fade_hinge_tail_if_clamped(g_hinge_scratch, n, synth_hinge_closed_frames(HINGE_AUDIO_RATE));
-    submit_hinge_pcm(g_hinge_scratch[0..n]);
+    fade_hinge_tail_if_clamped(dst, n, natural);
+    submit_hinge_pcm(dst[0..n]);
 }
 
 audio_play_map_note :: (level_idx: i64, instrument: MapNoteInstrument, unlocked: bool = true, pull_strength: f32 = 0.75) {
     if g_audio == null or !g_audio.loaded or g_sfx_enabled.load(.acquire) == 0 or g_hinge_scratch.len == 0 return;
     hz := synth_map_note_hz(level_idx);
-    n : i64 = 0;
-    natural : i64 = 0;
-    match instrument {
-        case .piano: {
-            n = synth_render_map_piano(hz, unlocked, HINGE_AUDIO_RATE, g_hinge_scratch);
-            natural = synth_map_piano_frames(unlocked, HINGE_AUDIO_RATE);
-        }
-        case .guitar: {
-            n = synth_render_map_guitar(hz, pull_strength, unlocked, HINGE_AUDIO_RATE, g_hinge_scratch);
-            natural = synth_map_guitar_frames(unlocked, HINGE_AUDIO_RATE);
-        }
-    }
+    natural := match instrument {
+        case .piano:  synth_map_piano_frames(unlocked, HINGE_AUDIO_RATE);
+        case .guitar: synth_map_guitar_frames(unlocked, HINGE_AUDIO_RATE);
+    };
+    if natural <= 0 return;
+    dst := g_hinge_scratch[0..math.min(g_hinge_scratch.len, natural)];
+    n := match instrument {
+        case .piano:  synth_render_map_piano(hz, unlocked, HINGE_AUDIO_RATE, dst);
+        case .guitar: synth_render_map_guitar(hz, pull_strength, unlocked, HINGE_AUDIO_RATE, dst);
+    };
     if n <= 0 return;
-    fade_hinge_tail_if_clamped(g_hinge_scratch, n, natural);
-    submit_hinge_pcm(g_hinge_scratch[0..n]);
+    fade_hinge_tail_if_clamped(dst, n, natural);
+    submit_hinge_pcm(dst[0..n]);
 }
 
 audio_play_shrine_note :: (
@@ -1016,25 +1497,31 @@ audio_play_shrine_note :: (
     lh_gain: f32 = 0.0,
 ) {
     if g_audio == null or !g_audio.loaded or g_sfx_enabled.load(.acquire) == 0 or g_hinge_scratch.len == 0 return;
+    eff_lh := if lh_count > 0 and lh_gain > 0.001 then math.clamp(lh_count, 0 as i64, 3 as i64) else 0;
+    natural := synth_shrine_note_frames_with_lh(accent, eff_lh, lh_step_s, HINGE_AUDIO_RATE);
+    if natural <= 0 return;
+    dst := g_hinge_scratch[0..math.min(g_hinge_scratch.len, natural)];
     n := synth_render_shrine_note_with_lh(
-        freq_hz, beam_power, accent, lh_hz, lh_count, lh_step_s, lh_gain, HINGE_AUDIO_RATE, g_hinge_scratch,
+        freq_hz, beam_power, accent, lh_hz, lh_count, lh_step_s, lh_gain, HINGE_AUDIO_RATE, dst,
     );
     if n <= 0 return;
-    natural := synth_shrine_note_frames_with_lh(accent, lh_count, lh_step_s, HINGE_AUDIO_RATE);
-    fade_hinge_tail_if_clamped(g_hinge_scratch, n, natural);
-    submit_hinge_pcm(g_hinge_scratch[0..n]);
+    fade_hinge_tail_if_clamped(dst, n, natural);
+    submit_hinge_pcm(dst[0..n]);
 }
 
 audio_play_bird_flutter :: (gain: f32, with_chirp: bool, bird_idx: i64) {
     if g_audio == null or !g_audio.loaded or g_sfx_enabled.load(.acquire) == 0 or g_hinge_scratch.len == 0 return;
-    n := synth_render_bird_flutter(gain, with_chirp, bird_idx, HINGE_AUDIO_RATE, g_hinge_scratch);
+    natural := synth_bird_flutter_frames(HINGE_AUDIO_RATE);
+    if natural <= 0 return;
+    dst := g_hinge_scratch[0..math.min(g_hinge_scratch.len, natural)];
+    n := synth_render_bird_flutter(gain, with_chirp, bird_idx, HINGE_AUDIO_RATE, dst);
     if n <= 0 return;
-    fade_hinge_tail_if_clamped(g_hinge_scratch, n, synth_bird_flutter_frames(HINGE_AUDIO_RATE));
-    submit_hinge_pcm(g_hinge_scratch[0..n]);
+    fade_hinge_tail_if_clamped(dst, n, natural);
+    submit_hinge_pcm(dst[0..n]);
 }
 
 audio_set_music_duck :: (duck_linear: f32) {
-    clamped := math.clamp(duck_linear, 0.0 as f32, 1.0 as f32);
+    clamped := if math.isFinite(duck_linear) then math.clamp(duck_linear, 0.0 as f32, 1.0 as f32) else 1.0;
     inline match @host.os {
         case .ios: {
             if math.abs(clamped - g_ios_music_duck) <= 1e-5 return;
@@ -1049,12 +1536,13 @@ audio_set_music_duck :: (duck_linear: f32) {
 }
 
 audio_set_volumes :: (sfx_vol: f32, music_vol: f32) {
-    sv := math.clamp(sfx_vol, 0.0 as f32, 1.0 as f32);
-    mv := math.clamp(music_vol, 0.0 as f32, 1.0 as f32);
+    sv := if math.isFinite(sfx_vol) then math.clamp(sfx_vol, 0.0 as f32, 1.0 as f32) else 0.0;
+    mv := if math.isFinite(music_vol) then math.clamp(music_vol, 0.0 as f32, 1.0 as f32) else 0.0;
     inline match @host.os {
         case .ios: {
             g_ios_sfx_vol = sv;
             g_ios_music_vol = mv;
+            g_ios_pcm_vol_q16.store(math.round((sv as f64) * 65536.0) as i64, .release);
             ios_music_sync_volume();
         }
         case .android: {

@@ -65,7 +65,7 @@ RUMBLE_STARLANCE       :f32: 1.2;
 RUMBLE_NIGHTBLOOM      :f32: 2.0;
 RUMBLE_PAIR            :f32: 2.5;
 RUMBLE_MEGA            :f32: 3.5;
-RUMBLE_FREQ_HZ         :f32: 30.0;
+RUMBLE_FREQ_HZ         :f32: 18.5;
 RUMBLE_DECAY_S         :f32: 0.080;
 RUMBLE_MAX_DUR         :f32: 0.45;
 
@@ -248,12 +248,16 @@ TacticalGesture :: struct {
     flash_alpha :: (self: *TacticalGesture) -> f32 =>
         if self.flash_t > 0.0 then math.clamp(self.flash_t / TAC_FLASH_DUR, 0.0, 1.0) else 0.0;
 
-    preview_gem_scale :: (self: *TacticalGesture) -> f32 =>
-        if self.phase == .tap_preview then TAC_TAP_PREVIEW_SCALE else 1.0;
+    preview_gem_scale :: (self: *TacticalGesture) -> f32 {
+        if self.phase != .tap_preview return 1.0;
+        elapsed := math.max(0.0 as f32, TAC_TAP_PREVIEW_DUR - self.tap_preview_rem);
+        u := ease_out_cubic(math.clamp(elapsed / 0.06, 0.0 as f32, 1.0 as f32));
+        math.lerp(1.0 as f32, TAC_TAP_PREVIEW_SCALE, u)
+    }
 
     thread_alpha :: (self: *TacticalGesture) -> f32 =>
         if self.q > 0.0 or self.is_in_tension_or_charged()
-            then 0.4 + 0.5 * math.clamp(self.q, 0.0, 1.0)
+            then 0.9 * math.clamp(self.q, 0.0, 1.0)
             else 0.0;
 
     veil_alpha :: (self: *TacticalGesture) -> f32 =>
@@ -831,38 +835,74 @@ private event_causal_parent :: (rd: *AnimRound, ev_idx: i64) -> ?i64 {
     null
 }
 
+private compute_round_event_times :: (
+    rd: *AnimRound,
+    has_guided: bool,
+    limit: i64,
+    out_starts: []f32,
+    out_durs: []f32,
+) {
+    n := math.min(limit, math.min(rd.events.len, math.min(out_starts.len, out_durs.len)));
+    seeker_slot_end : [8]f32;
+    for i in 0..n {
+        ev : *SpecialEvent = *rd.events.items[i];
+        dur := event_duration_with_guided(has_guided, ev);
+        swarm_stagger := (seeker_swarm_index(rd, i) as f32) * TRIPLE_SEEKER_STAGGER;
+        causal_i : f32 = swarm_stagger;
+        if p := event_causal_parent(rd, i) {
+            p_ev : *SpecialEvent = *rd.events.items[p];
+            step : f32 = if p_ev.kind == .seeker_flight and p_ev.target == ev.origin
+                then 0.92 * out_durs[p]
+                else if p_ev.kind == .disco_beams
+                    then 0.44 + (wave_start_offset(ev.wave, false) - wave_start_offset(p_ev.wave + 1, false))
+                else if p_ev.kind == .mega_bomb then 0.26
+                else if p_ev.kind == .bomb then 0.18
+                else if ev.wave <= WAVE_ACCEL_THRESHOLD then WAVE_STEP_BASE else WAVE_STEP_FAST;
+            causal_i += step + out_starts[p];
+        } else {
+            causal_i += wave_start_offset(ev.wave, false);
+        }
+
+        t0 : f32 = if ev.kind == .finale_convert
+            then wave_start_offset(ev.wave, true)
+            else math.max(wave_start_offset(ev.wave, false) + swarm_stagger, causal_i);
+
+        // Cap concurrent active seeker flights to the 8 GPU swift slots so birds never vanish or pop mid-air.
+        if ev.kind == .seeker_flight and ev.target != null {
+            best_slot : i64 = 0;
+            for sl in 1..8 {
+                if seeker_slot_end[sl] < seeker_slot_end[best_slot] {
+                    best_slot = sl;
+                }
+            }
+            if seeker_slot_end[best_slot] > t0 {
+                t0 = seeker_slot_end[best_slot] + 0.01;
+            }
+            seeker_slot_end[best_slot] = t0 + dur;
+        }
+        out_starts[i] = t0;
+        out_durs[i] = dur;
+    }
+}
+
 event_start_time :: (rd: *AnimRound, ev_idx: i64) -> f32 {
+    if ev_idx < 0 or ev_idx >= rd.events.len return 0.0;
     ev : *SpecialEvent = *rd.events.items[ev_idx];
     if ev.kind == .finale_convert return wave_start_offset(ev.wave, true);
-    base := wave_start_offset(ev.wave, false) + (seeker_swarm_index(rd, ev_idx) as f32) * TRIPLE_SEEKER_STAGGER;
-    guided_bomb : ?bool = null;
-    causal : f32 = 0.0;
-    cur := ev_idx;
-    while true {
-        c_ev : *SpecialEvent = *rd.events.items[cur];
-        causal += (seeker_swarm_index(rd, cur) as f32) * TRIPLE_SEEKER_STAGGER;
-        p := event_causal_parent(rd, cur) ?? {
-            causal += wave_start_offset(c_ev.wave, false);
-            break;
-        };
-        p_ev : *SpecialEvent = *rd.events.items[p];
-        if p_ev.kind == .seeker_flight and p_ev.target == c_ev.origin {
-            if p_ev.wave == 0 and guided_bomb == null {
-                guided_bomb = round_has_guided_bomb(rd);
-            }
-            causal += 0.92 * event_duration_with_guided(guided_bomb ?? false, p_ev);
-        } else if p_ev.kind == .disco_beams {
-            causal += 0.44 + (wave_start_offset(c_ev.wave, false) - wave_start_offset(p_ev.wave + 1, false));
-        } else if p_ev.kind == .mega_bomb {
-            causal += 0.26;
-        } else if p_ev.kind == .bomb {
-            causal += 0.18;
-        } else {
-            causal += if c_ev.wave <= WAVE_ACCEL_THRESHOLD then WAVE_STEP_BASE else WAVE_STEP_FAST;
-        }
-        cur = p;
+    n := ev_idx + 1;
+    has_guided := round_has_guided_bomb(rd);
+    if n <= 64 {
+        starts : [64]f32;
+        durs : [64]f32;
+        compute_round_event_times(rd, has_guided, n, starts[0..n], durs[0..n]);
+        return starts[ev_idx];
     }
-    math.max(base, causal)
+    starts := context.allocator.alloc(f32, n);
+    defer context.allocator.free(starts);
+    durs := context.allocator.alloc(f32, n);
+    defer context.allocator.free(durs);
+    compute_round_event_times(rd, has_guided, n, starts, durs);
+    starts[ev_idx]
 }
 
 round_wave_start_time :: (rd: *AnimRound, wave: i64) -> f32 {
@@ -913,9 +953,26 @@ disco_shatter_step :: (nt: i64) -> f32 =>
 
 round_clear_dur :: (rd: *AnimRound) -> f32 {
     dur := CLEAR_ANIM_DUR;
+    n := rd.events.len;
+    if n <= 0 return dur;
     has_guided := round_has_guided_bomb(rd);
-    for *ev, i in rd.events, 0.. {
-        end := event_start_time(rd, i) + event_duration_with_guided(has_guided, ev);
+    if n <= 64 {
+        starts : [64]f32;
+        durs : [64]f32;
+        compute_round_event_times(rd, has_guided, n, starts[0..n], durs[0..n]);
+        for i in 0..n {
+            end := starts[i] + durs[i];
+            if end > dur { dur = end; }
+        }
+        return dur;
+    }
+    starts := context.allocator.alloc(f32, n);
+    defer context.allocator.free(starts);
+    durs := context.allocator.alloc(f32, n);
+    defer context.allocator.free(durs);
+    compute_round_event_times(rd, has_guided, n, starts, durs);
+    for i in 0..n {
+        end := starts[i] + durs[i];
         if end > dur { dur = end; }
     }
     dur
@@ -935,6 +992,7 @@ RoundTimeline :: struct {
     clear_span: ?ClearDiag = null;
     event_start: List(f32);
     event_dur: List(f32);
+    twist_event_time: List(f32);
     cell_earliest_event: [BOARD_CELLS]?i64;
     cell_later_origin: [BOARD_CELLS]?i64;
     cell_finale_convert: [BOARD_CELLS]?i64;
@@ -943,6 +1001,7 @@ RoundTimeline :: struct {
     deinit :: (self: *RoundTimeline) {
         self.event_start.deinit();
         self.event_dur.deinit();
+        self.twist_event_time.deinit();
         self.disco_targets.deinit();
     }
 
@@ -964,37 +1023,20 @@ build_round_timeline :: (rd: *AnimRound, start_time: f32) -> RoundTimeline {
         clear_span = clear_diag_span(*rd.cleared),
     };
 
-    causal_chain := List(f32){};
-    defer causal_chain.deinit();
-
     cell_earliest_t : [BOARD_CELLS]f32;
     cdur := CLEAR_ANIM_DUR;
+    n_ev := rd.events.len;
+    for _ in 0..n_ev {
+        tl.event_start.append(0.0);
+        tl.event_dur.append(0.0);
+    }
+    if n_ev > 0 {
+        compute_round_event_times(rd, has_guided, n_ev, tl.event_start.items[0..n_ev], tl.event_dur.items[0..n_ev]);
+    }
 
     for *ev, i in rd.events, 0.. {
-        dur := event_duration_with_guided(has_guided, ev);
-        swarm_stagger := (seeker_swarm_index(rd, i) as f32) * TRIPLE_SEEKER_STAGGER;
-        causal_i : f32 = swarm_stagger;
-        if p := event_causal_parent(rd, i) {
-            p_ev : *SpecialEvent = *rd.events.items[p];
-            step : f32 = if p_ev.kind == .seeker_flight and p_ev.target == ev.origin
-                then 0.92 * tl.event_dur.items[p]
-                else if p_ev.kind == .disco_beams
-                    then 0.44 + (wave_start_offset(ev.wave, false) - wave_start_offset(p_ev.wave + 1, false))
-                else if p_ev.kind == .mega_bomb then 0.26
-                else if p_ev.kind == .bomb then 0.18
-                else if ev.wave <= WAVE_ACCEL_THRESHOLD then WAVE_STEP_BASE else WAVE_STEP_FAST;
-            causal_i += step + causal_chain.items[p];
-        } else {
-            causal_i += wave_start_offset(ev.wave, false);
-        }
-        causal_chain.append(causal_i);
-
-        t0 : f32 = if ev.kind == .finale_convert
-            then wave_start_offset(ev.wave, true)
-            else math.max(wave_start_offset(ev.wave, false) + swarm_stagger, causal_i);
-
-        tl.event_start.append(t0);
-        tl.event_dur.append(dur);
+        t0 := tl.event_start.items[i];
+        dur := tl.event_dur.items[i];
         end := t0 + dur;
         if end > cdur { cdur = end; }
 
@@ -1018,7 +1060,36 @@ build_round_timeline :: (rd: *AnimRound, start_time: f32) -> RoundTimeline {
         }
     }
 
+    // Keep chained and finale specials visible until their own trigger fires.
+    for c in 0..BOARD_CELLS {
+        if later_ei := tl.cell_later_origin[c] {
+            if gem_is_special(rd.before[c]) {
+                tl.cell_earliest_event[c] = later_ei;
+            }
+        }
+    }
+
     tl.clear_dur = cdur;
+
+    // Precompute twist event relative times once at move commit.
+    if rd.twist_events.len > 0 {
+        max_non_done : ?f32 = null;
+        for *te in rd.twist_events {
+            if te.kind == .objective_done {
+                tl.twist_event_time.append(0.0);
+            } else {
+                t_rel := twist_event_rel_time_tl(rd, *tl, te);
+                tl.twist_event_time.append(t_rel);
+                max_non_done = if m := max_non_done { math.max(m, t_rel) } else { t_rel };
+            }
+        }
+        for *te, ti in rd.twist_events, 0.. {
+            if te.kind == .objective_done {
+                tl.twist_event_time.items[ti] = max_non_done ?? (timeline_wave_start_time(rd, *tl, te.wave) + BEAM_IMPACT_BASE_S);
+            }
+        }
+    }
+
     tl
 }
 
@@ -1233,7 +1304,7 @@ TwistEvalTransition :: struct {
 
 eval_twist_at_time :: (
     rd: *AnimRound,
-    local_t: f32,
+    local_t: ?f32,
     tl: ?*RoundTimeline = null,
     out_trans: ?*TwistEvalTransition = null,
 ) -> TwistField {
@@ -1246,23 +1317,32 @@ eval_twist_at_time :: (
     }
     if tw.kind == null return tw;
 
+    has_pre_t := if t := tl { t.twist_event_time.len == rd.twist_events.len } else { false };
     mirror_lit_scheduled : [BOARD_CELLS]bool;
-    for *te in rd.twist_events {
+    for *te, ti in rd.twist_events, 0.. {
         if te.kind == .mirror_lit and 0 <= te.cell < BOARD_CELLS {
             mirror_lit_scheduled[te.cell] = true;
         }
-        te_t := twist_event_rel_time_tl(rd, tl, te);
-        if te_t > local_t continue;
+        te_t := if has_pre_t {
+            (tl ?? return tw).twist_event_time.items[ti]
+        } else {
+            twist_event_rel_time_tl(rd, tl, te)
+        };
+        if lt := local_t {
+            if te_t > lt continue;
+        }
         c := te.cell;
         match te.kind {
             case .dew_clear: {
                 if 0 <= c < BOARD_CELLS {
                     tw.cells[c] = .none;
                     if tr := out_trans {
-                        dt := local_t - te_t;
-                        if dt < TWIST_DEW_FADE_DUR {
-                            tr.dew_fade[c] = math.clamp(1.0 - dt / TWIST_DEW_FADE_DUR, 0.0, 1.0);
-                            tr.has_active = true;
+                        if lt := local_t {
+                            dt := lt - te_t;
+                            if dt < TWIST_DEW_FADE_DUR {
+                                tr.dew_fade[c] = math.clamp(1.0 - dt / TWIST_DEW_FADE_DUR, 0.0, 1.0);
+                                tr.has_active = true;
+                            }
                         }
                     }
                 }
@@ -1271,10 +1351,14 @@ eval_twist_at_time :: (
                 if 0 <= c < BOARD_CELLS {
                     tw.cells[c] = .clover;
                     if tr := out_trans {
-                        dt := local_t - te_t;
-                        prog := math.clamp(dt / TWIST_CLOVER_BLOOM_DUR, 0.0, 1.0);
-                        tr.clover_bloom[c] = prog;
-                        if prog < 1.0 { tr.has_active = true; }
+                        if lt := local_t {
+                            dt := lt - te_t;
+                            prog := math.clamp(dt / TWIST_CLOVER_BLOOM_DUR, 0.0, 1.0);
+                            tr.clover_bloom[c] = prog;
+                            if prog < 1.0 { tr.has_active = true; }
+                        } else {
+                            tr.clover_bloom[c] = 1.0;
+                        }
                     }
                 }
             }
@@ -1357,8 +1441,15 @@ eval_twist_at_time :: (
             match tw.cells[i] {
                 case .mirror: |m| {
                     if !m.lit and m.match_hits == 0 {
-                        hit_t := twist_cell_event_rel_time(rd, tl, i, 0, .mirror_lit, 0, 0);
-                        if hit_t <= local_t {
+                        hit_w : i64 = 0;
+                        if t := tl {
+                            if ei := t.cell_earliest_event[i] {
+                                hit_w = rd.events.items[ei].wave;
+                            }
+                        }
+                        hit_t := twist_cell_event_rel_time(rd, tl, i, hit_w, .mirror_lit, 0, 0);
+                        reached := if lt := local_t { hit_t <= lt } else { true };
+                        if reached {
                             next := m;
                             next.match_hits = 1;
                             tw.cells[i] = .mirror(next);
@@ -1472,10 +1563,10 @@ event_hitstop_origin :: (ev: *SpecialEvent) -> ?i64 => match ev.kind {
     else:                null;
 };
 
-event_impact_offset :: (rd: *AnimRound, ev_idx: i64) -> f32 {
+event_impact_offset_tl :: (rd: *AnimRound, tl: ?*RoundTimeline, ev_idx: i64) -> f32 {
     ev : *SpecialEvent = *rd.events.items[ev_idx];
-    ev_t0 := event_start_time(rd, ev_idx);
-    ev_dur := event_duration(rd, ev);
+    ev_t0 := if t := tl { t.event_start.items[ev_idx] } else { event_start_time(rd, ev_idx) };
+    ev_dur := if t := tl { t.event_dur.items[ev_idx] } else { event_duration(rd, ev) };
     match ev.kind {
         case .bomb:           ev_t0 + 0.110;
         case .mega_bomb:      ev_t0 + 0.180;
@@ -1489,6 +1580,9 @@ event_impact_offset :: (rd: *AnimRound, ev_idx: i64) -> f32 {
         case .finale_convert: ev_t0;
     }
 }
+
+event_impact_offset :: (rd: *AnimRound, ev_idx: i64) -> f32 =>
+    event_impact_offset_tl(rd, null, ev_idx);
 
 AnimHitStopDriver :: struct {
     foresight_fired: bool = false;
@@ -1520,9 +1614,11 @@ AnimHitStopDriver :: struct {
             hs.trigger(HITSTOP_PAIR_DUR, Board.idx(mv.b.col, mv.b.row));
             self.total_granted += math.max(0.0, hs.budget_used - before);
         }
+        has_tl := mv.timelines.len == mv.rounds.len and mv.total_dur > 0.0;
         for *rd, k in mv.rounds, 0.. {
-            t_round := round_start_time(mv, k);
-            t_fall := t_round + round_clear_dur(rd);
+            tl_ptr : ?*RoundTimeline = if has_tl then *mv.timelines.items[k] else null;
+            t_round := if t := tl_ptr { t.start_time } else { round_start_time(mv, k) };
+            t_fall := t_round + (if t := tl_ptr { t.clear_dur } else { round_clear_dur(rd) });
             if cur_e < t_round continue;
             if self.round_idx != k and prev_e <= t_fall {
                 self.round_idx = k;
@@ -1533,7 +1629,7 @@ AnimHitStopDriver :: struct {
                 for *ev, ei in rd.events, 0.. {
                     if ei >= 64 break;
                     if self.event_fired[ei] continue;
-                    if clear_e >= event_impact_offset(rd, ei) {
+                    if clear_e >= event_impact_offset_tl(rd, tl_ptr, ei) {
                         self.event_fired[ei] = true;
                         dur := event_hitstop_dur(ev);
                         if dur > 0.0 {
@@ -1586,7 +1682,8 @@ RumbleState :: struct {
         Point{ x = s * self.dir_x, y = s * self.dir_y }
     }
 
-    offset :: (self: *RumbleState) -> Point => self.sample(self.age);
+    offset :: (self: *RumbleState, reduce_motion: bool = false) -> Point =>
+        if reduce_motion then Point.zero() else self.sample(self.age);
 }
 
 event_rumble_amp :: (kind: SpecialEventKind, pair: ?PairComboKind) -> f32 {
@@ -1966,7 +2063,7 @@ anim_move_stopped_state :: (mv: *AnimMove, elapsed: f32) -> StoppedMoveState {
         }
         kept_score += rd.score;
         tl_ptr : ?*RoundTimeline = if has_tl then *mv.timelines.items[k] else null;
-        kept_twist = eval_twist_at_time(rd, 999.0, tl_ptr, null);
+        kept_twist = eval_twist_at_time(rd, null, tl_ptr, null);
     }
 
     StoppedMoveState{

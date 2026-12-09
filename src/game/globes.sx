@@ -43,6 +43,19 @@ GLOBE_SLEEP_SPEED   :f32: 1.2;
 GLOBE_SLEEP_DIST    :f32: 0.25;
 GLOBE_SLEEP_HOLD_S  :f32: 0.5;
 
+// Wake bands sit above handheld micro-jitter (about 0.06 g, 0.10 rad/s, 0.02 tilt) so a phone in hand
+// keeps sleeping globes asleep. Tilt for a sleeping globe is cumulative from its sleep pose, so a slow
+// tilt still wakes it after 2 deg.
+GLOBE_WAKE_TILT          :f32: 0.035;
+GLOBE_WAKE_ACCEL         :f32: 0.35;
+GLOBE_WAKE_OMEGA         :f32: 0.60;
+GLOBE_WAKE_SOFT_ACCEL    :f32: 0.12;
+GLOBE_WAKE_SOFT_OMEGA    :f32: 0.22;
+GLOBE_WAKE_SOFT_HOLD_S   :f32: 0.040;
+GLOBE_AWAKE_TILT_STEP    :f32: 0.015;
+GLOBE_AWAKE_ACCEL        :f32: 0.09;
+GLOBE_AWAKE_OMEGA        :f32: 0.16;
+
 GLOBE_DRAG_SLOP     :f32: 8.0;
 GLOBE_TAP_MAX_S     :f32: 0.300;
 GLOBE_DRAG_LAG_S    :f32: 0.030;
@@ -255,6 +268,13 @@ globe_rest_stretch :: (g_mag_ref: f32) -> f32 {
         e -= f / df;
     }
     math.max(0.0, e)
+}
+
+private globe_g_delta :: (motion: MotionSample, ref_g2: Point, ref_gz: f32) -> f32 {
+    dgx := motion.g2.x - ref_g2.x;
+    dgy := motion.g2.y - ref_g2.y;
+    dgz := motion.gz - ref_gz;
+    math.sqrt(dgx * dgx + dgy * dgy + dgz * dgz)
 }
 
 private smoothstep :: (edge0: f32, edge1: f32, x: f32) -> f32 {
@@ -516,6 +536,7 @@ GlobeSim :: struct {
     prev_motion: MotionSample = .{};
     sleep_g2: Point = .{ x = 0.0, y = 1.0 };
     sleep_gz: f32 = 0.0;
+    wake_soft_s: f32 = 0.0;
     glass_vel: Point = .{ x = 0.0, y = 0.0 };
     clinks: [GLOBE_FX_SLOTS]GlobeClinkFx;
     edges: [GLOBE_FX_SLOTS]GlobeEdgeFx;
@@ -587,6 +608,7 @@ GlobeSim :: struct {
         self.prev_motion = .{};
         self.sleep_g2 = Point{ x = 0.0, y = 1.0 };
         self.sleep_gz = 0.0;
+        self.wake_soft_s = 0.0;
         self.glass_vel = Point.zero();
         self.hinge_pendulum = .{};
         for k in 0..GLOBE_FX_SLOTS {
@@ -715,6 +737,7 @@ GlobeSim :: struct {
             self.prev_motion = .{};
             self.sleep_g2 = Point{ x = 0.0, y = 1.0 };
             self.sleep_gz = 0.0;
+            self.wake_soft_s = 0.0;
             self.glass_vel = Point.zero();
             self.hinge_pendulum = .{};
             for fx in 0..GLOBE_FX_SLOTS {
@@ -1334,22 +1357,31 @@ GlobeSim :: struct {
             else 1.0;
         a_true := Point{ x = motion.a_true.x * a_scale, y = motion.a_true.y * a_scale };
         a_true_z := motion.a_true_z * a_scale;
-        a_inertia := Point{
-            x = -1.6 * g_s * a_true.x,
-            y = -1.6 * g_s * a_true.y,
-        };
-        a_inertia_z := 1.6 * g_z_s * a_true_z * side_s;
-
-        any_asleep := self.globes[0].asleep or self.globes[1].asleep;
-        ref_g2 := if any_asleep then self.sleep_g2 else self.prev_motion.g2;
-        ref_gz := if any_asleep then self.sleep_gz else self.prev_motion.gz;
-        dgx := motion.g2.x - ref_g2.x;
-        dgy := motion.g2.y - ref_g2.y;
-        dgz := motion.gz - ref_gz;
-        g_delta := math.sqrt(dgx * dgx + dgy * dgy + dgz * dgz);
         a_mag := math.sqrt(a_true.x * a_true.x + a_true.y * a_true.y + a_true_z * a_true_z);
         w_mag := math.abs(motion.omega_x) + math.abs(motion.omega_y) + math.abs(motion.omega_z);
-        sensor_busy := g_delta > 0.015 or a_mag > 0.04 or w_mag > 0.08;
+        // Acceleration and rotation inside the stay-awake band are handheld jitter and push no globe:
+        // at 1.2 pt/s sleep speed, 0.06 g of jitter alone keeps a hanging globe awake.
+        a_gain : f32 = if a_mag > GLOBE_AWAKE_ACCEL then 1.6 else 0.0;
+        w_gain : f32 = if w_mag > GLOBE_AWAKE_OMEGA then 1.0 else 0.0;
+        a_inertia := Point{
+            x = -a_gain * g_s * a_true.x,
+            y = -a_gain * g_s * a_true.y,
+        };
+        a_inertia_z := a_gain * g_z_s * a_true_z * side_s;
+
+        any_asleep := self.globes[0].asleep or self.globes[1].asleep;
+        soft_busy := a_mag > GLOBE_WAKE_SOFT_ACCEL or w_mag > GLOBE_WAKE_SOFT_OMEGA;
+        self.wake_soft_s = if soft_busy then math.min(self.wake_soft_s + h, GLOBE_WAKE_SOFT_HOLD_S) else 0.0;
+        wake_busy := any_asleep and (
+            globe_g_delta(motion, self.sleep_g2, self.sleep_gz) > GLOBE_WAKE_TILT
+            or a_mag > GLOBE_WAKE_ACCEL
+            or w_mag > GLOBE_WAKE_OMEGA
+            or self.wake_soft_s >= GLOBE_WAKE_SOFT_HOLD_S);
+        stay_awake_busy := !any_asleep and (
+            globe_g_delta(motion, self.prev_motion.g2, self.prev_motion.gz) > GLOBE_AWAKE_TILT_STEP
+            or a_mag > GLOBE_AWAKE_ACCEL
+            or w_mag > GLOBE_AWAKE_OMEGA);
+        sensor_busy := wake_busy or stay_awake_busy;
         self.prev_motion = motion;
 
         if sensor_busy {
@@ -1460,8 +1492,8 @@ GlobeSim :: struct {
                     tension = math.max(0.0, GLOBE_K * e + k3_s * e_cub * e_cub * e_cub + GLOBE_CS * vn_cord);
                 }
 
-                ag_x := -6.0 * motion.omega_z * (-chord.y) + 2.0 * g.rest_len * motion.omega_y;
-                ag_y := -6.0 * motion.omega_z * chord.x + 2.0 * g.rest_len * motion.omega_x;
+                ag_x := w_gain * (-6.0 * motion.omega_z * (-chord.y) + 2.0 * g.rest_len * motion.omega_y);
+                ag_y := w_gain * (-6.0 * motion.omega_z * chord.x + 2.0 * g.rest_len * motion.omega_x);
 
                 vmag3 := math.sqrt(g.vel.x * g.vel.x + g.vel.y * g.vel.y + g.vz * g.vz);
                 drag_c := ca + cq_s * vmag3;

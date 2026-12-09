@@ -29,6 +29,8 @@ inline match @host.os {
         @import "modules/platform/uikit_app.sx";
         private UI_ORIENTATION_MASK_PORTRAIT :u64: 2;
         private g_ios_hardened_view : ?*void = null;
+        private g_ios_orient_size : Size = .{ width = 0.0, height = 0.0 };
+        private g_ios_orient_safe : EdgeInsets = .{};
 
         private M3teGestureViewExt :: @ObjcProtocol("M3teGestureViewExt") @extern() {
             gestureRecognizers :: (self: *Self) -> ?*NSArray;
@@ -92,8 +94,6 @@ inline match @host.os {
         private g_android_density_x1000 : atomic.Atomic(i64) = .{ value = 2625 };
         private g_android_rotation : atomic.Atomic(i64) = .{ value = 0 };
         private g_android_multi_window : atomic.Atomic(i64) = .{ value = 0 };
-        private g_android_rot_sync_req : atomic.Atomic(i64) = .{ value = 0 };
-        private g_android_rot_poll_accum : f32 = 0.0;
         private g_android_scene : ?string = null;
         private g_android_time : ?f32 = null;
         private g_android_t_ms : ?f32 = null;
@@ -235,6 +235,31 @@ inline match @host.os {
             isInMultiWindowMode :: (self: *Self) -> bool;
         }
 
+        private DisplayListener :: @JniClass("android/hardware/display/DisplayManager$DisplayListener") @extern() { }
+
+        private JHandler :: @JniClass("android/os/Handler") @extern() { }
+
+        private DisplayManager :: @JniClass("android/hardware/display/DisplayManager") @extern() {
+            registerDisplayListener   :: (self: *Self, listener: *DisplayListener, handler: *JHandler);
+            unregisterDisplayListener :: (self: *Self, listener: *DisplayListener);
+        }
+
+        private g_android_display_listener_ref : ?*void = null;
+
+        // UI thread: with no handler, DisplayManager calls the listener on the looper of the caller.
+        private android_listen_display :: (env: *void, ctx: *JContext, listen: bool) {
+            listener_ref := g_android_display_listener_ref ?? return;
+            push .{ jni = env } {
+                dm := (sxAndroidSystemService(ctx, "display") as *void) as *DisplayManager;
+                if listen {
+                    dm.registerDisplayListener(listener_ref as *DisplayListener, null);
+                } else {
+                    dm.unregisterDisplayListener(listener_ref as *DisplayListener);
+                }
+                jniDeleteLocalRef(env, dm as *void);
+            }
+        }
+
         private android_update_display_rotation :: (env: *void, a: *ActivityClass) {
             if !jniPushLocalFrame(env, 16) return;
             defer jniPopLocalFrame(env);
@@ -355,11 +380,6 @@ inline match @host.os {
 
         private android_ui_sync_back_and_tick :: (env: *void) {
             push .{ jni = env } {
-                if g_android_rot_sync_req.swap(0, .acqRel) != 0 {
-                    if act_ref := g_android_activity_ref {
-                        android_update_display_rotation(env, act_ref as *ActivityClass);
-                    }
-                }
                 if g_android_back_tick_req.swap(0, .acqRel) != 0 {
                     if v := g_android_back_view_ref {
                         _ = (v as *HapticView).performHapticFeedback(ANDROID_HAPTIC_CLOCK_TICK);
@@ -749,6 +769,7 @@ private g_duo_last_status : HingeStatus = .unknown;
 private g_duo_last_angle_deg : ?i64 = null;
 private g_along : f32 = 0.0;
 private g_across : f32 = 0.0;
+private g_gyro_idle : GyroIdleTimer = .{};
 private g_onboarding_scene : bool = false;
 private g_onboarding_fold_orient : FoldOrientation = .none;
 
@@ -3620,14 +3641,6 @@ private frame :: () {
 
     inline if @host.os == .android {
         hinge_android_poll();
-        if (g_session == null or g_session.in_menu or g_hinge.is_active()) and g_delta_time > 0.0 {
-            g_android_rot_poll_accum += g_delta_time;
-            if g_android_rot_poll_accum >= 0.25 {
-                g_android_rot_poll_accum = 0.0;
-                g_android_rot_sync_req.store(1, .release);
-                android_post_back_sync();
-            }
-        }
     }
 
     inline if @host.os == .ios {
@@ -3714,6 +3727,15 @@ private frame :: () {
             else: {
                 g_fold = .{};
             }
+        }
+    }
+
+    inline if @host.os == .ios {
+        vp_size := Size{ width = raw_vp_w, height = raw_vp_h };
+        if vp_size != g_ios_orient_size or g_safe_insets != g_ios_orient_safe {
+            g_ios_orient_size = vp_size;
+            g_ios_orient_safe = g_safe_insets;
+            gyro_ios_refresh_orient();
         }
     }
 
@@ -4587,10 +4609,7 @@ private frame :: () {
         android_sync_back_want(!g_session.in_menu);
     }
 
-    gyro_set_map_visible(
-        (g_session.in_menu
-            or (g_hinge.is_active() and g_fold.orientation != .none))
-        and !g_reduce_motion and !gyro_has_script());
+    gyro_set_map_visible(g_session.in_menu and !g_reduce_motion and !gyro_has_script());
 
     if !g_back.is_active() and g_trans_dir != .idle and (clock - g_trans_t0) / math.max(0.001, g_trans_dur) >= 1.0 {
         g_trans_dir = .idle;
@@ -4735,6 +4754,7 @@ private frame :: () {
             }
             gev := g_map_state.globes.step(
                 g_delta_time, root_frame, motion_s, g_reduce_motion, null);
+            gyro_set_idle(g_gyro_idle.tick(g_delta_time, g_map_state.globes.is_asleep()));
             any_pull := false;
             sfx_pull : ?GlobePullVolume = null;
             prev_sfx_on := g_session.save.sfx_on;
@@ -5236,6 +5256,25 @@ inline if @host.os == .android {
         }
     }
 
+    SxDisplayListener :: @JniClass("co/swipelab/m3te/SxDisplayListener", implements = .[DisplayListener]) {
+        new :: () -> *Self;
+
+        onDisplayAdded :: (self: *Self, displayId: i32) {
+            _ = displayId;
+        }
+
+        onDisplayRemoved :: (self: *Self, displayId: i32) {
+            _ = displayId;
+        }
+
+        // A 180 deg flip keeps the surface size, so no configuration or surface change reports it.
+        onDisplayChanged :: (self: *Self, displayId: i32) {
+            _ = displayId;
+            act_ref := g_android_activity_ref ?? return;
+            android_update_display_rotation(context.jni, act_ref as *ActivityClass);
+        }
+    }
+
     SxApp :: @JniClass("co/swipelab/m3te/SxApp", main = true, implements = .[SurfaceHolderCallback2]) {
         onCreate :: (self: *Self, b: *Bundle) {
             super.onCreate(b);
@@ -5448,6 +5487,8 @@ inline if @host.os == .android {
                 push .{ jni = context.jni } {
                     r := SxBackSyncRunnable.new();
                     g_android_back_runnable = jniNewGlobalRef(context.jni, r as *void);
+                    dl := SxDisplayListener.new();
+                    g_android_display_listener_ref = jniNewGlobalRef(context.jni, dl as *void);
                 }
             }
             android_back_ref_lock();
@@ -5480,6 +5521,7 @@ inline if @host.os == .android {
             android_configure_edge_to_edge(context.jni, a);
             android_update_display_density(context.jni, a);
             android_update_display_rotation(context.jni, a);
+            android_listen_display(context.jni, self as *JContext, true);
             hinge_android_on_foreground();
             gyro_on_foreground();
             audio_on_foreground();
@@ -5488,6 +5530,7 @@ inline if @host.os == .android {
         onPause   :: (self: *Self) {
             g_android_pause_reset.store(1, .release);
             sxAndroidPause(gAndroidPlat);
+            android_listen_display(context.jni, self as *JContext, false);
             hinge_android_on_background();
             gyro_on_background();
             audio_on_background();

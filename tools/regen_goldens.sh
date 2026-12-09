@@ -1,7 +1,7 @@
 #!/bin/bash
 # Regenerate goldens via the deterministic capture hooks (see README capture
 # table). Requires one BOOTED iPhone-class simulator.
-set -uo pipefail
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -22,20 +22,33 @@ elif [[ ! -x "$SX" ]]; then
     exit 2
 fi
 
-UDID=$(xcrun simctl list devices booted | grep -Eo '[0-9A-Fa-f-]{36}' | head -1)
+UDID="$(xcrun simctl list devices booted | python3 -c 'import re,sys; m=re.search(r"[0-9A-Fa-f-]{36}", sys.stdin.read()); print(m.group(0) if m else "")')"
 if [[ -z "$UDID" ]]; then
     echo "no booted simulator" >&2
     exit 2
 fi
 
-"$SX" build --target ios-sim main.sx || exit 1
-xcrun simctl install "$UDID" sx-out/ios/M3te.app || exit 1
+"$SX" build --target ios-sim main.sx
+xcrun simctl install "$UDID" sx-out/ios/M3te.app
 
 shot() {
     name="$1"; shift
-    env "$@" xcrun simctl launch --terminate-running-process booted co.swipelab.m3te >/dev/null 2>&1
+    if [ $# -gt 0 ]; then
+        env "$@" xcrun simctl launch --terminate-running-process "$UDID" co.swipelab.m3te >/dev/null || {
+            echo "launch failed for golden: $name" >&2
+            return 1
+        }
+    else
+        xcrun simctl launch --terminate-running-process "$UDID" co.swipelab.m3te >/dev/null || {
+            echo "launch failed for golden: $name" >&2
+            return 1
+        }
+    fi
     sleep 2
-    xcrun simctl io "$UDID" screenshot "goldens/$name.png" >/dev/null 2>&1
+    xcrun simctl io "$UDID" screenshot "goldens/$name.png" >/dev/null || {
+        echo "screenshot failed for golden: $name" >&2
+        return 1
+    }
     printf '  %s\n' "$name"
 }
 
@@ -69,7 +82,6 @@ shot p6_anim_after       SIMCTL_CHILD_M3TE_FX=3 SIMCTL_CHILD_M3TE_ANIM_TIME=2.0
 shot p5_swap_after       SIMCTL_CHILD_M3TE_FX=3 SIMCTL_CHILD_M3TE_ANIM_TIME=2.0
 shot p6_fx_after         SIMCTL_CHILD_M3TE_FX=3 SIMCTL_CHILD_M3TE_ANIM_TIME=2.0
 
-# New: the main menu (plain boot, no pins → menu screen).
 shot menu
 shot slide_mid           SIMCTL_CHILD_M3TE_TRANS=0.5
 

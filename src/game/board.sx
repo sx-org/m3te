@@ -1,19 +1,11 @@
-// m3te core model — pure, headless match-3 board (Phase 1).
-//
-// Everything here is deterministic and rendering-free: a fixed seed always
-// produces the same board. Later phases build on these primitives —
-// P1.2 (match detection), P1.3 (swap legality), P2 (clear/cascade/refill) —
-// so the layout favours plain index access (`at` / `idx`) over anything
-// rendering-specific.
-#import "modules/std.sx";
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "levels.sx";
 
-// ── Gem ──────────────────────────────────────────────────────────────────
-// Six distinct gem types plus an `empty` hole sentinel. The ordinal of a real
-// gem (0..5) IS its gem index, so it casts cleanly to/from the integers the RNG
-// and the textual dump work in; `empty` (ordinal 6) sits outside that range and
-// is never drawn by the RNG.
-GEM_COUNT :: 6;
+GEM_COUNT     :: 6;
+SPECIAL_COUNT :: 5;
 
+// Ordinals 0..5 match gems.png columns; 6..10 match specials.png columns (index - GEM_COUNT).
 Gem :: enum {
     red;
     orange;
@@ -21,366 +13,851 @@ Gem :: enum {
     green;
     blue;
     purple;
-    // A hole: a cell with no gem, left behind when a match is cleared (P2.1).
-    // Distinct from all six gem types and never produced by init/pick_gem
-    // (which only draw ordinals 0..GEM_COUNT), so gravity/refill (P2.2/P2.3) can
-    // test a cell for `== .empty` to find holes. Outside GEM_CHARS, so it dumps
-    // via the dedicated EMPTY_CHAR rather than the gem alphabet.
+    rocket_h;
+    rocket_v;
+    bomb;
+    seeker;
+    disco;
     empty;
 }
 
-// One stable character per gem type, indexed by ordinal — the alphabet the
-// board dump (and its golden) is written in.
-GEM_CHARS :: "ROYGBP";
-
-// Hole glyph for the board dump: an empty cell renders as this instead of a gem
-// character. Distinct from every gem in GEM_CHARS.
-EMPTY_CHAR :: 46;   // '.'
-
-gem_char :: (g: Gem) -> u8 {
-    if g == .empty { return EMPTY_CHAR; }
-    GEM_CHARS[g.(i64)]
+impl Default for Gem {
+    default :: (self: *Gem) { self.* = .empty; }
 }
 
-// ── Deterministic RNG ─────────────────────────────────────────────────────
-// A 32-bit linear congruential generator (Numerical Recipes constants),
-// carried in an i64 and masked back to 32 bits after every step so the
-// stream is identical regardless of host integer width. The state*MUL+ADD
-// product stays well under i64 range, so no intermediate overflow. Any seed
-// (including 0) yields a valid stream — an LCG has no forbidden state.
+GEM_CHARS     :: "ROYGBP";
+EMPTY_CHAR    :: '.';
+INACTIVE_CHAR :: ' ';
+
+gem_is_normal :: (g: Gem) -> bool => (g as i64) < GEM_COUNT;
+
+gem_is_special :: (g: Gem) -> bool => GEM_COUNT <= (g as i64) < GEM_COUNT + SPECIAL_COUNT;
+
+gem_is_rocket :: (g: Gem) -> bool => g == .rocket_h or g == .rocket_v;
+
+gem_special_index :: (g: Gem) -> ?i64 {
+    if !gem_is_special(g) return null;
+    (g as i64) - GEM_COUNT
+}
+
+gem_color_index :: (g: Gem) -> ?i64 {
+    if !gem_is_normal(g) return null;
+    g as i64
+}
+
+gem_char :: (g: Gem) -> u8 => match g {
+    case .red:      'R';
+    case .orange:   'O';
+    case .yellow:   'Y';
+    case .green:    'G';
+    case .blue:     'B';
+    case .purple:   'P';
+    case .rocket_h: '-';
+    case .rocket_v: '|';
+    case .bomb:     '@';
+    case .seeker:   '*';
+    case .disco:    '#';
+    case .empty:    EMPTY_CHAR;
+};
+
+// 32-bit Numerical Recipes LCG masked in i64 so streams are host-width independent.
 RNG_MASK32 :: 0xFFFFFFFF;
 RNG_MUL    :: 1664525;
 RNG_ADD    :: 1013904223;
 
 Rng :: struct {
-    state: i64;
+    state: i64 = 0;
 
-    // Advance and return the next 32-bit value.
     next_u32 :: (self: *Rng) -> i64 {
         self.state = (self.state * RNG_MUL + RNG_ADD) & RNG_MASK32;
         self.state
     }
 
-    // Uniform-ish value in [0, n). Uses the high bits, whose period is far
-    // longer than the low bits of an LCG.
-    next_range :: (self: *Rng, n: i64) -> i64 {
-        (self.next_u32() >> 16) % n
-    }
+    next_range :: (self: *Rng, n: i64) -> i64 => (self.next_u32() >> 16) % n;
 }
 
-rng_seeded :: (seed: i64) -> Rng {
-    Rng{ state = seed & RNG_MASK32 }
-}
+rng_seeded :: (seed: i64) -> Rng => Rng{ state = seed & RNG_MASK32 };
 
-// ── Board ─────────────────────────────────────────────────────────────────
-BOARD_COLS :: 8;
-BOARD_ROWS :: 8;
+BOARD_COLS  :: 8;
+BOARD_ROWS  :: 8;
 BOARD_CELLS :: BOARD_COLS * BOARD_ROWS;
 
-// Default per-game move budget (P3.3). `init` seeds `Board.move_limit` with
-// this; `moves_remaining` counts down from it as committed swaps spend moves.
-// The turn/goal loop (P7) owns enforcing the budget — the model only TRACKS it,
-// so `moves_remaining` may legitimately reach 0 (or below, if a caller keeps
-// committing) without `commit_swap` refusing.
-DEFAULT_MOVE_LIMIT :: 30;
-
-// Default per-level score goal (P7.1). `init` seeds `Board.target_score` with
-// this; `level_status` wins the moment `score` reaches it. Sized to be reachable
-// within the DEFAULT_MOVE_LIMIT budget with focused play but not by idle
-// swapping — a single legal swap pays tens of points, a deep cascade a couple
-// hundred. A level may override `target_score` for a harder or easier goal.
+DEFAULT_MOVE_LIMIT   :: 30;
 DEFAULT_TARGET_SCORE :: 1500;
+DEFAULT_TARGET_2     :: 2500;
+DEFAULT_TARGET_3     :: 3800;
+DEFAULT_MOVE_BONUS   :: 100;
 
-Board :: struct {
-    // Row-major: cell (col, row) lives at row*BOARD_COLS + col.
-    cells: [BOARD_CELLS]Gem;
-
-    // The board's own deterministic RNG. `init` seeds it, then every later draw
-    // — refill (P2.3) and the cascade beyond — advances THIS state, so the whole
-    // gem stream for a seed is reproducible and successive refills continue the
-    // sequence instead of reseeding. A hand-built board (one made without `init`)
-    // must seed this before any draw.
-    rng: Rng;
-
-    // Running score total. `init` zeroes it; `add_round_score` adds a single
-    // round's base points (see `score_round`), and `resolve` adds each cascade
-    // round's base scaled by `combo_multiplier` (P3.2). The HUD (P4.4) reads this
-    // field. A hand-built board must zero this before accumulating.
-    score: i64;
-
-    // Turn accounting (P3.3). `moves_made` counts the swaps actually COMMITTED —
-    // only a legal swap (one that resolved into >=1 match) via `commit_swap`
-    // increments it; an illegal, reverted swap does not. `move_limit` is the
-    // game's move budget (`init` sets it to DEFAULT_MOVE_LIMIT); `moves_remaining`
-    // is derived from the two, so there is a single source of truth and the
-    // counters can never drift apart. A hand-built board must set both before
-    // committing swaps.
-    moves_made: i64;
-    move_limit: i64;
-
-    // Per-level score goal (P7.1). `init` sets it to DEFAULT_TARGET_SCORE;
-    // `level_status` reads it to decide a win (`score >= target_score`). A
-    // hand-built board must set this before its status is read.
-    target_score: i64;
-
-    idx :: (col: i64, row: i64) -> i64 {
-        row * BOARD_COLS + col
-    }
-
-    // Moves still available against the budget: `move_limit - moves_made`. Goes
-    // to 0 when the budget is spent (and below it only if a caller keeps
-    // committing past the budget — see DEFAULT_MOVE_LIMIT). The turn/goal loop
-    // (P7) reads this to decide when the game ends.
-    moves_remaining :: (self: *Board) -> i64 {
-        self.move_limit - self.moves_made
-    }
-
-    at :: (self: *Board, col: i64, row: i64) -> Gem {
-        self.cells[Board.idx(col, row)]
-    }
-
-    set :: (self: *Board, col: i64, row: i64, g: Gem) {
-        self.cells[Board.idx(col, row)] = g;
-    }
-
-    // Fill every cell from `seed` so that NO horizontal or vertical run of
-    // three same-type gems exists. Cells are placed in row-major order; when
-    // placing one, any gem type that would complete a 3-in-a-row with the two
-    // already-placed cells to its left or above is excluded, and the gem is
-    // drawn from the remaining allowed types. At most two types are ever
-    // excluded, so a choice always remains.
-    init :: (self: *Board, seed: i64) {
-        self.rng = rng_seeded(seed);
-        self.score = 0;
-        self.moves_made = 0;
-        self.move_limit = DEFAULT_MOVE_LIMIT;
-        self.target_score = DEFAULT_TARGET_SCORE;
-        for 0..BOARD_ROWS (row) {
-            for 0..BOARD_COLS (col) {
-                self.set(col, row, pick_gem(self, *self.rng, col, row));
-            }
-        }
-    }
-}
-
-// Choose a gem for (col, row) that can't extend an existing run leftward or
-// upward. Pure given the board's already-placed prefix and the RNG state.
-pick_gem :: (board: *Board, rng: *Rng, col: i64, row: i64) -> Gem {
-    forbidden : [GEM_COUNT]bool = ---;
-    for 0..GEM_COUNT (t) { forbidden[t] = false; }
-
-    // Two same gems immediately to the left → a third of that type matches.
-    if col >= 2 {
-        left := board.at(col - 1, row);
-        if left == board.at(col - 2, row) {
-            forbidden[left.(i64)] = true;
-        }
-    }
-    // Two same gems immediately above → a third of that type matches.
-    if row >= 2 {
-        up := board.at(col, row - 1);
-        if up == board.at(col, row - 2) {
-            forbidden[up.(i64)] = true;
-        }
-    }
-
-    allowed := 0;
-    for 0..GEM_COUNT (t) { if !forbidden[t] { allowed += 1; } }
-
-    // Pick the k-th still-allowed type; single RNG draw, always terminates.
-    k := rng.next_range(allowed);
-    for 0..GEM_COUNT (t) {
-        if !forbidden[t] {
-            if k == 0 { return t.(Gem); }
-            k -= 1;
-        }
-    }
-    .red // unreachable: `allowed` >= GEM_COUNT-2 >= 4, so k is always consumed
-}
-
-// Deterministic textual dump: one row per line, top (row 0) to bottom, a
-// single gem character per cell. Suitable for snapshotting.
-board_dump :: (self: *Board) -> string {
-    line_w := BOARD_COLS + 1;            // 8 gem chars + newline
-    buf := alloc_string(BOARD_ROWS * line_w);
-    for 0..BOARD_ROWS (row) {
-        base := row * line_w;
-        for 0..BOARD_COLS (col) {
-            buf[base + col] = gem_char(self.at(col, row));
-        }
-        buf[base + BOARD_COLS] = 10;     // '\n'
-    }
-    buf
-}
-
-// ── Match detection ────────────────────────────────────────────────────────
-// Per-cell membership over the board: cell (col, row) is `true` iff it takes
-// part in some horizontal or vertical run of three or more same-type gems.
-// This mask IS the matched-cell SET — overlapping shapes (an L or a T where a
-// horizontal and a vertical run share a cell) collapse to a single `true`, so
-// the union is automatic. The layout mirrors Board.cells exactly so the
-// clear/cascade phase can consume it without translation.
-MatchMask :: struct {
-    cells: [BOARD_CELLS]bool;
-
-    at :: (self: *MatchMask, col: i64, row: i64) -> bool {
-        self.cells[Board.idx(col, row)]
-    }
-
-    count :: (self: *MatchMask) -> i64 {
-        n : i64 = 0;
-        for 0..BOARD_CELLS (i) { if self.cells[i] { n += 1; } }
-        n
-    }
-}
-
-// Mark a closed span of cells along one axis. `vertical` picks the axis; `fixed`
-// is the constant coordinate (the row for a horizontal span, the column for a
-// vertical one) and the span covers `start..end` of the moving coordinate.
-mark_run :: (m: *MatchMask, vertical: bool, fixed: i64, start: i64, end: i64) {
-    for start..end (i) {
-        if vertical {
-            m.cells[Board.idx(fixed, i)] = true;
-        } else {
-            m.cells[Board.idx(i, fixed)] = true;
-        }
-    }
-}
-
-// Detect every maximal horizontal and vertical run of length >= 3 and mark all
-// participating cells. Each row and column is scanned once, extending a run
-// while the gem type holds; a maximal run of length >= 3 marks its whole span,
-// so length-4 / length-5 runs are simply longer spans of the same walk. A cell
-// shared by an intersecting horizontal and vertical run is marked once per
-// axis into the same slot — idempotent, so the union counts it once.
-//
-// Only runs of an actual gem match: `.empty` holes are never matchable, so a
-// line of 3+ holes (left behind by a prior clear) is not a match. Holes also
-// break runs of real gems, since a hole differs from every gem type.
-find_matches :: (b: *Board) -> MatchMask {
-    m : MatchMask = ---;
-    for 0..BOARD_CELLS (i) { m.cells[i] = false; }
-
-    // Horizontal: walk each row left-to-right in maximal same-type spans.
-    for 0..BOARD_ROWS (row) {
-        col := 0;
-        while col < BOARD_COLS {
-            g := b.at(col, row);
-            run_end := col + 1;
-            while run_end < BOARD_COLS and b.at(run_end, row) == g {
-                run_end += 1;
-            }
-            if g != .empty and run_end - col >= 3 { mark_run(*m, false, row, col, run_end); }
-            col = run_end;
-        }
-    }
-
-    // Vertical: walk each column top-to-bottom in maximal same-type spans.
-    for 0..BOARD_COLS (col) {
-        row := 0;
-        while row < BOARD_ROWS {
-            g := b.at(col, row);
-            run_end := row + 1;
-            while run_end < BOARD_ROWS and b.at(col, run_end) == g {
-                run_end += 1;
-            }
-            if g != .empty and run_end - row >= 3 { mark_run(*m, true, col, row, run_end); }
-            row = run_end;
-        }
-    }
-
-    m
-}
-
-// Deterministic textual dump of a matched-cell SET, in the same row-major grid
-// shape as `board_dump`: a matched cell shows its gem character, an unmatched
-// cell shows '.'. A board with no matches dumps as an all-'.' grid, which reads
-// unambiguously as the empty set. Suitable for snapshotting.
-dump_matches :: (b: *Board, m: *MatchMask) -> string {
-    line_w := BOARD_COLS + 1;            // 8 cells + newline
-    buf := alloc_string(BOARD_ROWS * line_w);
-    for 0..BOARD_ROWS (row) {
-        base := row * line_w;
-        for 0..BOARD_COLS (col) {
-            if m.at(col, row) {
-                buf[base + col] = gem_char(b.at(col, row));
-            } else {
-                buf[base + col] = 46;    // '.'
-            }
-        }
-        buf[base + BOARD_COLS] = 10;     // '\n'
-    }
-    buf
-}
-
-// ── Swap & legality ──────────────────────────────────────────────────────────
-// A board cell address. Kept separate from the row-major index so swap callers
-// and the move enumeration speak in (col, row) like the rest of the model.
 Cell :: struct {
     col: i64;
     row: i64;
 }
 
-// Exchange the gems of two cells, in place. `swap` is its own inverse: calling
-// it again with the same two cells restores the board, so a caller can trial a
-// swap, inspect the result, then swap back to revert.
-swap :: (board: *Board, a: Cell, b: Cell) {
-    ai := Board.idx(a.col, a.row);
-    bi := Board.idx(b.col, b.row);
-    tmp := board.cells[ai];
-    board.cells[ai] = board.cells[bi];
-    board.cells[bi] = tmp;
-}
-
-// Two cells are orthogonally adjacent iff they differ by exactly one step along
-// a single axis. The same cell, a diagonal, or any longer gap is not adjacent.
-adjacent :: (a: Cell, b: Cell) -> bool {
-    if a.row == b.row { return a.col == b.col + 1 or a.col == b.col - 1; }
-    if a.col == b.col { return a.row == b.row + 1 or a.row == b.row - 1; }
-    false
-}
-
-// Legality of swapping two cells: legal iff they are orthogonally adjacent AND,
-// after the swap, at least one of the two swapped cells takes part in a 3+ match
-// (via `find_matches`). A swap that only completes a run for the OTHER moved gem
-// still counts — either swapped position participating is enough. Non-adjacent
-// or diagonal pairs are rejected outright, before any match check. The board is
-// left UNCHANGED: the trial swap is reverted before returning.
-swap_legal :: (board: *Board, a: Cell, b: Cell) -> bool {
-    if !adjacent(a, b) { return false; }
-    swap(board, a, b);
-    m := find_matches(board);
-    legal := m.at(a.col, a.row) or m.at(b.col, b.row);
-    swap(board, a, b);                   // revert the trial swap
-    legal
-}
-
-// One legal move: an unordered pair of adjacent cells. By construction `a` is
-// the top-left cell of the pair and `b` is its right (same row) or down (same
-// col) neighbour, so each adjacency is represented once — never as both (a, b)
-// and (b, a).
 Swap :: struct {
     a: Cell;
     b: Cell;
 }
 
-// Enumerate every currently-legal swap in a stable order: row-major over the
-// top-left cell of each pair, and for each cell its right neighbour before its
-// down neighbour. This visits each orthogonal adjacency exactly once. The order
-// is fixed (independent of board contents), so later hint / no-moves logic and
-// the snapshot can depend on it.
+MoveAction :: enum {
+    swap: Swap;
+    activate: i64;
+}
+
+LevelStatus :: enum {
+    in_progress;
+    won;
+    lost;
+}
+
+MatchTier :: enum {
+    none;
+    match3;
+    seeker;
+    rocket;
+    bomb;
+    disco;
+}
+
+SpecialEventKind :: enum {
+    rocket_h;
+    rocket_v;
+    rocket_cross;
+    mega_cross;
+    bomb;
+    mega_bomb;
+    seeker_flight;
+    disco_beams;
+    disco_wipe;
+    finale_convert;
+}
+
+SpecialEvent :: struct {
+    wave: i64;
+    kind: SpecialEventKind;
+    origin: i64;
+    target: ?i64;
+    color_idx: ?i64;
+    hit_cells: [BOARD_CELLS]bool;
+    shake: f32;
+}
+
+PairComboKind :: enum {
+    rocket_rocket;
+    rocket_bomb;
+    bomb_bomb;
+    seeker_rocket;
+    seeker_bomb;
+    seeker_seeker;
+    disco_rocket;
+    disco_bomb;
+    disco_seeker;
+    disco_disco;
+}
+
+AnimRound :: struct {
+    before: [BOARD_CELLS]Gem;
+    cleared: [BOARD_CELLS]bool;
+    spawned: [BOARD_CELLS]Gem;
+    src: [BOARD_CELLS]i64;
+    after: [BOARD_CELLS]Gem;
+    depth: i64;
+    score: i64;
+    is_finale: bool;
+    events: List(SpecialEvent);
+
+    deinit :: (self: *AnimRound) {
+        self.events.deinit();
+    }
+}
+
+MoveReport :: struct {
+    legal: bool;
+    awarded: i64;
+    cascade_depth: i64;
+    finale_triggered: bool;
+    finale_awarded: i64;
+    moves_remaining: i64;
+    stars: u8;
+    created_specials: i64;
+    fired_specials: i64;
+    pair_combo: ?PairComboKind;
+    reshuffled: bool;
+    len4: i64;
+    len5_plus: i64;
+}
+
+// Every column in a board shape must remain a single contiguous vertical span
+// so gravity never crosses an interior cutout.
+shape_mask :: (shape: BoardShape) -> [BOARD_CELLS]bool {
+    m : [BOARD_CELLS]bool;
+    mem.fill(m, true);
+    match shape {
+        case .full: {}
+        case .cut_corners: {
+            m[Board.idx(0, 0)] = false;
+            m[Board.idx(7, 0)] = false;
+            m[Board.idx(0, 7)] = false;
+            m[Board.idx(7, 7)] = false;
+        }
+        case .notched_top: {
+            m[Board.idx(2, 0)] = false;
+            m[Board.idx(3, 0)] = false;
+            m[Board.idx(4, 0)] = false;
+            m[Board.idx(5, 0)] = false;
+            m[Board.idx(3, 1)] = false;
+            m[Board.idx(4, 1)] = false;
+        }
+        case .short_outer: {
+            m[Board.idx(0, 0)] = false; m[Board.idx(0, 1)] = false;
+            m[Board.idx(0, 6)] = false; m[Board.idx(0, 7)] = false;
+            m[Board.idx(7, 0)] = false; m[Board.idx(7, 1)] = false;
+            m[Board.idx(7, 6)] = false; m[Board.idx(7, 7)] = false;
+        }
+        case .diamond_cut: {
+            m[Board.idx(0, 0)] = false; m[Board.idx(1, 0)] = false; m[Board.idx(0, 1)] = false;
+            m[Board.idx(6, 0)] = false; m[Board.idx(7, 0)] = false; m[Board.idx(7, 1)] = false;
+            m[Board.idx(0, 6)] = false; m[Board.idx(0, 7)] = false; m[Board.idx(1, 7)] = false;
+            m[Board.idx(6, 7)] = false; m[Board.idx(7, 6)] = false; m[Board.idx(7, 7)] = false;
+        }
+    }
+    m
+}
+
+shape_columns_contiguous :: (mask: *[BOARD_CELLS]bool) -> bool {
+    for col in 0..BOARD_COLS {
+        seen_active := false;
+        left_active := false;
+        for row in 0..BOARD_ROWS {
+            on := mask[Board.idx(col, row)];
+            if on {
+                if left_active return false;
+                seen_active = true;
+            } else if seen_active {
+                left_active = true;
+            }
+        }
+        if !seen_active return false;
+    }
+    true
+}
+
+Board :: struct {
+    cells: [BOARD_CELLS]Gem;
+    active: [BOARD_CELLS]bool;
+    color_count: i64 = GEM_COUNT;
+    rng: Rng = .{ state = 0 };
+    score: i64 = 0;
+    moves_made: i64 = 0;
+    move_limit: i64 = DEFAULT_MOVE_LIMIT;
+    target_score: i64 = DEFAULT_TARGET_SCORE;
+    target_2: i64 = DEFAULT_TARGET_2;
+    target_3: i64 = DEFAULT_TARGET_3;
+    move_bonus: i64 = DEFAULT_MOVE_BONUS;
+    score_scale: i64 = 1;
+    finale_move_bonus: i64 = 0;
+    finale_done: bool = false;
+
+    idx :: (col: i64, row: i64) -> i64 => row * BOARD_COLS + col;
+
+    is_active :: (self: *Board, i: i64) -> bool => 0 <= i < BOARD_CELLS and self.active[i];
+
+    is_active_cell :: (self: *Board, col: i64, row: i64) -> bool =>
+        0 <= col < BOARD_COLS and 0 <= row < BOARD_ROWS and self.active[Board.idx(col, row)];
+
+    moves_remaining :: (self: *Board) -> i64 => self.move_limit - self.moves_made;
+
+    stars_earned :: (self: *Board) -> u8 {
+        if self.score < self.target_score return 0;
+        if self.score < self.target_2 return 1;
+        if self.score < self.target_3 return 2;
+        3
+    }
+
+    at :: (self: *Board, col: i64, row: i64) -> Gem => self.cells[Board.idx(col, row)];
+
+    set :: (self: *Board, col: i64, row: i64, g: Gem) {
+        self.cells[Board.idx(col, row)] = g;
+    }
+
+    init_blank :: (self: *Board) {
+        self.* = .{};
+        mem.fill(self.active, true);
+    }
+
+    init :: (self: *Board, seed: i64) {
+        self.init_blank();
+        self.rng = rng_seeded(seed);
+        fill_initial_board(self);
+        if !has_legal_swap(self) {
+            reshuffle(self);
+        }
+    }
+
+    init_level :: (self: *Board, lv: LevelSpec) {
+        self.init_blank();
+        self.active = shape_mask(lv.shape);
+        self.color_count = lv.colors;
+        self.rng = rng_seeded(lv.seed);
+        self.move_limit = lv.moves;
+        self.target_score = lv.t1;
+        self.target_2 = lv.t2;
+        self.target_3 = lv.t3;
+        self.move_bonus = lv.move_bonus;
+        self.score_scale = lv.score_scale;
+        fill_initial_board(self);
+        apply_opening(self, lv.opening, lv.seed);
+        if !has_legal_swap(self) {
+            reshuffle(self);
+        }
+    }
+
+    restart :: (self: *Board, seed: i64) {
+        self.init(seed);
+    }
+}
+
+private fill_initial_board :: (board: *Board) {
+    for row in 0..BOARD_ROWS {
+        for col in 0..BOARD_COLS {
+            if board.is_active_cell(col, row) {
+                board.set(col, row, pick_gem(board, *board.rng, col, row));
+            } else {
+                board.set(col, row, .empty);
+            }
+        }
+    }
+}
+
+// Excludes colors that would complete a leftward 3-run, upward 3-run, or 2x2 square.
+pick_gem :: (board: *Board, rng: *Rng, col: i64, row: i64) -> Gem {
+    ncolors := math.clamp(board.color_count, 4, GEM_COUNT);
+    forbidden : [GEM_COUNT]bool;
+
+    if col >= 2 and board.is_active_cell(col - 1, row) and board.is_active_cell(col - 2, row) {
+        left := board.at(col - 1, row);
+        if gem_is_normal(left) and left == board.at(col - 2, row) {
+            forbidden[left as i64] = true;
+        }
+    }
+    if row >= 2 and board.is_active_cell(col, row - 1) and board.is_active_cell(col, row - 2) {
+        up := board.at(col, row - 1);
+        if gem_is_normal(up) and up == board.at(col, row - 2) {
+            forbidden[up as i64] = true;
+        }
+    }
+    if col >= 1 and row >= 1
+    and board.is_active_cell(col - 1, row)
+    and board.is_active_cell(col, row - 1)
+    and board.is_active_cell(col - 1, row - 1) {
+        l := board.at(col - 1, row);
+        u := board.at(col, row - 1);
+        d := board.at(col - 1, row - 1);
+        if gem_is_normal(l) and l == u and l == d {
+            forbidden[l as i64] = true;
+        }
+    }
+
+    allowed : i64 = 0;
+    for t in 0..ncolors { if !forbidden[t] { allowed += 1; } }
+
+    k := rng.next_range(allowed);
+    for t in 0..ncolors {
+        if !forbidden[t] {
+            if k == 0 return t as Gem;
+            k -= 1;
+        }
+    }
+    .red
+}
+
+private lock_cell :: (board: *Board, locked: *[BOARD_CELLS]bool, col: i64, row: i64, g: Gem) {
+    i := Board.idx(col, row);
+    board.cells[i] = g;
+    locked[i] = true;
+}
+
+private cell_makes_match :: (board: *Board, col: i64, row: i64) -> bool {
+    g := board.at(col, row);
+    if !board.is_active_cell(col, row) or !gem_is_normal(g) return false;
+
+    hl : i64 = 1;
+    c := col - 1;
+    while c >= 0 and board.is_active_cell(c, row) and board.at(c, row) == g { hl += 1; c -= 1; }
+    c = col + 1;
+    while c < BOARD_COLS and board.is_active_cell(c, row) and board.at(c, row) == g { hl += 1; c += 1; }
+    if hl >= 3 return true;
+
+    vl : i64 = 1;
+    r := row - 1;
+    while r >= 0 and board.is_active_cell(col, r) and board.at(col, r) == g { vl += 1; r -= 1; }
+    r = row + 1;
+    while r < BOARD_ROWS and board.is_active_cell(col, r) and board.at(col, r) == g { vl += 1; r += 1; }
+    if vl >= 3 return true;
+
+    for dy in 0..2 {
+        for dx in 0..2 {
+            x0 := col - dx;
+            y0 := row - dy;
+            if 0 <= x0 < BOARD_COLS - 1 and 0 <= y0 < BOARD_ROWS - 1 {
+                if board.is_active_cell(x0, y0) and board.is_active_cell(x0 + 1, y0)
+                and board.is_active_cell(x0, y0 + 1) and board.is_active_cell(x0 + 1, y0 + 1)
+                and board.at(x0, y0) == g and board.at(x0 + 1, y0) == g
+                and board.at(x0, y0 + 1) == g and board.at(x0 + 1, y0 + 1) == g return true;
+            }
+        }
+    }
+    false
+}
+
+private sanitize_unlocked :: (board: *Board, locked: *[BOARD_CELLS]bool) {
+    ncolors := board.color_count;
+    pass : i64 = 0;
+    while pass < 8 {
+        m := find_matches(board);
+        if m.count() == 0 return;
+        for row in 0..BOARD_ROWS {
+            for col in 0..BOARD_COLS {
+                i := Board.idx(col, row);
+                if !m.cells[i] or locked[i] or !board.active[i] continue;
+                start := board.rng.next_range(ncolors);
+                for off in 0..ncolors {
+                    cand := ((start + off) % ncolors) as Gem;
+                    board.cells[i] = cand;
+                    if !cell_makes_match(board, col, row) break;
+                }
+            }
+        }
+        pass += 1;
+    }
+}
+
+private apply_opening :: (board: *Board, opening: OpeningKind, seed: i64) {
+    if opening == .none return;
+    locked : [BOARD_CELLS]bool;
+
+    match opening {
+        case .none: {}
+        case .rocket_setup: {
+            // Swap (4,3)<->(4,4) completes H-4 reds on row 4 cols 2..5 -> rocket_v.
+            lock_cell(board, *locked, 4, 2, .green);
+            lock_cell(board, *locked, 2, 3, .orange);
+            lock_cell(board, *locked, 3, 3, .yellow);
+            lock_cell(board, *locked, 4, 3, .red);
+            lock_cell(board, *locked, 5, 3, .green);
+            lock_cell(board, *locked, 1, 4, .green);
+            lock_cell(board, *locked, 2, 4, .red);
+            lock_cell(board, *locked, 3, 4, .red);
+            lock_cell(board, *locked, 4, 4, .blue);
+            lock_cell(board, *locked, 5, 4, .red);
+            lock_cell(board, *locked, 6, 4, .yellow);
+            lock_cell(board, *locked, 2, 5, .blue);
+            lock_cell(board, *locked, 3, 5, .green);
+            lock_cell(board, *locked, 4, 5, .orange);
+            lock_cell(board, *locked, 5, 5, .blue);
+            sanitize_unlocked(board, *locked);
+        }
+        case .bomb_setup: {
+            // Swap (3,3)<->(3,4) completes a T of reds centered at (3,4) -> bomb.
+            lock_cell(board, *locked, 3, 2, .orange);
+            lock_cell(board, *locked, 2, 3, .yellow);
+            lock_cell(board, *locked, 3, 3, .red);
+            lock_cell(board, *locked, 4, 3, .green);
+            lock_cell(board, *locked, 1, 4, .green);
+            lock_cell(board, *locked, 2, 4, .red);
+            lock_cell(board, *locked, 3, 4, .blue);
+            lock_cell(board, *locked, 4, 4, .red);
+            lock_cell(board, *locked, 5, 4, .yellow);
+            lock_cell(board, *locked, 2, 5, .orange);
+            lock_cell(board, *locked, 3, 5, .red);
+            lock_cell(board, *locked, 4, 5, .orange);
+            lock_cell(board, *locked, 2, 6, .green);
+            lock_cell(board, *locked, 3, 6, .red);
+            lock_cell(board, *locked, 4, 6, .blue);
+            lock_cell(board, *locked, 3, 7, .yellow);
+            sanitize_unlocked(board, *locked);
+        }
+        case .seeker_setup: {
+            // Swap (5,4)<->(4,4) completes 2x2 reds at (3..4, 3..4) -> seeker.
+            lock_cell(board, *locked, 3, 2, .orange);
+            lock_cell(board, *locked, 4, 2, .green);
+            lock_cell(board, *locked, 2, 3, .yellow);
+            lock_cell(board, *locked, 3, 3, .red);
+            lock_cell(board, *locked, 4, 3, .red);
+            lock_cell(board, *locked, 5, 3, .orange);
+            lock_cell(board, *locked, 2, 4, .green);
+            lock_cell(board, *locked, 3, 4, .red);
+            lock_cell(board, *locked, 4, 4, .blue);
+            lock_cell(board, *locked, 5, 4, .red);
+            lock_cell(board, *locked, 6, 4, .yellow);
+            lock_cell(board, *locked, 3, 5, .orange);
+            lock_cell(board, *locked, 4, 5, .yellow);
+            lock_cell(board, *locked, 5, 5, .green);
+            sanitize_unlocked(board, *locked);
+        }
+        case .disco_setup: {
+            // Swap (4,3)<->(4,4) completes H-5 reds on row 4 cols 2..6 -> disco.
+            lock_cell(board, *locked, 4, 2, .yellow);
+            lock_cell(board, *locked, 2, 3, .orange);
+            lock_cell(board, *locked, 3, 3, .yellow);
+            lock_cell(board, *locked, 4, 3, .red);
+            lock_cell(board, *locked, 5, 3, .green);
+            lock_cell(board, *locked, 6, 3, .orange);
+            lock_cell(board, *locked, 1, 4, .green);
+            lock_cell(board, *locked, 2, 4, .red);
+            lock_cell(board, *locked, 3, 4, .red);
+            lock_cell(board, *locked, 4, 4, .blue);
+            lock_cell(board, *locked, 5, 4, .red);
+            lock_cell(board, *locked, 6, 4, .red);
+            lock_cell(board, *locked, 7, 4, .yellow);
+            lock_cell(board, *locked, 2, 5, .blue);
+            lock_cell(board, *locked, 3, 5, .green);
+            lock_cell(board, *locked, 4, 5, .orange);
+            lock_cell(board, *locked, 5, 5, .blue);
+            lock_cell(board, *locked, 6, 5, .green);
+            sanitize_unlocked(board, *locked);
+        }
+        case .rocket_bomb_pair: {
+            board.set(3, 4, .rocket_h);
+            board.set(4, 4, .bomb);
+        }
+        case .gift_one: {
+            gift : Gem = if (seed % 2) == 0 then .rocket_h else .bomb;
+            board.set(3, 4, gift);
+        }
+        case .gift_two: {
+            board.set(2, 3, .rocket_v);
+            board.set(5, 4, .bomb);
+        }
+    }
+}
+
+MatchMask :: struct {
+    cells: [BOARD_CELLS]bool;
+
+    at :: (self: *MatchMask, col: i64, row: i64) -> bool => self.cells[Board.idx(col, row)];
+
+    count :: (self: *MatchMask) -> i64 {
+        n : i64 = 0;
+        for c in self.cells { if c { n += 1; } }
+        n
+    }
+}
+
+private MatchScan :: struct {
+    matched: [BOARD_CELLS]bool;
+    h_len: [BOARD_CELLS]i64;
+    h_start: [BOARD_CELLS]i64;
+    v_len: [BOARD_CELLS]i64;
+    v_start: [BOARD_CELLS]i64;
+    in_square: [BOARD_CELLS]bool;
+    has_any: bool;
+}
+
+private scan_matches :: (b: *Board) -> MatchScan {
+    s : MatchScan;
+
+    for row in 0..BOARD_ROWS {
+        col : i64 = 0;
+        while col < BOARD_COLS {
+            if !b.is_active_cell(col, row) { col += 1; continue; }
+            g := b.at(col, row);
+            if !gem_is_normal(g) { col += 1; continue; }
+            run_end := col + 1;
+            while run_end < BOARD_COLS and b.is_active_cell(run_end, row) and b.at(run_end, row) == g {
+                run_end += 1;
+            }
+            span := run_end - col;
+            if span >= 3 {
+                s.has_any = true;
+                for c in col..run_end {
+                    idx := Board.idx(c, row);
+                    s.matched[idx] = true;
+                    s.h_len[idx] = span;
+                    s.h_start[idx] = col;
+                }
+            }
+            col = run_end;
+        }
+    }
+
+    for col in 0..BOARD_COLS {
+        row : i64 = 0;
+        while row < BOARD_ROWS {
+            if !b.is_active_cell(col, row) { row += 1; continue; }
+            g := b.at(col, row);
+            if !gem_is_normal(g) { row += 1; continue; }
+            run_end := row + 1;
+            while run_end < BOARD_ROWS and b.is_active_cell(col, run_end) and b.at(col, run_end) == g {
+                run_end += 1;
+            }
+            span := run_end - row;
+            if span >= 3 {
+                s.has_any = true;
+                for r in row..run_end {
+                    idx := Board.idx(col, r);
+                    s.matched[idx] = true;
+                    s.v_len[idx] = span;
+                    s.v_start[idx] = row;
+                }
+            }
+            row = run_end;
+        }
+    }
+
+    for row in 0..(BOARD_ROWS - 1) {
+        for col in 0..(BOARD_COLS - 1) {
+            if !b.is_active_cell(col, row) or !b.is_active_cell(col + 1, row)
+            or !b.is_active_cell(col, row + 1) or !b.is_active_cell(col + 1, row + 1) continue;
+            g := b.at(col, row);
+            if !gem_is_normal(g) continue;
+            if b.at(col + 1, row) == g and b.at(col, row + 1) == g and b.at(col + 1, row + 1) == g {
+                s.has_any = true;
+                i0 := Board.idx(col, row);
+                i1 := Board.idx(col + 1, row);
+                i2 := Board.idx(col, row + 1);
+                i3 := Board.idx(col + 1, row + 1);
+                s.matched[i0] = true; s.in_square[i0] = true;
+                s.matched[i1] = true; s.in_square[i1] = true;
+                s.matched[i2] = true; s.in_square[i2] = true;
+                s.matched[i3] = true; s.in_square[i3] = true;
+            }
+        }
+    }
+
+    s
+}
+
+find_matches :: (b: *Board) -> MatchMask => MatchMask{ cells = scan_matches(b).matched };
+
+private SpawnPlan :: struct {
+    cell: i64;
+    piece: Gem;
+}
+
+private MatchResolution :: struct {
+    matched: [BOARD_CELLS]bool;
+    matched_count: i64;
+    spawns: [BOARD_CELLS]SpawnPlan;
+    spawn_count: i64;
+    best_tier: MatchTier = .none;
+    len4: i64;
+    len5_plus: i64;
+}
+
+private plan_matches :: (b: *Board, swap_a: ?i64, swap_b: ?i64) -> MatchResolution {
+    s := scan_matches(b);
+    res := MatchResolution{ matched = s.matched };
+    if !s.has_any return res;
+
+    visited : [BOARD_CELLS]bool;
+    queue : [BOARD_CELLS]i64 = ---;
+    comp  : [BOARD_CELLS]i64 = ---;
+
+    for start in 0..BOARD_CELLS {
+        if !s.matched[start] or visited[start] continue;
+        color := b.cells[start];
+        qh : i64 = 0;
+        qt : i64 = 0;
+        queue[qt] = start;
+        qt += 1;
+        visited[start] = true;
+        clen : i64 = 0;
+
+        while qh < qt {
+            cur := queue[qh];
+            qh += 1;
+            comp[clen] = cur;
+            clen += 1;
+            cc := cur % BOARD_COLS;
+            cr := cur / BOARD_COLS;
+
+            if cc > 0 {
+                nb := cur - 1;
+                if s.matched[nb] and !visited[nb] and b.cells[nb] == color {
+                    visited[nb] = true; queue[qt] = nb; qt += 1;
+                }
+            }
+            if cc + 1 < BOARD_COLS {
+                nb := cur + 1;
+                if s.matched[nb] and !visited[nb] and b.cells[nb] == color {
+                    visited[nb] = true; queue[qt] = nb; qt += 1;
+                }
+            }
+            if cr > 0 {
+                nb := cur - BOARD_COLS;
+                if s.matched[nb] and !visited[nb] and b.cells[nb] == color {
+                    visited[nb] = true; queue[qt] = nb; qt += 1;
+                }
+            }
+            if cr + 1 < BOARD_ROWS {
+                nb := cur + BOARD_COLS;
+                if s.matched[nb] and !visited[nb] and b.cells[nb] == color {
+                    visited[nb] = true; queue[qt] = nb; qt += 1;
+                }
+            }
+        }
+
+        res.matched_count += clen;
+
+        // Priority 1: Disco (straight H or V run >= 5)
+        disco_anchor : ?i64 = null;
+        best_5len : i64 = 0;
+        // Priority 2: Bomb (cell in both H >= 3 and V >= 3)
+        bomb_anchor : ?i64 = null;
+        // Priority 3: Rocket (straight run of 4, orientation perpendicular to run)
+        rocket_piece : ?Gem = null;
+        rocket_anchor : ?i64 = null;
+        // Priority 4: Seeker (2x2 square, bottom-left anchor)
+        has_square := false;
+
+        contains_a := false;
+        contains_b := false;
+
+        for k in 0..clen {
+            c := comp[k];
+            if swap_a == c { contains_a = true; }
+            if swap_b == c { contains_b = true; }
+
+            if s.h_len[c] >= 5 and s.h_len[c] > best_5len {
+                best_5len = s.h_len[c];
+                disco_anchor = Board.idx(s.h_start[c] + s.h_len[c] / 2, c / BOARD_COLS);
+            }
+            if s.v_len[c] >= 5 and s.v_len[c] > best_5len {
+                best_5len = s.v_len[c];
+                disco_anchor = Board.idx(c % BOARD_COLS, s.v_start[c] + s.v_len[c] / 2);
+            }
+            if bomb_anchor == null and s.h_len[c] >= 3 and s.v_len[c] >= 3 {
+                bomb_anchor = c;
+            }
+            if rocket_anchor == null and s.h_len[c] == 4 {
+                rocket_piece = .rocket_v;
+                rocket_anchor = Board.idx(s.h_start[c] + 1, c / BOARD_COLS);
+            }
+            if rocket_anchor == null and s.v_len[c] == 4 {
+                rocket_piece = .rocket_h;
+                rocket_anchor = Board.idx(c % BOARD_COLS, s.v_start[c] + 3);
+            }
+            if s.in_square[c] { has_square = true; }
+        }
+
+        tier : MatchTier = .match3;
+        spawn_gem : ?Gem = null;
+        cascade_anchor : i64 = comp[0];
+
+        if da := disco_anchor {
+            tier = .disco;
+            spawn_gem = .disco;
+            cascade_anchor = da;
+            res.len5_plus += 1;
+        } else if ba := bomb_anchor {
+            tier = .bomb;
+            spawn_gem = .bomb;
+            cascade_anchor = ba;
+        } else if ra := rocket_anchor {
+            tier = .rocket;
+            spawn_gem = rocket_piece;
+            cascade_anchor = ra;
+            res.len4 += 1;
+        } else if has_square {
+            tier = .seeker;
+            spawn_gem = .seeker;
+            sq_found := false;
+            best_row : i64 = 0;
+            best_col : i64 = BOARD_COLS;
+            for k in 0..clen {
+                c := comp[k];
+                if !s.in_square[c] continue;
+                cr := c / BOARD_COLS;
+                cc := c % BOARD_COLS;
+                if !sq_found or cr > best_row or (cr == best_row and cc < best_col) {
+                    sq_found = true;
+                    best_row = cr;
+                    best_col = cc;
+                    cascade_anchor = c;
+                }
+            }
+        }
+
+        if (tier as i64) > (res.best_tier as i64) { res.best_tier = tier; }
+
+        if sg := spawn_gem {
+            anchor := cascade_anchor;
+            if contains_b {
+                if sb := swap_b { anchor = sb; }
+            } else if contains_a {
+                if sa := swap_a { anchor = sa; }
+            }
+            res.spawns[res.spawn_count] = SpawnPlan{ cell = anchor, piece = sg };
+            res.spawn_count += 1;
+        }
+    }
+
+    res
+}
+
+MatchPreview :: struct {
+    best_tier: MatchTier = .none;
+    matched_count: i64;
+    max_row: i64;
+}
+
+preview_swap_match :: (board: *Board, a: Cell, b: Cell) -> MatchPreview {
+    swap(board, a, b);
+    mr := plan_matches(board, Board.idx(a.col, a.row), Board.idx(b.col, b.row));
+    max_r : i64 = 0;
+    for i in 0..BOARD_CELLS {
+        if mr.matched[i] {
+            r := i / BOARD_COLS;
+            if r > max_r { max_r = r; }
+        }
+    }
+    swap(board, a, b);
+    MatchPreview{
+        best_tier = mr.best_tier,
+        matched_count = mr.matched_count,
+        max_row = max_r,
+    }
+}
+
+swap :: (board: *Board, a: Cell, b: Cell) {
+    mem.swap(*board.cells[Board.idx(a.col, a.row)], *board.cells[Board.idx(b.col, b.row)]);
+}
+
+adjacent :: (a: Cell, b: Cell) -> bool {
+    if a.row == b.row return a.col == b.col + 1 or a.col == b.col - 1;
+    if a.col == b.col return a.row == b.row + 1 or a.row == b.row - 1;
+    false
+}
+
+tap_special_legal :: (board: *Board, cell: i64) -> bool =>
+    board.is_active(cell) and gem_is_special(board.cells[cell]);
+
+swap_legal :: (board: *Board, a: Cell, b: Cell) -> bool {
+    if !board.is_active_cell(a.col, a.row) or !board.is_active_cell(b.col, b.row) return false;
+    if !adjacent(a, b) return false;
+    ga := board.at(a.col, a.row);
+    gb := board.at(b.col, b.row);
+    if ga == .empty or gb == .empty return false;
+    if gem_is_special(ga) or gem_is_special(gb) return true;
+    swap(board, a, b);
+    legal := cell_makes_match(board, a.col, a.row) or cell_makes_match(board, b.col, b.row);
+    swap(board, a, b);
+    legal
+}
+
 legal_swaps :: (board: *Board) -> List(Swap) {
     result := List(Swap){};
-    for 0..BOARD_ROWS (row) {
-        for 0..BOARD_COLS (col) {
+    for row in 0..BOARD_ROWS {
+        for col in 0..BOARD_COLS {
+            if !board.is_active_cell(col, row) continue;
             here := Cell{ col = col, row = row };
-            if col + 1 < BOARD_COLS {
+            if col + 1 < BOARD_COLS and board.is_active_cell(col + 1, row) {
                 right := Cell{ col = col + 1, row = row };
                 if swap_legal(board, here, right) {
                     result.append(Swap{ a = here, b = right });
                 }
             }
-            if row + 1 < BOARD_ROWS {
+            if row + 1 < BOARD_ROWS and board.is_active_cell(col, row + 1) {
                 down := Cell{ col = col, row = row + 1 };
                 if swap_legal(board, here, down) {
                     result.append(Swap{ a = here, b = down });
@@ -391,32 +868,29 @@ legal_swaps :: (board: *Board) -> List(Swap) {
     result
 }
 
-// Deterministic textual dump of an enumerated swap list, in list order: a count
-// header, then one swap per line as its unordered cell pair `(col,row)-(col,row)`
-// with the canonical top-left cell first. An empty list (no legal moves) dumps
-// as just "0 legal swaps", which reads unambiguously. Suitable for snapshotting.
-dump_swaps :: (swaps: *List(Swap)) -> string {
-    result := format("{} legal swaps\n", swaps.len);
-    for 0..swaps.len (i) {
-        s := swaps.items[i];
-        result = concat(result, format("({},{})-({},{})\n", s.a.col, s.a.row, s.b.col, s.b.row));
+has_legal_swap :: (board: *Board) -> bool {
+    for i in 0..BOARD_CELLS {
+        if board.active[i] and gem_is_special(board.cells[i]) return true;
     }
-    result
+    for row in 0..BOARD_ROWS {
+        for col in 0..BOARD_COLS {
+            if !board.is_active_cell(col, row) continue;
+            here := Cell{ col = col, row = row };
+            if col + 1 < BOARD_COLS and board.is_active_cell(col + 1, row) {
+                if swap_legal(board, here, Cell{ col = col + 1, row = row }) return true;
+            }
+            if row + 1 < BOARD_ROWS and board.is_active_cell(col, row + 1) {
+                if swap_legal(board, here, Cell{ col = col, row = row + 1 }) return true;
+            }
+        }
+    }
+    false
 }
 
-// ── Clear (P2.1) ─────────────────────────────────────────────────────────────
-// First step of the resolution pipeline: turn matched cells into holes. No
-// gravity or refill here (P2.2 / P2.3) — clearing only writes `.empty` into the
-// matched cells and leaves every other cell exactly as it was.
-
-// Set every cell flagged in `mask` to a hole, leaving all unflagged cells
-// unchanged. Returns the number of cells cleared. `mask` is the matched-cell SET
-// from find_matches, so overlapping L/T shapes (already unioned into a single
-// `true` per shared cell) clear as one set with no double-counting.
 clear_cells :: (board: *Board, mask: *MatchMask) -> i64 {
     cleared : i64 = 0;
-    for 0..BOARD_CELLS (i) {
-        if mask.cells[i] {
+    for i in 0..BOARD_CELLS {
+        if mask.cells[i] and board.active[i] {
             board.cells[i] = .empty;
             cleared += 1;
         }
@@ -424,40 +898,36 @@ clear_cells :: (board: *Board, mask: *MatchMask) -> i64 {
     cleared
 }
 
-// Detect matches on `board` and clear them in one step. Returns the number of
-// cells cleared — 0 when there are no matches, in which case the board is left
-// unchanged. The count drives later cascade/scoring (P2.2+): a non-zero result
-// means the board changed and the resolution loop should continue.
 clear_matches :: (board: *Board) -> i64 {
     m := find_matches(board);
     clear_cells(board, *m)
 }
 
-// ── Gravity / collapse (P2.2) ─────────────────────────────────────────────────
-// Second step of the resolution pipeline: let the gems fall into the holes a
-// clear left behind. Within EACH column independently, every gem slides straight
-// down past any holes below it, and the holes bubble to the TOP of the column
-// (the smaller row index, since row 0 is the top of the dump). Columns never
-// exchange gems — there is no horizontal movement. The surviving gems keep their
-// original top-to-bottom order, now packed contiguously at the bottom with all
-// holes contiguous above them. Refilling the freed top holes with fresh gems is
-// P2.3; this step only moves what is already on the board.
-//
-// Returns true iff at least one gem changed row (i.e. some hole had a gem above
-// it). A column that is already settled — or all holes, or all gems — moves
-// nothing, so a fully-settled board returns false; the cascade loop (P2.4) reads
-// this to know when gravity has stopped.
+private ColBounds :: struct {
+    top: i64;
+    bot: i64;
+}
+
+private col_active_bounds :: (board: *Board, col: i64) -> ?ColBounds {
+    top_r : ?i64 = null;
+    bot_r : i64 = 0;
+    for r in 0..BOARD_ROWS {
+        if board.is_active_cell(col, r) {
+            if top_r == null { top_r = r; }
+            bot_r = r;
+        }
+    }
+    top := top_r ?? return null;
+    ColBounds{ top = top, bot = bot_r }
+}
+
 collapse :: (board: *Board) -> bool {
     moved := false;
-    for 0..BOARD_COLS (col) {
-        // Pack this column's gems toward the bottom: scan it bottom-to-top and
-        // write each gem at the falling cursor `w`, which also descends from the
-        // bottom. A gem whose source row differs from `w` actually fell. `w`
-        // never overtakes the read cursor, so writes only land on rows already
-        // read — safe to pack in place.
-        w := BOARD_ROWS - 1;
-        r := BOARD_ROWS - 1;
-        while r >= 0 {
+    for col in 0..BOARD_COLS {
+        b := col_active_bounds(board, col) ?? continue;
+        w := b.bot;
+        r := b.bot;
+        while r >= b.top {
             g := board.at(col, r);
             if g != .empty {
                 if r != w { moved = true; }
@@ -466,36 +936,43 @@ collapse :: (board: *Board) -> bool {
             }
             r -= 1;
         }
-        // Every row above the packed gems is now a hole.
-        fill := 0;
-        while fill <= w {
+        for fill in b.top..=w {
             board.set(col, fill, .empty);
-            fill += 1;
         }
     }
     moved
 }
 
-// ── Refill (P2.3) ──────────────────────────────────────────────────────────────
-// Final step of the resolution pipeline: drop a fresh gem into every hole. Each
-// `.empty` cell is replaced by a gem drawn from the board's OWN seeded RNG, so a
-// given seed always produces the same refill and successive refills continue the
-// stream rather than repeating — the state threads through `init`, clears and
-// prior refills, never reseeding. Holes are filled wherever they sit, in
-// row-major order, so refill does not assume `collapse` ran first.
-//
-// Unlike `init`, refill makes NO attempt to avoid matches: a refilled gem may
-// complete a new run, which is exactly what drives the P2.4 cascade. `next_range`
-// only ever yields ordinals 0..GEM_COUNT, so a hole is never refilled with
-// `.empty`; afterwards the board has no holes left. Returns the number of cells
-// filled (0 on a board that had none).
+private record_fall_src :: (board: *Board, src: *[BOARD_CELLS]i64) {
+    for i in 0..BOARD_CELLS {
+        src[i] = i / BOARD_COLS;
+    }
+    for col in 0..BOARD_COLS {
+        b := col_active_bounds(board, col) ?? continue;
+        w := b.bot;
+        r := b.bot;
+        while r >= b.top {
+            if board.at(col, r) != .empty {
+                src[Board.idx(col, w)] = r;
+                w -= 1;
+            }
+            r -= 1;
+        }
+        n_refill := w - b.top + 1;
+        for j in b.top..=w {
+            src[Board.idx(col, j)] = j - n_refill;
+        }
+    }
+}
+
 refill :: (board: *Board) -> i64 {
     rng := *board.rng;
+    ncolors := board.color_count;
     filled : i64 = 0;
-    for 0..BOARD_ROWS (row) {
-        for 0..BOARD_COLS (col) {
-            if board.at(col, row) == .empty {
-                board.set(col, row, rng.next_range(GEM_COUNT).(Gem));
+    for row in 0..BOARD_ROWS {
+        for col in 0..BOARD_COLS {
+            if board.is_active_cell(col, row) and board.at(col, row) == .empty {
+                board.set(col, row, rng.next_range(ncolors) as Gem);
                 filled += 1;
             }
         }
@@ -503,438 +980,1104 @@ refill :: (board: *Board) -> i64 {
     filled
 }
 
-// ── Cascade resolution (P2.4) ──────────────────────────────────────────────
-// The settle loop a swap triggers: keep resolving matches until the board is
-// stable. One round is detect → clear → collapse → refill; the loop repeats
-// while a round still finds a match. Gravity can align falling survivors into a
-// fresh run and a seeded refill can complete one, so a single clear chains into
-// more — the cascade. Termination is reached the first round that detects no
-// match; for a fixed seed the whole sequence is deterministic.
+gem_points :: (depth: i64) -> i64 {
+    if depth <= 1 return 10;
+    if depth == 2 return 15;
+    if depth == 3 return 20;
+    if depth == 4 return 25;
+    30
+}
 
-// Outcome of resolving a board to a stable state. `depth` is the number of
-// rounds that found and cleared at least one match (0 for an already-stable
-// board). `cleared` holds those rounds' cleared-cell counts in round order, so
-// `cleared.len == depth`. `awarded` is the total points this settle added to
-// `Board.score`: the sum over rounds of `score_round * combo_multiplier(round)`
-// (P3.2), so the HUD (P4.4) and turn accounting (P3.3) can read a swap's payout
-// without re-deriving it. A depth-0 (already-stable) board awards 0.
-//
-// `len4` / `len5_plus` tally the special-match runs cleared across the WHOLE
-// settle (summed over rounds): the number of maximal runs of length exactly 4,
-// and of length 5 or more (P3.3 special-match flagging). They are a HOOK for
-// future special gems — nothing here creates or alters a gem; the tallies only
-// make "did this settle clear a 4 / 5+ run" observable. `had_len4` /
-// `had_len5_plus` are the boolean view of the same counts.
-Cascade :: struct {
-    depth: i64;
-    cleared: List(i64);
-    awarded: i64;
-    len4: i64;
-    len5_plus: i64;
+creation_bonus :: (g: Gem) -> i64 => match g {
+    case .seeker:   10;
+    case .rocket_h: 20;
+    case .rocket_v: 20;
+    case .bomb:     30;
+    case .disco:    50;
+    else:           0;
+};
 
-    had_len4 :: (self: *Cascade) -> bool {
-        self.len4 > 0
+fire_bonus :: (g: Gem) -> i64 => match g {
+    case .seeker:   30;
+    case .rocket_h: 40;
+    case .rocket_v: 40;
+    case .bomb:     60;
+    case .disco:    100;
+    else:           0;
+};
+
+pair_bonus :: (k: PairComboKind) -> i64 => match k {
+    case .rocket_rocket: 150;
+    case .rocket_bomb:   250;
+    case .bomb_bomb:     400;
+    case .seeker_rocket: 150;
+    case .seeker_bomb:   200;
+    case .seeker_seeker: 150;
+    case .disco_rocket:  600;
+    case .disco_bomb:    800;
+    case .disco_seeker:  500;
+    case .disco_disco:   1500;
+};
+
+classify_pair :: (a: Gem, b: Gem) -> ?PairComboKind {
+    if !gem_is_special(a) or !gem_is_special(b) return null;
+    if a == .disco and b == .disco return .disco_disco;
+    if (a == .disco and gem_is_rocket(b)) or (b == .disco and gem_is_rocket(a)) return .disco_rocket;
+    if (a == .disco and b == .bomb) or (b == .disco and a == .bomb) return .disco_bomb;
+    if (a == .disco and b == .seeker) or (b == .disco and a == .seeker) return .disco_seeker;
+    if a == .bomb and b == .bomb return .bomb_bomb;
+    if (a == .bomb and gem_is_rocket(b)) or (b == .bomb and gem_is_rocket(a)) return .rocket_bomb;
+    if gem_is_rocket(a) and gem_is_rocket(b) return .rocket_rocket;
+    if (a == .seeker and gem_is_rocket(b)) or (b == .seeker and gem_is_rocket(a)) return .seeker_rocket;
+    if (a == .seeker and b == .bomb) or (b == .seeker and a == .bomb) return .seeker_bomb;
+    if a == .seeker and b == .seeker return .seeker_seeker;
+    null
+}
+
+most_common_color :: (board: *Board, reserved: ?*[BOARD_CELLS]bool) -> ?i64 {
+    counts : [GEM_COUNT]i64;
+    for i in 0..BOARD_CELLS {
+        if !board.active[i] continue;
+        if res := reserved { if res[i] continue; }
+        if ci := gem_color_index(board.cells[i]) {
+            counts[ci] += 1;
+        }
+    }
+    best_c : ?i64 = null;
+    best_n : i64 = 0;
+    for t in 0..GEM_COUNT {
+        if counts[t] > best_n {
+            best_n = counts[t];
+            best_c = t;
+        }
+    }
+    best_c
+}
+
+seeker_target :: (board: *Board, reserved: *[BOARD_CELLS]bool, rng: *Rng) -> ?i64 {
+    best_cell : ?i64 = null;
+    best_tier : MatchTier = .none;
+    best_matched : i64 = 0;
+    best_row : i64 = 0;
+    tie_count : i64 = 0;
+
+    saved : [BOARD_ROWS]Gem;
+
+    for i in 0..BOARD_CELLS {
+        if !board.active[i] or reserved[i] or !gem_is_normal(board.cells[i]) continue;
+        col := i % BOARD_COLS;
+        row := i / BOARD_COLS;
+        b := col_active_bounds(board, col) ?? continue;
+
+        for r in b.top..=b.bot {
+            saved[r] = board.at(col, r);
+        }
+
+        board.cells[i] = .empty;
+        w := b.bot;
+        r := b.bot;
+        while r >= b.top {
+            g := board.at(col, r);
+            if g != .empty {
+                board.set(col, w, g);
+                w -= 1;
+            }
+            r -= 1;
+        }
+        for fill in b.top..=w {
+            board.set(col, fill, .empty);
+        }
+
+        mr := plan_matches(board, null, null);
+        tier := mr.best_tier;
+        matched := mr.matched_count;
+
+        for rr in b.top..=b.bot {
+            board.set(col, rr, saved[rr]);
+        }
+
+        if tier != .none {
+            better := best_cell == null
+                or (tier as i64) > (best_tier as i64)
+                or (tier == best_tier and matched > best_matched)
+                or (tier == best_tier and matched == best_matched and row > best_row);
+            equal := best_cell != null and tier == best_tier and matched == best_matched and row == best_row;
+            if better {
+                best_tier = tier;
+                best_matched = matched;
+                best_row = row;
+                best_cell = i;
+                tie_count = 1;
+            } else if equal {
+                tie_count += 1;
+                if rng.next_range(tie_count) == 0 {
+                    best_cell = i;
+                }
+            }
+        }
     }
 
-    had_len5_plus :: (self: *Cascade) -> bool {
-        self.len5_plus > 0
+    if best_cell != null return best_cell;
+
+    target_color := most_common_color(board, reserved) ?? return null;
+    target_gem := target_color as Gem;
+    picked : ?i64 = null;
+    seen : i64 = 0;
+    for i in 0..BOARD_CELLS {
+        if board.active[i] and !reserved[i] and board.cells[i] == target_gem {
+            seen += 1;
+            if rng.next_range(seen) == 0 {
+                picked = i;
+            }
+        }
+    }
+    picked
+}
+
+private best_rocket_target :: (board: *Board, is_vertical: bool, rng: *Rng) -> ?i64 {
+    best_cell : ?i64 = null;
+    best_live : i64 = 0;
+    best_active : i64 = 0;
+    best_occ : i64 = 0;
+    ties : i64 = 0;
+
+    for i in 0..BOARD_CELLS {
+        if !board.active[i] continue;
+        col := i % BOARD_COLS;
+        row := i / BOARD_COLS;
+        live : i64 = 0;
+        act : i64 = 0;
+        if is_vertical {
+            for r in 0..BOARD_ROWS {
+                if board.is_active_cell(col, r) {
+                    act += 1;
+                    if board.at(col, r) != .empty { live += 1; }
+                }
+            }
+        } else {
+            for c in 0..BOARD_COLS {
+                if board.is_active_cell(c, row) {
+                    act += 1;
+                    if board.at(c, row) != .empty { live += 1; }
+                }
+            }
+        }
+        occ : i64 = if board.cells[i] != .empty then 1 else 0;
+        better := best_cell == null
+            or live > best_live
+            or (live == best_live and act > best_active)
+            or (live == best_live and act == best_active and occ > best_occ);
+        equal := best_cell != null and live == best_live and act == best_active and occ == best_occ;
+        if better {
+            best_live = live;
+            best_active = act;
+            best_occ = occ;
+            best_cell = i;
+            ties = 1;
+        } else if equal {
+            ties += 1;
+            if rng.next_range(ties) == 0 { best_cell = i; }
+        }
+    }
+    best_cell
+}
+
+private best_bomb_target :: (board: *Board, rng: *Rng) -> ?i64 {
+    best_cell : ?i64 = null;
+    best_live : i64 = 0;
+    best_active : i64 = 0;
+    best_occ : i64 = 0;
+    ties : i64 = 0;
+
+    for i in 0..BOARD_CELLS {
+        if !board.active[i] continue;
+        cc := i % BOARD_COLS;
+        cr := i / BOARD_COLS;
+        live : i64 = 0;
+        act : i64 = 0;
+        for r in 0..BOARD_ROWS {
+            dr := math.abs(r - cr);
+            if dr > 2 continue;
+            for c in 0..BOARD_COLS {
+                dc := math.abs(c - cc);
+                if dc > 2 or (dr == 2 and dc == 2) continue;
+                if board.is_active_cell(c, r) {
+                    act += 1;
+                    if board.at(c, r) != .empty { live += 1; }
+                }
+            }
+        }
+        occ : i64 = if board.cells[i] != .empty then 1 else 0;
+        better := best_cell == null
+            or live > best_live
+            or (live == best_live and act > best_active)
+            or (live == best_live and act == best_active and occ > best_occ);
+        equal := best_cell != null and live == best_live and act == best_active and occ == best_occ;
+        if better {
+            best_live = live;
+            best_active = act;
+            best_occ = occ;
+            best_cell = i;
+            ties = 1;
+        } else if equal {
+            ties += 1;
+            if rng.next_range(ties) == 0 { best_cell = i; }
+        }
+    }
+    best_cell
+}
+
+private RocketAxis :: enum {
+    horizontal;
+    vertical;
+}
+
+private ChainEntry :: struct {
+    cell: i64;
+    piece: Gem;
+    wave: i64;
+    disco_color: ?i64;
+    award_fire_bonus: bool;
+}
+
+private StepState :: struct {
+    cleared: [BOARD_CELLS]bool;
+    scored_gem: [BOARD_CELLS]bool;
+    newly_spawned: [BOARD_CELLS]bool;
+    spawned: [BOARD_CELLS]Gem;
+    triggered: [BOARD_CELLS]bool;
+    reserved: [BOARD_CELLS]bool;
+    queue: [BOARD_CELLS]ChainEntry;
+    q_len: i64;
+    pts_per_gem: i64;
+    scale: i64;
+    round_score: i64;
+    created_specials: i64;
+    fired_specials: i64;
+    events: ?*List(SpecialEvent);
+}
+
+private step_state_init :: (pts: i64, scale: i64, events: ?*List(SpecialEvent)) -> StepState =>
+    StepState{ pts_per_gem = pts * scale, scale = scale, events = events };
+
+private emit_event :: (st: *StepState, ev: SpecialEvent) {
+    if list := st.events {
+        list.append(ev);
     }
 }
 
-// One resolution round: detect matches and, if any, clear them, collapse under
-// gravity, then refill the holes from the board's seeded RNG. Returns the
-// number of cells cleared this round — 0 iff the board was already stable, in
-// which case nothing moves and no gem is drawn. `resolve` repeats this until it
-// returns 0.
-resolve_step :: (board: *Board) -> i64 {
-    cleared := clear_matches(board);
-    if cleared == 0 { return 0; }
+private flip_rocket_if_same_axis :: (piece: Gem, axis_hint: ?RocketAxis) -> Gem {
+    if ax := axis_hint {
+        if piece == .rocket_h and ax == .horizontal return .rocket_v;
+        if piece == .rocket_v and ax == .vertical return .rocket_h;
+    }
+    piece
+}
+
+private enqueue_chain :: (st: *StepState, entry: ChainEntry) {
+    if st.q_len >= BOARD_CELLS return;
+    st.triggered[entry.cell] = true;
+    st.queue[st.q_len] = entry;
+    st.q_len += 1;
+}
+
+private hit_cell :: (board: *Board, st: *StepState, c: i64, cur_wave: i64, axis_hint: ?RocketAxis, hits: *[BOARD_CELLS]bool) {
+    if !board.is_active(c) return;
+    if st.newly_spawned[c] return;
+    hits[c] = true;
+
+    g := board.cells[c];
+    if gem_is_normal(g) {
+        st.cleared[c] = true;
+        board.cells[c] = .empty;
+        if !st.scored_gem[c] {
+            st.scored_gem[c] = true;
+            st.round_score += st.pts_per_gem;
+        }
+        return;
+    }
+    if gem_is_special(g) {
+        if !st.triggered[c] {
+            fp := flip_rocket_if_same_axis(g, axis_hint);
+            enqueue_chain(st, ChainEntry{
+                cell = c,
+                piece = fp,
+                wave = cur_wave + 1,
+                disco_color = null,
+                award_fire_bonus = true,
+            });
+        } else if ax := axis_hint {
+            // Flip an already-queued but not-yet-fired rocket hit along its own axis.
+            for k in 0..st.q_len {
+                if st.queue[k].cell == c and st.queue[k].wave > cur_wave {
+                    st.queue[k].piece = flip_rocket_if_same_axis(st.queue[k].piece, ax);
+                }
+            }
+        }
+    }
+}
+
+private blast_orthogonal_neighbors :: (board: *Board, st: *StepState, origin: i64, wave: i64, hits: *[BOARD_CELLS]bool) {
+    oc := origin % BOARD_COLS;
+    orow := origin / BOARD_COLS;
+    if oc > 0 { hit_cell(board, st, origin - 1, wave, null, hits); }
+    if oc + 1 < BOARD_COLS { hit_cell(board, st, origin + 1, wave, null, hits); }
+    if orow > 0 { hit_cell(board, st, origin - BOARD_COLS, wave, null, hits); }
+    if orow + 1 < BOARD_ROWS { hit_cell(board, st, origin + BOARD_COLS, wave, null, hits); }
+}
+
+private blast_rocket :: (board: *Board, st: *StepState, origin: i64, is_vertical: bool, wave: i64, hits: *[BOARD_CELLS]bool) {
+    oc := origin % BOARD_COLS;
+    orow := origin / BOARD_COLS;
+    if is_vertical {
+        for r in 0..BOARD_ROWS {
+            c := Board.idx(oc, r);
+            if c != origin {
+                hit_cell(board, st, c, wave, .vertical, hits);
+            }
+        }
+    } else {
+        for col in 0..BOARD_COLS {
+            c := Board.idx(col, orow);
+            if c != origin {
+                hit_cell(board, st, c, wave, .horizontal, hits);
+            }
+        }
+    }
+}
+
+private blast_bomb_5x5 :: (board: *Board, st: *StepState, origin: i64, wave: i64, hits: *[BOARD_CELLS]bool) {
+    oc := origin % BOARD_COLS;
+    orow := origin / BOARD_COLS;
+    for r in 0..BOARD_ROWS {
+        dr := math.abs(r - orow);
+        if dr > 2 continue;
+        for c in 0..BOARD_COLS {
+            dc := math.abs(c - oc);
+            if dc > 2 or (dr == 2 and dc == 2) continue;
+            idx := Board.idx(c, r);
+            if idx != origin {
+                hit_cell(board, st, idx, wave, null, hits);
+            }
+        }
+    }
+}
+
+private fire_single_entry :: (board: *Board, st: *StepState, e: ChainEntry) {
+    if e.award_fire_bonus {
+        st.round_score += fire_bonus(e.piece) * st.scale;
+    }
+    st.fired_specials += 1;
+    st.cleared[e.cell] = true;
+    board.cells[e.cell] = .empty;
+
+    hits : [BOARD_CELLS]bool;
+    hits[e.cell] = true;
+
+    match e.piece {
+        case .rocket_h: {
+            blast_rocket(board, st, e.cell, false, e.wave, *hits);
+            emit_event(st, SpecialEvent{
+                wave = e.wave, kind = .rocket_h, origin = e.cell,
+                target = null, color_idx = null, hit_cells = hits, shake = 0.35,
+            });
+        }
+        case .rocket_v: {
+            blast_rocket(board, st, e.cell, true, e.wave, *hits);
+            emit_event(st, SpecialEvent{
+                wave = e.wave, kind = .rocket_v, origin = e.cell,
+                target = null, color_idx = null, hit_cells = hits, shake = 0.35,
+            });
+        }
+        case .bomb: {
+            blast_bomb_5x5(board, st, e.cell, e.wave, *hits);
+            emit_event(st, SpecialEvent{
+                wave = e.wave, kind = .bomb, origin = e.cell,
+                target = null, color_idx = null, hit_cells = hits, shake = 0.65,
+            });
+        }
+        case .seeker: {
+            blast_orthogonal_neighbors(board, st, e.cell, e.wave, *hits);
+            tgt := seeker_target(board, *st.reserved, *board.rng);
+            if t := tgt {
+                st.reserved[t] = true;
+                hit_cell(board, st, t, e.wave, null, *hits);
+            }
+            emit_event(st, SpecialEvent{
+                wave = e.wave, kind = .seeker_flight, origin = e.cell,
+                target = tgt, color_idx = null, hit_cells = hits, shake = 0.30,
+            });
+        }
+        case .disco: {
+            ci := e.disco_color ?? (most_common_color(board, null) ?? {
+                emit_event(st, SpecialEvent{
+                    wave = e.wave, kind = .disco_beams, origin = e.cell,
+                    target = null, color_idx = null, hit_cells = hits, shake = 0.25,
+                });
+                return;
+            });
+            target_gem := ci as Gem;
+            for i in 0..BOARD_CELLS {
+                if board.active[i] and !st.newly_spawned[i] and board.cells[i] == target_gem {
+                    hit_cell(board, st, i, e.wave, null, *hits);
+                }
+            }
+            emit_event(st, SpecialEvent{
+                wave = e.wave, kind = .disco_beams, origin = e.cell,
+                target = null, color_idx = ci, hit_cells = hits, shake = 0.50,
+            });
+        }
+        else: {}
+    }
+}
+
+private drain_chains :: (board: *Board, st: *StepState) {
+    fired : [BOARD_CELLS]bool;
+
+    while true {
+        // Pick the unfired queued entry with the lowest wave index (stable FIFO within wave).
+        best_idx : ?i64 = null;
+        best_wave : i64 = 0;
+        for k in 0..st.q_len {
+            if fired[k] continue;
+            if best_idx == null or st.queue[k].wave < best_wave {
+                best_idx = k;
+                best_wave = st.queue[k].wave;
+            }
+        }
+        idx := best_idx ?? break;
+        fired[idx] = true;
+        fire_single_entry(board, st, st.queue[idx]);
+    }
+}
+
+private execute_disco_convert :: (
+    board: *Board,
+    st: *StepState,
+    a_idx: i64,
+    b_idx: i64,
+    dst: i64,
+    piece: Gem,
+    shake: f32
+) {
+    tcol := most_common_color(board, null);
+    bhits : [BOARD_CELLS]bool;
+    bhits[a_idx] = true;
+    bhits[b_idx] = true;
+    if ci := tcol {
+        target_gem := ci as Gem;
+        idx_n : i64 = 0;
+        for i in 0..BOARD_CELLS {
+            if board.active[i] and board.cells[i] == target_gem {
+                bhits[i] = true;
+                conv := if gem_is_rocket(piece)
+                    then (if (idx_n % 2) == 0 then Gem.rocket_h else Gem.rocket_v)
+                    else piece;
+                board.cells[i] = conv;
+                st.cleared[i] = true;
+                if !st.scored_gem[i] {
+                    st.scored_gem[i] = true;
+                    st.round_score += st.pts_per_gem;
+                }
+                enqueue_chain(st, ChainEntry{
+                    cell = i, piece = conv, wave = 1 + idx_n,
+                    disco_color = null, award_fire_bonus = false,
+                });
+                idx_n += 1;
+            }
+        }
+    }
+    emit_event(st, SpecialEvent{
+        wave = 0, kind = .disco_beams, origin = dst,
+        target = null, color_idx = tcol, hit_cells = bhits, shake = shake,
+    });
+}
+
+private execute_pair_combo :: (board: *Board, st: *StepState, pair: PairComboKind, a_idx: i64, b_idx: i64, ga: Gem, gb: Gem) {
+    dst := b_idx;
+    st.round_score += pair_bonus(pair) * st.scale;
+    st.fired_specials += 2;
+    st.cleared[a_idx] = true;
+    st.cleared[b_idx] = true;
+    st.triggered[a_idx] = true;
+    st.triggered[b_idx] = true;
+    board.cells[a_idx] = .empty;
+    board.cells[b_idx] = .empty;
+
+    dc := dst % BOARD_COLS;
+    dr := dst / BOARD_COLS;
+
+    match pair {
+        case .rocket_rocket: {
+            hits : [BOARD_CELLS]bool;
+            hits[a_idx] = true;
+            hits[b_idx] = true;
+            blast_rocket(board, st, dst, false, 0, *hits);
+            blast_rocket(board, st, dst, true, 0, *hits);
+            emit_event(st, SpecialEvent{
+                wave = 0, kind = .rocket_cross, origin = dst,
+                target = null, color_idx = null, hit_cells = hits, shake = 0.60,
+            });
+        }
+        case .rocket_bomb: {
+            hits : [BOARD_CELLS]bool;
+            hits[a_idx] = true;
+            hits[b_idx] = true;
+            for r in 0..BOARD_ROWS {
+                in_r := math.abs(r - dr) <= 1;
+                for c in 0..BOARD_COLS {
+                    in_c := math.abs(c - dc) <= 1;
+                    if !in_r and !in_c continue;
+                    idx := Board.idx(c, r);
+                    if idx == a_idx or idx == b_idx continue;
+                    ax : ?RocketAxis = null;
+                    if in_r and !in_c { ax = .horizontal; }
+                    else if in_c and !in_r { ax = .vertical; }
+                    hit_cell(board, st, idx, 0, ax, *hits);
+                }
+            }
+            emit_event(st, SpecialEvent{
+                wave = 0, kind = .mega_cross, origin = dst,
+                target = null, color_idx = null, hit_cells = hits, shake = 0.85,
+            });
+        }
+        case .bomb_bomb: {
+            hits : [BOARD_CELLS]bool;
+            hits[a_idx] = true;
+            hits[b_idx] = true;
+            for r in 0..BOARD_ROWS {
+                if math.abs(r - dr) > 3 continue;
+                for c in 0..BOARD_COLS {
+                    if math.abs(c - dc) > 3 continue;
+                    idx := Board.idx(c, r);
+                    if idx == a_idx or idx == b_idx continue;
+                    hit_cell(board, st, idx, 0, null, *hits);
+                }
+            }
+            emit_event(st, SpecialEvent{
+                wave = 0, kind = .mega_bomb, origin = dst,
+                target = null, color_idx = null, hit_cells = hits, shake = 1.00,
+            });
+        }
+        case .seeker_rocket: {
+            rocket_piece := if gem_is_rocket(ga) then ga else gb;
+            is_vert := rocket_piece == .rocket_v;
+            takeoff_hits : [BOARD_CELLS]bool;
+            takeoff_hits[a_idx] = true;
+            takeoff_hits[b_idx] = true;
+            blast_orthogonal_neighbors(board, st, dst, 0, *takeoff_hits);
+            tgt := best_rocket_target(board, is_vert, *board.rng);
+            emit_event(st, SpecialEvent{
+                wave = 0, kind = .seeker_flight, origin = dst,
+                target = tgt, color_idx = null, hit_cells = takeoff_hits, shake = 0.30,
+            });
+            if t := tgt {
+                rhits : [BOARD_CELLS]bool;
+                hit_cell(board, st, t, 1, if is_vert then .vertical else .horizontal, *rhits);
+                blast_rocket(board, st, t, is_vert, 1, *rhits);
+                emit_event(st, SpecialEvent{
+                    wave = 1, kind = if is_vert then .rocket_v else .rocket_h, origin = t,
+                    target = null, color_idx = null, hit_cells = rhits, shake = 0.45,
+                });
+            }
+        }
+        case .seeker_bomb: {
+            takeoff_hits : [BOARD_CELLS]bool;
+            takeoff_hits[a_idx] = true;
+            takeoff_hits[b_idx] = true;
+            blast_orthogonal_neighbors(board, st, dst, 0, *takeoff_hits);
+            tgt := best_bomb_target(board, *board.rng);
+            emit_event(st, SpecialEvent{
+                wave = 0, kind = .seeker_flight, origin = dst,
+                target = tgt, color_idx = null, hit_cells = takeoff_hits, shake = 0.30,
+            });
+            if t := tgt {
+                bhits : [BOARD_CELLS]bool;
+                hit_cell(board, st, t, 1, null, *bhits);
+                blast_bomb_5x5(board, st, t, 1, *bhits);
+                emit_event(st, SpecialEvent{
+                    wave = 1, kind = .bomb, origin = t,
+                    target = null, color_idx = null, hit_cells = bhits, shake = 0.70,
+                });
+            }
+        }
+        case .seeker_seeker: {
+            takeoff_hits : [BOARD_CELLS]bool;
+            takeoff_hits[a_idx] = true;
+            takeoff_hits[b_idx] = true;
+            blast_orthogonal_neighbors(board, st, dst, 0, *takeoff_hits);
+            for k in 0..3 {
+                tgt := seeker_target(board, *st.reserved, *board.rng);
+                shits : [BOARD_CELLS]bool;
+                if k == 0 { shits = takeoff_hits; }
+                if t := tgt {
+                    st.reserved[t] = true;
+                    hit_cell(board, st, t, 0, null, *shits);
+                }
+                emit_event(st, SpecialEvent{
+                    wave = 0, kind = .seeker_flight, origin = dst,
+                    target = tgt, color_idx = null, hit_cells = shits, shake = if k == 0 then 0.35 else 0.0,
+                });
+            }
+        }
+        case .disco_rocket: execute_disco_convert(board, st, a_idx, b_idx, dst, .rocket_h, 0.65);
+        case .disco_bomb:   execute_disco_convert(board, st, a_idx, b_idx, dst, .bomb, 0.75);
+        case .disco_seeker: execute_disco_convert(board, st, a_idx, b_idx, dst, .seeker, 0.55);
+        case .disco_disco: {
+            hits : [BOARD_CELLS]bool;
+            for i in 0..BOARD_CELLS {
+                if !board.active[i] continue;
+                hits[i] = true;
+                if i == a_idx or i == b_idx continue;
+                g := board.cells[i];
+                if gem_is_normal(g) {
+                    st.cleared[i] = true;
+                    board.cells[i] = .empty;
+                    if !st.scored_gem[i] {
+                        st.scored_gem[i] = true;
+                        st.round_score += st.pts_per_gem;
+                    }
+                } else if gem_is_special(g) {
+                    st.round_score += fire_bonus(g) * st.scale;
+                    st.cleared[i] = true;
+                    st.triggered[i] = true;
+                    board.cells[i] = .empty;
+                }
+            }
+            emit_event(st, SpecialEvent{
+                wave = 0, kind = .disco_wipe, origin = dst,
+                target = null, color_idx = null, hit_cells = hits, shake = 1.00,
+            });
+        }
+    }
+}
+
+private apply_match_plan :: (board: *Board, st: *StepState, mr: *MatchResolution) {
+    for i in 0..BOARD_CELLS {
+        if mr.matched[i] {
+            st.cleared[i] = true;
+            board.cells[i] = .empty;
+            if !st.scored_gem[i] {
+                st.scored_gem[i] = true;
+                st.round_score += st.pts_per_gem;
+            }
+        }
+    }
+    for k in 0..mr.spawn_count {
+        sp := mr.spawns[k];
+        board.cells[sp.cell] = sp.piece;
+        st.spawned[sp.cell] = sp.piece;
+        st.newly_spawned[sp.cell] = true;
+        st.round_score += creation_bonus(sp.piece) * st.scale;
+        st.created_specials += 1;
+    }
+}
+
+private run_cascade_loop :: (
+    board: *Board,
+    start_depth: i64,
+    is_finale: bool,
+    out_rounds: ?*List(AnimRound),
+    report: *MoveReport
+) -> i64 {
+    depth := start_depth;
+    total_pts : i64 = 0;
+
+    while true {
+        mr := plan_matches(board, null, null);
+        if mr.matched_count == 0 break;
+        depth += 1;
+        pts := if is_finale then 10 else gem_points(depth);
+        before := board.cells;
+
+        ev_list := List(SpecialEvent){};
+        ev_ptr : ?*List(SpecialEvent) = if out_rounds != null then *ev_list else null;
+        st := step_state_init(pts, board.score_scale, ev_ptr);
+
+        apply_match_plan(board, *st, *mr);
+
+        src : [BOARD_CELLS]i64 = ---;
+        if out_rounds != null { record_fall_src(board, *src); }
+        collapse(board);
+        refill(board);
+
+        board.score += st.round_score;
+        total_pts += st.round_score;
+        report.created_specials += st.created_specials;
+        report.len4 += mr.len4;
+        report.len5_plus += mr.len5_plus;
+        if !is_finale { report.cascade_depth = depth; }
+
+        if rounds := out_rounds {
+            rounds.append(AnimRound{
+                before = before,
+                cleared = st.cleared,
+                spawned = st.spawned,
+                src = src,
+                after = board.cells,
+                depth = depth,
+                score = st.round_score,
+                is_finale = is_finale,
+                events = ev_list,
+            });
+        } else {
+            ev_list.deinit();
+        }
+    }
+    total_pts
+}
+
+private run_finale :: (board: *Board, out_rounds: ?*List(AnimRound), report: *MoveReport) {
+    board.finale_done = true;
+    report.finale_triggered = true;
+    rem := board.moves_remaining();
+    if rem <= 0 return;
+
+    before_conv := board.cells;
+    conv_events := List(SpecialEvent){};
+    conv_spawned : [BOARD_CELLS]Gem;
+    conv_cleared : [BOARD_CELLS]bool;
+
+    finale_cells : [BOARD_CELLS]i64;
+    finale_pieces : [BOARD_CELLS]Gem;
+    finale_count : i64 = 0;
+    conv_bonus : i64 = 0;
+
+    candidates : [BOARD_CELLS]i64;
+
+    for k in 0..rem {
+        board.moves_made += 1;
+        board.score += board.move_bonus;
+        board.finale_move_bonus += board.move_bonus;
+        conv_bonus += board.move_bonus;
+
+        ncand : i64 = 0;
+        for i in 0..BOARD_CELLS {
+            if board.active[i] and gem_is_normal(board.cells[i]) {
+                candidates[ncand] = i;
+                ncand += 1;
+            }
+        }
+        if ncand > 0 {
+            c := candidates[board.rng.next_range(ncand)];
+            piece : Gem = if (k % 3) == 2 then .bomb
+                else if board.rng.next_range(2) == 0 then .rocket_h
+                else .rocket_v;
+            board.cells[c] = piece;
+            conv_spawned[c] = piece;
+            finale_cells[finale_count] = c;
+            finale_pieces[finale_count] = piece;
+            finale_count += 1;
+
+            if out_rounds != null {
+                chits : [BOARD_CELLS]bool;
+                chits[c] = true;
+                conv_events.append(SpecialEvent{
+                    wave = k, kind = .finale_convert, origin = c,
+                    target = null, color_idx = null, hit_cells = chits, shake = 0.0,
+                });
+            }
+        }
+    }
+
+    report.finale_awarded += conv_bonus;
+
+    if rounds := out_rounds {
+        flat_src : [BOARD_CELLS]i64;
+        for i in 0..BOARD_CELLS { flat_src[i] = i / BOARD_COLS; }
+        rounds.append(AnimRound{
+            before = before_conv,
+            cleared = conv_cleared,
+            spawned = conv_spawned,
+            src = flat_src,
+            after = board.cells,
+            depth = 1,
+            score = conv_bonus,
+            is_finale = true,
+            events = conv_events,
+        });
+    } else {
+        conv_events.deinit();
+    }
+
+    if finale_count > 0 {
+        before_det := board.cells;
+        det_events := List(SpecialEvent){};
+        ev_ptr : ?*List(SpecialEvent) = if out_rounds != null then *det_events else null;
+        st := step_state_init(10, board.score_scale, ev_ptr);
+
+        for k in 0..finale_count {
+            enqueue_chain(*st, ChainEntry{
+                cell = finale_cells[k],
+                piece = finale_pieces[k],
+                wave = k,
+                disco_color = null,
+                award_fire_bonus = true,
+            });
+        }
+        drain_chains(board, *st);
+
+        src : [BOARD_CELLS]i64 = ---;
+        if out_rounds != null { record_fall_src(board, *src); }
+        collapse(board);
+        refill(board);
+
+        board.score += st.round_score;
+        report.finale_awarded += st.round_score;
+        report.fired_specials += st.fired_specials;
+
+        if rounds := out_rounds {
+            rounds.append(AnimRound{
+                before = before_det,
+                cleared = st.cleared,
+                spawned = st.spawned,
+                src = src,
+                after = board.cells,
+                depth = 1,
+                score = st.round_score,
+                is_finale = true,
+                events = det_events,
+            });
+        } else {
+            det_events.deinit();
+        }
+
+        casc_pts := run_cascade_loop(board, 1, true, out_rounds, report);
+        report.finale_awarded += casc_pts;
+    }
+}
+
+private empty_report :: (board: *Board) -> MoveReport => MoveReport{
+    moves_remaining = board.moves_remaining(),
+    stars = board.stars_earned(),
+};
+
+// Single authoritative move resolver. Pass `out_rounds = null` for zero-allocation simulation.
+commit_action_recorded :: (board: *Board, act: MoveAction, out_rounds: ?*List(AnimRound)) -> MoveReport {
+    is_swap := false;
+    sw := Swap{ a = Cell{ col = 0, row = 0 }, b = Cell{ col = 0, row = 0 } };
+    act_cell : i64 = 0;
+
+    match act {
+        case .swap: |s| {
+            if !swap_legal(board, s.a, s.b) return empty_report(board);
+            is_swap = true;
+            sw = s;
+        }
+        case .activate: |c| {
+            if !tap_special_legal(board, c) return empty_report(board);
+            act_cell = c;
+        }
+    }
+
+    score_start := board.score;
+    report := empty_report(board);
+    report.legal = true;
+
+    if is_swap {
+        swap(board, sw.a, sw.b);
+    }
+    board.moves_made += 1;
+
+    before_step1 := board.cells;
+    ev1 := List(SpecialEvent){};
+    ev1_ptr : ?*List(SpecialEvent) = if out_rounds != null then *ev1 else null;
+    st1 := step_state_init(gem_points(1), board.score_scale, ev1_ptr);
+
+    if is_swap {
+        ai := Board.idx(sw.a.col, sw.a.row);
+        bi := Board.idx(sw.b.col, sw.b.row);
+        ga := board.cells[ai];
+        gb := board.cells[bi];
+
+        if gem_is_special(ga) and gem_is_special(gb) {
+            if pair := classify_pair(ga, gb) {
+                report.pair_combo = pair;
+                execute_pair_combo(board, *st1, pair, ai, bi, ga, gb);
+                drain_chains(board, *st1);
+            }
+        } else if gem_is_special(ga) or gem_is_special(gb) {
+            sp_cell := if gem_is_special(gb) then bi else ai;
+            other_cell := if gem_is_special(gb) then ai else bi;
+            sp_piece := board.cells[sp_cell];
+            // Capture partner color before normal-match clearing modifies `other_cell`.
+            partner_color := gem_color_index(board.cells[other_cell]);
+
+            mr := plan_matches(board, ai, bi);
+            if mr.matched_count > 0 {
+                apply_match_plan(board, *st1, *mr);
+                report.len4 += mr.len4;
+                report.len5_plus += mr.len5_plus;
+            }
+
+            enqueue_chain(*st1, ChainEntry{
+                cell = sp_cell,
+                piece = sp_piece,
+                wave = 0,
+                disco_color = if sp_piece == .disco then partner_color else null,
+                award_fire_bonus = true,
+            });
+            drain_chains(board, *st1);
+        } else {
+            mr := plan_matches(board, ai, bi);
+            apply_match_plan(board, *st1, *mr);
+            report.len4 += mr.len4;
+            report.len5_plus += mr.len5_plus;
+        }
+    } else {
+        sp_piece := board.cells[act_cell];
+        enqueue_chain(*st1, ChainEntry{
+            cell = act_cell,
+            piece = sp_piece,
+            wave = 0,
+            disco_color = null,
+            award_fire_bonus = true,
+        });
+        drain_chains(board, *st1);
+    }
+
+    src1 : [BOARD_CELLS]i64 = ---;
+    if out_rounds != null { record_fall_src(board, *src1); }
     collapse(board);
     refill(board);
-    cleared
-}
 
-// Resolve the board to a stable state, running rounds until one finds no match,
-// scoring each round with the cascade combo multiplier (P3.2). Returns the
-// cascade: its depth, per-round cleared-cell counts, and total `awarded` points.
-// Each round adds `score_round * combo_multiplier(round)` (round 1-based) to
-// `Board.score`; an already-stable board returns depth 0, awards 0, untouched.
-resolve :: (board: *Board) -> Cascade {
-    result := Cascade{ depth = 0, cleared = List(i64){}, awarded = 0, len4 = 0, len5_plus = 0 };
-    while true {
-        // Read the round's base points AND its special-match tally while the runs
-        // are still on the board: `resolve_step` clears them, so both have to be
-        // taken first. A no-match round scores 0 and tallies nothing, then breaks.
-        base := score_round(board);
-        sp := count_specials(board);
-        n := resolve_step(board);
-        if n == 0 { break; }
-        result.depth += 1;
-        points := base * combo_multiplier(result.depth);
-        board.score += points;
-        result.awarded += points;
-        result.cleared.append(n);
-        result.len4 += sp.len4;
-        result.len5_plus += sp.len5_plus;
-    }
-    result
-}
+    board.score += st1.round_score;
+    report.cascade_depth = 1;
+    report.created_specials += st1.created_specials;
+    report.fired_specials += st1.fired_specials;
 
-// ── Scoring (P3.1) ───────────────────────────────────────────────────────────
-// Base match scoring: value a round's clears purely by RUN LENGTH — longer runs
-// are worth more. The scheme is fixed and documented by these named constants:
-// a maximal run of length 3 → 30, length 4 → 60, length 5 or more → 100.
-//
-// Scoring needs each maximal run's LENGTH, not just the unioned matched-cell set
-// (`find_matches`/`MatchMask`, which collapses overlaps to a single `true`). So
-// this is a separate enumeration path — `find_matches` and every clear/cascade
-// caller are untouched. L/T rule: each maximal run is scored INDEPENDENTLY by
-// its own length, so an L (a horizontal run meeting a vertical run at a shared
-// corner) scores horizontal + vertical — the corner counts toward both runs'
-// lengths, unlike the cleared-cell set which unions it once.
-//
-// One round only: the cross-round combo MULTIPLIER is `combo_multiplier` (P3.2),
-// applied by `resolve`; this base scheme is unscaled.
-SCORE_RUN_3      :: 30;
-SCORE_RUN_4      :: 60;
-SCORE_RUN_5_PLUS :: 100;
-
-// One maximal same-type run of length >= 3. `vertical` picks the axis; `fixed`
-// is the constant coordinate (the row for a horizontal run, the column for a
-// vertical one) and the run covers `start..start+len` of the moving coordinate.
-Run :: struct {
-    vertical: bool;
-    fixed: i64;
-    start: i64;
-    len: i64;
-}
-
-// Base points for a single maximal run, by length. Runs are always length >= 3
-// (shorter spans are not enumerated), so 3 is the floor; 5 and longer all score
-// the top tier.
-run_score :: (len: i64) -> i64 {
-    if len <= 3 { return SCORE_RUN_3; }
-    if len == 4 { return SCORE_RUN_4; }
-    SCORE_RUN_5_PLUS
-}
-
-// Enumerate every maximal horizontal and vertical run of length >= 3 with its
-// length, in a stable order: all horizontal runs row-major (top-to-bottom, each
-// row left-to-right), then all vertical runs column-major. The scan mirrors
-// `find_matches` exactly — same maximal-span walk, same `.empty` exclusion (holes
-// never run) — but records each run's length instead of marking a shared mask, so
-// an intersecting L/T yields the horizontal run AND the vertical run as two
-// separate entries rather than one unioned cell set.
-find_runs :: (b: *Board) -> List(Run) {
-    runs := List(Run){};
-
-    for 0..BOARD_ROWS (row) {
-        col := 0;
-        while col < BOARD_COLS {
-            g := b.at(col, row);
-            run_end := col + 1;
-            while run_end < BOARD_COLS and b.at(run_end, row) == g {
-                run_end += 1;
-            }
-            if g != .empty and run_end - col >= 3 {
-                runs.append(Run{ vertical = false, fixed = row, start = col, len = run_end - col });
-            }
-            col = run_end;
-        }
+    if rounds := out_rounds {
+        rounds.append(AnimRound{
+            before = before_step1,
+            cleared = st1.cleared,
+            spawned = st1.spawned,
+            src = src1,
+            after = board.cells,
+            depth = 1,
+            score = st1.round_score,
+            is_finale = false,
+            events = ev1,
+        });
+    } else {
+        ev1.deinit();
     }
 
-    for 0..BOARD_COLS (col) {
-        row := 0;
-        while row < BOARD_ROWS {
-            g := b.at(col, row);
-            run_end := row + 1;
-            while run_end < BOARD_ROWS and b.at(col, run_end) == g {
-                run_end += 1;
-            }
-            if g != .empty and run_end - row >= 3 {
-                runs.append(Run{ vertical = true, fixed = col, start = row, len = run_end - row });
-            }
-            row = run_end;
-        }
+    run_cascade_loop(board, 1, false, out_rounds, *report);
+
+    if board.score >= board.target_score and !board.finale_done {
+        run_finale(board, out_rounds, *report);
     }
 
-    runs
+    report.reshuffled = reshuffle_if_deadlocked(board);
+    report.awarded = board.score - score_start;
+    report.moves_remaining = board.moves_remaining();
+    report.stars = board.stars_earned();
+    report
 }
 
-// Base points for clearing the board's currently-matched runs THIS round: the
-// sum of `run_score` over every maximal run from `find_runs`. Pure and
-// read-only — it inspects the board but changes nothing, so it must be called
-// BEFORE the round's clear, while the runs are still on the board. A board with
-// no run scores 0.
-score_round :: (board: *Board) -> i64 {
-    runs := find_runs(board);
-    total : i64 = 0;
-    for 0..runs.len (i) {
-        total += run_score(runs.items[i].len);
-    }
-    total
+commit_action :: (board: *Board, act: MoveAction) -> MoveReport =>
+    commit_action_recorded(board, act, null);
+
+commit_swap :: (board: *Board, a: Cell, b: Cell) -> MoveReport =>
+    commit_action_recorded(board, .swap(Swap{ a = a, b = b }), null);
+
+// Standalone cascade resolution for headless board tests (no move spent, no finale).
+resolve_step :: (board: *Board, depth: i64 = 1) -> i64 {
+    mr := plan_matches(board, null, null);
+    if mr.matched_count == 0 return 0;
+    st := step_state_init(gem_points(depth), board.score_scale, null);
+    apply_match_plan(board, *st, *mr);
+    collapse(board);
+    refill(board);
+    board.score += st.round_score;
+    mr.matched_count
 }
 
-// Add this round's base points (×1, no combo multiplier) to the board's running
-// `score` total and return them. The single-round accumulation primitive; the
-// cascade loop (`resolve`) instead scales each round by `combo_multiplier`
-// (P3.2). Neither path changes `score_round`.
-add_round_score :: (board: *Board) -> i64 {
-    points := score_round(board);
-    board.score += points;
-    points
+// Deterministic no-refill step for bot lookahead (top holes remain `.empty`).
+// Unscaled base points keep bot lookahead weights invariant to score_scale.
+resolve_step_no_refill :: (board: *Board, depth: i64, swap_a: ?Cell, swap_b: ?Cell) -> i64 {
+    ai : ?i64 = null;
+    bi : ?i64 = null;
+    if sa := swap_a { ai = Board.idx(sa.col, sa.row); }
+    if sb := swap_b { bi = Board.idx(sb.col, sb.row); }
+    mr := plan_matches(board, ai, bi);
+    if mr.matched_count == 0 return 0;
+    st := step_state_init(gem_points(depth), 1, null);
+    apply_match_plan(board, *st, *mr);
+    collapse(board);
+    board.score += st.round_score;
+    mr.matched_count
 }
 
-// ── Combo multiplier (P3.2) ────────────────────────────────────────────────
-// Across one swap's cascade, each resolution round's base points (`score_round`)
-// are scaled by a multiplier that grows with chain depth, so deeper chains pay
-// out more. The scheme: the 1-based round index IS the multiplier — round 1 ×1,
-// round 2 ×2, round 3 ×3, … A single-round settle (depth 1) therefore scores
-// exactly its base (×1, no bonus); every round past the first is amplified, so a
-// multi-round chain strictly beats the same clears scored flat. `resolve`
-// accumulates `score_round * combo_multiplier(round)` per round into `Board.score`
-// and reports the sum as `Cascade.awarded`.
-combo_multiplier :: (round: i64) -> i64 {
-    round
+resolve :: (board: *Board) -> MoveReport {
+    score_start := board.score;
+    report := empty_report(board);
+    report.legal = true;
+    run_cascade_loop(board, 0, false, null, *report);
+    report.awarded = board.score - score_start;
+    report.moves_remaining = board.moves_remaining();
+    report.stars = board.stars_earned();
+    report
 }
 
-// ── Special-match flagging (P3.3) ──────────────────────────────────────────
-// A HOOK for future special gems: surface, per detection round, how many of the
-// board's maximal runs are long enough to (later) spawn one — a run of length
-// exactly 4, and a run of length 5 or more. This is detection ONLY: nothing here
-// creates, marks, or alters a gem; later work reads these counts to decide what
-// special gem (if any) a clear produces. Length 3 runs are ordinary and counted
-// by neither tier.
-
-// Per-round tally of special-length runs: `len4` is the number of maximal runs
-// of length exactly 4, `len5_plus` the number of length 5 or more. Boolean
-// "did any occur" lives on `Cascade` (`had_len4` / `had_len5_plus`) for the
-// whole settle; a single round reads these counts directly.
-SpecialCounts :: struct {
-    len4: i64;
-    len5_plus: i64;
-}
-
-// Count the board's currently-matched runs that hit a special length, by the
-// same `find_runs` enumeration scoring uses (so an L/T's horizontal and vertical
-// runs are counted independently by their own lengths). Pure and read-only — it
-// inspects the board but changes nothing, so it must be called BEFORE the round's
-// clear, while the runs are still present. A board with no run (or only length-3
-// runs) tallies zero in both tiers.
-count_specials :: (board: *Board) -> SpecialCounts {
-    runs := find_runs(board);
-    counts := SpecialCounts{ len4 = 0, len5_plus = 0 };
-    for 0..runs.len (i) {
-        len := runs.items[i].len;
-        if len == 4 {
-            counts.len4 += 1;
-        } else if len >= 5 {
-            counts.len5_plus += 1;
-        }
-    }
-    counts
-}
-
-// Deterministic textual dump of an enumerated run list, in `find_runs` order: a
-// count header, then one run per line as `<axis> len <n> at fixed <f> start <s>`
-// where axis is H (horizontal) or V (vertical). An empty list dumps as just
-// "0 runs". Suitable for snapshotting.
-dump_runs :: (runs: *List(Run)) -> string {
-    result := format("{} runs\n", runs.len);
-    for 0..runs.len (i) {
-        r := runs.items[i];
-        axis := if r.vertical then "V" else "H";
-        result = concat(result, format("{} len {} at fixed {} start {}\n", axis, r.len, r.fixed, r.start));
-    }
-    result
-}
-
-// ── Player move (P3.3) ─────────────────────────────────────────────────────
-// The single model-level entry point a player's swap goes through — what the
-// swipe input (P5) and turn/goal loop (P7) will call. It ties legality, the
-// swap, the cascade settle, and turn accounting together so callers don't
-// re-implement the sequence.
-
-// Outcome of attempting one player swap via `commit_swap`. `legal` says whether
-// the swap resolved into at least one match and was therefore COMMITTED: when
-// false the board is untouched, no move was spent, and `cascade` is the empty
-// (depth-0) settle; when true the swap was applied, the board resolved (scoring
-// accrued into `Board.score`) and exactly one move was spent. `cascade` carries
-// the settle's full outcome — depth, per-round cleared counts, awarded points,
-// and the special-match (len4 / len5+) tallies. `moves_remaining` snapshots the
-// board's remaining budget AFTER the move, so a caller has it without re-reading.
-PlayerMove :: struct {
-    legal: bool;
-    cascade: Cascade;
-    moves_remaining: i64;
-}
-
-// Attempt the player's intended swap of two adjacent cells. If the swap is legal
-// (`swap_legal`: adjacent AND it forms a match), apply it, `resolve` the cascade
-// — which accrues score into `Board.score` and reports the awarded points and
-// special-match flags — then spend one move (`moves_made += 1`). If it is illegal
-// (non-adjacent, or forms no match) the board is left exactly as it was — no swap,
-// no resolve, no move spent — and an empty depth-0 cascade is returned. Move
-// accounting only TRACKS the budget; it does not refuse a swap when the budget is
-// spent (that is the P7 turn-loop's call) — see DEFAULT_MOVE_LIMIT.
-commit_swap :: (board: *Board, a: Cell, b: Cell) -> PlayerMove {
-    if !swap_legal(board, a, b) {
-        empty := Cascade{ depth = 0, cleared = List(i64){}, awarded = 0, len4 = 0, len5_plus = 0 };
-        return PlayerMove{ legal = false, cascade = empty, moves_remaining = board.moves_remaining() };
-    }
-    swap(board, a, b);
-    cascade := resolve(board);
-    board.moves_made += 1;
-    PlayerMove{ legal = true, cascade = cascade, moves_remaining = board.moves_remaining() }
-}
-
-// ── Turn / goal loop (P7.1) ────────────────────────────────────────────────
-// A thin, pure level loop over the model: a per-level score GOAL
-// (`Board.target_score`) to reach within the move budget (`Board.move_limit`),
-// the win / lose / in-progress STATUS derived from the two, a deadlock
-// RESHUFFLE so the player is never stuck, and a RESTART that reseeds a fresh
-// level. All deterministic and rendering-free; P7.2 reads `level_status` to draw
-// the goal HUD, the win/lose banner and the restart button.
-
-// Where a level stands. Derived purely from `Board.score`, `Board.target_score`
-// and the move budget — there is no stored status to keep in sync, so it can
-// never drift from the model. `won` is tested before `lost`, so meeting the goal
-// on the final move wins even though no moves remain.
-Status :: enum {
-    in_progress;
-    won;
-    lost;
-}
-
-// One stable name per status, for snapshots and the HUD.
-status_name :: (s: Status) -> string {
-    if s == .won { return "won"; }
-    if s == .lost { return "lost"; }
-    "in_progress"
-}
-
-// The level's current standing. WON as soon as `score` reaches `target_score`
-// (even with the budget exhausted); otherwise LOST once the move budget is spent
-// (`moves_remaining() <= 0`) short of the goal; otherwise still in progress.
-// `<= 0` (not `== 0`) so a board pushed past its budget still reads lost.
-level_status :: (board: *Board) -> Status {
-    if board.score >= board.target_score { return .won; }
-    if board.moves_remaining() <= 0 { return .lost; }
+level_status :: (board: *Board) -> LevelStatus {
+    if board.score >= board.target_score return .won;
+    if board.moves_remaining() <= 0 return .lost;
     .in_progress
 }
 
-// Whether the board has at least one legal swap — the cheap deadlock probe.
-// Same enumeration as `legal_swaps`, but it stops at the first legal pair and
-// allocates nothing, so the reshuffle loop and P7.2's deadlock check don't build
-// a throwaway list each call. The trial swaps inside `swap_legal` are reverted,
-// so the board is left unchanged.
-has_legal_swap :: (board: *Board) -> bool {
-    for 0..BOARD_ROWS (row) {
-        for 0..BOARD_COLS (col) {
-            here := Cell{ col = col, row = row };
-            if col + 1 < BOARD_COLS {
-                right := Cell{ col = col + 1, row = row };
-                if swap_legal(board, here, right) { return true; }
-            }
-            if row + 1 < BOARD_ROWS {
-                down := Cell{ col = col, row = row + 1 };
-                if swap_legal(board, here, down) { return true; }
-            }
-        }
-    }
-    false
-}
-
-// Upper bound on shuffle attempts before `reshuffle` gives up. A gather-and-
-// permute lands on a no-immediate-match, has-a-legal-move arrangement within a
-// handful of tries for a real (multi-colour) board, so this cap only guarantees
-// termination; exhausting it (astronomically unlikely) leaves the board in its
-// last shuffled state and returns false, which the turn loop treats as an
-// unbreakable deadlock.
 MAX_RESHUFFLE_TRIES :: 200;
 
-// Re-arrange the board's existing gems in place until the player has a move
-// again: no cell is part of an immediate match AND at least one legal swap
-// exists. The board's own seeded RNG drives a Fisher–Yates permutation, so a
-// given state always reshuffles the same way; each invalid arrangement is simply
-// re-permuted (the RNG keeps advancing) until one is valid or the attempt cap is
-// hit. A reshuffle is NOT a move: `score`, `moves_made` and `move_limit` are
-// untouched. Returns true once a valid arrangement is reached, false if the cap
-// was exhausted.
+// Fisher-Yates shuffles only active normal gems; specials and cutouts stay fixed.
 reshuffle :: (board: *Board) -> bool {
+    normals : [BOARD_CELLS]i64;
+    n : i64 = 0;
+    for i in 0..BOARD_CELLS {
+        if board.active[i] and gem_is_normal(board.cells[i]) {
+            normals[n] = i;
+            n += 1;
+        }
+    }
+    if n < 2 return has_legal_swap(board);
+
     rng := *board.rng;
-    tries := 0;
+    tries : i64 = 0;
     while tries < MAX_RESHUFFLE_TRIES {
-        // Fisher–Yates over all 64 cells, in place. Short loops — in-body locals
-        // here are fine (issue 0001 only bites loops of ~1M+ iterations).
-        i := BOARD_CELLS - 1;
+        i := n - 1;
         while i > 0 {
             j := rng.next_range(i + 1);
-            tmp := board.cells[i];
-            board.cells[i] = board.cells[j];
-            board.cells[j] = tmp;
+            mem.swap(*board.cells[normals[i]], *board.cells[normals[j]]);
             i -= 1;
         }
         m := find_matches(board);
-        if m.count() == 0 and has_legal_swap(board) { return true; }
+        if m.count() == 0 and has_legal_swap(board) return true;
         tries += 1;
     }
     false
 }
 
-// After a committed move's cascade has settled, recover a deadlocked board so the
-// player is never stranded: if the level is still in progress yet no legal swap
-// remains, `reshuffle` the gems in place. A reshuffle is NOT a move and never runs
-// on a finished (won/lost) level, so win/lose and turn accounting are untouched.
-// Returns whether a reshuffle ran. BOTH the headless turn loop (`play_turn`) and
-// the animated UI commit (`plan_and_commit`) call this, so the rendered game obeys
-// the identical no-moves rule — neither path can leave the board stuck.
 reshuffle_if_deadlocked :: (board: *Board) -> bool {
-    if level_status(board) == .in_progress and !has_legal_swap(board) {
-        return reshuffle(board);
-    }
+    if level_status(board) == .in_progress and !has_legal_swap(board) return reshuffle(board);
     false
 }
 
-// Reset to a fresh, reproducible level: `init(seed)` reseeds the board (same
-// seed → identical starting layout), zeroes `score` and `moves_made`, and
-// restores the default move budget and score goal, so `level_status` reads
-// `in_progress` again. The entry point P7.2's restart button calls.
-restart :: ufcs (board: *Board, seed: i64) {
-    board.init(seed);
-}
-
-// Outcome of one turn through the goal loop: whether the turn was `accepted`
-// (false only when a finished level rejected the move), the underlying
-// `PlayerMove`, the level `status` AFTER it, and whether a deadlock `reshuffle`
-// ran (so P7.2 can flash a "shuffled" note). When `accepted` is false the move
-// is a no-op (illegal, depth-0 cascade) and `status` is the terminal status that
-// caused the rejection. The status is recomputed from the model, never stored.
 TurnResult :: struct {
     accepted: bool;
-    move: PlayerMove;
-    status: Status;
+    move: MoveReport;
+    status: LevelStatus;
     reshuffled: bool;
 }
 
-// Play one turn. A FINISHED level is frozen: once `level_status` is won or lost
-// the move is REJECTED (`accepted = false`) — no swap, no move spent, no score
-// change, status unchanged — until `restart` reseeds a fresh level. P7.2 reads
-// `accepted` to tell the player the input was ignored because the level is over.
-// While in progress the swap is attempted via `commit_swap` (an illegal swap
-// changes nothing and spends no move); then — only if still in progress — the
-// board reshuffles if it has deadlocked (no legal swaps left), so the player is
-// never stranded. A reshuffle costs no move. A winning or losing move skips the
-// reshuffle: the level is over. Returns whether the turn was accepted, the move
-// outcome, the resulting status, and whether a reshuffle ran.
-play_turn :: (board: *Board, a: Cell, b: Cell) -> TurnResult {
+play_turn_action :: (board: *Board, act: MoveAction) -> TurnResult {
     status := level_status(board);
-    if status != .in_progress {
-        empty := Cascade{ depth = 0, cleared = List(i64){}, awarded = 0, len4 = 0, len5_plus = 0 };
-        frozen := PlayerMove{ legal = false, cascade = empty, moves_remaining = board.moves_remaining() };
-        return TurnResult{ accepted = false, move = frozen, status = status, reshuffled = false };
+    if status != .in_progress return TurnResult{ move = empty_report(board), status = status };
+    mv := commit_action(board, act);
+    reshuf := mv.reshuffled;
+    if !mv.legal {
+        reshuf = reshuffle_if_deadlocked(board);
     }
-    move := commit_swap(board, a, b);
-    reshuffled := reshuffle_if_deadlocked(board);
-    TurnResult{ accepted = true, move = move, status = level_status(board), reshuffled = reshuffled }
+    TurnResult{ accepted = true, move = mv, status = level_status(board), reshuffled = reshuf }
 }
+
+play_turn :: (board: *Board, a: Cell, b: Cell) -> TurnResult =>
+    play_turn_action(board, .swap(Swap{ a = a, b = b }));

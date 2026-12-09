@@ -1,0 +1,806 @@
+// Unified always-active swallow choreography engine shared across World Map, Board HUD, and Transitions.
+// Blends desired_path(anchors) + emotion + special_move through the universal SWALLOW_V_MAX flight envelope.
+
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/ui/types.sx";
+@import "swift3d.sx";
+@import "sparrow_sim.sx";
+
+private CHOREO_DEG :f32: math.DEG2RAD;
+
+SwallowAnchors :: struct {
+    home: Point = .{};
+    home_z: f32 = 0.14;
+    home_vel: Point = .{};
+    home_yaw: f32 = 0.0;
+
+    partner: Point = .{};
+    has_partner: bool = false;
+    focal: Point = .{};
+    has_focal: bool = false;
+
+    sky_center: Point = .{};
+    tangent: Point = .{ x = 1.0, y = 0.0 };
+    normal: Point = .{ x = 0.0, y = -1.0 };
+    span_t: f32 = 110.0;
+    span_n: f32 = 34.0;
+
+    bounds_valid: bool = false;
+    bounds_min: Point = .{};
+    bounds_max: Point = .{ x = 402.0, y = 874.0 };
+
+    role_idx: i64 = 0;
+    flock_count: i64 = 1;
+    orbit_dir: f32 = 1.0;
+    is_hud: bool = false;
+    scale_s: f32 = 1.0;
+    cell_cs: f32 = 36.0;
+}
+
+SwallowPathKind :: enum {
+    perch_rest;
+    glide_to_anchor;
+    halo_orbit;
+    lazy_figure8;
+    escort_echelon;
+    skim_arc;
+    scissors_cross;
+    ribbon_weave;
+    thermal_spiral;
+    depart_arc;
+}
+
+SwallowEmotion :: enum {
+    serene;
+    sleepy;
+    curious;
+    playful;
+    exultant;
+    awed;
+    devoted;
+    startled;
+}
+
+SwallowEmotionMod :: struct {
+    speed_mul: f32 = 0.90;
+    bank_mul: f32 = 0.72;
+    flap_hz: f32 = 5.4;
+    glide_bias: f32 = 0.78;
+    tail_fan: f32 = 0.15;
+    z_bias: f32 = 0.0;
+    gaze_focal: f32 = 0.0;
+    wisp_alpha: f32 = 0.0;
+}
+
+// Expressive swallow maneuvers composited onto flight paths and perches.
+SwallowMoveKind :: enum {
+    none;
+    bank_turn_flourish;
+    swoop_skim;
+    cadence_glide;
+    wing_lift_salute;
+    startle_climb;
+    jink_twist;
+    wingover_flip;
+    feather_hover;
+}
+
+SwallowSpecialMove :: struct {
+    kind: SwallowMoveKind = .none;
+    age: f32 = 0.0;
+    dur: f32 = 0.0;
+    atk_s: f32 = 0.12;
+    rel_s: f32 = 0.18;
+    intensity: f32 = 1.0;
+    dir_sgn: f32 = 1.0;
+    phase0: f32 = 0.0;
+}
+
+SwallowChoreo :: struct {
+    path_cur: SwallowPathKind = .perch_rest;
+    path_prev: SwallowPathKind = .perch_rest;
+    path_blend: f32 = 1.0;
+    path_blend_dur: f32 = 0.44;
+    path_phase: f32 = 0.0;
+    path_intensity: f32 = 0.5;
+
+    emotion: SwallowEmotion = .serene;
+    emotion_base: SwallowEmotion = .serene;
+    emotion_hold_t: f32 = 0.0;
+    emo_mod: SwallowEmotionMod = .{};
+
+    move: SwallowSpecialMove = .{};
+    move_prev: SwallowSpecialMove = .{};
+    move_prev_w: f32 = 0.0;
+
+    beat_pulse: f32 = 0.0;
+    beat_pan: f32 = 0.0;
+    turn_age: f32 = 0.0;
+    turn_dur: f32 = 6.5;
+    landing_started: bool = false;
+    takeoff_coil: f32 = 0.0;
+}
+
+private choreo_smoothstep :: (e0: f32, e1: f32, x: f32) -> f32 {
+    if e1 <= e0 return if x >= e1 then 1.0 else 0.0;
+    t := math.clamp((x - e0) / (e1 - e0), 0.0 as f32, 1.0 as f32);
+    t * t * (3.0 - 2.0 * t)
+}
+
+private choreo_exp_alpha :: (dt: f32, tau: f32) -> f32 {
+    if dt <= 0.0 return 0.0;
+    if tau <= 1e-4 return 1.0;
+    1.0 - math.exp(-dt / tau)
+}
+
+private choreo_wrap_2tau :: (x: f32) -> f32 {
+    if !math.isFinite(x) return 0.0;
+    tau2 : f32 = 2.0 * (math.TAU as f32);
+    x - math.floor(x / tau2) * tau2
+}
+
+private emotion_target_mod :: (e: SwallowEmotion) -> SwallowEmotionMod => match e {
+    case .serene:   .{ speed_mul = 0.94, bank_mul = 0.88, flap_hz = 5.6, glide_bias = 0.80, tail_fan = 0.22, z_bias = 0.00, gaze_focal = 0.18, wisp_alpha = 0.00 };
+    case .sleepy:   .{ speed_mul = 0.72, bank_mul = 0.58, flap_hz = 5.2, glide_bias = 0.74, tail_fan = 0.05, z_bias = 0.00, gaze_focal = 0.10, wisp_alpha = 0.00 };
+    case .curious:  .{ speed_mul = 0.96, bank_mul = 0.96, flap_hz = 6.0, glide_bias = 0.64, tail_fan = 0.34, z_bias = 0.04, gaze_focal = 0.86, wisp_alpha = 0.00 };
+    case .playful:  .{ speed_mul = 1.14, bank_mul = 1.04, flap_hz = 6.5, glide_bias = 0.54, tail_fan = 0.56, z_bias = 0.06, gaze_focal = 0.45, wisp_alpha = 0.00 };
+    case .exultant: .{ speed_mul = 1.30, bank_mul = 1.12, flap_hz = 7.2, glide_bias = 0.42, tail_fan = 0.78, z_bias = 0.10, gaze_focal = 0.35, wisp_alpha = 0.34 };
+    case .awed:     .{ speed_mul = 0.72, bank_mul = 0.68, flap_hz = 5.0, glide_bias = 0.96, tail_fan = 0.52, z_bias = 0.14, gaze_focal = 0.55, wisp_alpha = 0.32 };
+    case .devoted:  .{ speed_mul = 1.02, bank_mul = 0.92, flap_hz = 6.0, glide_bias = 0.64, tail_fan = 0.42, z_bias = 0.05, gaze_focal = 0.78, wisp_alpha = 0.24 };
+    case .startled: .{ speed_mul = 1.38, bank_mul = 1.15, flap_hz = 8.4, glide_bias = 0.18, tail_fan = 0.92, z_bias = 0.24, gaze_focal = 0.20, wisp_alpha = 0.00 };
+};
+
+swallow_choreo_init :: (path: SwallowPathKind, emotion: SwallowEmotion, phase0: f32, turn_dur: f32 = 6.5) -> SwallowChoreo =>
+    SwallowChoreo{
+        path_cur   = path,
+        path_prev  = path,
+        path_blend = 1.0,
+        path_phase = choreo_wrap_2tau(phase0),
+        emotion      = emotion,
+        emotion_base = emotion,
+        emo_mod      = emotion_target_mod(emotion),
+        turn_dur     = math.max(1.5 as f32, turn_dur),
+    };
+
+swallow_choreo_set_path :: (ch: *SwallowChoreo, next: SwallowPathKind, blend_dur: f32 = 0.44, intensity: f32 = 0.5) {
+    ch.path_intensity = math.clamp(intensity, 0.0 as f32, 1.0 as f32);
+    if ch.path_cur == next return;
+    was_perched := ch.path_cur == .perch_rest;
+    ch.path_prev = ch.path_cur;
+    ch.path_cur = next;
+    ch.path_blend = if was_perched or next == .perch_rest then 1.0 else 0.0;
+    ch.path_blend_dur = math.max(0.08 as f32, blend_dur);
+    ch.landing_started = false;
+    if was_perched and next != .perch_rest {
+        ch.takeoff_coil = 0.065;
+    }
+}
+
+swallow_choreo_set_emotion :: (ch: *SwallowChoreo, emo: SwallowEmotion, hold_s: f32 = 0.0) {
+    ch.emotion = emo;
+    if hold_s <= 0.0 {
+        ch.emotion_base = emo;
+        ch.emotion_hold_t = 0.0;
+    } else {
+        ch.emotion_hold_t = math.max(ch.emotion_hold_t, hold_s);
+    }
+}
+
+swallow_choreo_trigger_move :: (
+    ch: *SwallowChoreo,
+    kind: SwallowMoveKind,
+    dur: f32,
+    intensity: f32 = 1.0,
+    dir_sgn: f32 = 1.0,
+) {
+    if ch.move.kind != .none and ch.move.age < ch.move.dur {
+        cur_w := move_envelope(*ch.move);
+        if cur_w > 0.02 {
+            ch.move_prev = ch.move;
+            ch.move_prev_w = cur_w;
+        }
+    }
+    atk : f32 = match kind {
+        case .cadence_glide:    0.10;
+        case .wing_lift_salute: 0.08;
+        case .startle_climb:    0.06;
+        case .jink_twist:       0.06;
+        case .wingover_flip:    0.10;
+        case .feather_hover:    0.08;
+        else:                   0.12;
+    };
+    rel : f32 = match kind {
+        case .cadence_glide:    0.16;
+        case .wing_lift_salute: 0.14;
+        case .jink_twist:       0.12;
+        case .wingover_flip:    0.16;
+        case .feather_hover:    0.14;
+        else:                   0.18;
+    };
+    ch.move = SwallowSpecialMove{
+        kind      = kind,
+        age       = 0.0,
+        dur       = math.max(0.18 as f32, dur),
+        atk_s     = atk,
+        rel_s     = rel,
+        intensity = math.clamp(intensity, 0.1 as f32, 1.0 as f32),
+        dir_sgn   = if dir_sgn < 0.0 then -1.0 else 1.0,
+        phase0    = ch.path_phase,
+    };
+}
+
+// Synchronizes swallow flight or perched poise gently to the 0.260 s / 0.611 s Fur Elise pulse.
+swallow_choreo_on_motif_beat :: (ch: *SwallowChoreo, body: *SparrowBody, is_hold: bool, energy: f32, pan: f32) {
+    e := math.clamp(energy, 0.2 as f32, 1.0 as f32);
+    ch.beat_pulse = math.max(ch.beat_pulse, e);
+    ch.beat_pan = math.clamp(pan, -1.0 as f32, 1.0 as f32);
+
+    airborne := ch.path_cur != .perch_rest and body.land_phase == .none;
+    if is_hold {
+        if airborne {
+            // Synchronized weightless 0.55 s crescent glide on every 0.611 s Fur Elise cadence hold.
+            swallow_choreo_set_emotion(ch, .awed, 0.58);
+            swallow_choreo_trigger_move(ch, .cadence_glide, 0.56, math.clamp(0.75 + 0.25 * e, 0.75 as f32, 1.0 as f32), ch.move.dir_sgn);
+        } else if body.land_phase == .perched {
+            // Perched swallows stay poised and attentive with a quiet wing-lift breath.
+            swallow_choreo_trigger_move(ch, .wing_lift_salute, 0.44, 0.55 * e, 1.0);
+        }
+    } else if airborne {
+        // Gentle non-snapping wingbeat phase pull toward downstroke trough on the 0.260 s pulse.
+        d_ph := 0.18 - body.wing_phase;
+        if d_ph > 0.5 { d_ph -= 1.0; }
+        else if d_ph < -0.5 { d_ph += 1.0; }
+        body.wing_phase = (body.wing_phase + d_ph * 0.30) - math.floor(body.wing_phase + d_ph * 0.30);
+    }
+}
+
+private move_envelope :: (m: *SwallowSpecialMove) -> f32 {
+    if m.kind == .none or m.dur <= 0.0 or m.age >= m.dur return 0.0;
+    a := choreo_smoothstep(0.0, math.max(0.03 as f32, m.atk_s), m.age);
+    r := 1.0 - choreo_smoothstep(math.max(0.0 as f32, m.dur - m.rel_s), m.dur, m.age);
+    a * r * m.intensity
+}
+
+private PathSample :: struct {
+    pos: Point = .{};
+    z: f32 = 0.70;
+}
+
+private MoveDelta :: struct {
+    pos_off: Point = .{};
+    z_off: f32 = 0.0;
+    speed_add: f32 = 0.0;
+    bank_add: f32 = 0.0;
+    glide_force: f32 = 0.0;
+    tail_fan_add: f32 = 0.0;
+    feather_w: f32 = 0.0;
+}
+
+private path_omega :: (kind: SwallowPathKind, emo: SwallowEmotionMod, intensity: f32, a: *SwallowAnchors) -> f32 {
+    s := math.max(0.1 as f32, a.scale_s);
+    r_eff := math.max(28.0 * s, math.hypot(a.span_t, a.span_n) * 0.65);
+    base := (SWALLOW_V_CRUISE * s * emo.speed_mul) / r_eff;
+    match kind {
+        case .perch_rest:      0.4;
+        case .glide_to_anchor: 0.8;
+        case .halo_orbit:      math.clamp(base, 0.78 as f32, 1.48 as f32) * a.orbit_dir;
+        case .lazy_figure8:    math.clamp(base * 0.76, 0.62 as f32, 1.22 as f32) * a.orbit_dir;
+        case .escort_echelon:  1.15 * a.orbit_dir;
+        case .skim_arc:        math.clamp(1.55 + 0.45 * intensity, 1.35 as f32, 2.15 as f32) * a.orbit_dir;
+        case .scissors_cross:  math.clamp(1.70 + 0.50 * intensity, 1.45 as f32, 2.35 as f32) * a.orbit_dir;
+        case .ribbon_weave:    math.clamp(1.65 + 0.55 * intensity, 1.45 as f32, 2.40 as f32) * a.orbit_dir;
+        case .thermal_spiral:  math.clamp(0.95 + 0.28 * intensity, 0.82 as f32, 1.35 as f32) * a.orbit_dir;
+        case .depart_arc:      0.95 * a.orbit_dir;
+    }
+}
+
+private eval_swallow_path :: (kind: SwallowPathKind, a: *SwallowAnchors, phase: f32, intensity: f32) -> PathSample {
+    t_ax := a.tangent;
+    n_ax := a.normal;
+    c := a.sky_center;
+    st := a.span_t;
+    sn := a.span_n;
+    role := (a.role_idx as f32);
+    fc := math.max(1 as i64, a.flock_count) as f32;
+    slot_ph := phase + role * (math.TAU / math.max(2.0 as f32, fc));
+    // Curvature-tempo warp: long sweeping stretches pinching into crisp banked hairpins.
+    ph_w := slot_ph + 0.24 * math.sin(2.0 * slot_ph);
+
+    match kind {
+        case .perch_rest:      PathSample{ pos = a.home, z = a.home_z };
+        case .glide_to_anchor: PathSample{ pos = a.home, z = a.home_z + 0.16 };
+        case .halo_orbit: {
+            // Asymmetric swallow hunting sweep (open kidney-S in clear sky corridors, R >= 2.2 * med_r).
+            u := math.cos(ph_w);
+            v := math.sin(ph_w) + 0.24 * math.sin(2.0 * ph_w);
+            PathSample{
+                pos = Point{
+                    x = c.x + t_ax.x * (u * st) + n_ax.x * (v * sn),
+                    y = c.y + t_ax.y * (u * st) + n_ax.y * (v * sn),
+                },
+                z = 0.78 + 0.20 * math.sin(ph_w + 0.6) - 0.08 * math.cos(2.0 * ph_w),
+            }
+        }
+        case .lazy_figure8: {
+            // Asymmetric thermal figure-8 with delicate high-crest float and brisk cross-dive.
+            u := math.sin(ph_w) + 0.16 * math.cos(3.0 * ph_w);
+            v := 0.58 * math.sin(2.0 * ph_w);
+            PathSample{
+                pos = Point{
+                    x = c.x + t_ax.x * (u * st) + n_ax.x * (v * sn),
+                    y = c.y + t_ax.y * (u * st) + n_ax.y * (v * sn),
+                },
+                z = 0.94 + 0.24 * math.cos(ph_w),
+            }
+        }
+        case .escort_echelon: {
+            // Sinuous echelon offset behind partner with crisp lateral S-sway.
+            base := if a.has_partner then a.partner else c;
+            side : f32 = if (a.role_idx % 2) == 0 then 1.0 else -1.0;
+            rank := (math.max(1 as i64, a.role_idx) as f32);
+            lat := side * (16.0 + 10.0 * rank) * a.scale_s + math.sin(phase * 2.0 + role * 1.6) * 11.0 * a.scale_s;
+            lag := -(14.0 + 11.0 * rank) * a.scale_s;
+            sway := math.sin(phase * 1.5 + role * 1.4) * 10.0 * a.scale_s;
+            PathSample{
+                pos = Point{
+                    x = base.x + t_ax.x * (lag + sway) + n_ax.x * lat,
+                    y = base.y + t_ax.y * (lag + sway) + n_ax.y * lat,
+                },
+                z = 0.64 + 0.12 * rank + 0.08 * math.cos(phase * 2.0),
+            }
+        }
+        case .skim_arc: {
+            // Tier 1 combo: brisk curving skim over the wire breaking into crisp outer whip-turnarounds.
+            amp := 0.56 + 0.30 * intensity;
+            ph_r := phase - role * 0.65;
+            pw := ph_r + 0.22 * math.sin(2.0 * ph_r);
+            u := math.sin(pw) * amp;
+            v := (0.26 + 0.46 * math.abs(math.cos(pw))) * (0.68 + 0.32 * intensity);
+            PathSample{
+                pos = Point{
+                    x = c.x + t_ax.x * (u * st) + n_ax.x * (v * sn),
+                    y = c.y + t_ax.y * (u * st) + n_ax.y * (v * sn),
+                },
+                z = 0.52 + 0.16 * math.sin(pw * 2.0) + 0.08 * role,
+            }
+        }
+        case .scissors_cross: {
+            // Tier 2 combo: opposing razor-banked scythe arcs crossing cleanly with altitude separation (dz >= 0.24).
+            dir : f32 = if (a.role_idx % 2) == 0 then 1.0 else -1.0;
+            ph_r := phase * dir + role * 0.55;
+            pw := ph_r + 0.22 * math.sin(2.0 * ph_r);
+            u := math.sin(pw) * (0.74 + 0.20 * intensity);
+            v := 0.34 + 0.50 * math.sin(2.0 * pw);
+            z_sep := if (a.role_idx % 2) == 0 then 0.56 as f32 else 0.84 as f32;
+            PathSample{
+                pos = Point{
+                    x = c.x + t_ax.x * (u * st) + n_ax.x * (v * sn),
+                    y = c.y + t_ax.y * (u * st) + n_ax.y * (v * sn),
+                },
+                z = z_sep + 0.16 * math.cos(pw),
+            }
+        }
+        case .ribbon_weave: {
+            // Tier 3 / Endgame waves 4..14: crisp phase-offset braiding S-arches inside HUD corridor.
+            ph_r := phase - role * 0.78;
+            pw := ph_r + 0.20 * math.sin(2.0 * ph_r);
+            u := math.sin(pw) * (0.84 + 0.14 * intensity);
+            v := 0.32 + 0.56 * math.sin(2.0 * pw + role * 0.85);
+            z_layer := 0.48 + 0.20 * role + 0.18 * math.cos(pw + role * 0.7);
+            PathSample{
+                pos = Point{
+                    x = c.x + t_ax.x * (u * st) + n_ax.x * (v * sn),
+                    y = c.y + t_ax.y * (u * st) + n_ax.y * (v * sn),
+                },
+                z = math.clamp(z_layer, 0.36 as f32, 1.32 as f32),
+            }
+        }
+        case .thermal_spiral: {
+            // Tier 4 (15+ real mega-chain): wide foreshortened 3D soaring spiral with delicate depth sweep.
+            ph_r := phase + role * (math.TAU / math.max(2.0 as f32, fc));
+            pw := ph_r + 0.14 * math.sin(2.0 * ph_r);
+            u := math.cos(pw) * 0.92;
+            v := 0.42 + 0.44 * math.sin(pw);
+            PathSample{
+                pos = Point{
+                    x = c.x + t_ax.x * (u * st) + n_ax.x * (v * sn),
+                    y = c.y + t_ax.y * (u * st) + n_ax.y * (v * sn),
+                },
+                z = 0.84 + 0.36 * math.sin(pw + 0.5) + 0.08 * role,
+            }
+        }
+        case .depart_arc: {
+            // Sweeping curved exit toward focal or open sky.
+            tgt := if a.has_focal then a.focal else Point{ x = c.x + n_ax.x * sn * 2.2, y = c.y + n_ax.y * sn * 2.2 };
+            PathSample{ pos = tgt, z = 1.15 }
+        }
+    }
+}
+
+private eval_swallow_move :: (m: *SwallowSpecialMove, a: *SwallowAnchors) -> MoveDelta {
+    if m.kind == .none or m.dur <= 0.0 return .{};
+    u := math.clamp(m.age / m.dur, 0.0 as f32, 1.0 as f32);
+    s := math.max(0.1 as f32, a.scale_s);
+    match m.kind {
+        case .none: .{};
+        case .bank_turn_flourish: {
+            arc := math.sin(math.PI * u);
+            MoveDelta{
+                pos_off = Point{
+                    x = a.normal.x * (22.0 * s * arc * m.dir_sgn),
+                    y = a.normal.y * (22.0 * s * arc * m.dir_sgn),
+                },
+                z_off        = 0.16 * arc,
+                speed_add    = 20.0 * arc,
+                bank_add     = 26.0 * CHOREO_DEG * arc * m.dir_sgn,
+                tail_fan_add = 10.0 * CHOREO_DEG * arc,
+            }
+        }
+        case .swoop_skim: {
+            dip := math.sin(math.PI * u);
+            MoveDelta{
+                pos_off = Point{
+                    x = -a.normal.x * (14.0 * s * dip),
+                    y = -a.normal.y * (14.0 * s * dip),
+                },
+                z_off        = -0.16 * dip,
+                speed_add    = 26.0 * dip,
+                bank_add     = 20.0 * CHOREO_DEG * dip * m.dir_sgn,
+                tail_fan_add = 6.0 * CHOREO_DEG * dip,
+            }
+        }
+        case .cadence_glide: {
+            // Weightless motionless scythe-wing crescent glide synchronized to the 0.611 s Fur Elise hold.
+            float_u := math.sin(math.PI * u);
+            MoveDelta{
+                pos_off = Point{
+                    x = a.normal.x * (10.0 * s * float_u),
+                    y = a.normal.y * (10.0 * s * float_u),
+                },
+                z_off        = 0.18 * float_u,
+                speed_add    = -28.0 * float_u,
+                bank_add     = 0.0,
+                glide_force  = 1.0,
+                tail_fan_add = 8.0 * CHOREO_DEG * float_u,
+            }
+        }
+        case .wing_lift_salute: {
+            // Handled smoothly on perched wings in swallow_choreo_step (zero XY displacement).
+            .{}
+        }
+        case .startle_climb: {
+            climb := math.sin(math.PI * 0.5 * u);
+            MoveDelta{
+                pos_off = Point{
+                    x = a.normal.x * (26.0 * s * climb) + a.tangent.x * (16.0 * s * m.dir_sgn * climb),
+                    y = a.normal.y * (26.0 * s * climb) + a.tangent.y * (16.0 * s * m.dir_sgn * climb),
+                },
+                z_off        = 0.36 * climb,
+                speed_add    = 36.0 * (1.0 - 0.35 * u),
+                bank_add     = 28.0 * CHOREO_DEG * m.dir_sgn,
+                tail_fan_add = 14.0 * CHOREO_DEG * climb,
+            }
+        }
+        case .jink_twist: {
+            // Signature sharp S-snap carve: lateral flick, knife-edge bank + counter-bank reversal, and burst.
+            whip := math.sin(math.TAU * u);
+            arc := math.sin(math.PI * u);
+            MoveDelta{
+                pos_off = Point{
+                    x = a.normal.x * (20.0 * s * whip * m.dir_sgn) + a.tangent.x * (10.0 * s * arc * m.dir_sgn),
+                    y = a.normal.y * (20.0 * s * whip * m.dir_sgn) + a.tangent.y * (10.0 * s * arc * m.dir_sgn),
+                },
+                z_off        = -0.08 * math.sin(math.TAU * u) + 0.10 * arc,
+                speed_add    = 34.0 * arc,
+                bank_add     = 34.0 * CHOREO_DEG * whip * m.dir_sgn,
+                tail_fan_add = 16.0 * CHOREO_DEG * arc,
+            }
+        }
+        case .wingover_flip: {
+            // Airy cresting hairpin: buoyant sweep up, delicate apex slowdown, then rolling slice downward.
+            crest := math.sin(math.PI * u);
+            roll_slice := math.sin(math.PI * math.clamp((u - 0.25) / 0.75, 0.0 as f32, 1.0 as f32));
+            speed_wave := if u < 0.48
+                then -44.0 * math.sin(math.PI * (u / 0.48))
+                else 42.0 * math.sin(math.PI * ((u - 0.48) / 0.52));
+            MoveDelta{
+                pos_off = Point{
+                    x = a.normal.x * (22.0 * s * crest) + a.tangent.x * (-14.0 * s * math.sin(math.TAU * u) * m.dir_sgn),
+                    y = a.normal.y * (22.0 * s * crest) + a.tangent.y * (-14.0 * s * math.sin(math.TAU * u) * m.dir_sgn),
+                },
+                z_off        = 0.28 * crest,
+                speed_add    = speed_wave,
+                bank_add     = 32.0 * CHOREO_DEG * roll_slice * m.dir_sgn,
+                glide_force  = choreo_smoothstep(0.22, 0.34, u) * (1.0 - choreo_smoothstep(0.48, 0.62, u)) * 0.90,
+                tail_fan_add = 14.0 * CHOREO_DEG * crest,
+            }
+        }
+        case .feather_hover: {
+            // Delicate gossamer micro-flutter: buoyant lift, gentle deceleration, soft wing amplitude, fanned tail.
+            arc := math.sin(math.PI * u);
+            MoveDelta{
+                pos_off = Point{
+                    x = a.normal.x * (8.0 * s * arc),
+                    y = a.normal.y * (8.0 * s * arc),
+                },
+                z_off        = 0.12 * arc,
+                speed_add    = -42.0 * arc,
+                bank_add     = 8.0 * CHOREO_DEG * math.sin(math.TAU * u) * m.dir_sgn,
+                tail_fan_add = 18.0 * CHOREO_DEG * arc,
+                feather_w    = arc,
+            }
+        }
+    }
+}
+
+private clamp_point_bounds :: (p: Point, a: *SwallowAnchors) -> Point {
+    if !a.bounds_valid return p;
+    Point{
+        x = math.clamp(p.x, a.bounds_min.x, a.bounds_max.x),
+        y = math.clamp(p.y, a.bounds_min.y, a.bounds_max.y),
+    }
+}
+
+// Steps always-active swallow choreography. Returns true on exact touchdown onto anchors.home.
+swallow_choreo_step :: (
+    ch: *SwallowChoreo,
+    body: *SparrowBody,
+    prof: SparrowProfile,
+    anchors: *SwallowAnchors,
+    dt: f32,
+    reduce_motion: bool = false,
+) -> bool {
+    if !math.isFinite(dt) or dt <= 0.0 return false;
+    s := math.max(0.1 as f32, anchors.scale_s);
+    cs := math.max(1.0 as f32, anchors.cell_cs);
+    ch.turn_age += dt;
+    if ch.beat_pulse > 0.0 {
+        ch.beat_pulse = math.max(0.0 as f32, ch.beat_pulse - dt / 0.18);
+    }
+
+    // 1. Filter continuous emotion weights.
+    if ch.emotion_hold_t > 0.0 {
+        ch.emotion_hold_t = math.max(0.0 as f32, ch.emotion_hold_t - dt);
+        if ch.emotion_hold_t <= 0.0 {
+            ch.emotion = ch.emotion_base;
+        }
+    }
+    tgt_emo := emotion_target_mod(ch.emotion);
+    tau_e : f32 = if ch.emotion == .startled or ch.emotion == .awed then 0.11 else 0.28;
+    ea := choreo_exp_alpha(dt, tau_e);
+    ch.emo_mod.speed_mul  += (tgt_emo.speed_mul  - ch.emo_mod.speed_mul)  * ea;
+    ch.emo_mod.bank_mul   += (tgt_emo.bank_mul   - ch.emo_mod.bank_mul)   * ea;
+    ch.emo_mod.flap_hz    += (tgt_emo.flap_hz    - ch.emo_mod.flap_hz)    * ea;
+    ch.emo_mod.glide_bias += (tgt_emo.glide_bias - ch.emo_mod.glide_bias) * ea;
+    ch.emo_mod.tail_fan   += (tgt_emo.tail_fan   - ch.emo_mod.tail_fan)   * ea;
+    ch.emo_mod.z_bias     += (tgt_emo.z_bias     - ch.emo_mod.z_bias)     * ea;
+    ch.emo_mod.gaze_focal += (tgt_emo.gaze_focal - ch.emo_mod.gaze_focal) * ea;
+    ch.emo_mod.wisp_alpha += (tgt_emo.wisp_alpha - ch.emo_mod.wisp_alpha) * ea;
+
+    // 2. Advance active and fading special moves.
+    if ch.move.kind != .none {
+        ch.move.age += dt;
+        if ch.move.age >= ch.move.dur {
+            ch.move.kind = .none;
+        }
+    }
+    if ch.move_prev.kind != .none {
+        ch.move_prev.age += dt;
+        ch.move_prev_w = math.max(0.0 as f32, ch.move_prev_w - dt / 0.14);
+        if ch.move_prev_w <= 0.001 or ch.move_prev.age >= ch.move_prev.dur {
+            ch.move_prev.kind = .none;
+            ch.move_prev_w = 0.0;
+        }
+    }
+    move_w := move_envelope(*ch.move);
+    mv := eval_swallow_move(*ch.move, anchors);
+    mv_prev := eval_swallow_move(*ch.move_prev, anchors);
+
+    // 3. Perch mode (always active living perch + seated wing_lift_salute).
+    if ch.path_cur == .perch_rest {
+        body.glide_spread = 0.0;
+        body.tail_fork_bias = ch.emo_mod.tail_fan * 8.0 * CHOREO_DEG;
+        if body.land_phase != .perched and body.land_phase != .touchdown and body.land_phase != .sleeping {
+            if body.pos.distance(anchors.home) > 4.0 * s and !reduce_motion {
+                ch.path_cur = .glide_to_anchor;
+                ch.landing_started = false;
+                return false;
+            }
+            body.land_phase = if ch.emotion == .sleepy then .sleeping else .perched;
+        }
+        if ch.emotion == .sleepy {
+            sparrow_step_sleeping(body, anchors.home, anchors.home_z, anchors.home_yaw, dt, s);
+            return false;
+        }
+        landed := sparrow_step_landing(
+            body, prof, anchors.home, anchors.home_vel, anchors.home_z,
+            anchors.home_yaw, anchors.is_hud, s, cs, dt,
+        );
+        // Seated scythe wing-lift salute on matches and musical holds.
+        if ch.move.kind == .wing_lift_salute and move_w > 0.01 {
+            u := math.clamp(ch.move.age / math.max(0.08 as f32, ch.move.dur), 0.0 as f32, 1.0 as f32);
+            lift := math.sin(math.PI * u) * move_w;
+            body.win_flap = math.lerp(body.win_flap, 18.0 * CHOREO_DEG, lift * 0.72);
+            body.wout_flap = math.lerp(body.wout_flap, 6.0 * CHOREO_DEG, lift * 0.72);
+            body.win_sweep = math.lerp(body.win_sweep, 14.0 * CHOREO_DEG, lift * 0.65);
+            body.wout_sweep = math.lerp(body.wout_sweep, 20.0 * CHOREO_DEG, lift * 0.65);
+            body.tail_spread = math.lerp(body.tail_spread, 22.0 * CHOREO_DEG, lift * 0.70);
+            body.tail_lift = math.lerp(body.tail_lift, 6.0 * CHOREO_DEG, lift * 0.55);
+        }
+        if anchors.has_focal and ch.emo_mod.gaze_focal > 0.25 {
+            fyaw := sparrow_heading_yaw(anchors.focal.x - body.pos.x, anchors.focal.y - body.pos.y, body.heading);
+            rel := math.clamp(swift_wrap_pi(fyaw - body.heading), -40.0 * CHOREO_DEG, 40.0 * CHOREO_DEG);
+            body.head_yaw += (rel - body.head_yaw) * choreo_exp_alpha(dt, 0.14) * ch.emo_mod.gaze_focal;
+        }
+        return landed;
+    }
+
+    // 4. Smooth takeoff coil out of perch (single tangential acceleration ramp in sparrow_step_flight).
+    if ch.takeoff_coil > 0.0 {
+        ch.takeoff_coil = math.max(0.0 as f32, ch.takeoff_coil - dt);
+        body.land_phase = .none;
+        body.vz = math.min(SWALLOW_VZ_MAX, body.vz + 5.0 * dt);
+    }
+
+    // 5. Glide-to-anchor landing path (distance-gated J-scoop, zero timer teleports).
+    if ch.path_cur == .glide_to_anchor {
+        if reduce_motion {
+            body.pos = anchors.home;
+            body.z = anchors.home_z;
+            body.heading = anchors.home_yaw;
+            body.vel = Point.zero();
+            body.speed = 0.0;
+            body.land_phase = .perched;
+            ch.path_cur = .perch_rest;
+            ch.path_prev = .perch_rest;
+            ch.path_blend = 1.0;
+            ch.landing_started = false;
+            return true;
+        }
+        d_home := body.pos.distance(anchors.home);
+        to_home := sparrow_heading_yaw(anchors.home.x - body.pos.x, anchors.home.y - body.pos.y, body.heading);
+        ang_err := math.abs(swift_wrap_pi(to_home - body.heading));
+        if !ch.landing_started and d_home <= 74.0 * s and (ang_err <= 72.0 * CHOREO_DEG or d_home <= 28.0 * s) {
+            sparrow_begin_landing(body, anchors.home, anchors.home_yaw, to_home);
+            ch.landing_started = true;
+        }
+        if ch.landing_started {
+            body.glide_spread += (0.0 - body.glide_spread) * choreo_exp_alpha(dt, 0.08);
+            landed := sparrow_step_landing(
+                body, prof, anchors.home, anchors.home_vel, anchors.home_z,
+                anchors.home_yaw, anchors.is_hud, s, cs, dt,
+            );
+            if landed or body.land_phase == .touchdown or body.land_phase == .perched {
+                ch.path_cur = .perch_rest;
+                ch.path_prev = .perch_rest;
+                ch.path_blend = 1.0;
+                ch.landing_started = false;
+                return true;
+            }
+            return false;
+        }
+        // Still approaching from afar: carve smoothly toward home (never ruler-straight) with turn-rate braking.
+        body.land_phase = .none;
+        carve_dz : f32 = 0.0;
+        carve_rad : f32 = if anchors.is_hud then 22.0 * CHOREO_DEG else 30.0 * CHOREO_DEG;
+        aim_yaw := swallow_carve_aim(body, anchors.home, 38.0 * s, carve_rad, 2.7, dt, *carve_dz);
+        dist_bias := choreo_smoothstep(24.0 * s, 140.0 * s, d_home) * 0.22;
+        raw_spd := math.clamp(SWALLOW_V_CRUISE * s * (ch.emo_mod.speed_mul + dist_bias), SWALLOW_V_MIN * s, SWALLOW_V_MAX * s);
+        turn_brake := choreo_smoothstep(38.0 * CHOREO_DEG, 110.0 * CHOREO_DEG, ang_err);
+        want_spd := math.lerp(raw_spd, SWALLOW_V_MIN * s, turn_brake * 0.82);
+        glide_tgt := if d_home > 110.0 * s then ch.emo_mod.glide_bias * 0.72 else 0.25;
+        body.glide_spread += (glide_tgt - body.glide_spread) * choreo_exp_alpha(dt, 0.14);
+        body.tail_fork_bias = ch.emo_mod.tail_fan * 12.0 * CHOREO_DEG;
+        sparrow_step_flight(
+            body, prof, aim_yaw, 1.18, want_spd,
+            math.max(anchors.home_z + 0.22, 0.42 as f32) + carve_dz,
+            true, ch.emo_mod.flap_hz, s, cs, dt,
+        );
+        return false;
+    }
+
+    // 6. Airborne choreographed flight: C1 crossfade desired_path + emotion + special_move.
+    body.land_phase = .none;
+    ch.landing_started = false;
+    ch.path_phase = choreo_wrap_2tau(ch.path_phase + path_omega(ch.path_cur, ch.emo_mod, ch.path_intensity, anchors) * dt);
+    if ch.path_blend < 1.0 {
+        ch.path_blend = math.min(1.0 as f32, ch.path_blend + dt / math.max(0.08 as f32, ch.path_blend_dur));
+    }
+    w_path := choreo_smoothstep(0.0, 1.0, ch.path_blend);
+    pa := eval_swallow_path(ch.path_prev, anchors, ch.path_phase, ch.path_intensity);
+    pb := eval_swallow_path(ch.path_cur, anchors, ch.path_phase, ch.path_intensity);
+    base_pos := Point{
+        x = math.lerp(pa.pos.x, pb.pos.x, w_path),
+        y = math.lerp(pa.pos.y, pb.pos.y, w_path),
+    };
+    base_z := math.lerp(pa.z, pb.z, w_path);
+
+    raw_tgt := Point{
+        x = base_pos.x + mv.pos_off.x * move_w + mv_prev.pos_off.x * ch.move_prev_w,
+        y = base_pos.y + mv.pos_off.y * move_w + mv_prev.pos_off.y * ch.move_prev_w,
+    };
+    tgt_pos := clamp_point_bounds(raw_tgt, anchors);
+    tgt_z := math.clamp(base_z + ch.emo_mod.z_bias + mv.z_off * move_w + mv_prev.z_off * ch.move_prev_w, 0.24 as f32, 1.46 as f32);
+
+    glide_force := math.max(mv.glide_force * move_w, mv_prev.glide_force * ch.move_prev_w);
+    feather_w := math.clamp(mv.feather_w * move_w + mv_prev.feather_w * ch.move_prev_w, 0.0 as f32, 1.0 as f32);
+
+    dist := body.pos.distance(tgt_pos);
+    dist_bias := choreo_smoothstep(18.0 * s, 110.0 * s, dist) * 0.18;
+    carve_dz : f32 = 0.0;
+    want_yaw := if ch.path_cur == .depart_arc and !reduce_motion
+        then swallow_carve_aim(body, tgt_pos, 32.0 * s, 32.0 * CHOREO_DEG, 2.7, dt, *carve_dz)
+        else sparrow_heading_yaw(tgt_pos.x - body.pos.x, tgt_pos.y - body.pos.y, body.heading);
+    if ch.path_cur != .depart_arc and ch.path_cur != .thermal_spiral and glide_force <= 0.20 and !reduce_motion {
+        // Delicate continuous air-trim inflection (suppressed during weightless holds and soaring spirals).
+        trim_rad := math.sin(ch.path_phase * 2.5 + (anchors.role_idx as f32) * 2.1) * (2.2 * CHOREO_DEG);
+        want_yaw = swift_wrap_pi(want_yaw + trim_rad);
+    }
+    tgt_z = math.clamp(tgt_z + carve_dz, 0.24 as f32, 1.48 as f32);
+
+    raw_spd := math.clamp(
+        SWALLOW_V_CRUISE * s * (ch.emo_mod.speed_mul + dist_bias) + (mv.speed_add * move_w + mv_prev.speed_add * ch.move_prev_w) * s,
+        SWALLOW_V_MIN * s,
+        SWALLOW_V_MAX * s,
+    );
+    // Turn-rate braking and turn-gated HUD corridor cap preserve brisk straightaways and tight outer hairpins.
+    ang_err := math.abs(swift_wrap_pi(want_yaw - body.heading));
+    turn_brake := choreo_smoothstep(42.0 * CHOREO_DEG, 118.0 * CHOREO_DEG, ang_err);
+    want_spd := math.lerp(raw_spd, SWALLOW_V_MIN * s, turn_brake * 0.62);
+    if anchors.is_hud {
+        r_corr := math.max(18.0 * s, math.min(anchors.span_t, anchors.span_n) * 0.85);
+        v_corr := math.sqrt(SWALLOW_A_LAT_MAX * s * r_corr);
+        straight_cap := if anchors.span_n < 28.0 * s then math.min(SWALLOW_V_MAX * s, v_corr * 1.38) else SWALLOW_V_MAX * s;
+        v_cap := math.lerp(straight_cap, v_corr, choreo_smoothstep(20.0 * CHOREO_DEG, 72.0 * CHOREO_DEG, ang_err));
+        want_spd = math.clamp(math.min(want_spd, v_cap), SWALLOW_V_MIN * s, SWALLOW_V_MAX * s);
+    }
+
+    // Open scythe-wing crescent glide on cadence_glide holds, thermal_spiral soaring, and natural glide windows.
+    glide_tgt : f32 = if ch.path_cur == .thermal_spiral
+        then math.max(glide_force, 0.92 as f32)
+        else if glide_force > 0.20
+            then math.clamp(glide_force, 0.0 as f32, 1.0 as f32)
+            else if feather_w > 0.20
+                then 0.0 as f32
+                else if body.is_tucking then 1.0 as f32 else 0.0 as f32;
+    body.glide_spread += (glide_tgt - body.glide_spread) * choreo_exp_alpha(dt, 0.10);
+    tail_add := mv.tail_fan_add * move_w + mv_prev.tail_fan_add * ch.move_prev_w;
+    body.tail_fork_bias = (ch.emo_mod.tail_fan * 12.0 + glide_force * 8.0) * CHOREO_DEG + tail_add;
+
+    // Express emotion glide affinity via longer natural crescent glides and shorter whippy bursts.
+    eff_prof := prof;
+    eff_prof.max_bank = math.clamp(prof.max_bank * ch.emo_mod.bank_mul, 28.0 * CHOREO_DEG, 68.0 * CHOREO_DEG);
+    gb := math.clamp(ch.emo_mod.glide_bias, 0.0 as f32, 1.0 as f32);
+    eff_prof.tuck_min = prof.tuck_min * math.lerp(0.65 as f32, 1.35 as f32, gb);
+    eff_prof.tuck_max = prof.tuck_max * math.lerp(0.70 as f32, 1.45 as f32, gb);
+    eff_prof.burst_min = prof.burst_min * math.lerp(1.18 as f32, 0.72 as f32, gb);
+    eff_prof.burst_max = prof.burst_max * math.lerp(1.18 as f32, 0.78 as f32, gb);
+    allow_glide := ch.path_cur != .thermal_spiral and glide_force < 0.25 and feather_w < 0.20 and ch.emotion != .startled;
+    eff_amp := math.lerp(1.0 as f32, 0.58 as f32, feather_w);
+    eff_flap := math.lerp(ch.emo_mod.flap_hz, 7.4 as f32, feather_w);
+    bank_add := (mv.bank_add * move_w + mv_prev.bank_add * ch.move_prev_w) + ch.beat_pulse * ch.beat_pan * 10.0 * CHOREO_DEG;
+    sparrow_step_flight(
+        body, eff_prof, want_yaw, 1.15, want_spd, tgt_z,
+        allow_glide, eff_flap, s, cs, dt, eff_amp, bank_add,
+    );
+
+    if feather_w > 0.05 {
+        // Delicate forward-swept gossamer feathering poise during feather_hover.
+        fw_a := choreo_exp_alpha(dt, 0.05) * feather_w;
+        body.win_sweep += (-4.0 * CHOREO_DEG - body.win_sweep) * fw_a;
+        body.wout_sweep += (2.0 * CHOREO_DEG - body.wout_sweep) * fw_a;
+        body.tail_lift += (-14.0 * CHOREO_DEG - body.tail_lift) * fw_a;
+    }
+    if anchors.has_focal and ch.emo_mod.gaze_focal > 0.20 {
+        fyaw := sparrow_heading_yaw(anchors.focal.x - body.pos.x, anchors.focal.y - body.pos.y, body.heading);
+        rel := math.clamp(swift_wrap_pi(fyaw - body.heading), -36.0 * CHOREO_DEG, 36.0 * CHOREO_DEG);
+        body.head_yaw += (rel - body.head_yaw) * choreo_exp_alpha(dt, 0.12) * ch.emo_mod.gaze_focal;
+    }
+    if glide_force > 0.45 {
+        // Serene skyward gaze during 0.611 s cadence_glide hold.
+        body.head_pitch += (8.0 * CHOREO_DEG - body.head_pitch) * choreo_exp_alpha(dt, 0.12);
+    }
+
+    false
+}

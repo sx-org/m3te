@@ -1,0 +1,148 @@
+// Shared screen interactivity, pointer routing, zoom reversal, and map unprojection helpers.
+
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/ui/types.sx";
+@import "map_zoom.sx";
+@import "map_perspective.sx";
+@import "swipe_back.sx";
+
+PointerRoute :: enum {
+    swipe_back;
+    menu;
+    board;
+}
+
+// Routes pointer events directly to the active screen unless an active left-edge scrub owns the pointer.
+app_route_pointer_event :: (in_menu: bool, swipe_swallowed: bool) -> PointerRoute {
+    if swipe_swallowed return .swipe_back;
+    if in_menu return .menu;
+    .board
+}
+
+app_menu_interactive :: (in_menu: bool) -> bool => in_menu;
+
+app_board_interactive :: (in_menu: bool) -> bool => !in_menu;
+
+app_needs_level_start :: (in_menu: bool, applied_seq: ?i64, level_seq: i64) -> bool =>
+    !in_menu and applied_seq != level_seq;
+
+app_needs_menu_transition :: (in_menu: bool, prev_in_menu: bool) -> bool =>
+    in_menu != prev_in_menu;
+
+app_swipe_back_enabled :: (
+    in_menu: bool,
+    level_in_progress: bool,
+    anim_active: bool,
+    end_mode_active: bool,
+    input_guarded: bool,
+) -> bool {
+    if in_menu or end_mode_active or input_guarded return false;
+    if !level_in_progress and !anim_active return false;
+    true
+}
+
+app_map_point_in_medallion_plate :: (pos: Point, root_frame: Frame, plate_rect: Frame) -> bool {
+    plate_l := root_frame.origin.x + plate_rect.origin.x;
+    plate_r := plate_l + plate_rect.size.width;
+    pos.y >= root_frame.origin.y and pos.y <= root_frame.maxY()
+        and pos.x >= plate_l and pos.x <= plate_r
+}
+
+app_zoom_progress :: (
+    trans_dir: ZoomDir,
+    trans_t0: f32,
+    trans_dur: f32,
+    clock: f32,
+    back: *SwipeBack,
+) -> f32 {
+    if back != null and back.is_active() return math.clamp(back.p, 0.0 as f32, 1.0 as f32);
+    if trans_dir == .idle return 1.0;
+    dur := math.max(0.001 as f32, trans_dur);
+    math.clamp((clock - trans_t0) / dur, 0.0 as f32, 1.0 as f32)
+}
+
+app_zoom_visual_e :: (
+    trans_dir: ZoomDir,
+    curve: ZoomCurve,
+    t: f32,
+    reduce_motion: bool,
+) -> f32 {
+    tc := math.clamp(t, 0.0 as f32, 1.0 as f32);
+    match trans_dir {
+        case .idle: 0.0;
+        case .to_game: if reduce_motion then tc else zoom_ease(tc);
+        case .to_menu: {
+            if reduce_motion return 1.0 - tc;
+            if curve == .scrub {
+                return math.pow(1.0 - math.min(tc / 0.86 as f32, 1.0 as f32), 1.5 as f32);
+            }
+            1.0 - zoom_ease(tc)
+        }
+    }
+}
+
+// Preserves visual camera elevation when a player reverses or takes over a zoom mid-flight.
+app_zoom_reverse_t0 :: (
+    new_dir: ZoomDir,
+    new_dur: f32,
+    clock: f32,
+    prev_dir: ZoomDir,
+    prev_curve: ZoomCurve,
+    prev_t: f32,
+    same_level: bool,
+    reduce_motion: bool,
+) -> f32 {
+    if prev_dir == .idle or new_dir == .idle or !same_level return clock;
+    reversing := prev_dir != new_dir;
+    taking_over_scrub := prev_dir == new_dir and prev_curve == .scrub;
+    if !reversing and !taking_over_scrub return clock;
+    if prev_t <= 0.0 or prev_t >= 1.0 return clock;
+
+    cur_e := app_zoom_visual_e(prev_dir, prev_curve, prev_t, reduce_motion);
+    target_t : f32 = if reduce_motion {
+        if new_dir == .to_game then cur_e else (1.0 - cur_e)
+    } else {
+        target_ease := if new_dir == .to_game then cur_e else (1.0 - cur_e);
+        zoom_ease_inv(target_ease)
+    };
+    clock - math.clamp(target_t, 0.0 as f32, 1.0 as f32) * math.max(0.001 as f32, new_dur)
+}
+
+// Unprojects a screen point into resting flat map space, accounting for live zoom-out scale.
+app_map_unproject_screen_point :: (
+    screen_pos: Point,
+    persp: *MapPerspectiveState,
+    root_frame: Frame,
+    plate_x: f32,
+    plate_w: f32,
+    pano_x: f32,
+    pano_w: f32,
+    art_h: f32,
+    top_pad: f32,
+    path_cx: f32,
+    scroll_y: f32,
+    zoom: ?ZoomFrame,
+) -> Point {
+    if zf := zoom {
+        if zf.unified_bg and zf.rect.size.width > 1e-4 and zf.rect.size.height > 1e-4 {
+            plate_f := zf.clip ?? Frame.make(plate_x, root_frame.origin.y, plate_w, root_frame.size.height);
+            pitch_scale := math.clamp(1.0 - zf.zoom_e, 0.0 as f32, 1.0 as f32);
+            cam := persp.camera(
+                plate_f.origin.x, plate_f.size.width, root_frame.size.height, root_frame.origin.y,
+                zf.rect.origin.x, zf.rect.size.width, pitch_scale, path_cx);
+            z_flat := cam.unproject(screen_pos);
+            a_rect := map_pano_rect(pano_x, pano_w, art_h, top_pad, root_frame.origin.y, scroll_y);
+            u := (z_flat.x - zf.rect.origin.x) / zf.rect.size.width;
+            v := (z_flat.y - zf.rect.origin.y) / zf.rect.size.height;
+            return Point{
+                x = a_rect.origin.x + u * a_rect.size.width,
+                y = a_rect.origin.y + v * a_rect.size.height,
+            };
+        }
+    }
+    cam := persp.camera(
+        plate_x, plate_w, root_frame.size.height, root_frame.origin.y,
+        pano_x, pano_w, 1.0, path_cx);
+    cam.unproject(screen_pos)
+}

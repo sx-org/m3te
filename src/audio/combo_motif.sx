@@ -1,0 +1,1161 @@
+// 5-zone x 15-level synchronous combo-triggered motif clues and playable 3-section Score String practice core.
+
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "synth.sx";
+@import "audio.sx";
+@import "conductor.sx";
+
+MOTIF_STEP_S         : f32 : 0.260;
+MOTIF_HOLD_MULT      : f32 : 2.35;
+MOTIF_HOLD_S         : f32 : 0.611;
+MOTIF_BEAT_BATCH_CAP :: 4;
+
+SCORE_STRING_SECTIONS         :: 3;
+SCORE_STRING_MAX_STEPS        :: 20;
+SCORE_STRING_PAUSE_RESET_S    : f32 : 2.40;
+SCORE_STRING_LH_ENTER_STREAK  :: 4;
+SCORE_STRING_LH_ENTER_PREC    : f32 : 0.68;
+SCORE_STRING_LH_EXIT_PREC     : f32 : 0.48;
+
+MotifStep :: struct {
+    midi:     i64 = 76;
+    is_hold:  bool = false;
+    lh_midis: [3]i64 = .[ 0, 0, 0 ];
+    lh_count: i64 = 0;
+}
+
+MotifBeatEvent :: struct {
+    is_hold:               bool = false;
+    energy:                f32 = 0.5;
+    zone:                  i64 = 0;
+    pan:                   f32 = 0.0;
+    midi:                  i64 = 76;
+    section:               i64 = 0;
+    just_unlocked_section: ?i64 = null;
+}
+
+MotifBeatBatch :: struct {
+    items: [MOTIF_BEAT_BATCH_CAP]MotifBeatEvent;
+    count: i64 = 0;
+}
+
+ScoreStringSection :: struct {
+    len:   i64 = 0;
+    steps: [SCORE_STRING_MAX_STEPS]MotifStep;
+}
+
+ScoreStringTapResult :: struct {
+    section:           i64 = 0;
+    locked:            bool = false;
+    midi:              i64 = 76;
+    freq_hz:           f32 = 659.255;
+    is_hold:           bool = false;
+    timbre:            ZoneTimbre = .dew_bell;
+    zone:              i64 = 0;
+    energy:            f32 = 0.5;
+    gain:              f32 = 0.85;
+    lh_midis:          [3]i64 = .[ 0, 0, 0 ];
+    lh_count:          i64 = 0;
+    lh_gain:           f32 = 0.0;
+    lh_step_s:         f32 = MOTIF_STEP_S;
+    on_beat:           bool = true;
+    section_completed: bool = false;
+    precision:         f32 = 0.8;
+    tight_streak:      i64 = 0;
+    lh_active:         bool = false;
+}
+
+ScoreStringPracticeState :: struct {
+    active_section:     i64 = 0;
+    step_idx:           i64 = 0;
+    last_tap_s:         ?f32 = null;
+    last_step_was_hold: bool = false;
+    just_completed:     bool = false;
+    tempo_ema:          f32 = MOTIF_STEP_S;
+    precision:          f32 = 0.78;
+    tight_streak:       i64 = 0;
+    lh_active:          bool = false;
+
+    reset :: (self: *ScoreStringPracticeState) {
+        self.* = .{};
+    }
+}
+
+private LevelMotifCell :: struct {
+    timbre:   ZoneTimbre = .dew_bell;
+    zone:     i64 = 0;
+    sig_midi: i64 = 76;
+    len:      i64 = 2;
+    steps:    [17]MotifStep;
+}
+
+// Left-hand arpeggio chords matching FUR_ELISE_SCORE in src/game/shrine3d.sx.
+private LH_NONE      : [3]i64 : .[ 0, 0, 0 ];
+private LH_AM        : [3]i64 : .[ 45, 52, 57 ]; // A2, E3, A3
+private LH_E         : [3]i64 : .[ 40, 52, 56 ]; // E2, E3, G#3
+private LH_E_DIAT    : [3]i64 : .[ 40, 52, 59 ]; // E2, E3, B3 (pure G-major, zero G#3)
+private LH_C         : [3]i64 : .[ 48, 55, 60 ]; // C3, G3, C4
+private LH_G         : [3]i64 : .[ 43, 55, 59 ]; // G2, G3, B3
+
+private mstep :: (midi: i64, is_hold: bool = false, lh: [3]i64 = LH_NONE, lh_n: i64 = 0) -> MotifStep =>
+    .{ midi = midi, is_hold = is_hold, lh_midis = lh, lh_count = lh_n };
+
+motif_zone_for_level :: (level_idx: i64) -> i64 =>
+    math.clamp(level_idx, 0 as i64, 14 as i64) / 3;
+
+motif_timbre_for_level :: (level_idx: i64) -> ZoneTimbre => match motif_zone_for_level(level_idx) {
+    case 0: .dew_bell;
+    case 1: .clover_harp;
+    case 2: .quartz_bar;
+    case 3: .felt_piano;
+    else:   .shrine_chime;
+};
+
+motif_level_signature_midi :: (level_idx: i64) -> i64 {
+    cell := motif_cell_for_level(level_idx);
+    cell.sig_midi
+}
+
+score_string_section_belly_s :: (section: i64) -> f32 => match math.clamp(section, 0 as i64, 2 as i64) {
+    case 0: 0.17;
+    case 1: 0.49;
+    else:   0.77;
+};
+
+score_string_section_for_s :: (s: f32) -> i64 {
+    if s < 0.34 return 0;
+    if s < 0.64 return 1;
+    2
+}
+
+private motif_cell_for_level :: (level_idx: i64) -> LevelMotifCell {
+    lv := math.clamp(level_idx, 0 as i64, 14 as i64);
+    c := LevelMotifCell{
+        timbre = motif_timbre_for_level(lv),
+        zone   = lv / 3,
+    };
+    match lv {
+        // Zone 1: Dewdrop Shore — Dew Glass Bell (G-major, 0.260 s pulse)
+        case 0: {
+            c.sig_midi = 76; c.len = 2;
+            c.steps[0] = mstep(76); // E5
+            c.steps[1] = mstep(71); // B4
+        }
+        case 1: {
+            c.sig_midi = 74; c.len = 3;
+            c.steps[0] = mstep(74); // D5
+            c.steps[1] = mstep(72); // C5
+            c.steps[2] = mstep(71); // B4
+        }
+        case 2: {
+            c.sig_midi = 71; c.len = 4;
+            c.steps[0] = mstep(71); // B4
+            c.steps[1] = mstep(74); // D5
+            c.steps[2] = mstep(72); // C5
+            c.steps[3] = mstep(69); // A4
+        }
+        // Zone 2: Clover Glade — Clover Wood Harp (introduces 0.611 s hold & Phrase 2)
+        case 3: {
+            c.sig_midi = 72; c.len = 3;
+            c.steps[0] = mstep(72);       // C5
+            c.steps[1] = mstep(69, true); // A4 [H]
+            c.steps[2] = mstep(64);       // E4
+        }
+        case 4: {
+            c.sig_midi = 69; c.len = 4;
+            c.steps[0] = mstep(69, true); // A4 [H]
+            c.steps[1] = mstep(60);       // C4
+            c.steps[2] = mstep(64);       // E4
+            c.steps[3] = mstep(69);       // A4
+        }
+        case 5: {
+            c.sig_midi = 60; c.len = 4;
+            c.steps[0] = mstep(60);       // C4
+            c.steps[1] = mstep(64);       // E4
+            c.steps[2] = mstep(69);       // A4
+            c.steps[3] = mstep(71, true); // B4 [H]
+        }
+        // Zone 3: Amethyst Grove — Amethyst Quartz Bar (diatonic ghost of Fur Elise)
+        case 6: {
+            c.sig_midi = 71; c.len = 4;
+            c.steps[0] = mstep(71);       // B4
+            c.steps[1] = mstep(74);       // D5
+            c.steps[2] = mstep(72);       // C5
+            c.steps[3] = mstep(69, true); // A4 [H]
+        }
+        case 7: {
+            c.sig_midi = 74; c.len = 6;
+            c.steps[0] = mstep(74);       // D5
+            c.steps[1] = mstep(76);       // E5
+            c.steps[2] = mstep(71);       // B4
+            c.steps[3] = mstep(74);       // D5
+            c.steps[4] = mstep(72);       // C5
+            c.steps[5] = mstep(69, true); // A4 [H]
+        }
+        case 8: {
+            c.sig_midi = 76; c.len = 7;
+            c.steps[0] = mstep(76);       // E5
+            c.steps[1] = mstep(74);       // D5 (diatonic ghost)
+            c.steps[2] = mstep(76);       // E5
+            c.steps[3] = mstep(71);       // B4
+            c.steps[4] = mstep(74);       // D5
+            c.steps[5] = mstep(72);       // C5
+            c.steps[6] = mstep(69, true); // A4 [H]
+        }
+        // Zone 4: Ruby Cliffs — Sunset Felt Fortepiano (resolved E5-D#5-E5 reveal)
+        case 9: {
+            c.sig_midi = 76; c.len = 3;
+            c.steps[0] = mstep(76);       // E5
+            c.steps[1] = mstep(75);       // D#5
+            c.steps[2] = mstep(76, true); // E5 [H]
+        }
+        case 10: {
+            c.sig_midi = 71; c.len = 7;
+            c.steps[0] = mstep(76);       // E5
+            c.steps[1] = mstep(75);       // D#5
+            c.steps[2] = mstep(76);       // E5
+            c.steps[3] = mstep(71);       // B4
+            c.steps[4] = mstep(74);       // D5
+            c.steps[5] = mstep(72);       // C5
+            c.steps[6] = mstep(69, true); // A4 [H]
+        }
+        case 11: {
+            c.sig_midi = 69; c.len = 9;
+            c.steps[0] = mstep(76);
+            c.steps[1] = mstep(75);
+            c.steps[2] = mstep(76);
+            c.steps[3] = mstep(75);
+            c.steps[4] = mstep(76);
+            c.steps[5] = mstep(71);
+            c.steps[6] = mstep(74);
+            c.steps[7] = mstep(72);
+            c.steps[8] = mstep(69, true);
+        }
+        // Zone 5: Star Summit — Exact Sun Shrine Chime + LH arpeggios
+        case 12: {
+            c.sig_midi = 76; c.len = 9;
+            c.steps[0] = mstep(76);
+            c.steps[1] = mstep(75);
+            c.steps[2] = mstep(76);
+            c.steps[3] = mstep(75);
+            c.steps[4] = mstep(76);
+            c.steps[5] = mstep(71);
+            c.steps[6] = mstep(74);
+            c.steps[7] = mstep(72);
+            c.steps[8] = mstep(69, true, LH_AM, 3);
+        }
+        case 13: {
+            c.sig_midi = 60; c.len = 8;
+            c.steps[0] = mstep(60);
+            c.steps[1] = mstep(64);
+            c.steps[2] = mstep(69);
+            c.steps[3] = mstep(71, true, LH_E, 3);
+            c.steps[4] = mstep(64);
+            c.steps[5] = mstep(68);
+            c.steps[6] = mstep(71);
+            c.steps[7] = mstep(72, true, LH_AM, 3);
+        }
+        else: {
+            c.sig_midi = 69; c.len = 17;
+            c.steps[0]  = mstep(76);
+            c.steps[1]  = mstep(75);
+            c.steps[2]  = mstep(76);
+            c.steps[3]  = mstep(75);
+            c.steps[4]  = mstep(76);
+            c.steps[5]  = mstep(71);
+            c.steps[6]  = mstep(74);
+            c.steps[7]  = mstep(72);
+            c.steps[8]  = mstep(69, true, LH_AM, 3);
+            c.steps[9]  = mstep(60);
+            c.steps[10] = mstep(64);
+            c.steps[11] = mstep(69);
+            c.steps[12] = mstep(71, true, LH_E, 3);
+            c.steps[13] = mstep(64);
+            c.steps[14] = mstep(68);
+            c.steps[15] = mstep(71);
+            c.steps[16] = mstep(72, true, LH_AM, 3);
+        }
+    }
+    c
+}
+
+private sec_push :: (sec: *ScoreStringSection, st: MotifStep) {
+    if sec.len < SCORE_STRING_MAX_STEPS {
+        sec.steps[sec.len] = st;
+        sec.len += 1;
+    }
+}
+
+// 15-level x 3-section Fur Elise practice curriculum. Every section terminates on a consonant tone.
+score_string_section_for_level :: (level_idx: i64, section: i64) -> ScoreStringSection {
+    lv := math.clamp(level_idx, 0 as i64, 14 as i64);
+    sc := math.clamp(section, 0 as i64, 2 as i64);
+    out := ScoreStringSection{};
+    match lv {
+        // Zone 1: Dewdrop Shore — pure diatonic pulse cells
+        case 0: {
+            if sc == 0 {
+                sec_push(*out, mstep(76));
+                sec_push(*out, mstep(71, true, LH_E_DIAT, 2));
+            } else if sc == 1 {
+                sec_push(*out, mstep(74));
+                sec_push(*out, mstep(72, true, LH_AM, 2));
+            } else {
+                sec_push(*out, mstep(71));
+                sec_push(*out, mstep(69, true, LH_AM, 2));
+            }
+        }
+        case 1: {
+            if sc == 0 {
+                sec_push(*out, mstep(74));
+                sec_push(*out, mstep(72));
+                sec_push(*out, mstep(71, true, LH_E_DIAT, 2));
+            } else if sc == 1 {
+                sec_push(*out, mstep(76));
+                sec_push(*out, mstep(74));
+                sec_push(*out, mstep(72, true, LH_AM, 2));
+            } else {
+                sec_push(*out, mstep(71));
+                sec_push(*out, mstep(72));
+                sec_push(*out, mstep(69, true, LH_AM, 2));
+            }
+        }
+        case 2: {
+            if sc == 0 {
+                sec_push(*out, mstep(71));
+                sec_push(*out, mstep(74));
+                sec_push(*out, mstep(72));
+                sec_push(*out, mstep(69, true, LH_AM, 2));
+            } else if sc == 1 {
+                sec_push(*out, mstep(60));
+                sec_push(*out, mstep(64));
+                sec_push(*out, mstep(69));
+                sec_push(*out, mstep(71, true, LH_E_DIAT, 2));
+            } else {
+                sec_push(*out, mstep(64));
+                sec_push(*out, mstep(67));
+                sec_push(*out, mstep(71));
+                sec_push(*out, mstep(72, true, LH_AM, 2));
+            }
+        }
+        // Zone 2: Clover Glade — 0.611 s holds and Phrase 2 arpeggio climbs
+        case 3: {
+            if sc == 0 {
+                sec_push(*out, mstep(72));
+                sec_push(*out, mstep(69, true, LH_AM, 2));
+            } else if sc == 1 {
+                sec_push(*out, mstep(60));
+                sec_push(*out, mstep(64));
+                sec_push(*out, mstep(69, true, LH_AM, 2));
+            } else {
+                sec_push(*out, mstep(60));
+                sec_push(*out, mstep(64));
+                sec_push(*out, mstep(69));
+                sec_push(*out, mstep(71, true, LH_E_DIAT, 2));
+            }
+        }
+        case 4: {
+            if sc == 0 {
+                sec_push(*out, mstep(71));
+                sec_push(*out, mstep(74));
+                sec_push(*out, mstep(72));
+                sec_push(*out, mstep(69, true, LH_AM, 2));
+            } else if sc == 1 {
+                sec_push(*out, mstep(60));
+                sec_push(*out, mstep(64));
+                sec_push(*out, mstep(69));
+                sec_push(*out, mstep(71, true, LH_E_DIAT, 2));
+            } else {
+                sec_push(*out, mstep(64));
+                sec_push(*out, mstep(72));
+                sec_push(*out, mstep(71));
+                sec_push(*out, mstep(69, true, LH_AM, 2));
+            }
+        }
+        case 5: {
+            if sc == 0 {
+                sec_push(*out, mstep(60));
+                sec_push(*out, mstep(64));
+                sec_push(*out, mstep(69));
+                sec_push(*out, mstep(71, true, LH_E_DIAT, 2));
+            } else if sc == 1 {
+                sec_push(*out, mstep(64));
+                sec_push(*out, mstep(67));
+                sec_push(*out, mstep(71));
+                sec_push(*out, mstep(72, true, LH_AM, 2));
+            } else {
+                sec_push(*out, mstep(71));
+                sec_push(*out, mstep(74));
+                sec_push(*out, mstep(72));
+                sec_push(*out, mstep(69, true, LH_AM, 2));
+            }
+        }
+        // Zone 3: Amethyst Grove — diatonic ghost of Fur Elise
+        case 6: {
+            if sc == 0 {
+                sec_push(*out, mstep(71));
+                sec_push(*out, mstep(74));
+                sec_push(*out, mstep(72));
+                sec_push(*out, mstep(69, true, LH_AM, 2));
+            } else if sc == 1 {
+                sec_push(*out, mstep(60));
+                sec_push(*out, mstep(64));
+                sec_push(*out, mstep(69));
+                sec_push(*out, mstep(71, true, LH_E_DIAT, 2));
+            } else {
+                sec_push(*out, mstep(64));
+                sec_push(*out, mstep(72));
+                sec_push(*out, mstep(71));
+                sec_push(*out, mstep(69, true, LH_AM, 2));
+            }
+        }
+        case 7: {
+            if sc == 0 {
+                sec_push(*out, mstep(76));
+                sec_push(*out, mstep(74));
+                sec_push(*out, mstep(76, true, LH_AM, 2));
+            } else if sc == 1 {
+                sec_push(*out, mstep(71));
+                sec_push(*out, mstep(74));
+                sec_push(*out, mstep(72));
+                sec_push(*out, mstep(69, true, LH_AM, 2));
+            } else {
+                sec_push(*out, mstep(60));
+                sec_push(*out, mstep(64));
+                sec_push(*out, mstep(69));
+                sec_push(*out, mstep(71, true, LH_E_DIAT, 2));
+            }
+        }
+        case 8: {
+            if sc == 0 {
+                sec_push(*out, mstep(76));
+                sec_push(*out, mstep(74));
+                sec_push(*out, mstep(76));
+                sec_push(*out, mstep(74));
+                sec_push(*out, mstep(76));
+            } else if sc == 1 {
+                sec_push(*out, mstep(71));
+                sec_push(*out, mstep(74));
+                sec_push(*out, mstep(72));
+                sec_push(*out, mstep(69, true, LH_AM, 2));
+            } else {
+                sec_push(*out, mstep(60));
+                sec_push(*out, mstep(64));
+                sec_push(*out, mstep(69));
+                sec_push(*out, mstep(71, true, LH_E_DIAT, 2));
+            }
+        }
+        // Zone 4: Ruby Cliffs — Sunset Felt Fortepiano chromatic D#5 reveal
+        case 9: {
+            if sc == 0 {
+                sec_push(*out, mstep(76));
+                sec_push(*out, mstep(75));
+                sec_push(*out, mstep(76, true, LH_AM, 2));
+            } else if sc == 1 {
+                sec_push(*out, mstep(71));
+                sec_push(*out, mstep(74));
+                sec_push(*out, mstep(72));
+                sec_push(*out, mstep(69, true, LH_AM, 3));
+            } else {
+                sec_push(*out, mstep(60));
+                sec_push(*out, mstep(64));
+                sec_push(*out, mstep(69));
+                sec_push(*out, mstep(71, true, LH_E, 3));
+            }
+        }
+        case 10: {
+            if sc == 0 {
+                sec_push(*out, mstep(76));
+                sec_push(*out, mstep(75));
+                sec_push(*out, mstep(76));
+                sec_push(*out, mstep(75));
+                sec_push(*out, mstep(76));
+            } else if sc == 1 {
+                sec_push(*out, mstep(71));
+                sec_push(*out, mstep(74));
+                sec_push(*out, mstep(72));
+                sec_push(*out, mstep(69, true, LH_AM, 3));
+            } else {
+                sec_push(*out, mstep(64));
+                sec_push(*out, mstep(68));
+                sec_push(*out, mstep(71));
+                sec_push(*out, mstep(72, true, LH_AM, 3));
+            }
+        }
+        case 11: {
+            if sc == 0 {
+                sec_push(*out, mstep(76));
+                sec_push(*out, mstep(75));
+                sec_push(*out, mstep(76));
+                sec_push(*out, mstep(75));
+                sec_push(*out, mstep(76));
+            } else if sc == 1 {
+                sec_push(*out, mstep(71));
+                sec_push(*out, mstep(74));
+                sec_push(*out, mstep(72));
+                sec_push(*out, mstep(69, true, LH_AM, 3));
+            } else {
+                sec_push(*out, mstep(60));
+                sec_push(*out, mstep(64));
+                sec_push(*out, mstep(69));
+                sec_push(*out, mstep(71, true, LH_E, 3));
+            }
+        }
+        // Zone 5: Star Summit — Exact Sun Shrine Chime dress rehearsal
+        case 12: {
+            if sc == 0 {
+                sec_push(*out, mstep(76));
+                sec_push(*out, mstep(75));
+                sec_push(*out, mstep(76));
+                sec_push(*out, mstep(75));
+                sec_push(*out, mstep(76));
+            } else if sc == 1 {
+                sec_push(*out, mstep(71));
+                sec_push(*out, mstep(74));
+                sec_push(*out, mstep(72));
+                sec_push(*out, mstep(69, true, LH_AM, 3));
+            } else {
+                sec_push(*out, mstep(60));
+                sec_push(*out, mstep(64));
+                sec_push(*out, mstep(69));
+                sec_push(*out, mstep(71, true, LH_E, 3));
+            }
+        }
+        case 13: {
+            if sc == 0 {
+                sec_push(*out, mstep(60));
+                sec_push(*out, mstep(64));
+                sec_push(*out, mstep(69));
+                sec_push(*out, mstep(71, true, LH_E, 3));
+            } else if sc == 1 {
+                sec_push(*out, mstep(64));
+                sec_push(*out, mstep(68));
+                sec_push(*out, mstep(71));
+                sec_push(*out, mstep(72, true, LH_AM, 3));
+            } else {
+                sec_push(*out, mstep(64));
+                sec_push(*out, mstep(72));
+                sec_push(*out, mstep(71));
+                sec_push(*out, mstep(69, true, LH_AM, 3));
+            }
+        }
+        else: {
+            if sc == 0 {
+                for i in 0..9 { sec_push(*out, finale_score_step(i)); }
+            } else if sc == 1 {
+                for i in 9..17 { sec_push(*out, finale_score_step(i)); }
+            } else {
+                for i in 17..35 { sec_push(*out, finale_score_step(i)); }
+            }
+        }
+    }
+    out
+}
+
+// Exact Fur Elise Section A1 (Phrases 1..6, 35 steps) + Section B1 (16 steps) matching shrine3d.sx.
+private FINALE_SCORE_LEN :: 51;
+private finale_score_step :: (idx: i64) -> MotifStep {
+    i := idx % FINALE_SCORE_LEN;
+    match i {
+        // A1 Phrases 1..3 (0..16)
+        case 0:  mstep(76);
+        case 1:  mstep(75);
+        case 2:  mstep(76);
+        case 3:  mstep(75);
+        case 4:  mstep(76);
+        case 5:  mstep(71);
+        case 6:  mstep(74);
+        case 7:  mstep(72);
+        case 8:  mstep(69, true, LH_AM, 3);
+        case 9:  mstep(60);
+        case 10: mstep(64);
+        case 11: mstep(69);
+        case 12: mstep(71, true, LH_E, 3);
+        case 13: mstep(64);
+        case 14: mstep(68);
+        case 15: mstep(71);
+        case 16: mstep(72, true, LH_AM, 3);
+        // A1 Phrases 4..6 (17..34, exact resolution to A4)
+        case 17: mstep(64);
+        case 18: mstep(76);
+        case 19: mstep(75);
+        case 20: mstep(76);
+        case 21: mstep(75);
+        case 22: mstep(76);
+        case 23: mstep(71);
+        case 24: mstep(74);
+        case 25: mstep(72);
+        case 26: mstep(69, true, LH_AM, 3);
+        case 27: mstep(60);
+        case 28: mstep(64);
+        case 29: mstep(69);
+        case 30: mstep(71, true, LH_E, 3);
+        case 31: mstep(64);
+        case 32: mstep(72);
+        case 33: mstep(71);
+        case 34: mstep(69, true, LH_AM, 3);
+        // B1 bright C-major episode (35..50)
+        case 35: mstep(71);
+        case 36: mstep(72);
+        case 37: mstep(74);
+        case 38: mstep(76, true, LH_C, 3);
+        case 39: mstep(67);
+        case 40: mstep(77);
+        case 41: mstep(76);
+        case 42: mstep(74, true, LH_G, 3);
+        case 43: mstep(65);
+        case 44: mstep(76);
+        case 45: mstep(74);
+        case 46: mstep(72, true, LH_AM, 3);
+        case 47: mstep(64);
+        case 48: mstep(74);
+        case 49: mstep(72);
+        else:    mstep(71, true, LH_E, 3);
+    }
+}
+
+private is_chromatic_tone :: (midi: i64) -> bool {
+    pc := ((midi % 12) + 12) % 12;
+    pc == 3 or pc == 8 // D# or G#
+}
+
+private chromatic_extra_steps :: (midi: i64) -> i64 {
+    pc := ((midi % 12) + 12) % 12;
+    if pc == 8 then 2 else if pc == 3 then 1 else 0
+}
+
+private diatonic_lh_for_midi :: (midi: i64) -> [3]i64 {
+    pc := ((midi % 12) + 12) % 12;
+    if pc == 11 return LH_E_DIAT;
+    if pc == 2 or pc == 7 return LH_G;
+    LH_AM
+}
+
+private dispatch_motif_audio_now :: (
+    timbre: ZoneTimbre,
+    midi: i64,
+    is_hold: bool,
+    energy: f32,
+    gain: f32,
+    pan: f32,
+    lh_midis: [3]i64,
+    lh_count: i64,
+    lh_step_s: f32,
+    lh_gain: f32,
+) {
+    hz := synth_midi_hz(midi);
+    lh_hz : [3]f32 = .[ 0.0, 0.0, 0.0 ];
+    for j in 0..math.clamp(lh_count, 0 as i64, 3 as i64) {
+        if lh_midis[j] > 0 { lh_hz[j] = synth_midi_hz(lh_midis[j]); }
+    }
+    audio_play_combo_motif(
+        timbre, hz, is_hold, energy,
+        gain, pan, 0.0,
+        lh_hz, lh_count, lh_step_s, lh_gain,
+    );
+}
+
+ComboMotifPlayer :: struct {
+    clock:                f32 = 0.0;
+    level_idx:            i64 = 0;
+    cursor:               i64 = 0;
+    finale_fe_cursor:     i64 = 0;
+    finale_using_fe:      bool = false;
+    turn_anchor_s:        ?f32 = null;
+    next_finale_gate_s:   f32 = 0.0;
+    finale_active:          bool = false;
+    finale_waves:           i64 = 0;
+    finale_pending_resolve: i64 = 0;
+    pending_energy:         i64 = 0;
+    pending_pan:            f32 = 0.0;
+    combo_links_in_level:   i64 = 0;
+    sections_enabled:       [SCORE_STRING_SECTIONS]bool = .[ false, false, false ];
+    practice:               ScoreStringPracticeState = .{};
+
+    reset_for_level :: (self: *ComboMotifPlayer, level_idx: i64, replay_all_stars: bool = false) {
+        self.level_idx = math.clamp(level_idx, 0 as i64, 14 as i64);
+        self.cursor = 0;
+        self.finale_fe_cursor = 0;
+        self.finale_using_fe = false;
+        self.turn_anchor_s = null;
+        self.next_finale_gate_s = self.clock;
+        self.finale_active = false;
+        self.finale_waves = 0;
+        self.finale_pending_resolve = 0;
+        self.pending_energy = 0;
+        self.pending_pan = 0.0;
+        self.combo_links_in_level = 0;
+        self.sections_enabled = if replay_all_stars
+            then .[ true, true, true ]
+            else .[ false, false, false ];
+        self.practice.reset();
+        audio_stop_shrine_pcm();
+    }
+
+    begin_turn :: (self: *ComboMotifPlayer) {
+        if self.finale_active return;
+        self.turn_anchor_s = null;
+        self.cursor = 0;
+    }
+
+    clear_pending :: (self: *ComboMotifPlayer) {
+        self.turn_anchor_s = null;
+        self.cursor = 0;
+        self.finale_fe_cursor = 0;
+        self.finale_using_fe = false;
+        self.finale_active = false;
+        self.finale_waves = 0;
+        self.finale_pending_resolve = 0;
+        self.pending_energy = 0;
+        self.pending_pan = 0.0;
+        self.next_finale_gate_s = self.clock;
+    }
+
+    cancel :: (self: *ComboMotifPlayer) {
+        self.clear_pending();
+        audio_stop_shrine_pcm();
+    }
+
+    section_is_enabled :: (self: *ComboMotifPlayer, section: i64) -> bool {
+        if section < 0 or section >= SCORE_STRING_SECTIONS return false;
+        self.sections_enabled[section]
+    }
+
+    enabled_section_count :: (self: *ComboMotifPlayer) -> i64 {
+        n : i64 = 0;
+        for i in 0..SCORE_STRING_SECTIONS {
+            if self.sections_enabled[i] { n += 1; }
+        }
+        n
+    }
+
+    // Unlocks Score String practice sections 1 -> 2 -> 3 monotonically on combo milestones.
+    unlock_sections_for_event :: (
+        self: *ComboMotifPlayer,
+        link: i64,
+        is_pair: bool = false,
+        is_finale: bool = false,
+        stars_earned: i64 = 0,
+    ) -> ?i64 {
+        unlocked_now : ?i64 = null;
+        want0 := link >= 2 or is_pair or is_finale or stars_earned >= 1 or self.combo_links_in_level >= 1;
+        want1 := link >= 3 or is_pair or is_finale or stars_earned >= 2 or self.combo_links_in_level >= 3;
+        want2 := link >= 4 or is_finale or stars_earned >= 3 or self.combo_links_in_level >= 6;
+
+        if want0 and !self.sections_enabled[0] {
+            self.sections_enabled[0] = true;
+            unlocked_now = 0;
+        }
+        if want1 and !self.sections_enabled[1] {
+            self.sections_enabled[1] = true;
+            unlocked_now = 1;
+        }
+        if want2 and !self.sections_enabled[2] {
+            self.sections_enabled[2] = true;
+            unlocked_now = 2;
+        }
+        unlocked_now
+    }
+
+    // Fires 1 synchronous motif clue note on a combo impact (link >= 2).
+    on_combo_link :: (
+        self: *ComboMotifPlayer,
+        link: i64,
+        pan: f32,
+        remaining_links: i64 = 0,
+        emit_audio: bool = true,
+        is_pair: bool = false,
+        stars_earned: i64 = 0,
+    ) -> ?MotifBeatEvent {
+        if link < 2 or self.finale_active return null;
+        cell := motif_cell_for_level(self.level_idx);
+        if cell.len <= 0 return null;
+
+        if self.turn_anchor_s == null {
+            self.turn_anchor_s = self.clock;
+            self.cursor = 0;
+        }
+        self.combo_links_in_level += 1;
+        just_unlocked := self.unlock_sections_for_event(link, is_pair, false, stars_earned);
+
+        rem := math.max(0 as i64, remaining_links);
+        idx := self.cursor % cell.len;
+        st := cell.steps[idx];
+        extra := chromatic_extra_steps(st.midi);
+        if extra > rem {
+            // Never leave an unresolved chromatic D#5 or G#4 when no follow-up combo link remains.
+            resolved := false;
+            for offset in 1..=cell.len {
+                cand := cell.steps[(idx + offset) % cell.len];
+                if !is_chromatic_tone(cand.midi) {
+                    st = cand;
+                    self.cursor = self.cursor + offset + 1;
+                    resolved = true;
+                    break;
+                }
+            }
+            if !resolved {
+                st = mstep(cell.sig_midi, true);
+                self.cursor += 1;
+            }
+        } else {
+            self.cursor += 1;
+        }
+
+        if rem == 0 and link >= 3 and !is_chromatic_tone(st.midi) {
+            st.is_hold = true;
+        }
+
+        energy := math.clamp(((link - 1) as f32) / 5.0, 0.28 as f32, 1.0 as f32);
+        gain := 0.84 + 0.14 * energy;
+        lh_g : f32 = if cell.zone >= 4 and st.lh_count > 0 then 0.85 else 0.0;
+        clamped_pan := math.clamp(pan, -0.55 as f32, 0.55 as f32);
+
+        if emit_audio {
+            dispatch_motif_audio_now(
+                cell.timbre, st.midi, st.is_hold, energy,
+                gain, clamped_pan, st.lh_midis, st.lh_count, MOTIF_STEP_S, lh_g,
+            );
+            if g_conductor != null {
+                duck_dur : f32 = if lh_g > 0.0 and st.lh_count >= 3
+                    then 1.50
+                    else if cell.zone >= 3
+                    then 1.05
+                    else 0.65;
+                g_conductor.notify_motif_duck(duck_dur);
+            }
+        }
+
+        active_sec : i64 = if ju := just_unlocked {
+            ju
+        } else {
+            math.clamp(self.enabled_section_count() - 1, 0 as i64, 2 as i64)
+        };
+        MotifBeatEvent{
+            is_hold               = st.is_hold,
+            energy                = energy,
+            zone                  = cell.zone,
+            pan                   = clamped_pan,
+            midi                  = st.midi,
+            section               = active_sec,
+            just_unlocked_section = just_unlocked,
+        }
+    }
+
+    // Clears per-turn motif anchor state at turn end.
+    end_turn :: (self: *ComboMotifPlayer) {
+        self.turn_anchor_s = null;
+    }
+
+    // Live beat-gated finale pulse firing directly on active detonations.
+    on_finale_pulse :: (
+        self: *ComboMotifPlayer,
+        pan: f32,
+        is_special: bool,
+        remaining_pulses: i64 = 0,
+        emit_audio: bool = true,
+    ) -> ?MotifBeatEvent {
+        if !self.finale_active {
+            self.finale_active = true;
+            self.finale_waves = 0;
+            self.finale_pending_resolve = 0;
+            self.cursor = 0;
+            self.finale_fe_cursor = 0;
+            self.finale_using_fe = false;
+            self.pending_energy = 0;
+            self.pending_pan = pan;
+            self.next_finale_gate_s = self.clock;
+        }
+        just_unlocked := self.unlock_sections_for_event(4, false, true, 0);
+
+        boost : i64 = if is_special then 2 else 1;
+        self.pending_energy = math.min(self.pending_energy + boost, 6 as i64);
+        self.pending_pan = 0.65 * self.pending_pan + 0.35 * pan;
+
+        // Accumulates sub-beat finale cascade energy until the next beat gate while preserving chromatic resolution steps.
+        if self.clock + 0.0005 < self.next_finale_gate_s and remaining_pulses > math.max(0 as i64, self.finale_pending_resolve) {
+            return null;
+        }
+
+        cell := motif_cell_for_level(self.level_idx);
+        if cell.len <= 0 return null;
+
+        w := self.finale_waves + 1;
+        energy := math.clamp(0.45 + (self.pending_energy as f32) * 0.09 + (w as f32) * 0.03, 0.45 as f32, 1.0 as f32);
+        timbre := cell.timbre;
+        lh_g : f32 = 0.0;
+        gain : f32 = 0.88 + 0.10 * energy;
+
+        use_fe := false;
+        if cell.zone >= 3 and w >= 4 {
+            if self.finale_using_fe or (self.cursor % cell.len) == 0 {
+                self.finale_using_fe = true;
+                use_fe = true;
+            }
+        }
+
+        rem := math.max(0 as i64, remaining_pulses);
+        st : MotifStep = if use_fe
+            then finale_score_step(self.finale_fe_cursor)
+            else cell.steps[self.cursor % cell.len];
+
+        if chromatic_extra_steps(st.midi) > rem {
+            if use_fe {
+                for offset in 1..=FINALE_SCORE_LEN {
+                    cand := finale_score_step(self.finale_fe_cursor + offset);
+                    if !is_chromatic_tone(cand.midi) {
+                        st = cand;
+                        self.finale_fe_cursor += offset + 1;
+                        break;
+                    }
+                }
+            } else {
+                for offset in 1..=cell.len {
+                    cand := cell.steps[(self.cursor + offset) % cell.len];
+                    if !is_chromatic_tone(cand.midi) {
+                        st = cand;
+                        self.cursor += offset + 1;
+                        break;
+                    }
+                }
+            }
+        } else {
+            if use_fe { self.finale_fe_cursor += 1; } else { self.cursor += 1; }
+        }
+
+        if cell.zone <= 2 {
+            if w >= 8 {
+                if st.is_hold {
+                    st.lh_midis = diatonic_lh_for_midi(st.midi);
+                    st.lh_count = 2;
+                    lh_g = 0.72;
+                }
+                gain = math.min(1.0 as f32, 0.92 + 0.08 * energy);
+            } else if w >= 4 {
+                if st.is_hold {
+                    st.lh_midis = diatonic_lh_for_midi(st.midi);
+                    st.lh_count = 1;
+                    lh_g = 0.62;
+                }
+                gain = math.min(1.0 as f32, gain * 1.05);
+            }
+        } else if cell.zone == 3 {
+            if use_fe {
+                lh_g = if st.lh_count > 0 then (if w >= 8 then 0.85 as f32 else 0.65 as f32) else 0.0;
+            } else if w >= 4 and st.is_hold {
+                st.lh_midis = diatonic_lh_for_midi(st.midi);
+                st.lh_count = 1;
+                lh_g = 0.60;
+            }
+            if w >= 8 { gain = math.min(1.0 as f32, 0.92 + 0.08 * energy); }
+        } else {
+            lh_g = if st.lh_count > 0 then (if w >= 8 then 0.92 as f32 else 0.78 as f32) else 0.0;
+            if w >= 8 { gain = math.min(1.0 as f32, 0.92 + 0.08 * energy); }
+        }
+
+        self.finale_waves = w;
+        self.finale_pending_resolve = math.max(
+            math.max(0 as i64, self.finale_pending_resolve - 1),
+            chromatic_extra_steps(st.midi),
+        );
+        self.pending_energy = 0;
+        gate_step := if st.is_hold then MOTIF_HOLD_S * 0.72 else MOTIF_STEP_S * 0.88;
+        self.next_finale_gate_s = self.clock + gate_step;
+
+        alt_pan := if (self.finale_waves & 1) == 0 then -0.14 as f32 else 0.14 as f32;
+        out_pan := math.clamp(self.pending_pan * 0.55 + alt_pan * 0.45, -0.45 as f32, 0.45 as f32);
+
+        if emit_audio {
+            dispatch_motif_audio_now(
+                timbre, st.midi, st.is_hold, energy,
+                gain, out_pan, st.lh_midis, st.lh_count, MOTIF_STEP_S, lh_g,
+            );
+            if g_conductor != null {
+                fin_duck : f32 = if lh_g > 0.0 and st.lh_count >= 3 then 1.50 else 1.10;
+                g_conductor.notify_motif_duck(fin_duck);
+            }
+        }
+
+        MotifBeatEvent{
+            is_hold               = st.is_hold,
+            energy                = energy,
+            zone                  = cell.zone,
+            pan                   = out_pan,
+            midi                  = st.midi,
+            section               = 2,
+            just_unlocked_section = just_unlocked,
+        }
+    }
+
+    // Playable Score String tap: non-punitive Shrine-parity rhythm core with 3 combo-enabled practice sections.
+    on_string_tap :: (
+        self: *ComboMotifPlayer,
+        section: i64,
+        pan: f32,
+        emit_audio: bool = true,
+    ) -> ScoreStringTapResult {
+        sec := math.clamp(section, 0 as i64, SCORE_STRING_SECTIONS - 1);
+        zone := motif_zone_for_level(self.level_idx);
+        timbre := motif_timbre_for_level(self.level_idx);
+        clamped_pan := math.clamp(pan, -0.55 as f32, 0.55 as f32);
+        spec := score_string_section_for_level(self.level_idx, sec);
+        if spec.len <= 0 {
+            return ScoreStringTapResult{ section = sec, locked = true, timbre = timbre, zone = zone };
+        }
+
+        if !self.sections_enabled[sec] {
+            muted_midi := spec.steps[0].midi;
+            muted_hz := synth_midi_hz(muted_midi);
+            if emit_audio {
+                audio_play_string_muted(muted_hz, clamped_pan);
+            }
+            return ScoreStringTapResult{
+                section      = sec,
+                locked       = true,
+                midi         = muted_midi,
+                freq_hz      = muted_hz,
+                timbre       = timbre,
+                zone         = zone,
+                energy       = 0.16,
+                gain         = 0.45,
+                on_beat      = true,
+                precision    = self.practice.precision,
+                tight_streak = self.practice.tight_streak,
+                lh_active    = self.practice.lh_active,
+            };
+        }
+
+        pr : *ScoreStringPracticeState = *self.practice;
+        was_completed := pr.just_completed;
+        if sec != pr.active_section {
+            chained := was_completed and sec == pr.active_section + 1;
+            pr.active_section = sec;
+            pr.step_idx = 0;
+            if !chained {
+                pr.last_tap_s = null;
+                pr.last_step_was_hold = false;
+                was_completed = false;
+            }
+        }
+        pr.just_completed = false;
+
+        on_beat := true;
+        if prev_t := pr.last_tap_s {
+            dt := math.max(0.0 as f32, self.clock - prev_t);
+            if dt >= SCORE_STRING_PAUSE_RESET_S {
+                // Peaceful pause resets gently without punishment.
+                pr.step_idx = 0;
+                pr.tempo_ema = MOTIF_STEP_S;
+                pr.precision = 0.78;
+                pr.tight_streak = 0;
+                pr.lh_active = false;
+            } else {
+                expected := if pr.last_step_was_hold
+                    then pr.tempo_ema * MOTIF_HOLD_MULT
+                    else pr.tempo_ema;
+                if was_completed and dt > expected * 1.55 {
+                    // Natural breath between completed loops starts the fresh phrase cleanly on-beat.
+                    on_beat = true;
+                } else {
+                    ratio := dt / math.max(0.08 as f32, expected);
+                    err := math.abs(ratio - 1.0);
+                    // Non-punitive Shrine-parity window: forgiving +/-38% tight band, soft slip outside.
+                    hit_q := math.clamp(1.0 - err / 0.65, 0.0 as f32, 1.0 as f32);
+                    pr.precision = 0.72 * pr.precision + 0.28 * hit_q;
+                    if ratio >= 0.55 and ratio <= 1.75 {
+                        on_beat = true;
+                        norm_step := if pr.last_step_was_hold then dt / MOTIF_HOLD_MULT else dt;
+                        clamped_step := math.clamp(norm_step, 0.17 as f32, 0.42 as f32);
+                        pr.tempo_ema = 0.78 * pr.tempo_ema + 0.22 * clamped_step;
+                        if err <= 0.36 {
+                            pr.tight_streak += 1;
+                        } else if pr.tight_streak > 0 {
+                            pr.tight_streak -= 1;
+                        }
+                    } else {
+                        on_beat = false;
+                        pr.tight_streak = 0;
+                    }
+                    if !pr.lh_active {
+                        if pr.tight_streak >= SCORE_STRING_LH_ENTER_STREAK and pr.precision >= SCORE_STRING_LH_ENTER_PREC {
+                            pr.lh_active = true;
+                        }
+                    } else if pr.precision < SCORE_STRING_LH_EXIT_PREC {
+                        pr.lh_active = false;
+                    }
+                }
+            }
+        }
+
+        cur_i := pr.step_idx % spec.len;
+        st := spec.steps[cur_i];
+        completed := cur_i == spec.len - 1;
+
+        pr.step_idx = if completed then 0 else cur_i + 1;
+        pr.last_tap_s = self.clock;
+        pr.last_step_was_hold = st.is_hold;
+        pr.just_completed = completed;
+
+        energy : f32 = if !on_beat
+            then 0.32
+            else if completed
+                then math.clamp(0.72 + 0.24 * pr.precision, 0.68 as f32, 0.96 as f32)
+                else math.clamp(0.46 + 0.36 * pr.precision, 0.42 as f32, 0.88 as f32);
+        gain : f32 = if !on_beat then 0.76 else if completed then 0.95 else 0.88;
+
+        lh_g : f32 = 0.0;
+        if st.lh_count > 0 and on_beat {
+            if pr.lh_active {
+                lh_g = if zone >= 4 then 0.88 else 0.72;
+            } else if completed and (zone >= 4 or pr.precision >= 0.62) {
+                lh_g = if zone >= 4 then 0.78 else 0.56;
+            }
+        }
+        lh_step := math.clamp(pr.tempo_ema, 0.18 as f32, 0.36 as f32);
+
+        if emit_audio {
+            dispatch_motif_audio_now(
+                timbre, st.midi, st.is_hold, energy,
+                gain, clamped_pan, st.lh_midis, st.lh_count, lh_step, lh_g,
+            );
+            if g_conductor != null {
+                duck_s : f32 = if lh_g > 0.0 and st.lh_count >= 3
+                    then 1.50
+                    else if st.is_hold
+                    then 0.95
+                    else 0.55;
+                g_conductor.notify_motif_duck(duck_s);
+            }
+        }
+
+        ScoreStringTapResult{
+            section           = sec,
+            locked            = false,
+            midi              = st.midi,
+            freq_hz           = synth_midi_hz(st.midi),
+            is_hold           = st.is_hold,
+            timbre            = timbre,
+            zone              = zone,
+            energy            = energy,
+            gain              = gain,
+            lh_midis          = st.lh_midis,
+            lh_count          = st.lh_count,
+            lh_gain           = lh_g,
+            lh_step_s         = lh_step,
+            on_beat           = on_beat,
+            section_completed = completed,
+            precision         = pr.precision,
+            tight_streak      = pr.tight_streak,
+            lh_active         = pr.lh_active,
+        }
+    }
+
+    // Advances internal motif clock.
+    tick :: (self: *ComboMotifPlayer, real_dt: f32, emit_audio: bool = true) -> MotifBeatBatch {
+        _ = emit_audio;
+        dt := if math.isFinite(real_dt) then math.clamp(real_dt, 0.0 as f32, 0.10 as f32) else 0.0;
+        self.clock += dt;
+        MotifBeatBatch{}
+    }
+}

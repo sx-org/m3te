@@ -7,6 +7,7 @@
 @import "modules/std/atomic.sx";
 @import "modules/std/math.sx";
 @import "audio_mixer.sx";
+@import "synth.sx";
 inline match @host.os {
     case .ios: {
         @import "modules/ffi/objc.sx";
@@ -48,6 +49,7 @@ inline if @host.os == .ios {
         setCurrentTime     :: (self: *Self, time: f64);
         setNumberOfLoops   :: (self: *Self, numberOfLoops: i64);
         setVolume          :: (self: *Self, volume: f32);
+        setPan             :: (self: *Self, pan: f32);
     }
 
     private IOS_SFX_VOICES :: 4;
@@ -81,14 +83,33 @@ GameAudio :: struct {
         }
     }
 
-    play :: (self: *GameAudio, cue: AudioCue) {
+    play :: (self: *GameAudio, cue: AudioCue) => self.play_scaled(cue, 1.0, 0.0);
+
+    play_scaled :: (self: *GameAudio, cue: AudioCue, gain: f32, pan: f32 = 0.0) {
         if !self.loaded or g_sfx_enabled.load(.acquire) == 0 return;
         inline match @host.os {
-            case .ios:     ios_play_cue(cue);
-            case .android: mixer_play_cue(cue);
-            case .macos:   mixer_play_cue(cue);
-            case .wasm:    mixer_play_cue(cue);
-            else: {}
+            case .ios:     ios_play_cue_scaled(cue, gain, pan);
+            case .android: mixer_play_cue_scaled(cue, gain, pan);
+            case .macos:   mixer_play_cue_scaled(cue, gain, pan);
+            case .wasm:    mixer_play_cue_scaled(cue, gain, pan);
+            else: {
+                _ = cue;
+                _ = gain;
+                _ = pan;
+            }
+        }
+    }
+
+    stop :: (self: *GameAudio, cue: AudioCue) {
+        if !self.loaded return;
+        inline match @host.os {
+            case .ios:     ios_stop_cue(cue);
+            case .android: mixer_stop_cue(cue);
+            case .macos:   mixer_stop_cue(cue);
+            case .wasm:    mixer_stop_cue(cue);
+            else: {
+                _ = cue;
+            }
         }
     }
 
@@ -100,7 +121,10 @@ audio_apply_settings :: (sfx_on: bool, music_on: bool) {
     g_sfx_enabled.store(if sfx_on then 1 else 0, .release);
     g_music_enabled.store(if music_on then 1 else 0, .release);
     inline match @host.os {
-        case .ios: ios_music_set_on(music_on);
+        case .ios: {
+            if !sfx_on { ios_stop_all_sfx(); }
+            ios_music_set_on(music_on);
+        }
         case .android: {
             mixer_set_sfx_on(sfx_on);
             mixer_set_music_on(music_on);
@@ -120,11 +144,13 @@ audio_apply_settings :: (sfx_on: bool, music_on: bool) {
 audio_on_background :: () {
     inline match @host.os {
         case .ios: {
+            ios_stop_all_sfx();
             if player := g_ios_music { player.pause(); }
         }
         case .android: {
             mixer_set_sfx_on(false);
             mixer_set_music_on(false);
+            mixer_clear_voices();
             android_audio_pause();
         }
         case .macos: {
@@ -160,6 +186,20 @@ audio_on_foreground :: () {
             mixer_set_sfx_on(g_sfx_enabled.load(.acquire) != 0);
             mixer_set_music_on(g_music_enabled.load(.acquire) != 0);
         }
+        else: {}
+    }
+}
+
+audio_shutdown :: () {
+    if g_audio != null { g_audio.loaded = false; }
+    inline match @host.os {
+        case .ios: {
+            ios_stop_all_sfx();
+            if player := g_ios_music { player.stop(); }
+        }
+        case .android: android_audio_shutdown();
+        case .macos:   sdl_audio_shutdown();
+        case .wasm:    sdl_audio_shutdown();
         else: {}
     }
 }
@@ -236,14 +276,31 @@ inline if @host.os == .ios {
         true
     }
 
-    private ios_play_cue :: (cue: AudioCue) {
+    private ios_play_cue_scaled :: (cue: AudioCue, gain: f32, pan: f32) {
         NSLog(nsstring(AUDIO_CUES[cue].name));
-        slot := g_ios_sfx[cue].next;
-        g_ios_sfx[cue].next = (slot + 1) % IOS_SFX_VOICES;
+        pool_n : i64 = if cue == .globe_clink then math.min(IOS_SFX_VOICES, GLOBE_CLINK_MAX_VOICES) else IOS_SFX_VOICES;
+        slot := g_ios_sfx[cue].next % pool_n;
+        g_ios_sfx[cue].next = (slot + 1) % pool_n;
         p := g_ios_sfx[cue].voices[slot] ?? return;
         if p.isPlaying() != 0 { p.stop(); }
+        p.setVolume(math.clamp(IOS_SFX_VOLUME * gain, 0.0 as f32, 1.0 as f32));
+        p.setPan(math.clamp(pan, -1.0 as f32, 1.0 as f32));
         p.setCurrentTime(0.0);
         p.play();
+    }
+
+    private ios_stop_cue :: (cue: AudioCue) {
+        for j in 0..IOS_SFX_VOICES {
+            if p := g_ios_sfx[cue].voices[j] {
+                if p.isPlaying() != 0 { p.stop(); }
+            }
+        }
+    }
+
+    private ios_stop_all_sfx :: () {
+        for i in 0..AUDIO_CUE_COUNT {
+            ios_stop_cue(i as AudioCue);
+        }
     }
 
     private ios_music_init :: () {
@@ -317,5 +374,22 @@ sfx_disco          :: ()           { if g_audio != null { g_audio.play(.disco); 
 sfx_star           :: (idx: i64)   { if g_audio != null { g_audio.play_star(idx); } }
 sfx_unlock         :: ()           { if g_audio != null { g_audio.play(.unlock); } }
 sfx_select         :: ()           { if g_audio != null { g_audio.play(.select); } }
-sfx_low_moves      :: ()           { if g_audio != null { g_audio.play(.low_moves); } }
-sfx_shuffle        :: ()           { if g_audio != null { g_audio.play(.shuffle); } }
+sfx_low_moves        :: ()                { if g_audio != null { g_audio.play(.low_moves); } }
+sfx_shuffle          :: ()                { if g_audio != null { g_audio.play(.shuffle); } }
+sfx_tac_tension      :: ()                { if g_audio != null { g_audio.play(.tac_tension); } }
+sfx_stop_tac_tension :: ()                { if g_audio != null { g_audio.stop(.tac_tension); } }
+sfx_tac_charged      :: ()                { if g_audio != null { g_audio.play(.tac_charged); } }
+sfx_tac_commit1      :: ()                { if g_audio != null { g_audio.play(.tac_commit1); } }
+sfx_tac_commit2      :: ()                { if g_audio != null { g_audio.play(.tac_commit2); } }
+sfx_tac_seat         :: ()                { if g_audio != null { g_audio.play(.tac_seat); } }
+sfx_tac_refused      :: ()                { if g_audio != null { g_audio.play(.tac_refused); } }
+sfx_globe_edge       :: ()                { if g_audio != null { g_audio.play(.globe_edge); } }
+sfx_med_pluck        :: (gain: f32 = 1.0) { if g_audio != null { g_audio.play_scaled(.med_pluck, gain, 0.0); } }
+sfx_med_snap         :: (gain: f32 = 1.0) { if g_audio != null { g_audio.play_scaled(.med_snap, gain, 0.0); } }
+
+sfx_globe_clink :: (vn_abs: f32) {
+    if g_audio == null return;
+    // Scales globe_clink.wav (-8 dB full-velocity bus peak) to the velocity curve.
+    gain := math.pow(10.0 as f32, (synth_globe_clink_level_db(vn_abs) - GLOBE_CLINK_MAX_DB) / 20.0);
+    g_audio.play_scaled(.globe_clink, gain, GLOBE_CLINK_PAN);
+}

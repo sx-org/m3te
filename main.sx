@@ -31,14 +31,22 @@ inline match @host.os {
         @import "modules/platform/sdl3.sx";
     }
     case .android: {
+        @import "modules/std/atomic.sx";
         @import "modules/gpu/gles3.sx";
         @import "modules/platform/android.sx";
         @import "modules/platform/jni_env.sx";
         @import "src/audio/audio_android.sx";
+        @import "src/audio/audio_mixer.sx";
         private gAndroidPlat : *AndroidPlatform = null;
+        private g_android_pause_reset : atomic.Atomic(i64) = .{ value = 0 };
         private g_android_scene : ?string = null;
         private g_android_time : ?f32 = null;
+        private g_android_t_ms : ?f32 = null;
+        private g_android_tips : ?u32 = null;
+        private g_android_motion : ?string = null;
+        private g_android_bench : ?string = null;
         private g_android_annotate : bool = false;
+        private g_android_layout_dump : bool = false;
 
         private FilesContext :: @JniClass("android/content/Context") @extern() {
             getFilesDir :: (self: *Self) -> *JFile;
@@ -59,6 +67,9 @@ inline match @host.os {
 @import "src/audio/haptics.sx";
 @import "src/platform/gyro.sx";
 @import "src/game/levels.sx";
+@import "src/game/guide.sx";
+@import "src/game/globes.sx";
+@import "src/game/medallions.sx";
 @import "src/save/save.sx";
 @import "src/game/session.sx";
 @import "src/views/candy.sx";
@@ -115,9 +126,11 @@ private g_sel    : *BoardSelection = null;
 private g_drag   : *DragInput      = null;
 private g_anim   : *BoardAnim      = null;
 private g_fx     : *BoardFx        = null;
-private g_motion : *GemMotion      = null;
-private g_orient : *OrientAnim     = null;
-private g_ripples : *TouchRipples  = null;
+private g_motion   : *GemMotion       = null;
+private g_orient   : *OrientAnim      = null;
+private g_ripples  : *TouchRipples    = null;
+private g_guide    : *GuideState      = null;
+private g_tactical : *TacticalGesture = null;
 
 private g_hitstop : HitStopState;
 private g_rumble  : RumbleState;
@@ -152,6 +165,45 @@ private g_session : *Session = null;
 private g_applied_seq : ?i64 = null;
 private g_capture : bool = false;
 private g_capture_mode : CaptureViewMode = .normal;
+private g_capture_t_ms : ?f32 = null;
+private g_capture_scene_name : ?string = null;
+private g_layout_dump : bool = false;
+private g_layout_dumped : bool = false;
+
+private DeferredSceneKind :: enum {
+    none;
+    globes_rest;
+    globes_tilt20;
+    globe_stretch80;
+    globe_slack;
+    globes_clink;
+    globe_off;
+    med_pull;
+    med_snap;
+    med_burst_shore;
+    med_burst_glade;
+    med_burst_grove;
+    med_burst_cliffs;
+    med_burst_summit;
+}
+
+private BenchMode :: enum {
+    none;
+    map_active;
+    board_tip;
+    board_plain;
+}
+
+private BENCH_FRAMES :: 600;
+private BENCH_WARMUP :: 30;
+
+private g_deferred_scene : DeferredSceneKind = .none;
+private g_bench_mode     : BenchMode = .none;
+private g_bench_seeded   : bool = false;
+private g_bench_warmup   : i64 = 0;
+private g_bench_count    : i64 = 0;
+private g_bench_done     : bool = false;
+private g_bench_samples  : [BENCH_FRAMES]f32;
 
 private TRANS_DUR :f32: 0.60;
 private g_trans_dir : SlideDir = .idle;
@@ -183,6 +235,9 @@ private start_level :: (i: i64) {
     g_hitstop.reset();
     g_rumble.reset();
     g_motion.reset_landings();
+    if g_tactical != null { g_tactical.reset(); }
+    sfx_stop_tac_tension();
+    if g_guide != null { g_guide.on_level_start(i); }
     if g_swift_state != null {
         g_swift_state.active_slots = 0;
         g_swift_state.extra_count = 0;
@@ -431,7 +486,172 @@ private advance_capture_to :: (target_s: f32) {
     }
 }
 
+private resolve_guide_footprint :: (board: *Board, kind: GuideTipKind, origin: i64, partner: ?i64) -> GuideFootprint {
+    fp := GuideFootprint{ origin = origin, partner = partner };
+    match kind {
+        case .starlance_h: {
+            special_line_cells(board, origin, true, *fp.cells);
+        }
+        case .starlance_v: {
+            special_line_cells(board, origin, false, *fp.cells);
+        }
+        case .nightbloom: {
+            special_blast_cells(board, origin, *fp.cells);
+        }
+        case .glass_swift: {
+            if board.is_active(origin) { fp.cells[origin] = true; }
+            if tgt := special_seeker_target(board, origin) {
+                fp.target = tgt;
+                fp.cells[tgt] = true;
+            }
+        }
+        case .prism_orb: {
+            nb : ?i64 = partner;
+            if nb == null {
+                if c := special_prism_best_neighbor(board, origin) {
+                    nb = Board.idx(c.col, c.row);
+                }
+            }
+            fp.partner = nb;
+            ci : ?i64 = null;
+            if n := nb { ci = gem_color_index(board.cells[n]); }
+            if ci == null { ci = most_common_color(board, null); }
+            fp.color_idx = ci;
+            special_prism_cells(board, origin, ci, *fp.cells);
+        }
+        case .mega_combo: {
+            if p := partner {
+                special_combo_cells(board, origin, p, *fp.cells);
+                if board.is_active(p) { fp.cells[p] = true; }
+            }
+            if board.is_active(origin) { fp.cells[origin] = true; }
+        }
+        else: {}
+    }
+    fp
+}
+
+private tactical_allowed :: () -> bool =>
+    g_session != null and tip_tactical_enabled(g_session.save.seen_tips);
+
+private handle_tactical_events :: (ev: TacticalEvents) {
+    if ev.entered_tension {
+        g_sel.clear();
+        sfx_tac_tension();
+        haptic_soft(0.4);
+    }
+    if ev.left_tension {
+        sfx_stop_tac_tension();
+    }
+    if ev.crossed_q33 {
+        haptic_soft(0.30);
+    }
+    if ev.crossed_q66 {
+        haptic_soft(0.45);
+    }
+    if ev.became_charged {
+        sfx_stop_tac_tension();
+        sfx_tac_charged();
+        haptic_rigid(0.7);
+    }
+    if ev.refused_pulse {
+        g_sel.clear();
+        if g_fx != null { g_fx.tactical.trigger_refused_pulse(); }
+        sfx_tac_refused();
+        haptic_warning();
+    }
+}
+
+private fire_med_pluck :: (p: MedPluckEvent) {
+    gain := 0.72 + 0.28 * math.clamp(p.tau, 0.0, 1.0);
+    match p.kind {
+        case .pull_stretch: sfx_med_pluck(gain);
+        case .release_snap: sfx_med_snap(gain);
+    }
+}
+
+private fire_med_haptic :: (h: MedHapticEvent) {
+    if g_capture return;
+    match h.kind {
+        case .soft:   haptic_soft(h.intensity);
+        case .medium: haptic_medium_at(h.intensity);
+    }
+}
+
+private play_reject_bounce :: (sw: Swap, silent_sfx: bool) {
+    mv := plan_and_commit(g_board, sw.a, sw.b);
+    reset_move_trackers();
+    if g_anim != null {
+        g_anim.begin(mv);
+    } else {
+        mv.deinit();
+    }
+    if !silent_sfx {
+        sfx_bad_swap();
+        haptic_error();
+    }
+    g_sel.clear();
+}
+
+private commit_tactical_swap_move :: (sw: Swap, allow_tactical: bool) {
+    mv := plan_and_commit_tactical(g_board, sw.a, sw.b, allow_tactical);
+    legal := mv.legal;
+    reshuffled := mv.reshuffled;
+    reset_move_trackers();
+    if g_anim != null {
+        g_anim.begin(mv);
+        if g_fx != null { g_fx.begin(*g_anim.move); }
+    } else {
+        mv.deinit();
+        if reshuffled { sfx_shuffle(); }
+    }
+    if legal {
+        if g_guide != null {
+            if g_guide.on_tactical_commit(*g_session.save.seen_tips) and !g_capture {
+                g_session.flush_save();
+            }
+            g_guide.on_board_unsettled();
+        }
+        if g_fx != null {
+            ce := g_fx.tactical.poll_events();
+            if ce.pip_1 {
+                sfx_tac_commit1();
+                if !g_capture { haptic_medium_at(0.8); }
+            }
+            if ce.pip_2 {
+                sfx_tac_commit2();
+                if !g_capture { haptic_medium_at(0.8); }
+            }
+            if ce.seat  { sfx_tac_seat(); }
+        }
+        if !g_capture {
+            st := level_status(g_board);
+            if st == .won {
+                g_session.on_win_immediate(g_board.score, g_board.stars_earned());
+            } else if st == .lost {
+                g_session.on_lose(g_board.score);
+            }
+        }
+    } else {
+        sfx_bad_swap();
+        haptic_error();
+    }
+    g_sel.clear();
+}
+
 private commit_board_action :: (act: MoveAction) {
+    pre_a := Gem.empty;
+    pre_b := Gem.empty;
+    match act {
+        case .swap: |sw| {
+            if g_board.is_active_cell(sw.a.col, sw.a.row) { pre_a = g_board.at(sw.a.col, sw.a.row); }
+            if g_board.is_active_cell(sw.b.col, sw.b.row) { pre_b = g_board.at(sw.b.col, sw.b.row); }
+        }
+        case .activate: |c| {
+            if g_board.is_active(c) { pre_a = g_board.cells[c]; }
+        }
+    }
+
     mv := plan_and_commit_action(g_board, act);
     legal := mv.legal;
     is_heavy := mv.pair_combo != null or mv.finale_triggered;
@@ -442,6 +662,30 @@ private commit_board_action :: (act: MoveAction) {
     };
     play_match := is_swap and mv.pair_combo == null
         and (mv.rounds.len == 0 or mv.rounds.items[0].events.len == 0);
+    if legal and g_guide != null {
+        tips_dirty := false;
+        if is_swap {
+            if mv.pair_combo != null {
+                if g_guide.on_mega_combo_activated(*g_session.save.seen_tips) { tips_dirty = true; }
+            } else if gem_is_special(pre_a) or gem_is_special(pre_b) {
+                if gem_is_special(pre_a) and g_guide.on_special_activated(*g_session.save.seen_tips, pre_a) {
+                    tips_dirty = true;
+                }
+                if gem_is_special(pre_b) and g_guide.on_special_activated(*g_session.save.seen_tips, pre_b) {
+                    tips_dirty = true;
+                }
+            } else {
+                if g_guide.on_matching_swap_committed(*g_session.save.seen_tips) { tips_dirty = true; }
+            }
+        } else if gem_is_special(pre_a) {
+            if g_guide.on_special_activated(*g_session.save.seen_tips, pre_a) { tips_dirty = true; }
+        }
+        g_guide.apply_move_rounds(mv.rounds.items[..]);
+        if tips_dirty and !g_capture {
+            g_session.flush_save();
+        }
+        g_guide.on_board_unsettled();
+    }
     reset_move_trackers();
     if g_anim != null {
         g_anim.begin(mv);
@@ -547,7 +791,7 @@ private build_app :: (root_frame: Frame) -> AppSlide {
         menu_clip := Frame.make(menu_frame.origin.x, menu_frame.origin.y, menu_frame.size.width + 1.0, menu_frame.size.height);
         pages.append(SlidePage{
             view = build_menu(g_session, g_map_state, g_assets, g_safe_insets, menu_frame, clock,
-                !sliding and g_session.in_menu, g_ripples),
+                !sliding and g_session.in_menu, g_ripples, g_guide),
             clip = if sliding then menu_clip else null,
         });
     }
@@ -567,7 +811,7 @@ private build_app :: (root_frame: Frame) -> AppSlide {
                 g_board, g_assets, g_sel, g_anim, g_fx, g_motion, g_orient,
                 g_safe_insets, g_session, g_fps_on, fps,
                 board_frame, !sliding and !g_session.in_menu, b_age, g_drag, g_ripples,
-                *g_hitstop, *g_rumble, g_swift_state, readout_opt),
+                *g_hitstop, *g_rumble, g_swift_state, readout_opt, g_tactical, g_guide),
             clip = if sliding then board_frame else null,
         });
     }
@@ -579,11 +823,19 @@ private board_gesture :: (ev: *InputEvent) -> bool {
     if g_session.in_menu or g_trans_dir != .idle {
         g_drag.clear();
         g_sel.clear();
+        if g_tactical != null and g_tactical.is_active() {
+            g_tactical.reset();
+            sfx_stop_tac_tension();
+        }
         g_banner_skip_pointer = null;
         return false;
     }
     if level_status(g_board) != .in_progress {
         g_drag.clear();
+        if g_tactical != null and g_tactical.is_active() {
+            g_tactical.reset();
+            sfx_stop_tac_tension();
+        }
         if sp := g_banner_skip_pointer {
             match ev {
                 case .pointerMove: |d| {
@@ -640,7 +892,13 @@ private board_gesture :: (ev: *InputEvent) -> bool {
         case .pointerDown: |d| {
             if !accepts_input(g_anim) return false;
             if g_drag.active return false;
-            if g_orient.disp_chip.expand(2.0).contains(d.position) return false;
+            if g_orient.disp_chip.expand(2.0).contains(d.position) {
+                if g_tactical != null and g_tactical.phase == .tap_preview {
+                    g_tactical.reset();
+                    g_sel.clear();
+                }
+                return false;
+            }
             g_drag.begin(d.pointer.value, d.position);
             lay := g_orient.disp_layout;
             if lay.point_to_active_cell(g_board, d.position) != null {
@@ -648,17 +906,146 @@ private board_gesture :: (ev: *InputEvent) -> bool {
             }
         }
         case .pointerMove: |d| {
-            if g_drag.matches(d.pointer.value) { g_drag.move(d.position); }
+            if !g_drag.matches(d.pointer.value) return false;
+            g_drag.move(d.position);
+            lay := g_orient.disp_layout;
+            cs := lay.cell_size;
+            if cs <= 1.0 return false;
+            dx := d.position.x - g_drag.start.x;
+            dy := d.position.y - g_drag.start.y;
+            adx := math.abs(dx);
+            ady := math.abs(dy);
+            allow := tactical_allowed();
+
+            if g_tactical != null and g_tactical.phase == .tap_preview {
+                if math.hypot(dx, dy) >= cs * 0.25 {
+                    g_tactical.reset();
+                }
+            }
+
+            if g_tactical != null and g_tactical.active and g_tactical.pointer == d.pointer.value {
+                if g_tactical.phase == .follow and g_tactical.q <= 0.001 and math.max(adx, ady) >= cs * 0.15 {
+                    want_dx : f32 = 0.0;
+                    want_dy : f32 = 0.0;
+                    if adx >= ady {
+                        want_dx = if dx >= 0.0 then 1.0 else -1.0;
+                    } else {
+                        want_dy = if dy >= 0.0 then 1.0 else -1.0;
+                    }
+                    if want_dx != g_tactical.axis_dx or want_dy != g_tactical.axis_dy {
+                        g_tactical.reset();
+                    }
+                }
+            }
+
+            if g_tactical != null and !g_tactical.is_active() and allow {
+                if math.max(adx, ady) >= cs * 0.15 {
+                    if origin := lay.point_to_active_cell(g_board, g_drag.start) {
+                        dir_c : i64 = 0;
+                        dir_r : i64 = 0;
+                        if adx >= ady {
+                            dir_c = if dx >= 0.0 then 1 else -1;
+                        } else {
+                            dir_r = if dy >= 0.0 then 1 else -1;
+                        }
+                        nc := origin.col + dir_c;
+                        nr := origin.row + dir_r;
+                        if g_board.is_active_cell(nc, nr) {
+                            nbr := Cell{ col = nc, row = nr };
+                            if swap_is_tactical_candidate(g_board, origin, nbr, allow) {
+                                _ = g_tactical.begin_drag(
+                                    d.pointer.value, origin, nbr,
+                                    dir_c as f32, dir_r as f32,
+                                    g_board, allow);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if g_tactical != null and g_tactical.active and g_tactical.pointer == d.pointer.value {
+                d_cells := (dx * g_tactical.axis_dx + dy * g_tactical.axis_dy) / cs;
+                tev := g_tactical.update_drag(d_cells, g_board, allow);
+                handle_tactical_events(tev);
+            }
         }
         case .pointerUp: |d| {
             if !g_drag.matches(d.pointer.value) return false;
             if g_orient.disp_chip.expand(2.0).contains(d.position) {
                 g_drag.clear();
+                if g_tactical != null and (g_tactical.pointer == d.pointer.value or g_tactical.phase == .tap_preview) {
+                    g_tactical.reset();
+                    g_sel.clear();
+                    sfx_stop_tac_tension();
+                }
                 return false;
             }
             start := g_drag.start;
             g_drag.clear();
             lay := g_orient.disp_layout;
+            allow := tactical_allowed();
+            drag_dist := math.hypot(d.position.x - start.x, d.position.y - start.y);
+
+            if g_tactical != null and g_tactical.is_active() and g_tactical.pointer == d.pointer.value {
+                prev_phase := g_tactical.phase;
+                prev_q := g_tactical.q;
+                prev_had_tension := g_tactical.had_tension;
+                prev_d_cells := g_tactical.d_cells;
+                rel_d : f32 = if lay.cell_size > 1.0
+                    then ((d.position.x - start.x) * g_tactical.axis_dx + (d.position.y - start.y) * g_tactical.axis_dy) / lay.cell_size
+                    else prev_d_cells;
+                sfx_stop_tac_tension();
+                res := g_tactical.release(g_board, allow, rel_d);
+                match res.kind {
+                    case .commit: {
+                        if sw := res.swap {
+                            commit_tactical_swap_move(sw, allow);
+                        }
+                        return false;
+                    }
+                    case .reject: {
+                        if prev_phase == .refused {
+                            if sw := res.swap { play_reject_bounce(sw, true); }
+                            return false;
+                        }
+                        intent := swipe_intent_on_board(*lay, g_board, start, d.position);
+                        if sw := res.swap {
+                            same_swipe := if iv := intent { iv.a == sw.a and iv.b == sw.b } else { false };
+                            if prev_phase == .tension or prev_d_cells >= SWIPE_THRESHOLD_FRACTION or same_swipe {
+                                play_reject_bounce(sw, false);
+                                return false;
+                            }
+                        }
+                        if prev_q > 0.001 or prev_had_tension {
+                            g_sel.clear();
+                            return false;
+                        }
+                        if intent == null and drag_dist > lay.cell_size * 0.35 return false;
+                    }
+                    case .none: {}
+                }
+            }
+
+            if g_tactical != null and g_tactical.phase == .tap_preview {
+                tapped : ?Cell = null;
+                if h := lay.point_to_active_cell(g_board, start) {
+                    same_cell := false;
+                    if eh := lay.point_to_active_cell(g_board, d.position) {
+                        same_cell = eh == h;
+                    }
+                    if drag_dist <= lay.cell_size * 0.35 or same_cell {
+                        tapped = h;
+                    }
+                }
+                tev := g_tactical.tap_preview_tap(tapped, g_board, allow);
+                handle_tactical_events(tev);
+                if sw := tev.commit_swap {
+                    commit_tactical_swap_move(sw, allow);
+                } else {
+                    g_sel.clear();
+                }
+                return false;
+            }
 
             if intent := swipe_intent_on_board(*lay, g_board, start, d.position) {
                 commit_board_action(.swap(intent));
@@ -666,7 +1053,6 @@ private board_gesture :: (ev: *InputEvent) -> bool {
             }
 
             if hit := lay.point_to_active_cell(g_board, start) {
-                drag_dist := math.hypot(d.position.x - start.x, d.position.y - start.y);
                 same_cell := false;
                 if eh := lay.point_to_active_cell(g_board, d.position) {
                     same_cell = eh == hit;
@@ -685,6 +1071,12 @@ private board_gesture :: (ev: *InputEvent) -> bool {
                         return false;
                     }
                     if math.abs(hit.col - g_sel.cell.col) + math.abs(hit.row - g_sel.cell.row) == 1 {
+                        if g_tactical != null and swap_is_tactical_candidate(g_board, g_sel.cell, hit, allow) {
+                            tev := g_tactical.try_tap_preview(g_sel.cell, hit, g_board, allow);
+                            handle_tactical_events(tev);
+                            g_sel.clear();
+                            return false;
+                        }
                         commit_board_action(.swap(Swap{ a = g_sel.cell, b = hit }));
                         return false;
                     }
@@ -699,6 +1091,10 @@ private board_gesture :: (ev: *InputEvent) -> bool {
         }
         case .pointerCancel: |d| {
             if g_drag.matches(d.pointer.value) { g_drag.clear(); }
+            if g_tactical != null and g_tactical.pointer == d.pointer.value {
+                g_tactical.reset();
+                sfx_stop_tac_tension();
+            }
         }
         else: {}
     }
@@ -729,6 +1125,244 @@ private env_flag_on :: (name: string) -> bool {
     false
 }
 
+private parse_u32_mask :: (s: string) -> ?u32 {
+    v0 := strconv.parseInt(u32, s, 0) catch {
+        v16 := strconv.parseInt(u32, s, 16) catch return null;
+        return v16;
+    };
+    v0
+}
+
+private parse_bench_mode :: (s: string) -> BenchMode {
+    if s == "map_active"  return .map_active;
+    if s == "board_tip"   return .board_tip;
+    if s == "board_plain" return .board_plain;
+    .none
+}
+
+private bench_mode_name :: (m: BenchMode) -> string => match m {
+    case .map_active:  "map_active";
+    case .board_tip:   "board_tip";
+    case .board_plain: "board_plain";
+    case .none:        "none";
+};
+
+private format_bench_ms :: (label: string, ms: f32) -> string {
+    c := math.max(0, (ms * 100.0 + 0.5) as i64);
+    rem := c % 100;
+    if rem < 10 return format("{}={}.0{}", label, c / 100, rem);
+    format("{}={}.{}", label, c / 100, rem)
+}
+
+private finish_bench_report :: (plat: Platform) {
+    sorted := g_bench_samples;
+    for i in 1..BENCH_FRAMES {
+        key := sorted[i];
+        j := i - 1;
+        while j >= 0 and sorted[j] > key {
+            sorted[j + 1] = sorted[j];
+            j -= 1;
+        }
+        sorted[j + 1] = key;
+    }
+    sum : f64 = 0.0;
+    for i in 0..BENCH_FRAMES { sum += sorted[i] as f64; }
+    mean_ms := (sum / (BENCH_FRAMES as f64)) as f32;
+    p95_ms := sorted[(BENCH_FRAMES * 95) / 100 - 1];
+    max_ms := sorted[BENCH_FRAMES - 1];
+
+    mean_s := format_bench_ms("mean_ms", mean_ms);
+    defer context.allocator.free(mean_s);
+    p95_s := format_bench_ms("p95_ms", p95_ms);
+    defer context.allocator.free(p95_s);
+    max_s := format_bench_ms("max_ms", max_ms);
+    defer context.allocator.free(max_s);
+    line := format("[BENCH] mode={} frames={} {} {} {}",
+        bench_mode_name(g_bench_mode), BENCH_FRAMES, mean_s, p95_s, max_s);
+    defer context.allocator.free(line);
+
+    inline if @host.os == .android {
+        mx_log(line);
+    } else {
+        print("{}\n", line);
+    }
+
+    inline if @host.os != .ios and @host.os != .android and @host.os != .wasm {
+        plat.stop();
+    }
+}
+
+private finalize_med_burst_scene :: (root_frame: Frame, lv: i64) {
+    anchors_map : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    map_node_anchors_map(root_frame, *anchors_map, *radii, g_session);
+    s := map_med_scale(root_frame);
+    g_map_state.medallions.reset();
+    g_map_state.medallions.release_from_offset(lv, anchors_map[lv - 1], Point{ x = 33.7 * s, y = 0.0 }, s);
+
+    if t_ms := g_capture_t_ms {
+        if t_ms > 90.0 {
+            steps := math.max(0, math.round((t_ms / 1000.0) / MED_FIXED_DT) as i64);
+            for k in 0..steps {
+                _ = g_map_state.medallions.step_fixed(s);
+            }
+            return;
+        }
+    }
+
+    // Step to exact anchor crossing (~62 ms), then bloom burst particles while preserving the crossing pose.
+    for _ in 0..48 {
+        ev := g_map_state.medallions.step_fixed(s);
+        if ev.burst_count > 0 break;
+    }
+    saved_node := g_map_state.medallions.nodes[lv - 1];
+    for k in 0..34 {
+        _ = g_map_state.medallions.step_fixed(s);
+    }
+    g_map_state.medallions.nodes[lv - 1] = saved_node;
+}
+
+private finalize_deferred_scene :: (root_frame: Frame) {
+    if g_deferred_scene == .none return;
+    kind := g_deferred_scene;
+    g_deferred_scene = .none;
+
+    match kind {
+        case .globes_rest: {
+            g_map_state.globes.reset(root_frame);
+        }
+        case .globe_off: {
+            g_map_state.globes.reset(root_frame);
+        }
+        case .globes_tilt20: {
+            g_map_state.globes.reset(root_frame);
+            if !gyro_has_script() { gyro_set_script("tilt20"); }
+            target_s := (g_capture_t_ms ?? 2000.0) / 1000.0;
+            steps := math.max(0, math.round(target_s / GLOBE_FIXED_DT) as i64);
+            for k in 0..steps {
+                gyro_set_script_time((k as f32) * GLOBE_FIXED_DT);
+                _ = g_map_state.globes.step_fixed(gyro_sample(false), false);
+            }
+        }
+        case .globe_stretch80: {
+            g_map_state.globes.reset(root_frame);
+            s := g_map_state.globes.scale;
+            g0 := g_map_state.globes.globes[GLOBE_SFX];
+            ang : f32 = -18.0 * math.DEG2RAD;
+            l_pull := g0.rest_len + GLOBE_STRETCH_SOFT * s;
+            pos := Point{
+                x = g0.anchor.x + math.sin(ang) * l_pull,
+                y = g0.anchor.y + math.cos(ang) * l_pull,
+            };
+            g_map_state.globes.set_stretch_preview(GLOBE_SFX, pos);
+        }
+        case .globe_slack: {
+            g_map_state.globes.reset(root_frame);
+            s := g_map_state.globes.scale;
+            g0 : *Globe = *g_map_state.globes.globes[GLOBE_SFX];
+            init_pos := Point{ x = g0.anchor.x - 28.0 * s, y = g0.anchor.y + 86.0 * s };
+            init_vel := Point{ x = -340.0 * s, y = -560.0 * s };
+            g_map_state.globes.set_slack_preview(GLOBE_SFX, init_pos, init_vel);
+            target_s := (g_capture_t_ms ?? 50.0) / 1000.0;
+            steps := math.max(1, math.round(target_s / GLOBE_FIXED_DT) as i64);
+            motion := MotionSample{};
+            for k in 0..steps {
+                _ = g_map_state.globes.step_fixed(motion, false);
+            }
+            g_map_state.globes.set_slack_preview(GLOBE_SFX, g0.pos, g0.vel);
+        }
+        case .globes_clink: {
+            g_map_state.globes.reset(root_frame);
+            s := g_map_state.globes.scale;
+            g0 : *Globe = *g_map_state.globes.globes[GLOBE_SFX];
+            g1 : *Globe = *g_map_state.globes.globes[GLOBE_MUSIC];
+            r_s := GLOBE_RADIUS * s;
+            mid_y := (g0.pos.y + g1.pos.y) * 0.5;
+            mid_x := (g0.anchor.x + g1.anchor.x) * 0.5 - 6.0 * s;
+            g0.pos = Point{ x = mid_x - r_s - 0.5 * s, y = mid_y };
+            g1.pos = Point{ x = mid_x + r_s + 0.5 * s, y = mid_y };
+            // Symmetric approach at |vn| = 645 pt/s so neither globe reaches the right edge before @90 ms.
+            g0.vel = Point{ x = 330.0 * s, y = 0.0 };
+            g1.vel = Point{ x = -330.0 * s, y = 0.0 };
+            g0.asleep = false;
+            g1.asleep = false;
+            motion := MotionSample{};
+            for _ in 0..24 {
+                ev := g_map_state.globes.step_fixed(motion, false);
+                if ev.clink != null break;
+            }
+            target_ms := g_capture_t_ms ?? 90.0;
+            if target_ms > 0.0 {
+                extra := math.max(0, math.round((target_ms / 1000.0) / GLOBE_FIXED_DT) as i64);
+                for k in 0..extra {
+                    _ = g_map_state.globes.step_fixed(motion, false);
+                }
+            }
+        }
+        case .med_pull: {
+            anchors_map : [LEVEL_COUNT]Point;
+            radii : [LEVEL_COUNT]f32;
+            map_node_anchors_map(root_frame, *anchors_map, *radii, g_session);
+            s := map_med_scale(root_frame);
+            lv : i64 = 8;
+            ang : f32 = 45.0 * math.DEG2RAD;
+            f_delta := Point{ x = 90.0 * s * math.cos(ang), y = 90.0 * s * math.sin(ang) };
+            g_map_state.medallions.reset();
+            g_map_state.medallions.set_pull_preview(lv, anchors_map[lv - 1], f_delta, s);
+            g_map_state.medallions.active_level = lv;
+            anchor_screen := Point{
+                x = anchors_map[lv - 1].x,
+                y = anchors_map[lv - 1].y - g_map_state.scroll_y,
+            };
+            g_map_state.pull_finger_marker = anchor_screen.add(f_delta);
+        }
+        case .med_snap: {
+            anchors_map : [LEVEL_COUNT]Point;
+            radii : [LEVEL_COUNT]f32;
+            map_node_anchors_map(root_frame, *anchors_map, *radii, g_session);
+            s := map_med_scale(root_frame);
+            lv : i64 = 8;
+            g_map_state.medallions.reset();
+            g_map_state.medallions.release_from_offset(lv, anchors_map[lv - 1], Point{ x = 33.7 * s, y = 0.0 }, s);
+            target_s := (g_capture_t_ms ?? 121.0) / 1000.0;
+            steps := math.max(0, math.round(target_s / MED_FIXED_DT) as i64);
+            for k in 0..steps {
+                _ = g_map_state.medallions.step_fixed(s);
+            }
+        }
+        case .med_burst_shore:  finalize_med_burst_scene(root_frame, 2);
+        case .med_burst_glade:  finalize_med_burst_scene(root_frame, 5);
+        case .med_burst_grove:  finalize_med_burst_scene(root_frame, 8);
+        case .med_burst_cliffs: finalize_med_burst_scene(root_frame, 11);
+        case .med_burst_summit: finalize_med_burst_scene(root_frame, 14);
+        case .none: {}
+    }
+}
+
+private seed_bench_layout :: (root_frame: Frame) {
+    if g_bench_seeded or g_bench_mode == .none return;
+    g_bench_seeded = true;
+    if g_bench_mode == .map_active {
+        g_map_state.focus_level(8, root_frame, false);
+        g_map_state.globes.reset(root_frame);
+        s := g_map_state.globes.scale;
+        g_map_state.globes.globes[GLOBE_SFX].vel = Point{ x = 420.0 * s, y = 40.0 * s };
+        g_map_state.globes.globes[GLOBE_SFX].asleep = false;
+        g_map_state.globes.globes[GLOBE_MUSIC].vel = Point{ x = -380.0 * s, y = -30.0 * s };
+        g_map_state.globes.globes[GLOBE_MUSIC].asleep = false;
+
+        anchors_map : [LEVEL_COUNT]Point;
+        radii : [LEVEL_COUNT]f32;
+        map_node_anchors_map(root_frame, *anchors_map, *radii, g_session);
+        ms := map_med_scale(root_frame);
+        ang : f32 = 45.0 * math.DEG2RAD;
+        f_delta := Point{ x = 90.0 * ms * math.cos(ang), y = 90.0 * ms * math.sin(ang) };
+        g_map_state.medallions.reset();
+        g_map_state.medallions.set_pull_preview(8, anchors_map[7], f_delta, ms);
+        g_map_state.medallions.active_level = 8;
+    }
+}
+
 private illegal_swaps :: (board: *Board) -> List(Swap) {
     result := List(Swap){};
     for row in 0..BOARD_ROWS {
@@ -750,6 +1384,94 @@ private illegal_swaps :: (board: *Board) -> List(Swap) {
         }
     }
     result
+}
+
+private is_med_socket_scene :: (scene: string) -> bool =>
+    scene == "med_socket_shore"
+        or scene == "med_socket_glade"
+        or scene == "med_socket_grove"
+        or scene == "med_socket_cliffs"
+        or scene == "med_socket_summit";
+
+private emit_g3_layout_dump :: (root_frame: Frame, dpi: f32) {
+    scene := g_capture_scene_name ?? (if g_session.in_menu then "menu" else "board");
+    base := format("[G3_LAYOUT] scene={} vp={:.1f}x{:.1f} dpi={:.2f} safe_top={:.1f}",
+        scene, root_frame.size.width, root_frame.size.height, dpi, g_safe_insets.top);
+    defer context.allocator.free(base);
+
+    line : string = "";
+    if g_session.in_menu {
+        g0 := g_map_state.globes.globes[GLOBE_SFX];
+        g1 := g_map_state.globes.globes[GLOBE_MUSIC];
+        err0 := globe_eyelet_pos(*g_map_state.globes, GLOBE_SFX)
+            .distance(globe_cord_end_pos(*g_map_state.globes, GLOBE_SFX));
+        err1 := globe_eyelet_pos(*g_map_state.globes, GLOBE_MUSIC)
+            .distance(globe_cord_end_pos(*g_map_state.globes, GLOBE_MUSIC));
+        cord_err := math.max(err0, err1);
+        globes_s := format("g0_rel=({:.2f},{:.2f}) g1_rel=({:.2f},{:.2f}) cord_err={:.3f}",
+            g0.pos.x - g0.anchor.x, g0.pos.y - g0.anchor.y,
+            g1.pos.x - g1.anchor.x, g1.pos.y - g1.anchor.y,
+            cord_err);
+        defer context.allocator.free(globes_s);
+
+        if scene == "tip_map_start" {
+            s_med := map_med_scale(root_frame);
+            l1_pos := map_level_node_screen_pos(1, root_frame, g_map_state.scroll_y)
+                .add(g_map_state.medallions.nodes[0].u);
+            l1_r := map_node_radius(g_session, 1, s_med);
+            hole := guide_map_start_hole(l1_pos, s_med);
+            hole_off := Point{ x = hole.cx, y = hole.cy }.distance(l1_pos);
+            line = format("{} {} l1_r={:.2f} hole_off={:.3f}", base, globes_s, l1_r, hole_off);
+        } else if scene == "med_pull" {
+            lv := g_map_state.medallions.active_level ?? 8;
+            nd := g_map_state.medallions.node(lv);
+            line = format("{} {} med_lv={} pull_u=({:.2f},{:.2f}) tau={:.3f}",
+                base, globes_s, lv, nd.u.x, nd.u.y, nd.tau);
+        } else if is_med_socket_scene(scene) {
+            anchors_map : [LEVEL_COUNT]Point;
+            radii : [LEVEL_COUNT]f32;
+            map_node_anchors_map(root_frame, *anchors_map, *radii, g_session);
+            med_r := radii[math.clamp(g_initial_map_focus, 1, LEVEL_COUNT) - 1];
+            max_err : f32 = 0.0;
+            for seg in 0..(LEVEL_COUNT - 1) {
+                da := map_segment_gate_dir(*anchors_map, *radii, seg, false);
+                ga := compute_socket_gate(level(seg + 1).zone, anchors_map[seg], radii[seg], da);
+                ea := math.max(ga.post_l_rim_err, ga.post_r_rim_err);
+                if ea > max_err { max_err = ea; }
+                db := map_segment_gate_dir(*anchors_map, *radii, seg, true);
+                gb := compute_socket_gate(level(seg + 2).zone, anchors_map[seg + 1], radii[seg + 1], db);
+                eb := math.max(gb.post_l_rim_err, gb.post_r_rim_err);
+                if eb > max_err { max_err = eb; }
+            }
+            line = format("{} {} med_r={:.2f} max_gate_err={:.4f}", base, globes_s, med_r, max_err);
+        } else {
+            line = format("{} {}", base, globes_s);
+        }
+    } else {
+        lay := g_orient.disp_layout;
+        grid := lay.grid_frame();
+        cs := lay.cell_size;
+        grid_rel_w : f32 = if cs > 0.0 then grid.size.width / cs else 0.0;
+        mrect := board_moves_counter_rect(lay, g_orient.disp_hud);
+        counter_dx := mrect.midX() - grid.maxX();
+        lit_count : i64 = 0;
+        if g_guide != null {
+            lit : [BOARD_CELLS]bool;
+            guide_lit_cells(g_guide, *lit);
+            for i in 0..BOARD_CELLS {
+                if lit[i] { lit_count += 1; }
+            }
+        }
+        line = format("{} cell={:.2f} grid_rel_w={:.2f} counter_dx={:.2f} hole_cells={}",
+            base, cs, grid_rel_w, counter_dx, lit_count);
+    }
+    defer context.allocator.free(line);
+
+    inline if @host.os == .android {
+        mx_log(line);
+    } else {
+        print("{}\n", line);
+    }
 }
 
 private render_scene :: () {
@@ -786,6 +1508,10 @@ private frame :: () {
     g_viewport_h = fc.viewportH;
     g_safe_insets = plat.safeInsets();
 
+    reduce_motion := plat.reduceMotion();
+    g_root.reduceMotion = reduce_motion;
+    if g_guide != null { g_guide.reduce_motion = reduce_motion; }
+
     if g_fps_on and g_delta_time > 0.0 {
         g_fps_avg_dt = g_fps_avg_dt * FPS_DT_SMOOTH + g_delta_time * (1.0 - FPS_DT_SMOOTH);
     }
@@ -800,8 +1526,22 @@ private frame :: () {
         size = Size{ width = g_viewport_w, height = g_viewport_h },
     };
 
+    inline if @host.os == .android {
+        if g_android_pause_reset.swap(0, .acqRel) != 0 {
+            g_map_state.stop_all_pointers(map_med_scale(root_frame));
+            g_drag.clear();
+            g_sel.clear();
+            if g_tactical != null { g_tactical.reset(); }
+            g_banner_skip_pointer = null;
+            sfx_stop_tac_tension();
+        }
+    }
+
     if !g_map_seeded and root_frame.size.width > 0.0 and root_frame.size.height > 0.0 {
         g_map_state.focus_level(g_initial_map_focus, root_frame, false);
+        g_map_state.globes.reset(root_frame);
+        finalize_deferred_scene(root_frame);
+        seed_bench_layout(root_frame);
         g_map_seeded = true;
     }
 
@@ -813,6 +1553,12 @@ private frame :: () {
             }
             case .background: {
                 g_in_background = true;
+                g_map_state.stop_all_pointers(map_med_scale(root_frame));
+                g_drag.clear();
+                g_sel.clear();
+                if g_tactical != null { g_tactical.reset(); }
+                g_banner_skip_pointer = null;
+                sfx_stop_tac_tension();
                 audio_on_background();
                 gyro_on_background();
                 if g_session != null and !g_capture { g_session.flush_save(); }
@@ -824,13 +1570,19 @@ private frame :: () {
             }
             case .input: |ie| {
                 input_ev := ie;
-                inline if @host.os != .ios and @host.os != .wasm {
+                inline if @host.os != .ios and @host.os != .wasm and @host.os != .android {
                     match input_ev {
                         case .keyUp: |e| {
                             if e.logical == .escape { plat.stop(); }
                         }
                         else: {}
                     }
+                }
+                match input_ev {
+                    case .pointerDown: {
+                        if g_guide != null { g_guide.yield(); }
+                    }
+                    else: {}
                 }
                 if g_trans_dir != .idle {
                     match input_ev {
@@ -839,49 +1591,176 @@ private frame :: () {
                         else: {}
                     }
                 } else {
+                    map_clock := if g_motion != null then g_motion.clock else 0.0;
                     match input_ev {
                         case .pointerDown: |d| {
                             if g_ripples != null and !g_capture {
-                                rc_clock := if g_motion != null then g_motion.clock else 0.0;
-                                g_ripples.spawn(d.position, rc_clock);
+                                g_ripples.spawn(d.position, map_clock);
                             }
                         }
                         else: {}
                     }
                     push_to_ui := true;
                     if g_session.in_menu {
+                        med_s := map_med_scale(root_frame);
                         if g_session.selected_preview_level == null {
                             match input_ev {
                                 case .pointerDown: |d| {
-                                    if menu_chrome_contains(root_frame, g_safe_insets,
-                                        g_map_state.sfx_pend.angle, g_map_state.mus_pend.angle, d.position) {
-                                        g_map_state.drag_moved = 0.0;
-                                        g_map_state.dragging = false;
-                                        g_map_state.pointer = null;
+                                    if g_map_state.globes.on_pointer_down(d.pointer.value, d.position, map_clock, root_frame) {
+                                        push_to_ui = false;
+                                    } else if g_map_state.dragging {
+                                        push_to_ui = false;
                                     } else {
-                                        g_map_state.on_pointer_down(d.pointer.value, d.position.y);
+                                        mask := map_mask_bounds(root_frame, g_safe_insets);
+                                        in_mask := d.position.y >= mask.origin.y and d.position.y <= mask.maxY();
+                                        if in_mask {
+                                            anchors_map : [LEVEL_COUNT]Point;
+                                            radii : [LEVEL_COUNT]f32;
+                                            map_node_anchors_map(root_frame, *anchors_map, *radii, g_session);
+                                            down_out := g_map_state.medallions.on_pointer_down(
+                                                d.pointer.value, d.position,
+                                                g_map_state.scroll_y, g_map_state.scroll_vel,
+                                                anchors_map[0..LEVEL_COUNT], radii[0..LEVEL_COUNT],
+                                                g_session.unlocked(), med_s);
+                                            match down_out {
+                                                case .caught_scroll: {
+                                                    g_map_state.on_catch_scroll_down(d.pointer.value, d.position.y);
+                                                    push_to_ui = false;
+                                                }
+                                                case .claimed_press: {
+                                                    if !g_map_state.dragging {
+                                                        g_map_state.auto_scroll_target = null;
+                                                        g_map_state.scroll_vel = 0.0;
+                                                    }
+                                                    push_to_ui = false;
+                                                }
+                                                case .not_medallion: {
+                                                    if g_map_state.medallions.phase == .idle or g_map_state.medallions.phase == .pull {
+                                                        g_map_state.on_pointer_down(d.pointer.value, d.position.y);
+                                                    } else {
+                                                        push_to_ui = false;
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            can_scroll := g_map_state.medallions.phase == .idle or g_map_state.medallions.phase == .pull;
+                                            if can_scroll and math.abs(g_map_state.scroll_vel) > MED_CATCH_VEL * med_s {
+                                                g_map_state.on_catch_scroll_down(d.pointer.value, d.position.y);
+                                                push_to_ui = false;
+                                            } else if can_scroll {
+                                                g_map_state.on_pointer_down(d.pointer.value, d.position.y);
+                                            } else {
+                                                push_to_ui = false;
+                                            }
+                                        }
                                     }
                                 }
                                 case .pointerMove: |d| {
-                                    g_map_state.on_pointer_move(d.pointer.value, d.position.y, g_delta_time);
+                                    if g_map_state.globes.on_pointer_move(d.pointer.value, d.position, map_clock) {
+                                        push_to_ui = false;
+                                    } else if g_map_state.medallions.active_pointer == d.pointer.value {
+                                        mov := g_map_state.medallions.on_pointer_move(
+                                            d.pointer.value, d.position, g_map_state.scroll_y, 0.0, med_s);
+                                        if pl := mov.pluck { fire_med_pluck(pl); }
+                                        if ha := mov.haptic { fire_med_haptic(ha); }
+                                        match mov.kind {
+                                            case .handoff_to_scroll: {
+                                                g_map_state.map_scroll_to_medallion_handoff(
+                                                    d.pointer.value, d.position.y, mov.total_dy,
+                                                    g_delta_time, mov.press_elapsed);
+                                            }
+                                            case .scroll_active: {
+                                                g_map_state.on_pointer_move(d.pointer.value, d.position.y, g_delta_time);
+                                            }
+                                            else: {}
+                                        }
+                                        push_to_ui = false;
+                                    } else {
+                                        g_map_state.on_pointer_move(d.pointer.value, d.position.y, g_delta_time);
+                                        if g_map_state.dragging and g_map_state.pointer == d.pointer.value {
+                                            g_map_state.medallions.sync_pull_scroll(g_map_state.scroll_y, med_s);
+                                        }
+                                    }
                                 }
                                 case .pointerUp: |d| {
-                                    if g_map_state.on_pointer_up(d.pointer.value) {
-                                        g_root.queue.push(.pointerCancel(d));
-                                        push_to_ui = false;
+                                    grev := g_map_state.globes.on_pointer_up(d.pointer.value, d.position, map_clock);
+                                    match grev {
+                                        case .toggle: |gidx| {
+                                            if gidx == GLOBE_SFX {
+                                                g_session.toggle_sfx();
+                                            } else {
+                                                g_session.toggle_music();
+                                            }
+                                            audio_apply_settings(
+                                                g_session.save.sfx_on and !g_capture,
+                                                g_session.save.music_on and !g_capture);
+                                            if !g_capture { haptic_tap(); }
+                                            sfx_ui_tap();
+                                            push_to_ui = false;
+                                        }
+                                        case .catch_release: { push_to_ui = false; }
+                                        case .drag_release:  { push_to_ui = false; }
+                                        case .none: {
+                                            if g_map_state.medallions.active_pointer == d.pointer.value {
+                                                was_scroll_owner := g_map_state.pointer == d.pointer.value;
+                                                uout := g_map_state.medallions.on_pointer_up(
+                                                    d.pointer.value, g_session.unlocked(), med_s);
+                                                if was_scroll_owner {
+                                                    _ = g_map_state.on_pointer_up(d.pointer.value);
+                                                }
+                                                match uout {
+                                                    case .open_crest: |lv| {
+                                                        g_map_state.stop_all_pointers(med_s);
+                                                        if !g_capture { haptic_tap(); }
+                                                        sfx_ui_tap();
+                                                        g_session.selected_preview_level = lv;
+                                                        if g_guide != null {
+                                                            if g_guide.on_crest_opened(
+                                                                *g_session.save.seen_tips,
+                                                                map_node_is_current(g_session, lv),
+                                                            ) and !g_capture {
+                                                                g_session.flush_save();
+                                                            }
+                                                        }
+                                                    }
+                                                    case .locked_shake: {
+                                                        if !g_capture { haptic_error(); }
+                                                        sfx_bad_swap();
+                                                    }
+                                                    case .pull_released: {}
+                                                    case .none: {}
+                                                }
+                                                push_to_ui = false;
+                                            } else if g_map_state.on_pointer_up(d.pointer.value) {
+                                                g_root.queue.push(.pointerCancel(d));
+                                                push_to_ui = false;
+                                            }
+                                        }
                                     }
                                 }
                                 case .pointerCancel: |d| {
-                                    g_map_state.on_pointer_cancel(d.pointer.value);
+                                    if g_map_state.globes.on_pointer_cancel(d.pointer.value) {
+                                        push_to_ui = false;
+                                    } else if g_map_state.medallions.active_pointer == d.pointer.value {
+                                        g_map_state.medallions.on_pointer_cancel(d.pointer.value, med_s);
+                                        g_map_state.on_pointer_cancel(d.pointer.value);
+                                        push_to_ui = false;
+                                    } else {
+                                        g_map_state.on_pointer_cancel(d.pointer.value);
+                                    }
                                 }
                                 case .scroll: |s| {
+                                    if g_guide != null { g_guide.yield(); }
                                     g_map_state.on_wheel(s.delta.y, root_frame);
+                                    g_map_state.medallions.sync_pull_scroll(g_map_state.scroll_y, med_s);
                                 }
                                 else: {}
                             }
-                        } else {
-                            g_map_state.dragging = false;
-                            g_map_state.pointer = null;
+                        } else if g_map_state.dragging
+                            or g_map_state.globes.has_active_pointer()
+                            or g_map_state.medallions.active_pointer != null
+                        {
+                            g_map_state.stop_all_pointers(med_s);
                         }
                     } else {
                         if board_gesture(*input_ev) {
@@ -937,7 +1816,28 @@ private frame :: () {
 
     if !g_session.in_menu {
         if !pinned {
+            if g_tactical != null and g_tactical.is_active() {
+                if level_status(g_board) == .in_progress {
+                    tev := g_tactical.tick(g_delta_time, g_board, tactical_allowed());
+                    handle_tactical_events(tev);
+                } else {
+                    g_tactical.reset();
+                    sfx_stop_tac_tension();
+                }
+            }
             step_board_simulation(g_delta_time, true);
+            ce := g_fx.tactical.poll_events();
+            if ce.pip_1 {
+                sfx_tac_commit1();
+                if !g_capture { haptic_medium_at(0.8); }
+            }
+            if ce.pip_2 {
+                sfx_tac_commit2();
+                if !g_capture { haptic_medium_at(0.8); }
+            }
+            if ce.seat {
+                sfx_tac_seat();
+            }
         }
 
         if g_anim != null and (g_anim.active or g_anim_prev_active) and g_anim.move.rounds.len > 0 {
@@ -1002,12 +1902,12 @@ private frame :: () {
     clock := if g_motion != null then g_motion.clock else 0.0;
 
     if g_session.in_menu != g_prev_in_menu {
-        g_map_state.dragging = false;
-        g_map_state.drag_moved = 0.0;
-        g_map_state.pointer = null;
+        g_map_state.stop_all_pointers(map_med_scale(root_frame));
         g_drag.clear();
         g_sel.clear();
+        if g_tactical != null { g_tactical.reset(); }
         g_banner_skip_pointer = null;
+        sfx_stop_tac_tension();
 
         g_trans_dir = if g_session.in_menu then .to_menu else .to_game;
         g_trans_t0 = clock;
@@ -1022,23 +1922,29 @@ private frame :: () {
             g_banner_prev_up = true;
             if u := g_session.just_unlocked_level {
                 g_pending_unlock_level = u;
+                g_map_state.arm_pending_unlock(u);
                 g_session.just_unlocked_level = null;
             }
             g_map_state.focus_level(g_session.level, root_frame, true);
+            if g_guide != null { g_guide.on_map_entered(); }
         } else {
             g_pending_unlock_level = null;
             if g_orient != null { g_orient.seeded = false; }
         }
     }
 
+    gyro_set_map_visible(
+        g_session.in_menu and g_session.selected_preview_level == null
+        and !reduce_motion and !gyro_has_script());
+
     if g_trans_dir != .idle and (clock - g_trans_t0) / TRANS_DUR >= 1.0 {
         g_trans_dir = .idle;
     }
 
     if g_session.in_menu and g_trans_dir == .idle {
-        if u := g_pending_unlock_level {
+        if g_pending_unlock_level != null {
             g_pending_unlock_level = null;
-            g_map_state.begin_unlock_anim(u, clock, root_frame);
+            g_map_state.start_pending_unlock(clock, root_frame);
             sfx_unlock();
             if !g_capture { haptic_success(); }
         }
@@ -1079,12 +1985,74 @@ private frame :: () {
 
     if (g_session.in_menu or g_trans_dir != .idle) and !pinned {
         g_map_state.tick(g_delta_time, root_frame, clock);
+        gyro_tick(g_delta_time);
+        gev := g_map_state.globes.step(g_delta_time, root_frame, gyro_sample(reduce_motion), reduce_motion);
+        if c := gev.clink {
+            sfx_globe_clink(c.speed);
+            if !g_capture {
+                if h := c.haptic_intensity { haptic_rigid(h); }
+            }
+        }
+        if gev.edge != null {
+            sfx_globe_edge();
+            if !g_capture { haptic_soft(0.3); }
+        }
+        if g_bench_mode == .map_active and g_map_state.globes.is_asleep() {
+            s := g_map_state.globes.scale;
+            g_map_state.globes.globes[GLOBE_SFX].vel = Point{ x = 420.0 * s, y = 40.0 * s };
+            g_map_state.globes.globes[GLOBE_SFX].asleep = false;
+            g_map_state.globes.globes[GLOBE_MUSIC].vel = Point{ x = -380.0 * s, y = -30.0 * s };
+            g_map_state.globes.globes[GLOBE_MUSIC].asleep = false;
+        }
+        med_s := map_med_scale(root_frame);
+        mev := g_map_state.medallions.tick(g_delta_time, med_s, g_map_state.scroll_y);
+        for k in 0..mev.pluck_count { fire_med_pluck(mev.plucks[k]); }
+        for k in 0..mev.haptic_count { fire_med_haptic(mev.haptics[k]); }
     }
 
-    if !pinned {
-        gyro_tick(g_delta_time);
-        if g_map_state != null {
-            g_map_state.tick_charms(g_delta_time, gyro_gravity_angle(), gyro_rotation_z(), clock);
+    if !pinned and g_guide != null and g_trans_dir == .idle {
+        if g_session.in_menu {
+            mctx := GuideMapContext{
+                map_visible = g_session.selected_preview_level == null,
+                map_settled = g_map_state.is_settled(),
+                level1_current = map_node_is_current(g_session, 1),
+                total_stars = g_session.total_stars(),
+                crest_open = g_session.selected_preview_level != null,
+                crest_settled = g_session.selected_preview_level != null,
+            };
+            gres := g_guide.tick_map(g_delta_time, *g_session.save.seen_tips, *mctx);
+            if gres.marked_bit != null and !g_capture {
+                g_session.flush_save();
+            }
+        } else if level_status(g_board) == .in_progress {
+            cascade_running := g_anim != null and g_anim.active;
+            if cascade_running {
+                g_guide.on_board_unsettled();
+            }
+            tac_tension := g_tactical != null
+                and (g_tactical.phase == .tension or g_tactical.phase == .charged);
+            tac_q : f32 = if tac_tension then g_tactical.q else 0.0;
+            tac_a : ?i64 = if tac_tension then Board.idx(g_tactical.origin.col, g_tactical.origin.row) else null;
+            tac_b : ?i64 = if tac_tension then Board.idx(g_tactical.neighbor.col, g_tactical.neighbor.row) else null;
+            bctx := GuideBoardContext{
+                board = g_board,
+                level = g_session.level,
+                moves_remaining = g_board.moves_remaining(),
+                settled = !cascade_running and g_trans_dir == .idle and !g_drag.active
+                    and (g_tactical == null or !g_tactical.is_active()),
+                cascade_running = cascade_running,
+                resolve_footprint = resolve_guide_footprint,
+                tactical_tension = tac_tension,
+                tactical_q = tac_q,
+                tactical_a = tac_a,
+                tactical_b = tac_b,
+            };
+            gres := g_guide.tick_board(g_delta_time, *g_session.save.seen_tips, *bctx);
+            if gres.marked_bit != null and !g_capture {
+                g_session.flush_save();
+            }
+        } else {
+            g_guide.tick_fades_only(g_delta_time);
         }
     }
 
@@ -1171,13 +2139,36 @@ private frame :: () {
         }
     }
     plat.endFrame();
+    if g_layout_dump and !g_layout_dumped and g_map_seeded {
+        g_layout_dumped = true;
+        emit_g3_layout_dump(root_frame, fc.dpiScale);
+    }
     g_last_frame_ms = ((time.monoNs() - t_frame_start) as f32) / 1000000.0;
     if g_show_frame_ms {
         g_x1_frames += 1;
         if g_x1_frames == 2 {
             tenths := (g_last_frame_ms * 10.0 + 0.5) as i64;
-            print("[X1] frame_ms={}.{} skinned_draws={} paths={}\n",
-                tenths / 10, tenths % 10, g_last_skinned_draws, g_last_path_count);
+            inline if @host.os == .android {
+                msg := format("[X1] frame_ms={}.{} skinned_draws={} paths={}",
+                    tenths / 10, tenths % 10, g_last_skinned_draws, g_last_path_count);
+                defer context.allocator.free(msg);
+                mx_log(msg);
+            } else {
+                print("[X1] frame_ms={}.{} skinned_draws={} paths={}\n",
+                    tenths / 10, tenths % 10, g_last_skinned_draws, g_last_path_count);
+            }
+        }
+    }
+    if g_bench_mode != .none and !g_bench_done {
+        if g_bench_warmup < BENCH_WARMUP {
+            g_bench_warmup += 1;
+        } else if g_bench_count < BENCH_FRAMES {
+            g_bench_samples[g_bench_count] = g_last_frame_ms;
+            g_bench_count += 1;
+            if g_bench_count >= BENCH_FRAMES {
+                g_bench_done = true;
+                finish_bench_report(plat);
+            }
         }
     }
 }
@@ -1248,6 +2239,63 @@ inline if @host.os == .android {
                                 g_android_annotate = (strconv.parseInt(i64, as_s) catch 0) != 0;
                                 context.allocator.free(as_s);
                             }
+                            k_tms := jniString(context.jni, "m3te_t") as *JString;
+                            v_tms := intent.getStringExtra(k_tms);
+                            jniDeleteLocalRef(context.jni, k_tms as *void);
+                            if v_tms != null {
+                                ms_s := jniStringUtf8(context.jni, v_tms as *void);
+                                jniDeleteLocalRef(context.jni, v_tms as *void);
+                                if ms_s.len > 0 {
+                                    g_android_t_ms = strconv.parseFloat(f32, ms_s) catch 0.0;
+                                }
+                                context.allocator.free(ms_s);
+                            }
+                            k_tips := jniString(context.jni, "m3te_tips") as *JString;
+                            v_tips := intent.getStringExtra(k_tips);
+                            jniDeleteLocalRef(context.jni, k_tips as *void);
+                            if v_tips != null {
+                                tp_s := jniStringUtf8(context.jni, v_tips as *void);
+                                jniDeleteLocalRef(context.jni, v_tips as *void);
+                                if tp_s.len > 0 {
+                                    g_android_tips = parse_u32_mask(tp_s);
+                                }
+                                context.allocator.free(tp_s);
+                            }
+                            k_mot := jniString(context.jni, "m3te_motion") as *JString;
+                            v_mot := intent.getStringExtra(k_mot);
+                            jniDeleteLocalRef(context.jni, k_mot as *void);
+                            if v_mot != null {
+                                mo_s := jniStringUtf8(context.jni, v_mot as *void);
+                                jniDeleteLocalRef(context.jni, v_mot as *void);
+                                if mo_s.len > 0 {
+                                    if old := g_android_motion { context.allocator.free(old); }
+                                    g_android_motion = mo_s;
+                                } else {
+                                    context.allocator.free(mo_s);
+                                }
+                            }
+                            k_bench := jniString(context.jni, "m3te_bench") as *JString;
+                            v_bench := intent.getStringExtra(k_bench);
+                            jniDeleteLocalRef(context.jni, k_bench as *void);
+                            if v_bench != null {
+                                bn_s := jniStringUtf8(context.jni, v_bench as *void);
+                                jniDeleteLocalRef(context.jni, v_bench as *void);
+                                if bn_s.len > 0 {
+                                    if old := g_android_bench { context.allocator.free(old); }
+                                    g_android_bench = bn_s;
+                                } else {
+                                    context.allocator.free(bn_s);
+                                }
+                            }
+                            k_ld := jniString(context.jni, "m3te_layout_dump") as *JString;
+                            v_ld := intent.getStringExtra(k_ld);
+                            jniDeleteLocalRef(context.jni, k_ld as *void);
+                            if v_ld != null {
+                                ld_s := jniStringUtf8(context.jni, v_ld as *void);
+                                jniDeleteLocalRef(context.jni, v_ld as *void);
+                                g_android_layout_dump = (strconv.parseInt(i64, ld_s) catch 0) != 0;
+                                context.allocator.free(ld_s);
+                            }
                             jniDeleteLocalRef(context.jni, intent as *void);
                         }
                     }
@@ -1272,6 +2320,8 @@ inline if @host.os == .android {
         }
 
         onPause   :: (self: *Self) {
+            g_android_pause_reset.store(1, .release);
+            mixer_clear_voices();
             audio_on_background();
             if g_session != null and !g_capture { g_session.flush_save(); }
             super.onPause();
@@ -1509,9 +2559,408 @@ private setup_scene_s3 :: (target_s: f32, log_s4: bool = true) {
     advance_capture_to(target_s);
 }
 
-private apply_verification_scene :: (scene: string, sess: *Session, target_s: f32) {
+private setup_tac_scene_board :: (sess: *Session) {
+    sess.level = 8;
+    sess.in_menu = false;
+    start_level(8);
+    g_applied_seq = sess.level_seq;
+    g_board.rng = rng_seeded(0x6D337465);
+    fill_safe_l8_board(g_board, false);
+}
+
+private setup_med_map_scene :: (sess: *Session, progress: i64, focus_lv: i64, tips_override: ?u32) {
+    apply_demo_progress(sess, progress);
+    if to := tips_override { sess.save.seen_tips = to; }
+    sess.in_menu = true;
+    sess.selected_preview_level = null;
+    g_initial_map_focus = focus_lv;
+}
+
+private apply_verification_scene :: (
+    scene: string,
+    sess: *Session,
+    target_s: f32,
+    t_ms: ?f32 = null,
+    tips_override: ?u32 = null,
+) {
     g_motion.pinned = true;
     g_motion.clock = 0.0;
+
+    if scene == "map" {
+        sess.in_menu = true;
+        sess.selected_preview_level = null;
+        g_initial_map_focus = sess.frontier();
+        g_deferred_scene = .globes_rest;
+        return;
+    }
+    if scene == "preview" {
+        sess.in_menu = true;
+        sess.selected_preview_level = 1;
+        g_initial_map_focus = 1;
+        g_deferred_scene = .globes_rest;
+        return;
+    }
+    if scene == "board" {
+        sess.level = 1;
+        sess.in_menu = false;
+        start_level(1);
+        g_applied_seq = sess.level_seq;
+        return;
+    }
+
+    if scene == "tip_map_start" {
+        sess.in_menu = true;
+        sess.selected_preview_level = null;
+        g_initial_map_focus = 1;
+        g_deferred_scene = .globes_rest;
+        if !tip_seen(sess.save.seen_tips, TIP_MAP_START) {
+            guide_freeze_for_scene(g_guide, .map_start, t_ms ?? 1500.0);
+        }
+        return;
+    }
+    if scene == "tip_crest_play" {
+        sess.in_menu = true;
+        sess.selected_preview_level = 1;
+        g_initial_map_focus = 1;
+        g_deferred_scene = .globes_rest;
+        if !tip_seen(sess.save.seen_tips, TIP_CREST_PLAY) {
+            guide_freeze_for_scene(g_guide, .crest_play, t_ms ?? 1800.0);
+        }
+        return;
+    }
+    if scene == "tip_first_swap" {
+        sess.level = 1;
+        sess.in_menu = false;
+        start_level(1);
+        g_applied_seq = sess.level_seq;
+        if !tip_seen(sess.save.seen_tips, TIP_FIRST_SWAP) {
+            bctx := GuideBoardContext{
+                board = g_board,
+                level = 1,
+                moves_remaining = g_board.moves_remaining(),
+                settled = true,
+                resolve_footprint = resolve_guide_footprint,
+            };
+            guide_freeze_for_scene(g_guide, .first_swap, t_ms ?? 1200.0, *bctx);
+        }
+        return;
+    }
+    if scene == "tip_starlance_h" {
+        setup_tac_scene_board(sess);
+        g_board.set(3, 4, .rocket_h);
+        if !tip_seen(sess.save.seen_tips, TIP_STARLANCE_H) {
+            bctx := GuideBoardContext{
+                board = g_board,
+                level = 8,
+                moves_remaining = g_board.moves_remaining(),
+                settled = true,
+                resolve_footprint = resolve_guide_footprint,
+            };
+            guide_freeze_for_scene(g_guide, .starlance_h, t_ms, *bctx);
+        }
+        return;
+    }
+    if scene == "tip_starlance_v" {
+        setup_tac_scene_board(sess);
+        g_board.set(3, 4, .rocket_v);
+        if !tip_seen(sess.save.seen_tips, TIP_STARLANCE_V) {
+            bctx := GuideBoardContext{
+                board = g_board,
+                level = 8,
+                moves_remaining = g_board.moves_remaining(),
+                settled = true,
+                resolve_footprint = resolve_guide_footprint,
+            };
+            guide_freeze_for_scene(g_guide, .starlance_v, t_ms, *bctx);
+        }
+        return;
+    }
+    if scene == "tip_nightbloom" {
+        setup_tac_scene_board(sess);
+        g_board.set(3, 4, .bomb);
+        if !tip_seen(sess.save.seen_tips, TIP_NIGHTBLOOM) {
+            bctx := GuideBoardContext{
+                board = g_board,
+                level = 8,
+                moves_remaining = g_board.moves_remaining(),
+                settled = true,
+                resolve_footprint = resolve_guide_footprint,
+            };
+            guide_freeze_for_scene(g_guide, .nightbloom, t_ms, *bctx);
+        }
+        return;
+    }
+    if scene == "tip_glass_swift" {
+        setup_tac_scene_board(sess);
+        g_board.set(1, 6, .seeker);
+        // 1-drop cross opportunity at (6, 2) so special_seeker_target resolves across the board (dist = 6.4 cells).
+        g_board.set(6, 0, .yellow);
+        g_board.set(6, 1, .yellow);
+        g_board.set(5, 2, .yellow);
+        g_board.set(7, 2, .yellow);
+        g_board.set(6, 3, .yellow);
+        if !tip_seen(sess.save.seen_tips, TIP_GLASS_SWIFT) {
+            bctx := GuideBoardContext{
+                board = g_board,
+                level = 8,
+                moves_remaining = g_board.moves_remaining(),
+                settled = true,
+                resolve_footprint = resolve_guide_footprint,
+            };
+            guide_freeze_for_scene(g_guide, .glass_swift, t_ms, *bctx);
+        }
+        return;
+    }
+    if scene == "tip_prism_orb" {
+        sess.level = 8;
+        sess.in_menu = false;
+        start_level(8);
+        g_applied_seq = sess.level_seq;
+        g_board.rng = rng_seeded(0x6D337465);
+        fill_safe_l8_board(g_board, true);
+        g_board.set(3, 4, .disco);
+        reds : [13]Cell = .[
+            .{ col = 4, row = 4 },
+            .{ col = 0, row = 2 }, .{ col = 2, row = 2 }, .{ col = 5, row = 2 }, .{ col = 7, row = 2 },
+            .{ col = 1, row = 3 }, .{ col = 6, row = 3 },
+            .{ col = 1, row = 5 }, .{ col = 5, row = 5 },
+            .{ col = 0, row = 6 }, .{ col = 3, row = 6 }, .{ col = 6, row = 6 },
+            .{ col = 2, row = 7 },
+        ];
+        for rc in reds {
+            if g_board.is_active_cell(rc.col, rc.row) {
+                g_board.set(rc.col, rc.row, .red);
+            }
+        }
+        if !tip_seen(sess.save.seen_tips, TIP_PRISM_ORB) {
+            bctx := GuideBoardContext{
+                board = g_board,
+                level = 8,
+                moves_remaining = g_board.moves_remaining(),
+                settled = true,
+                resolve_footprint = resolve_guide_footprint,
+            };
+            guide_freeze_for_scene(g_guide, .prism_orb, t_ms, *bctx);
+        }
+        return;
+    }
+    if scene == "tip_mega" {
+        setup_tac_scene_board(sess);
+        g_board.set(3, 4, .rocket_h);
+        g_board.set(4, 4, .bomb);
+        if !tip_seen(sess.save.seen_tips, TIP_MEGA_COMBO) {
+            bctx := GuideBoardContext{
+                board = g_board,
+                level = 8,
+                moves_remaining = g_board.moves_remaining(),
+                settled = true,
+                resolve_footprint = resolve_guide_footprint,
+            };
+            guide_freeze_for_scene(g_guide, .mega_combo, t_ms, *bctx);
+        }
+        return;
+    }
+    if scene == "tip_tactical" {
+        sess.level = TACTICAL_PROACTIVE_MIN_LEVEL;
+        sess.in_menu = false;
+        start_level(TACTICAL_PROACTIVE_MIN_LEVEL);
+        g_applied_seq = sess.level_seq;
+        if !tip_seen(sess.save.seen_tips, TIP_TACTICAL_SHOWN) {
+            bctx := GuideBoardContext{
+                board = g_board,
+                level = TACTICAL_PROACTIVE_MIN_LEVEL,
+                moves_remaining = g_board.moves_remaining(),
+                settled = true,
+                resolve_footprint = resolve_guide_footprint,
+            };
+            guide_freeze_for_scene(g_guide, .tactical_proactive, t_ms ?? 1100.0, *bctx);
+        }
+        return;
+    }
+
+    if scene == "tac_tension" {
+        setup_tac_scene_board(sess);
+        a := Cell{ col = 3, row = 4 };
+        b := Cell{ col = 4, row = 4 };
+        _ = g_tactical.begin_drag(1, a, b, 1.0, 0.0, g_board, true);
+        _ = g_tactical.update_drag(0.75, g_board, true);
+        hold_s := (t_ms ?? (TAC_CHARGE_DUR * 500.0)) / 1000.0;
+        _ = g_tactical.tick(hold_s, g_board, true);
+        return;
+    }
+    if scene == "tac_charged" {
+        setup_tac_scene_board(sess);
+        a := Cell{ col = 3, row = 4 };
+        b := Cell{ col = 4, row = 4 };
+        _ = g_tactical.begin_drag(1, a, b, 1.0, 0.0, g_board, true);
+        _ = g_tactical.update_drag(0.80, g_board, true);
+        _ = g_tactical.tick(TAC_CHARGE_DUR + 0.01, g_board, true);
+        post_s : f32 = if ms := t_ms {
+            if ms >= TAC_CHARGE_DUR * 1000.0
+                then ms / 1000.0 - TAC_CHARGE_DUR
+                else ms / 1000.0
+        } else {
+            TAC_FLASH_DUR + 0.02
+        };
+        if post_s > 0.0 {
+            _ = g_tactical.tick(post_s, g_board, true);
+        }
+        return;
+    }
+    if scene == "tac_commit" {
+        setup_tac_scene_board(sess);
+        a := Cell{ col = 3, row = 4 };
+        b := Cell{ col = 4, row = 4 };
+        mv := plan_and_commit_tactical(g_board, a, b, true);
+        reset_move_trackers();
+        g_anim.begin(mv);
+        g_fx.begin(*g_anim.move);
+        _ = g_fx.tactical.poll_events();
+        advance_capture_to((t_ms ?? 120.0) / 1000.0);
+        return;
+    }
+    if scene == "tac_seated" {
+        setup_tac_scene_board(sess);
+        a := Cell{ col = 3, row = 4 };
+        b := Cell{ col = 4, row = 4 };
+        mv := plan_and_commit_tactical(g_board, a, b, true);
+        reset_move_trackers();
+        g_anim.begin(mv);
+        g_fx.begin(*g_anim.move);
+        _ = g_fx.tactical.poll_events();
+        advance_capture_to((t_ms ?? 300.0) / 1000.0);
+        return;
+    }
+    if scene == "tac_refused" {
+        setup_tac_scene_board(sess);
+        g_board.moves_made = math.max(0, g_board.move_limit - 2);
+        a := Cell{ col = 3, row = 4 };
+        b := Cell{ col = 4, row = 4 };
+        _ = g_tactical.begin_drag(1, a, b, 1.0, 0.0, g_board, true);
+        _ = g_tactical.update_drag(0.80, g_board, true);
+        g_fx.tactical.trigger_refused_pulse();
+        g_fx.tactical.tick((t_ms ?? (TAC_REFUSED_PULSE_DUR * 500.0)) / 1000.0);
+        return;
+    }
+    if scene == "tac_tap_preview" {
+        setup_tac_scene_board(sess);
+        a := Cell{ col = 3, row = 4 };
+        b := Cell{ col = 4, row = 4 };
+        _ = g_tactical.try_tap_preview(a, b, g_board, true);
+        _ = g_tactical.tick((t_ms ?? (TAC_FLASH_DUR * 1000.0 + 20.0)) / 1000.0, g_board, true);
+        return;
+    }
+
+    if scene == "globes_rest" {
+        sess.in_menu = true;
+        sess.selected_preview_level = null;
+        g_initial_map_focus = 1;
+        g_deferred_scene = .globes_rest;
+        return;
+    }
+    if scene == "globes_tilt20" {
+        sess.in_menu = true;
+        sess.selected_preview_level = null;
+        g_initial_map_focus = 1;
+        g_deferred_scene = .globes_tilt20;
+        return;
+    }
+    if scene == "globe_stretch80" {
+        sess.in_menu = true;
+        sess.selected_preview_level = null;
+        g_initial_map_focus = 1;
+        g_deferred_scene = .globe_stretch80;
+        return;
+    }
+    if scene == "globe_slack" {
+        sess.in_menu = true;
+        sess.selected_preview_level = null;
+        g_initial_map_focus = 1;
+        g_deferred_scene = .globe_slack;
+        return;
+    }
+    if scene == "globes_clink" {
+        sess.in_menu = true;
+        sess.selected_preview_level = null;
+        g_initial_map_focus = 1;
+        g_deferred_scene = .globes_clink;
+        return;
+    }
+    if scene == "globe_off" {
+        sess.in_menu = true;
+        sess.selected_preview_level = null;
+        sess.save.sfx_on = false;
+        sess.save.music_on = true;
+        g_initial_map_focus = 1;
+        g_deferred_scene = .globe_off;
+        return;
+    }
+
+    if scene == "med_socket_shore" {
+        setup_med_map_scene(sess, 1, 2, tips_override);
+        g_motion.clock = (t_ms ?? 400.0) / 1000.0;
+        g_deferred_scene = .globes_rest;
+        return;
+    }
+    if scene == "med_socket_glade" {
+        setup_med_map_scene(sess, 4, 5, tips_override);
+        g_motion.clock = (t_ms ?? 400.0) / 1000.0;
+        g_deferred_scene = .globes_rest;
+        return;
+    }
+    if scene == "med_socket_grove" {
+        setup_med_map_scene(sess, 7, 8, tips_override);
+        g_motion.clock = (t_ms ?? 400.0) / 1000.0;
+        g_deferred_scene = .globes_rest;
+        return;
+    }
+    if scene == "med_socket_cliffs" {
+        setup_med_map_scene(sess, 10, 11, tips_override);
+        g_motion.clock = (t_ms ?? 400.0) / 1000.0;
+        g_deferred_scene = .globes_rest;
+        return;
+    }
+    if scene == "med_socket_summit" {
+        setup_med_map_scene(sess, 13, 14, tips_override);
+        g_motion.clock = (t_ms ?? 400.0) / 1000.0;
+        g_deferred_scene = .globes_rest;
+        return;
+    }
+    if scene == "med_pull" {
+        setup_med_map_scene(sess, 7, 8, tips_override);
+        g_deferred_scene = .med_pull;
+        return;
+    }
+    if scene == "med_snap" {
+        setup_med_map_scene(sess, 7, 8, tips_override);
+        g_deferred_scene = .med_snap;
+        return;
+    }
+    if scene == "med_burst_shore" {
+        setup_med_map_scene(sess, 1, 2, tips_override);
+        g_deferred_scene = .med_burst_shore;
+        return;
+    }
+    if scene == "med_burst_glade" {
+        setup_med_map_scene(sess, 4, 5, tips_override);
+        g_deferred_scene = .med_burst_glade;
+        return;
+    }
+    if scene == "med_burst_grove" {
+        setup_med_map_scene(sess, 7, 8, tips_override);
+        g_deferred_scene = .med_burst_grove;
+        return;
+    }
+    if scene == "med_burst_cliffs" {
+        setup_med_map_scene(sess, 10, 11, tips_override);
+        g_deferred_scene = .med_burst_cliffs;
+        return;
+    }
+    if scene == "med_burst_summit" {
+        setup_med_map_scene(sess, 13, 14, tips_override);
+        g_deferred_scene = .med_burst_summit;
+        return;
+    }
 
     if scene == "F1" {
         sess.level = 8;
@@ -1829,11 +3278,24 @@ private AndroidCaptureHook :: struct {
     scene: ?string = null;
     anim_time: ?f32 = null;
     annotate: bool = false;
+    layout_dump: bool = false;
+    t_ms: ?f32 = null;
+    tips: ?u32 = null;
+    motion: ?string = null;
+    bench: ?string = null;
 
     deinit :: (self: *AndroidCaptureHook) {
         if sc := self.scene {
             context.allocator.free(sc);
             self.scene = null;
+        }
+        if mo := self.motion {
+            context.allocator.free(mo);
+            self.motion = null;
+        }
+        if bn := self.bench {
+            context.allocator.free(bn);
+            self.bench = null;
         }
     }
 }
@@ -1849,6 +3311,20 @@ private read_android_capture_hook :: () -> AndroidCaptureHook {
         g_android_time = null;
         hook.annotate = g_android_annotate;
         g_android_annotate = false;
+        hook.layout_dump = g_android_layout_dump;
+        g_android_layout_dump = false;
+        hook.t_ms = g_android_t_ms;
+        g_android_t_ms = null;
+        hook.tips = g_android_tips;
+        g_android_tips = null;
+        if mo := g_android_motion {
+            hook.motion = mo;
+            g_android_motion = null;
+        }
+        if bn := g_android_bench {
+            hook.bench = bn;
+            g_android_bench = null;
+        }
     }
     hook
 }
@@ -1856,14 +3332,21 @@ private read_android_capture_hook :: () -> AndroidCaptureHook {
 private shutdown_globals :: () {
     if g_audio != null {
         audio_apply_settings(false, false);
+        audio_shutdown();
         context.allocator.free(g_audio);
         g_audio = null;
     }
     if g_session != null { context.allocator.free(g_session); g_session = null; }
+    if sc := g_capture_scene_name {
+        context.allocator.free(sc);
+        g_capture_scene_name = null;
+    }
     if g_map_state != null { context.allocator.free(g_map_state); g_map_state = null; }
     if g_ripples != null { context.allocator.free(g_ripples); g_ripples = null; }
     if g_orient != null { context.allocator.free(g_orient); g_orient = null; }
     if g_motion != null { context.allocator.free(g_motion); g_motion = null; }
+    if g_guide != null { context.allocator.free(g_guide); g_guide = null; }
+    if g_tactical != null { context.allocator.free(g_tactical); g_tactical = null; }
     if g_fx != null {
         g_fx.deinit();
         context.allocator.free(g_fx);
@@ -1921,6 +3404,14 @@ private shutdown_globals :: () {
                 context.allocator.free(sc);
                 g_android_scene = null;
             }
+            if mo := g_android_motion {
+                context.allocator.free(mo);
+                g_android_motion = null;
+            }
+            if bn := g_android_bench {
+                context.allocator.free(bn);
+                g_android_bench = null;
+            }
         }
         else: {
             if gSdlPlat != null {
@@ -1961,7 +3452,19 @@ main :: () {
         case .macos: {
             s := context.allocator.make(SdlPlatform{});
             s.gpuMode = if env_is_set("M3TE_OPENGL") then .opengl else .metal;
-            if !s.init("m3te", 800, 600) {
+            win_w : i32 = 800;
+            win_h : i32 = 600;
+            if ww := env_nonempty("M3TE_WIN_W") {
+                defer context.allocator.free(ww);
+                v := strconv.parseInt(i64, ww) catch 800;
+                if v > 0 { win_w = v as i32; }
+            }
+            if wh := env_nonempty("M3TE_WIN_H") {
+                defer context.allocator.free(wh);
+                v := strconv.parseInt(i64, wh) catch 600;
+                if v > 0 { win_h = v as i32; }
+            }
+            if !s.init("m3te", win_w, win_h) {
                 context.allocator.free(s);
                 return;
             }
@@ -2059,9 +3562,30 @@ main :: () {
     g_orient = context.allocator.make(OrientAnim{});
     g_ripples = context.allocator.make(TouchRipples{});
     g_map_state = context.allocator.make(MapState{});
+    g_guide = context.allocator.make(GuideState.init());
+    g_tactical = context.allocator.make(TacticalGesture{});
 
     android_hook := read_android_capture_hook();
     defer android_hook.deinit();
+
+    t_ms_override : ?f32 = android_hook.t_ms;
+    if tms := env_nonempty("M3TE_T") {
+        defer context.allocator.free(tms);
+        t_ms_override = strconv.parseFloat(f32, tms) catch 0.0;
+    }
+    tips_override : ?u32 = android_hook.tips;
+    if tps := env_nonempty("M3TE_TIPS") {
+        defer context.allocator.free(tps);
+        tips_override = parse_u32_mask(tps);
+    }
+    bench_mode : BenchMode = .none;
+    if bn := android_hook.bench {
+        bench_mode = parse_bench_mode(bn);
+    }
+    if bne := env_nonempty("M3TE_BENCH") {
+        defer context.allocator.free(bne);
+        bench_mode = parse_bench_mode(bne);
+    }
 
     has_scene := env_is_set("M3TE_SCENE") or android_hook.scene != null;
     has_map_hook := env_is_set("M3TE_DEMO_PROGRESS") or env_is_set("M3TE_MAP_FOCUS") or env_is_set("M3TE_MAP_PREVIEW");
@@ -2073,12 +3597,15 @@ main :: () {
         or env_flag_on("M3TE_SHOW_COMBOS") or env_flag_on("M3TE_FORCE_WIN")
         or env_flag_on("M3TE_FORCE_LOSE");
     has_anim_hook := env_is_set("M3TE_ANIM_TIME") or android_hook.anim_time != null;
-    g_capture = has_map_hook or has_board_hook or has_anim_hook;
+    has_motion_hook := env_is_set("M3TE_MOTION") or android_hook.motion != null;
+    g_capture = has_map_hook or has_board_hook or has_anim_hook
+        or t_ms_override != null or tips_override != null or has_motion_hook or bench_mode != .none;
     start_on_board := has_board_hook or (has_anim_hook and !has_map_hook);
 
     if android_hook.annotate or env_flag_on("M3TE_ANNOTATE") {
         g_swift_state.annotate_swift = true;
     }
+    g_layout_dump = android_hook.layout_dump or env_flag_on("M3TE_LAYOUT_DUMP");
 
     g_persist_capture = g_capture;
     sess := context.allocator.make(Session{});
@@ -2087,6 +3614,9 @@ main :: () {
     if dp := env_nonempty("M3TE_DEMO_PROGRESS") {
         defer context.allocator.free(dp);
         apply_demo_progress(sess, strconv.parseInt(i64, dp) catch 0);
+    }
+    if to := tips_override {
+        sess.save.seen_tips = to;
     }
 
     g_initial_map_focus = sess.frontier();
@@ -2108,7 +3638,15 @@ main :: () {
     g_audio.init();
     audio_apply_settings(sess.save.sfx_on and !g_capture, sess.save.music_on and !g_capture);
     gyro_init();
+    if mo := android_hook.motion {
+        gyro_set_script(mo);
+    }
+    if moe := env_nonempty("M3TE_MOTION") {
+        defer context.allocator.free(moe);
+        gyro_set_script(moe);
+    }
 
+    g_capture_t_ms = t_ms_override;
     anim_time : ?f32 = null;
     if ht := android_hook.anim_time {
         anim_time = ht;
@@ -2121,13 +3659,55 @@ main :: () {
         anim_time = at;
         g_motion.pinned = true;
         g_motion.clock = at;
+    } else if anim_time == null {
+        if tms := t_ms_override {
+            anim_time = tms / 1000.0;
+        }
     }
 
     if sc_name := env_nonempty("M3TE_SCENE") {
         defer context.allocator.free(sc_name);
-        apply_verification_scene(sc_name, sess, anim_time ?? 0.0);
+        g_capture_scene_name = format("{}", sc_name);
+        apply_verification_scene(sc_name, sess, anim_time ?? 0.0, t_ms_override, tips_override);
     } else if sc_android := android_hook.scene {
-        apply_verification_scene(sc_android, sess, anim_time ?? 0.0);
+        g_capture_scene_name = format("{}", sc_android);
+        apply_verification_scene(sc_android, sess, anim_time ?? 0.0, t_ms_override, tips_override);
+    } else if bench_mode != .none {
+        g_bench_mode = bench_mode;
+        g_motion.pinned = false;
+        match bench_mode {
+            case .map_active: {
+                apply_demo_progress(sess, 7);
+                sess.save.seen_tips = tips_override ?? TIP_VALID_MASK;
+                sess.in_menu = true;
+                sess.selected_preview_level = null;
+                g_initial_map_focus = 8;
+                if !gyro_has_script() { gyro_set_script("tilt20"); }
+            }
+            case .board_tip: {
+                sess.save.seen_tips = tips_override ?? 0;
+                sess.level = 1;
+                sess.in_menu = false;
+                start_level(1);
+                g_applied_seq = sess.level_seq;
+                bctx := GuideBoardContext{
+                    board = g_board,
+                    level = 1,
+                    moves_remaining = g_board.moves_remaining(),
+                    settled = true,
+                    resolve_footprint = resolve_guide_footprint,
+                };
+                guide_freeze_for_scene(g_guide, .first_swap, 1200.0, *bctx);
+            }
+            case .board_plain: {
+                sess.save.seen_tips = tips_override ?? TIP_VALID_MASK;
+                sess.level = 1;
+                sess.in_menu = false;
+                start_level(1);
+                g_applied_seq = sess.level_seq;
+            }
+            case .none: {}
+        }
     } else if start_on_board {
         lvl : i64 = 1;
         if slv := env_nonempty("M3TE_START_LEVEL") {

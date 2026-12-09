@@ -13,10 +13,12 @@
 @import "src/game/board.sx";
 @import "src/game/session.sx";
 @import "src/game/board_anim.sx";
+@import "src/game/globes.sx";
+@import "src/game/medallions.sx";
+@import "src/game/guide.sx";
 @import "src/save/save.sx";
 @import "src/audio/audio.sx";
 @import "src/audio/haptics.sx";
-@import "src/platform/gyro.sx";
 @import "candy.sx";
 @import "board_view.sx";
 
@@ -29,12 +31,17 @@ MAP_TOP_PAD       :f32: 128.0;
 NODE_COMPLETED_DIM :f32: 68.0;
 NODE_FRONTIER_DIM  :f32: 80.0;
 NODE_LOCKED_DIM    :f32: 56.0;
-NODE_HIT_SIZE      :f32: 80.0;
-DRAG_TAP_SLOP      :f32: 10.0;
-WHEEL_SCROLL_STEP  :f32: 40.0;
-LOCKED_SHAKE_DUR   :f32: 0.45;
-UNLOCK_ANIM_DUR    :f32: 1.40;
-UNLOCK_PATH_DUR    :f32: 0.50;
+
+DRAG_TAP_SLOP            :f32: 10.0;
+WHEEL_SCROLL_STEP        :f32: 40.0;
+UNLOCK_ANIM_DUR          :f32: 1.40;
+UNLOCK_PATH_DUR          :f32: 0.50;
+MAP_OVERSCROLL_DRAG_MAX  :f32: 115.0;
+MAP_OVERSCROLL_MAX       :f32: 125.0;
+MAP_OVERSCROLL_WHEEL_MAX :f32: 42.0;
+MAP_BOUNCE_K             :f32: 210.0;
+MAP_BOUNCE_C             :f32: 21.5;
+MAP_BOUNCE_SUB_DT        :f32: 1.0 / 120.0;
 
 private ROSE_HI          :: Color{ r = 255, g = 141, b = 194, a = 255 };
 private ROSE_MID         :: Color{ r = 232, g = 48,  b = 124, a = 255 };
@@ -42,27 +49,79 @@ private ROSE_LO          :: Color{ r = 156, g = 18,  b = 84,  a = 255 };
 private STAR_DEN_INK     :: Color{ r = 106, g = 90,  b = 156, a = 255 };
 private MUTED_LILAC_INK  :: Color{ r = 123, g = 105, b = 168, a = 255 };
 
+private BounceEdge :: enum {
+    top;
+    bottom;
+}
+
+// Hyperbolic rubber-band mapping: slope c0 at the edge, smoothly saturating at max_over.
+private rubber_over_from_raw :: (raw: f32, max_over: f32, c0: f32) -> f32 {
+    if raw <= 0.0 return 0.0;
+    num := max_over * c0 * raw;
+    num / (max_over + c0 * raw)
+}
+
+private rubber_raw_from_over :: (over: f32, max_over: f32, c0: f32) -> f32 {
+    if over <= 0.0 return 0.0;
+    clamped := math.min(over, max_over - 0.5);
+    (max_over * clamped) / (c0 * math.max(0.5, max_over - clamped))
+}
+
+private apply_elastic_scroll_delta :: (
+    cur_y: f32, delta_scroll: f32, max_scroll: ?f32, max_over: f32, c0: f32,
+) -> f32 {
+    if delta_scroll == 0.0 return cur_y;
+    y := cur_y;
+    rem := delta_scroll;
+
+    if y < 0.0 {
+        raw_top := rubber_raw_from_over(-y, max_over, c0);
+        next_raw := raw_top - rem;
+        if next_raw > 0.0 return -rubber_over_from_raw(next_raw, max_over, c0);
+        y = 0.0;
+        rem = -next_raw;
+    } else if ms := max_scroll {
+        if y > ms {
+            raw_bot := rubber_raw_from_over(y - ms, max_over, c0);
+            next_raw := raw_bot + rem;
+            if next_raw > 0.0 return ms + rubber_over_from_raw(next_raw, max_over, c0);
+            y = ms;
+            rem = next_raw;
+        }
+    }
+
+    next_y := y + rem;
+    if next_y < 0.0 return -rubber_over_from_raw(-next_y, max_over, c0);
+    if ms := max_scroll {
+        if next_y > ms return ms + rubber_over_from_raw(next_y - ms, max_over, c0);
+    }
+    next_y
+}
+
 MapState :: struct {
     scroll_y: f32 = 0.0;
     scroll_vel: f32 = 0.0;
+    bounce_edge: ?BounceEdge = null;
     dragging: bool = false;
     pointer: ?u64 = null;
     drag_last_y: f32 = 0.0;
     drag_moved: f32 = 0.0;
     last_max_scroll: ?f32 = null;
     initialized: bool = false;
-    locked_shake_level: ?i64 = null;
-    locked_shake_since: f32 = 0.0;
     unlock_anim_level: ?i64 = null;
     unlock_anim_since: f32 = 0.0;
+    unlock_anim_pending: bool = false;
     auto_scroll_target: ?f32 = null;
-    sfx_pend: PendulumState = .{ length_scale = 1.0, damping = 1.85 };
-    mus_pend: PendulumState = .{ length_scale = 1.18, damping = 1.55 };
+    globes: GlobeSim = .{};
+    medallions: MedallionSim = .{};
+    // Screen-space finger ring point for pull capture inspection.
+    pull_finger_marker: ?Point = null;
 
     focus_level :: (self: *MapState, level_id: i64, frame: Frame, animate: bool) {
         self.last_max_scroll = map_metrics(frame).max_scroll;
         target := focus_scroll_for(level_id, frame);
         self.initialized = true;
+        self.bounce_edge = null;
         if animate {
             self.auto_scroll_target = target;
             self.scroll_vel = 0.0;
@@ -79,6 +138,7 @@ MapState :: struct {
         self.last_max_scroll = m.max_scroll;
 
         if target := self.auto_scroll_target {
+            self.bounce_edge = null;
             alpha := 1.0 - math.exp(-7.5 * step);
             diff := target - self.scroll_y;
             if math.abs(diff) < 0.5 {
@@ -89,30 +149,55 @@ MapState :: struct {
             }
             self.scroll_vel = 0.0;
         } else if !self.dragging {
-            self.scroll_y += self.scroll_vel * step;
-            self.scroll_vel *= math.exp(-5.5 * step);
-            if math.abs(self.scroll_vel) < 8.0 { self.scroll_vel = 0.0; }
+            rem := step;
+            while rem > 1e-6 {
+                h := math.min(rem, MAP_BOUNCE_SUB_DT);
+                rem -= h;
+
+                if self.bounce_edge == null {
+                    if self.scroll_y < 0.0 {
+                        self.bounce_edge = .top;
+                    } else if self.scroll_y > m.max_scroll {
+                        self.bounce_edge = .bottom;
+                    }
+                }
+
+                if edge := self.bounce_edge {
+                    bound : f32 = if edge == .top then 0.0 else m.max_scroll;
+                    over := self.scroll_y - bound;
+                    acc := -MAP_BOUNCE_K * over - MAP_BOUNCE_C * self.scroll_vel;
+                    self.scroll_vel += acc * h;
+                    self.scroll_y += self.scroll_vel * h;
+                    if self.scroll_y < -MAP_OVERSCROLL_MAX {
+                        self.scroll_y = -MAP_OVERSCROLL_MAX;
+                        if self.scroll_vel < 0.0 { self.scroll_vel = 0.0; }
+                    } else if self.scroll_y > m.max_scroll + MAP_OVERSCROLL_MAX {
+                        self.scroll_y = m.max_scroll + MAP_OVERSCROLL_MAX;
+                        if self.scroll_vel > 0.0 { self.scroll_vel = 0.0; }
+                    }
+                    new_over := self.scroll_y - bound;
+                    if math.abs(new_over) < 0.35 and math.abs(self.scroll_vel) < 4.0 {
+                        self.scroll_y = bound;
+                        self.scroll_vel = 0.0;
+                        self.bounce_edge = null;
+                    }
+                } else {
+                    self.scroll_y += self.scroll_vel * h;
+                    self.scroll_vel *= math.exp(-5.5 * h);
+                    if self.scroll_y < 0.0 {
+                        self.bounce_edge = .top;
+                    } else if self.scroll_y > m.max_scroll {
+                        self.bounce_edge = .bottom;
+                    } else if math.abs(self.scroll_vel) < 8.0 {
+                        self.scroll_vel = 0.0;
+                    }
+                }
+            }
         }
 
-        if self.scroll_y < 0.0 {
-            self.scroll_y = 0.0;
-            self.scroll_vel = 0.0;
-        } else if self.scroll_y > m.max_scroll {
-            self.scroll_y = m.max_scroll;
-            self.scroll_vel = 0.0;
-        }
-
-        if self.locked_shake_level != null and clock - self.locked_shake_since > LOCKED_SHAKE_DUR {
-            self.locked_shake_level = null;
-        }
-        if self.unlock_anim_level != null and clock - self.unlock_anim_since > UNLOCK_ANIM_DUR {
+        if self.unlock_anim_level != null and !self.unlock_anim_pending and clock - self.unlock_anim_since > UNLOCK_ANIM_DUR {
             self.unlock_anim_level = null;
         }
-    }
-
-    tick_charms :: (self: *MapState, dt: f32, grav_angle: f32, gyro_z: f32, clock: f32) {
-        self.sfx_pend.step(dt, grav_angle, gyro_z, clock * 1.4);
-        self.mus_pend.step(dt, grav_angle, gyro_z, clock * 1.15 + 1.9);
     }
 
     on_pointer_down :: (self: *MapState, pointer: u64, y: f32) {
@@ -122,6 +207,7 @@ MapState :: struct {
         self.drag_last_y = y;
         self.drag_moved = 0.0;
         self.scroll_vel = 0.0;
+        self.bounce_edge = null;
         self.auto_scroll_target = null;
     }
 
@@ -130,13 +216,13 @@ MapState :: struct {
         dy := y - self.drag_last_y;
         self.drag_last_y = y;
         self.drag_moved += math.abs(dy);
-        next_y := self.scroll_y - dy;
-        if ms := self.last_max_scroll {
-            self.scroll_y = math.clamp(next_y, 0.0, ms);
-        } else {
-            self.scroll_y = math.max(0.0, next_y);
-        }
-        inst_vel := math.clamp(-dy / math.max(dt, 0.004), -2600.0, 2600.0);
+        prev_y := self.scroll_y;
+        self.scroll_y = apply_elastic_scroll_delta(prev_y, -dy, self.last_max_scroll, MAP_OVERSCROLL_DRAG_MAX, 0.52);
+        applied_d := self.scroll_y - prev_y;
+        in_over := self.is_overscrolled();
+        inst_vel := if in_over
+            then math.clamp((applied_d / math.max(dt, 0.004)) * 0.35, -600.0, 600.0)
+            else math.clamp(-dy / math.max(dt, 0.004), -2600.0, 2600.0);
         self.scroll_vel = math.lerp(self.scroll_vel, inst_vel, 0.45);
     }
 
@@ -159,49 +245,119 @@ MapState :: struct {
         self.scroll_vel = 0.0;
     }
 
+    // Takes over a pointer from medallion press handoff and applies `total_dy` with zero jump.
+    map_scroll_to_medallion_handoff :: (
+        self: *MapState, pointer: u64, screen_y: f32, total_dy: f32, dt: f32, press_elapsed: f32 = 0.0,
+    ) {
+        if self.dragging and self.pointer != pointer return;
+        self.pointer = pointer;
+        self.dragging = true;
+        self.drag_last_y = screen_y;
+        self.drag_moved = math.abs(total_dy);
+        self.bounce_edge = null;
+        self.auto_scroll_target = null;
+        prev_y := self.scroll_y;
+        self.scroll_y = apply_elastic_scroll_delta(prev_y, -total_dy, self.last_max_scroll, MAP_OVERSCROLL_DRAG_MAX, 0.52);
+        applied_d := self.scroll_y - prev_y;
+        elapsed := math.max(press_elapsed, math.max(dt, 0.004));
+        in_over := self.is_overscrolled();
+        inst_vel := if in_over
+            then math.clamp((applied_d / elapsed) * 0.35, -600.0, 600.0)
+            else math.clamp(-total_dy / elapsed, -2600.0, 2600.0);
+        self.scroll_vel = math.lerp(0.0, inst_vel, 0.45);
+    }
+
+    // Stops fling velocity and tracks `pointer` purely as a scroll gesture.
+    on_catch_scroll_down :: (self: *MapState, pointer: u64, screen_y: f32) {
+        self.scroll_vel = 0.0;
+        self.bounce_edge = null;
+        self.auto_scroll_target = null;
+        if self.dragging return;
+        self.pointer = pointer;
+        self.dragging = true;
+        self.drag_last_y = screen_y;
+        self.drag_moved = DRAG_TAP_SLOP + 1.0;
+    }
+
+    // Cancels active map, globe, and medallion pointer state on background or transition.
+    stop_all_pointers :: (self: *MapState, scale: f32 = 1.0) {
+        self.dragging = false;
+        self.pointer = null;
+        self.drag_moved = 0.0;
+        self.scroll_vel = 0.0;
+        for i in 0..GLOBE_COUNT {
+            if d := self.globes.globes[i].drag {
+                _ = self.globes.on_pointer_cancel(d.pointer);
+            }
+        }
+        if ap := self.medallions.active_pointer {
+            self.medallions.on_pointer_cancel(ap, scale);
+        }
+    }
+
+    is_overscrolled :: (self: *MapState) -> bool {
+        if self.bounce_edge != null return true;
+        if self.scroll_y < -0.01 return true;
+        if ms := self.last_max_scroll {
+            if self.scroll_y > ms + 0.01 return true;
+        }
+        false
+    }
+
+    is_settled :: (self: *MapState) -> bool =>
+        !self.dragging
+            and self.auto_scroll_target == null
+            and !self.is_overscrolled()
+            and math.abs(self.scroll_vel) < 1.0
+            and self.unlock_anim_level == null
+            and !self.medallions.is_animating()
+            and !self.globes.has_active_pointer();
+
+    is_animating :: (self: *MapState) -> bool => !self.is_settled();
+
     on_wheel :: (self: *MapState, dy: f32, frame: Frame) {
         self.auto_scroll_target = null;
+        self.bounce_edge = null;
         m := map_metrics(frame);
         self.last_max_scroll = m.max_scroll;
-        self.scroll_y = math.clamp(self.scroll_y - dy * WHEEL_SCROLL_STEP, 0.0, m.max_scroll);
+        self.scroll_y = apply_elastic_scroll_delta(
+            self.scroll_y, -dy * WHEEL_SCROLL_STEP, m.max_scroll, MAP_OVERSCROLL_WHEEL_MAX, 0.40);
         self.scroll_vel = 0.0;
+        if self.scroll_y < 0.0 {
+            self.bounce_edge = .top;
+        } else if self.scroll_y > m.max_scroll {
+            self.bounce_edge = .bottom;
+        }
+    }
+
+    arm_pending_unlock :: (self: *MapState, new_level: i64) {
+        self.unlock_anim_level = new_level;
+        self.unlock_anim_pending = true;
+    }
+
+    start_pending_unlock :: (self: *MapState, now: f32, frame: Frame) {
+        self.unlock_anim_pending = false;
+        self.unlock_anim_since = now;
+        if lv := self.unlock_anim_level {
+            self.focus_level(lv, frame, true);
+        }
     }
 
     begin_unlock_anim :: (self: *MapState, new_level: i64, now: f32, frame: Frame) {
         self.unlock_anim_level = new_level;
+        self.unlock_anim_pending = false;
         self.unlock_anim_since = now;
         self.focus_level(new_level, frame, true);
     }
 }
 
-private MenuChromeAnchors :: struct {
-    sfx_anchor: Point;
-    mus_anchor: Point;
-}
+private unlock_anim_age :: (map_state: *MapState, clock: f32) -> f32 =>
+    if map_state.unlock_anim_pending then 0.0 else math.max(0.0, clock - map_state.unlock_anim_since);
 
-private charm_hit_rect :: (anchor: Point, angle: f32, bounds: Frame) -> Frame {
-    w : f32 = 48.0;
-    h : f32 = 54.0;
-    cx := anchor.x + math.sin(angle) * 30.0;
-    cy := anchor.y + math.cos(angle) * 30.0;
-    hit := Frame.make(cx - w * 0.5, cy - h * 0.5, w, h).intersection(bounds);
-    if hit.size.width >= 12.0 and hit.size.height >= 12.0 return hit;
-    Frame.make(anchor.x - 12.0, anchor.y - 12.0, 24.0, 24.0).intersection(bounds)
-}
-
-private menu_chrome_anchors :: (frame: Frame, safe: EdgeInsets) -> MenuChromeAnchors {
-    avail := frame.inset(safe);
-    MenuChromeAnchors{
-        sfx_anchor = Point{ x = avail.maxX() - 92.0, y = avail.origin.y + 18.0 },
-        mus_anchor = Point{ x = avail.maxX() - 36.0, y = avail.origin.y + 18.0 },
-    }
-}
-
-menu_chrome_contains :: (frame: Frame, safe: EdgeInsets, sfx_angle: f32, mus_angle: f32, p: Point) -> bool {
-    c := menu_chrome_anchors(frame, safe);
-    sfx_hit := charm_hit_rect(c.sfx_anchor, sfx_angle, frame).expand(4.0);
-    mus_hit := charm_hit_rect(c.mus_anchor, mus_angle, frame).expand(4.0);
-    sfx_hit.contains(p) or mus_hit.contains(p)
+map_mask_bounds :: (frame: Frame, safe: EdgeInsets) -> Frame {
+    top := frame.origin.y + safe.top + 48.0;
+    bot := frame.maxY() - safe.bottom;
+    Frame.make(frame.origin.x, top, frame.size.width, math.max(0.0, bot - top))
 }
 
 private MapMetrics :: struct {
@@ -224,6 +380,15 @@ private map_metrics :: (frame: Frame) -> MapMetrics {
         art_h = art_h,
         max_scroll = max_scroll,
     }
+}
+
+map_med_scale :: (frame: Frame) -> f32 {
+    if frame.size.width <= 0.0 or frame.size.height <= 0.0 return 1.0;
+    m := map_metrics(frame);
+    ref_w := if frame.size.width <= frame.size.height and frame.size.width <= MAP_MAX_COL_W
+        then frame.size.width
+        else m.col_w / MAP_PORTRAIT_ZOOM;
+    med_scale(ref_w)
 }
 
 // Normalized (x, y) within the map artwork: 0.054 within-zone step, 0.074 across zone boundaries.
@@ -253,6 +418,96 @@ private node_screen_pos :: (lv: i64, m: MapMetrics, frame: Frame, scroll_y: f32)
     Point{
         x = m.col_x + n.x * m.col_w,
         y = frame.origin.y + MAP_TOP_PAD + n.y * m.art_h - scroll_y,
+    }
+}
+
+map_node_is_current :: (session: *Session, lv: i64) -> bool {
+    if session == null return lv == 1;
+    lv == session.frontier() and save_level_stars(session.save, lv) == 0
+}
+
+map_node_radius :: (session: *Session, lv: i64, scale: f32) -> f32 {
+    if session == null {
+        return (if lv == 1 then MED_R_CURRENT else MED_R_LOCKED) * scale;
+    }
+    if lv > session.unlocked() return MED_R_LOCKED * scale;
+    if map_node_is_current(session, lv) return MED_R_CURRENT * scale;
+    MED_R_DONE * scale
+}
+
+map_node_anchors_map :: (
+    frame: Frame,
+    out_anchors: *[LEVEL_COUNT]Point,
+    out_radii: *[LEVEL_COUNT]f32,
+    session: *Session = null,
+) {
+    m := map_metrics(frame);
+    s := map_med_scale(frame);
+    for i in 0..LEVEL_COUNT {
+        lv := i + 1;
+        n := node_norm(lv);
+        out_anchors[i] = Point{
+            x = m.col_x + n.x * m.col_w,
+            y = frame.origin.y + MAP_TOP_PAD + n.y * m.art_h,
+        };
+        out_radii[i] = map_node_radius(session, lv, s);
+    }
+}
+
+map_level_node_screen_pos :: (lv: i64, frame: Frame, scroll_y: f32) -> Point {
+    m := map_metrics(frame);
+    node_screen_pos(lv, m, frame, scroll_y)
+}
+
+PreviewCrestFrames :: struct {
+    card_rect: Frame = .zero();
+    fin_rect: Frame = .zero();
+    fin_center: Point = .{ x = 0.0, y = 0.0 };
+    play_rect: Frame = .zero();
+    dismiss_rect: Frame = .zero();
+    compact: bool = false;
+}
+
+map_preview_crest_frames :: (frame: Frame, safe: EdgeInsets) -> PreviewCrestFrames {
+    avail := frame.inset(safe);
+    // Reserve 80 pt vertical clearance for the half-overlapping top finial and bottom play medallion.
+    card_w := math.min(avail.size.width - 44.0, 300.0);
+    card_h := math.clamp(avail.size.height - 80.0, 210.0, 276.0);
+    compact := card_h < 248.0;
+    card_cy := avail.midY() - 4.0;
+    card_rect := Frame.make(
+        avail.midX() - card_w * 0.5,
+        card_cy - card_h * 0.5,
+        card_w, card_h);
+
+    fin_d : f32 = 56.0;
+    fin_center := Point{ x = card_rect.midX(), y = card_rect.origin.y };
+    fin_rect := Frame.make(
+        fin_center.x - fin_d * 0.5,
+        fin_center.y - fin_d * 0.5,
+        fin_d, fin_d);
+
+    play_d : f32 = 72.0;
+    play_rect := Frame.make(
+        card_rect.midX() - play_d * 0.5,
+        card_rect.maxY() - play_d * 0.5,
+        play_d, play_d);
+
+    dismiss_hit : f32 = 48.0;
+    dismiss_cx := math.min(avail.maxX() - dismiss_hit * 0.5, card_rect.maxX() + 2.0);
+    dismiss_cy := math.max(avail.origin.y + dismiss_hit * 0.5, card_rect.origin.y - 4.0);
+    dismiss_rect := Frame.make(
+        dismiss_cx - dismiss_hit * 0.5,
+        dismiss_cy - dismiss_hit * 0.5,
+        dismiss_hit, dismiss_hit);
+
+    PreviewCrestFrames{
+        card_rect = card_rect,
+        fin_rect = fin_rect,
+        fin_center = fin_center,
+        play_rect = play_rect,
+        dismiss_rect = dismiss_rect,
+        compact = compact,
     }
 }
 
@@ -345,6 +600,13 @@ private CubicSub :: struct {
     end: Point;
 }
 
+private CubicSeg :: struct {
+    p0: Point;
+    c1: Point;
+    c2: Point;
+    p3: Point;
+}
+
 // De Casteljau split of cubic (p0, c1, c2, p3) for the [0..t] prefix.
 private split_cubic :: (p0: Point, c1: Point, c2: Point, p3: Point, t: f32) -> CubicSub {
     q0 := pt_lerp(p0, c1, t);
@@ -356,6 +618,87 @@ private split_cubic :: (p0: Point, c1: Point, c2: Point, p3: Point, t: f32) -> C
     CubicSub{ c1 = q0, c2 = r0, end = s0 }
 }
 
+private eval_cubic :: (p0: Point, c1: Point, c2: Point, p3: Point, t: f32) -> Point {
+    u := 1.0 - t;
+    uu := u * u;
+    tt := t * t;
+    Point{
+        x = uu * u * p0.x + 3.0 * uu * t * c1.x + 3.0 * u * tt * c2.x + tt * t * p3.x,
+        y = uu * u * p0.y + 3.0 * uu * t * c1.y + 3.0 * u * tt * c2.y + tt * t * p3.y,
+    }
+}
+
+// Analytical De Casteljau restriction of cubic (p0, c1, c2, p3) to [t0..t1].
+private sub_cubic_range :: (p0: Point, c1: Point, c2: Point, p3: Point, t0: f32, t1: f32) -> CubicSeg {
+    pref := split_cubic(p0, c1, c2, p3, t1);
+    u := if t1 > 1e-5 then math.clamp(t0 / t1, 0.0, 1.0) else 0.0;
+    q0 := pt_lerp(p0, pref.c1, u);
+    q1 := pt_lerp(pref.c1, pref.c2, u);
+    q2 := pt_lerp(pref.c2, pref.end, u);
+    r0 := pt_lerp(q0, q1, u);
+    r1 := pt_lerp(q1, q2, u);
+    s0 := pt_lerp(r0, r1, u);
+    CubicSeg{ p0 = s0, c1 = r1, c2 = q2, p3 = pref.end }
+}
+
+// Smallest t in [0..1] where eval_cubic(t) reaches distance `stop_r` from `p0`.
+private cubic_dist_t_start :: (p0: Point, c1: Point, c2: Point, p3: Point, stop_r: f32) -> f32 {
+    if stop_r <= 0.0 return 0.0;
+    steps :: 32;
+    lo : f32 = 0.0;
+    hi : f32 = 1.0;
+    found := false;
+    for k in 1..=steps {
+        t := (k as f32) / (steps as f32);
+        if eval_cubic(p0, c1, c2, p3, t).distance(p0) >= stop_r {
+            lo = ((k - 1) as f32) / (steps as f32);
+            hi = t;
+            found = true;
+            break;
+        }
+    }
+    if !found return 1.0;
+    for _ in 0..12 {
+        mid := (lo + hi) * 0.5;
+        if eval_cubic(p0, c1, c2, p3, mid).distance(p0) >= stop_r {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
+}
+
+// Largest t in [0..1] where eval_cubic(t) stays at least distance `stop_r` from `p3`.
+private cubic_dist_t_end :: (p0: Point, c1: Point, c2: Point, p3: Point, stop_r: f32) -> f32 {
+    if stop_r <= 0.0 return 1.0;
+    steps :: 32;
+    lo : f32 = 0.0;
+    hi : f32 = 1.0;
+    found := false;
+    k : i64 = steps - 1;
+    while k >= 0 {
+        t := (k as f32) / (steps as f32);
+        if eval_cubic(p0, c1, c2, p3, t).distance(p3) >= stop_r {
+            lo = t;
+            hi = ((k + 1) as f32) / (steps as f32);
+            found = true;
+            break;
+        }
+        k -= 1;
+    }
+    if !found return 0.0;
+    for _ in 0..12 {
+        mid := (lo + hi) * 0.5;
+        if eval_cubic(p0, c1, c2, p3, mid).distance(p3) >= stop_r {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 private catmull_handles :: (pts: *[LEVEL_COUNT]Point, seg: i64, out_c1: *Point, out_c2: *Point) {
     p0 := pts[math.max(0, seg - 1)];
     p1 := pts[seg];
@@ -363,6 +706,84 @@ private catmull_handles :: (pts: *[LEVEL_COUNT]Point, seg: i64, out_c1: *Point, 
     p3 := pts[math.min(LEVEL_COUNT - 1, seg + 2)];
     out_c1.* = Point{ x = p1.x + (p2.x - p0.x) / 6.0, y = p1.y + (p2.y - p0.y) / 6.0 };
     out_c2.* = Point{ x = p2.x - (p3.x - p1.x) / 6.0, y = p2.y - (p3.y - p1.y) / 6.0 };
+}
+
+// Smallest t in [0..1] where eval_cubic(t) crosses socket_rim_radius_at(zone, r, angle) from p0.
+private cubic_rim_t_start :: (p0: Point, c1: Point, c2: Point, p3: Point, zone: Zone, r: f32) -> f32 {
+    if r <= 0.0 return 0.0;
+    steps :: 32;
+    lo : f32 = 0.0;
+    hi : f32 = 1.0;
+    found := false;
+    for k in 1..=steps {
+        t := (k as f32) / (steps as f32);
+        dv := eval_cubic(p0, c1, c2, p3, t).sub(p0);
+        if math.hypot(dv.x, dv.y) >= socket_rim_radius_at(zone, r, math.atan2(dv.y, dv.x)) {
+            lo = ((k - 1) as f32) / (steps as f32);
+            hi = t;
+            found = true;
+            break;
+        }
+    }
+    if !found return 1.0;
+    for _ in 0..12 {
+        mid := (lo + hi) * 0.5;
+        dv := eval_cubic(p0, c1, c2, p3, mid).sub(p0);
+        if math.hypot(dv.x, dv.y) >= socket_rim_radius_at(zone, r, math.atan2(dv.y, dv.x)) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
+}
+
+// Largest t in [0..1] where eval_cubic(t) stays at or outside socket_rim_radius_at(zone, r, angle) from p3.
+private cubic_rim_t_end :: (p0: Point, c1: Point, c2: Point, p3: Point, zone: Zone, r: f32) -> f32 {
+    if r <= 0.0 return 1.0;
+    steps :: 32;
+    lo : f32 = 0.0;
+    hi : f32 = 1.0;
+    found := false;
+    k : i64 = steps - 1;
+    while k >= 0 {
+        t := (k as f32) / (steps as f32);
+        dv := eval_cubic(p0, c1, c2, p3, t).sub(p3);
+        if math.hypot(dv.x, dv.y) >= socket_rim_radius_at(zone, r, math.atan2(dv.y, dv.x)) {
+            lo = t;
+            hi = ((k + 1) as f32) / (steps as f32);
+            found = true;
+            break;
+        }
+        k -= 1;
+    }
+    if !found return 0.0;
+    for _ in 0..12 {
+        mid := (lo + hi) * 0.5;
+        dv := eval_cubic(p0, c1, c2, p3, mid).sub(p3);
+        if math.hypot(dv.x, dv.y) >= socket_rim_radius_at(zone, r, math.atan2(dv.y, dv.x)) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+// Outward direction from socket center to the Catmull-Rom rim crossing for segment `seg` (0..13).
+map_segment_gate_dir :: (pts: *[LEVEL_COUNT]Point, radii: *[LEVEL_COUNT]f32, seg: i64, at_end: bool) -> Point {
+    i := math.clamp(seg, 0, LEVEL_COUNT - 2);
+    p1 := pts[i];
+    p2 := pts[i + 1];
+    c1 := Point.zero();
+    c2 := Point.zero();
+    catmull_handles(pts, i, *c1, *c2);
+    if !at_end {
+        t_ga := cubic_rim_t_start(p1, c1, c2, p2, level(i + 1).zone, radii[i]);
+        return eval_cubic(p1, c1, c2, p2, t_ga).sub(p1);
+    }
+    t_gb := cubic_rim_t_end(p1, c1, c2, p2, level(i + 2).zone, radii[i + 1]);
+    eval_cubic(p1, c1, c2, p2, t_gb).sub(p2)
 }
 
 private draw_biome_gem :: (rc: *RenderContext, z: Zone, pos: Point, assets: *BoardAssets, bounds: Frame, clock: f32, phase: f32) {
@@ -554,41 +975,67 @@ private draw_ambient_sparkles :: (rc: *RenderContext, m: MapMetrics, bounds: Fra
     }
 }
 
-private draw_saga_path :: (rc: *RenderContext, pts: *[LEVEL_COUNT]Point, session: *Session, map_state: *MapState, bounds: Frame, clock: f32) {
+private draw_saga_path :: (
+    rc: *RenderContext,
+    pts: *[LEVEL_COUNT]Point,
+    radii: *[LEVEL_COUNT]f32,
+    session: *Session,
+    map_state: *MapState,
+    bounds: Frame,
+    clock: f32,
+) {
     unlocked := session.unlocked();
     unlock_lv : ?i64 = null;
     unlock_t : f32 = 1.0;
     if map_state != null {
         if ulv := map_state.unlock_anim_level {
             unlock_lv = ulv;
-            unlock_t = math.clamp((clock - map_state.unlock_anim_since) / UNLOCK_PATH_DUR, 0.0, 1.0);
+            unlock_t = math.clamp(unlock_anim_age(map_state, clock) / UNLOCK_PATH_DUR, 0.0, 1.0);
         }
     }
 
     dash_pat : [2]f32 = .[10.0, 9.0];
+    cap_pad : f32 = 3.5;
 
     for i in 0..(LEVEL_COUNT - 1) {
         p1 := pts[i];
         p2 := pts[i + 1];
-        min_y := math.min(p1.y, p2.y) - 48.0;
-        max_y := math.max(p1.y, p2.y) + 48.0;
+        min_y := math.min(p1.y, p2.y) - 64.0;
+        max_y := math.max(p1.y, p2.y) + 64.0;
         if max_y < bounds.origin.y or min_y > bounds.maxY() continue;
+
+        z_a := level(i + 1).zone;
+        z_b := level(i + 2).zone;
+        r_a := radii[i];
+        r_b := radii[i + 1];
 
         c1 := Point.zero();
         c2 := Point.zero();
         catmull_handles(pts, i, *c1, *c2);
 
+        t_ga := cubic_rim_t_start(p1, c1, c2, p2, z_a, r_a);
+        dir_a := eval_cubic(p1, c1, c2, p2, t_ga).sub(p1);
+        t_gb := cubic_rim_t_end(p1, c1, c2, p2, z_b, r_b);
+        dir_b := eval_cubic(p1, c1, c2, p2, t_gb).sub(p2);
+
+        stop_a := med_path_stop_r_at(z_a, r_a, math.atan2(dir_a.y, dir_a.x)) + cap_pad;
+        stop_b := med_path_stop_r_at(z_b, r_b, math.atan2(dir_b.y, dir_b.x)) + cap_pad;
+        t_start := cubic_dist_t_start(p1, c1, c2, p2, stop_a);
+        t_end := cubic_dist_t_end(p1, c1, c2, p2, stop_b);
+        if t_start >= t_end - 0.004 continue;
+
+        trimmed := sub_cubic_range(p1, c1, c2, p2, t_start, t_end);
         is_anim := unlock_lv == i + 2;
         completed := i < unlocked - 1;
 
         if !completed or is_anim {
             lp := Path.init();
             defer lp.deinit();
-            lp.moveTo(p1.x, p1.y);
-            lp.cubicTo(c1.x, c1.y, c2.x, c2.y, p2.x, p2.y);
+            lp.moveTo(trimmed.p0.x, trimmed.p0.y);
+            lp.cubicTo(trimmed.c1.x, trimmed.c1.y, trimmed.c2.x, trimmed.c2.y, trimmed.p3.x, trimmed.p3.y);
             rc.addStroke(*lp, Color{ r = 46, g = 26, b = 78, a = 64 }, StrokeStyle{
-                width = 6.8, cap = .round, join = .round, dash = dash_pat[..],
-            }, Affine.translation(0.0, 1.6));
+                width = 6.0, cap = .round, join = .round, dash = dash_pat[..],
+            }, Affine.translation(0.0, 1.2));
             rc.addStroke(*lp, Color{ r = 255, g = 255, b = 255, a = 152 }, StrokeStyle{
                 width = 4.5, cap = .round, join = .round, dash = dash_pat[..],
             });
@@ -597,20 +1044,20 @@ private draw_saga_path :: (rc: *RenderContext, pts: *[LEVEL_COUNT]Point, session
         if completed {
             seg := Path.init();
             defer seg.deinit();
-            seg.moveTo(p1.x, p1.y);
+            seg.moveTo(trimmed.p0.x, trimmed.p0.y);
             tip : ?Point = null;
             if is_anim {
                 et := ease_out_cubic(unlock_t);
                 if et <= 0.005 continue;
-                sub := split_cubic(p1, c1, c2, p2, et);
+                sub := split_cubic(trimmed.p0, trimmed.c1, trimmed.c2, trimmed.p3, et);
                 seg.cubicTo(sub.c1.x, sub.c1.y, sub.c2.x, sub.c2.y, sub.end.x, sub.end.y);
                 if unlock_t < 1.0 { tip = sub.end; }
             } else {
-                seg.cubicTo(c1.x, c1.y, c2.x, c2.y, p2.x, p2.y);
+                seg.cubicTo(trimmed.c1.x, trimmed.c1.y, trimmed.c2.x, trimmed.c2.y, trimmed.p3.x, trimmed.p3.y);
             }
 
-            col_a := zone_palette(level(i + 1).zone).path;
-            col_b := zone_palette(level(i + 2).zone).path;
+            col_a := zone_palette(z_a).path;
+            col_b := zone_palette(z_b).path;
             ribbon_grad := LinearGradient{
                 from = Point{ x = 0.5, y = 1.0 },
                 to = Point{ x = 0.5, y = 0.0 },
@@ -621,20 +1068,20 @@ private draw_saga_path :: (rc: *RenderContext, pts: *[LEVEL_COUNT]Point, session
             };
 
             rc.addStroke(*seg, Color{ r = 255, g = 248, b = 216, a = 95 }, StrokeStyle{
-                width = 15.0, cap = .round, join = .round,
+                width = 13.0, cap = .butt, join = .round,
             });
             rc.addStroke(*seg, ribbon_grad, StrokeStyle{
-                width = 8.0, cap = .round, join = .round,
+                width = 7.0, cap = .round, join = .round,
             });
             rc.addStroke(*seg, Color{ r = 255, g = 255, b = 255, a = 105 }, StrokeStyle{
-                width = 2.2, cap = .round, join = .round,
+                width = 2.0, cap = .round, join = .round,
             });
 
             if tp := tip {
-                gd : f32 = 22.0;
+                gd : f32 = 20.0;
                 rc.addRoundedRect(Frame.make(tp.x - gd * 0.5, tp.y - gd * 0.5, gd, gd),
                     Color{ r = 255, g = 236, b = 150, a = 180 }, gd * 0.5);
-                cd : f32 = 10.0;
+                cd : f32 = 9.0;
                 rc.addRoundedRect(Frame.make(tp.x - cd * 0.5, tp.y - cd * 0.5, cd, cd),
                     CANDY_WHITE, cd * 0.5);
             }
@@ -642,119 +1089,349 @@ private draw_saga_path :: (rc: *RenderContext, pts: *[LEVEL_COUNT]Point, session
     }
 }
 
-private draw_level_node :: (
-    rc: *RenderContext, lv: i64, center: Point,
-    session: *Session, map_state: *MapState, chrome_tex: u32,
-    bounds: Frame, clock: f32, pressed: bool = false, anim_id: ?u64 = null,
+private draw_saga_gate_stones :: (
+    rc: *RenderContext,
+    pts: *[LEVEL_COUNT]Point,
+    radii: *[LEVEL_COUNT]f32,
+    unlocked: i64,
+    bounds: Frame,
 ) {
-    if center.y < bounds.origin.y - 84.0 or center.y > bounds.maxY() + 84.0 return;
+    margin : f32 = 120.0;
+    for i in 0..(LEVEL_COUNT - 1) {
+        p1 := pts[i];
+        p2 := pts[i + 1];
+        vis_a := p1.y >= bounds.origin.y - margin and p1.y <= bounds.maxY() + margin;
+        vis_b := p2.y >= bounds.origin.y - margin and p2.y <= bounds.maxY() + margin;
+        if !vis_a and !vis_b continue;
+
+        c1 := Point.zero();
+        c2 := Point.zero();
+        catmull_handles(pts, i, *c1, *c2);
+
+        if vis_a {
+            z_a := level(i + 1).zone;
+            r_a := radii[i];
+            t_ga := cubic_rim_t_start(p1, c1, c2, p2, z_a, r_a);
+            out_a := eval_cubic(p1, c1, c2, p2, t_ga).sub(p1);
+            draw_socket_gate_stone(rc, z_a, p1, r_a, out_a, (i + 1) > unlocked);
+        }
+        if vis_b {
+            z_b := level(i + 2).zone;
+            r_b := radii[i + 1];
+            t_gb := cubic_rim_t_end(p1, c1, c2, p2, z_b, r_b);
+            out_b := eval_cubic(p1, c1, c2, p2, t_gb).sub(p2);
+            draw_socket_gate_stone(rc, z_b, p2, r_b, out_b, (i + 2) > unlocked);
+        }
+    }
+}
+
+private draw_saga_gate_posts :: (
+    rc: *RenderContext,
+    pts: *[LEVEL_COUNT]Point,
+    radii: *[LEVEL_COUNT]f32,
+    poses: *[LEVEL_COUNT]MedRenderPose,
+    unlocked: i64,
+    bounds: Frame,
+) {
+    margin : f32 = 120.0;
+    for i in 0..(LEVEL_COUNT - 1) {
+        p1 := pts[i];
+        p2 := pts[i + 1];
+        vis_a := p1.y >= bounds.origin.y - margin and p1.y <= bounds.maxY() + margin;
+        vis_b := p2.y >= bounds.origin.y - margin and p2.y <= bounds.maxY() + margin;
+        if !vis_a and !vis_b continue;
+
+        c1 := Point.zero();
+        c2 := Point.zero();
+        catmull_handles(pts, i, *c1, *c2);
+
+        if vis_a {
+            z_a := level(i + 1).zone;
+            r_a := radii[i];
+            t_ga := cubic_rim_t_start(p1, c1, c2, p2, z_a, r_a);
+            out_a := eval_cubic(p1, c1, c2, p2, t_ga).sub(p1);
+            draw_socket_gate_posts(rc, z_a, p1, r_a, out_a, (i + 1) > unlocked, poses[i].offset, poses[i].tau);
+        }
+        if vis_b {
+            z_b := level(i + 2).zone;
+            r_b := radii[i + 1];
+            t_gb := cubic_rim_t_end(p1, c1, c2, p2, z_b, r_b);
+            out_b := eval_cubic(p1, c1, c2, p2, t_gb).sub(p2);
+            draw_socket_gate_posts(rc, z_b, p2, r_b, out_b, (i + 2) > unlocked, poses[i + 1].offset, poses[i + 1].tau);
+        }
+    }
+}
+
+// Foreshortened moonstone pebble for pulled medallions (tau > 0.001).
+private paint_tilted_moonstone_pebble :: (rc: *RenderContext, cx: f32, cy: f32, dx: f32, dy_sz: f32) {
+    if dx <= 0.5 or dy_sz <= 0.5 return;
+    rx := dx * 0.5;
+    ry := dy_sz * 0.5;
+    box := Frame.make(cx - rx, cy - ry, dx, dy_sz);
+
+    pebble := Path.init();
+    defer pebble.deinit();
+    pebble.addOval(box);
+
+    grad := RadialGradient{
+        center = Point{ x = 0.35, y = 0.28 },
+        radius = Size{ width = 0.72, height = 0.72 },
+        stops = .[
+            GradientStop{ at = 0.0,  color = Color{ r = 248, g = 244, b = 255, a = 242 } },
+            GradientStop{ at = 0.52, color = Color{ r = 214, g = 204, b = 240, a = 242 } },
+            GradientStop{ at = 1.0,  color = Color{ r = 172, g = 158, b = 212, a = 242 } },
+        ],
+    };
+    rc.addFill(*pebble, grad);
+
+    aqua := RadialGradient{
+        center = Point{ x = 0.68, y = 0.74 },
+        radius = Size{ width = 0.44, height = 0.40 },
+        stops = .[
+            GradientStop{ at = 0.0, color = Color{ r = 208, g = 232, b = 255, a = 76 } },
+            GradientStop{ at = 1.0, color = Color{ r = 208, g = 232, b = 255, a = 0 } },
+        ],
+    };
+    rc.addFill(*pebble, aqua);
+
+    sheen := Path.init();
+    defer sheen.deinit();
+    sheen.moveTo(cx - rx * 0.64, cy - ry * 0.36);
+    sheen.cubicTo(
+        cx - rx * 0.48, cy - ry * 0.80,
+        cx + rx * 0.06, cy - ry * 0.84,
+        cx + rx * 0.32, cy - ry * 0.62);
+    sheen.cubicTo(
+        cx + rx * 0.04, cy - ry * 0.58,
+        cx - rx * 0.36, cy - ry * 0.52,
+        cx - rx * 0.64, cy - ry * 0.36);
+    sheen.close();
+    sheen_grad := LinearGradient{
+        from = Point{ x = 0.2, y = 0.0 },
+        to = Point{ x = 0.8, y = 1.0 },
+        stops = .[
+            GradientStop{ at = 0.0, color = Color{ r = 255, g = 255, b = 255, a = 125 } },
+            GradientStop{ at = 1.0, color = Color{ r = 255, g = 255, b = 255, a = 0 } },
+        ],
+    };
+    rc.addFill(*sheen, sheen_grad);
+
+    inner := Path.init();
+    defer inner.deinit();
+    inner.addOval(box.expand(-1.6));
+    rc.addStroke(*inner, Color{ r = 255, g = 253, b = 255, a = 148 }, StrokeStyle{ width = 0.9 });
+
+    rim_grad := LinearGradient{
+        from = Point{ x = 0.2, y = 0.0 },
+        to = Point{ x = 0.8, y = 1.0 },
+        stops = .[
+            GradientStop{ at = 0.0, color = Color{ r = 255, g = 254, b = 255, a = 232 } },
+            GradientStop{ at = 0.5, color = Color{ r = 196, g = 184, b = 224, a = 218 } },
+            GradientStop{ at = 1.0, color = Color{ r = 138, g = 124, b = 174, a = 222 } },
+        ],
+    };
+    rc.addStroke(*pebble, rim_grad, StrokeStyle{ width = 1.5 });
+}
+
+// Foreshortened sculpted medallion for pulled medallions (tau > 0.001).
+private paint_tilted_jewel_medallion :: (
+    rc: *RenderContext,
+    cx: f32,
+    cy: f32,
+    dx: f32,
+    dy_sz: f32,
+    pal: ZonePalette,
+    chrome_tex: u32,
+) {
+    if dx <= 0.5 or dy_sz <= 0.5 return;
+    med := Frame.make(cx - dx * 0.5, cy - dy_sz * 0.5, dx, dy_sz);
+
+    cab_w := dx * 0.76;
+    cab_h := dy_sz * 0.76;
+    cab_rx := cab_w * 0.5;
+    cab_ry := cab_h * 0.5;
+    cab := Frame.make(cx - cab_rx, cy - cab_ry, cab_w, cab_h);
+    cab_p := Path.init();
+    defer cab_p.deinit();
+    cab_p.addOval(cab);
+
+    cab_grad := RadialGradient{
+        center = Point{ x = 0.34, y = 0.28 },
+        radius = Size{ width = 0.68, height = 0.68 },
+        stops = .[
+            GradientStop{ at = 0.0,  color = pal.hi },
+            GradientStop{ at = 0.48, color = pal.mid },
+            GradientStop{ at = 1.0,  color = pal.lo },
+        ],
+    };
+    rc.addFill(*cab_p, cab_grad);
+
+    pool := RadialGradient{
+        center = Point{ x = 0.66, y = 0.74 },
+        radius = Size{ width = 0.44, height = 0.38 },
+        stops = .[
+            GradientStop{ at = 0.0, color = pal.hi.withAlpha(118) },
+            GradientStop{ at = 1.0, color = pal.hi.withAlpha(0) },
+        ],
+    };
+    rc.addFill(*cab_p, pool);
+
+    gloss := Path.init();
+    defer gloss.deinit();
+    gloss.moveTo(cx - cab_rx * 0.64, cy - cab_ry * 0.42);
+    gloss.cubicTo(
+        cx - cab_rx * 0.48, cy - cab_ry * 0.84,
+        cx + cab_rx * 0.08, cy - cab_ry * 0.88,
+        cx + cab_rx * 0.34, cy - cab_ry * 0.66);
+    gloss.cubicTo(
+        cx + cab_rx * 0.06, cy - cab_ry * 0.62,
+        cx - cab_rx * 0.36, cy - cab_ry * 0.56,
+        cx - cab_rx * 0.64, cy - cab_ry * 0.42);
+    gloss.close();
+    gloss_grad := LinearGradient{
+        from = Point{ x = 0.2, y = 0.0 },
+        to = Point{ x = 0.8, y = 1.0 },
+        stops = .[
+            GradientStop{ at = 0.0, color = Color{ r = 255, g = 255, b = 255, a = 146 } },
+            GradientStop{ at = 1.0, color = Color{ r = 255, g = 255, b = 255, a = 20 } },
+        ],
+    };
+    rc.addFill(*gloss, gloss_grad);
+
+    in_w := dx * 0.70;
+    in_h := dy_sz * 0.70;
+    in_p := Path.init();
+    defer in_p.deinit();
+    in_p.addOval(Frame.make(cx - in_w * 0.5, cy - in_h * 0.5, in_w, in_h));
+    rc.addStroke(*in_p, Color{ r = 36, g = 14, b = 64, a = 52 },
+        StrokeStyle{ width = 1.8, cap = .round, join = .round });
+
+    if chrome_tex != 0 {
+        rc.addImageUv(med, chrome_tex, chrome_uv_min(CHROME_BEZEL), chrome_uv_max(CHROME_BEZEL));
+    } else {
+        ring_w := math.max(3.0, math.min(dx, dy_sz) * 0.13);
+        ring_f := Frame.make(med.origin.x + dx * 0.04, med.origin.y + dy_sz * 0.04, dx * 0.92, dy_sz * 0.92);
+        ring_p := Path.init();
+        defer ring_p.deinit();
+        ring_p.addOval(ring_f);
+        gold_grad := LinearGradient{
+            from = Point{ x = 0.2, y = 0.0 },
+            to = Point{ x = 0.8, y = 1.0 },
+            stops = .[
+                GradientStop{ at = 0.0,  color = Color{ r = 255, g = 233, b = 168, a = 255 } },
+                GradientStop{ at = 0.52, color = Color{ r = 242, g = 193, b = 78,  a = 255 } },
+                GradientStop{ at = 1.0,  color = Color{ r = 176, g = 122, b = 30,  a = 255 } },
+            ],
+        };
+        rc.addStroke(*ring_p, gold_grad, StrokeStyle{ width = ring_w });
+        rc.addStroke(*ring_p, Color{ r = 148, g = 96, b = 18, a = 210 }, StrokeStyle{ width = 1.2 });
+    }
+}
+
+// White specular lens (0.50 R x 0.22 R, alpha 0.30 * tau) at 0.45 R away from pull; draws nothing at tau <= 0.001.
+private draw_pull_specular_lens :: (rc: *RenderContext, c: Point, r_eff: f32, pose: MedRenderPose) {
+    if pose.tau <= 0.001 or r_eff <= 1.0 return;
+    if math.hypot(pose.pull_dir.x, pose.pull_dir.y) <= 1e-4 return;
+    lx := c.x - pose.pull_dir.x * (0.45 * r_eff);
+    ly := c.y - pose.pull_dir.y * (0.45 * r_eff);
+    lens_w := 0.50 * r_eff;
+    lens_h := 0.22 * r_eff;
+    a_peak := math.clamp(0.30 * pose.tau * 255.0 + 0.5, 0.0, 255.0) as u8;
+    a_mid := math.clamp(0.24 * pose.tau * 255.0 + 0.5, 0.0, 255.0) as u8;
+    if a_peak == 0 return;
+
+    lens := Path.init();
+    defer lens.deinit();
+    lens.addOval(Frame.make(-lens_w * 0.5, -lens_h * 0.5, lens_w, lens_h));
+    lens_xf := Affine.rotation(pose.pull_angle + math.PI * 0.5).then(Affine.translation(lx, ly));
+    lens_grad := RadialGradient{
+        center = Point{ x = 0.5, y = 0.5 },
+        radius = Size{ width = 0.5, height = 0.5 },
+        stops = .[
+            GradientStop{ at = 0.0,  color = Color{ r = 255, g = 255, b = 255, a = a_peak } },
+            GradientStop{ at = 0.65, color = Color{ r = 255, g = 255, b = 255, a = a_mid } },
+            GradientStop{ at = 1.0,  color = Color{ r = 255, g = 255, b = 255, a = 0 } },
+        ],
+    };
+    rc.addFill(*lens, lens_grad, .nonZero, lens_xf);
+}
+
+private draw_level_node :: (
+    rc: *RenderContext,
+    lv: i64,
+    r: f32,
+    pose: MedRenderPose,
+    session: *Session,
+    map_state: *MapState,
+    chrome_tex: u32,
+    bounds: Frame,
+    clock: f32,
+    scale: f32,
+) {
+    if pose.center.y < bounds.origin.y - 110.0 * scale or pose.center.y > bounds.maxY() + 110.0 * scale return;
 
     spec := level(lv);
     pal := zone_palette(spec.zone);
-    stars := save_level_stars(session.save, lv);
     unlocked := session.unlocked();
-    frontier := session.frontier();
-    is_frontier := lv == frontier and stars == 0;
+    locked := lv > unlocked;
+    is_current := map_node_is_current(session, lv);
     gold_contour := spec.zone == .star_summit;
 
-    cx := center.x;
-    cy := center.y;
-    scale : f32 = 1.0;
+    shake_dx := if locked then (pose.shake_angle / MED_SHAKE_ANGLE) * 3.5 * scale else 0.0;
+    c := Point{ x = pose.center.x + shake_dx, y = pose.center.y };
 
+    extra_scale : f32 = 1.0;
     if map_state != null {
-        if map_state.locked_shake_level == lv {
-            age := clock - map_state.locked_shake_since;
-            if age >= 0.0 and age <= LOCKED_SHAKE_DUR {
-                decay := 1.0 - age / LOCKED_SHAKE_DUR;
-                cx += math.sin(age * 46.0) * 7.5 * decay * decay;
-            }
-        }
         if map_state.unlock_anim_level == lv {
-            age := clock - map_state.unlock_anim_since;
-            if age > UNLOCK_PATH_DUR - 0.05 {
+            age := unlock_anim_age(map_state, clock);
+            if age <= UNLOCK_PATH_DUR - 0.05 {
+                extra_scale = 0.84;
+            } else {
                 t := math.clamp((age - (UNLOCK_PATH_DUR - 0.05)) / 0.45, 0.0, 1.0);
-                scale = math.lerp(0.84, 1.0, ease_out_back(t));
+                extra_scale = math.lerp(0.84, 1.0, ease_out_back(t));
                 ring_t := math.clamp((age - (UNLOCK_PATH_DUR - 0.05)) / 0.85, 0.0, 1.0);
                 if ring_t < 1.0 {
-                    ring_r := 40.0 + 6.0 + ring_t * 28.0;
+                    ring_r := r + 6.0 * scale + ring_t * 28.0 * scale;
                     ring_a := ((1.0 - ring_t) * 200.0) as u8;
                     rc.addStrokedRect(
-                        Frame.make(cx - ring_r, cy - ring_r, ring_r * 2.0, ring_r * 2.0),
-                        COLOR_TRANSPARENT, Color{ r = 255, g = 232, b = 128, a = ring_a }, 3.2, ring_r);
+                        Frame.make(c.x - ring_r, c.y - ring_r, ring_r * 2.0, ring_r * 2.0),
+                        COLOR_TRANSPARENT, Color{ r = 255, g = 232, b = 128, a = ring_a }, 3.2 * scale, ring_r);
                 }
             }
         }
     }
 
-    if lv > unlocked {
-        dim := NODE_LOCKED_DIM * scale;
-        paint_moonstone_pebble(rc, Frame.make(cx - dim * 0.5, cy - dim * 0.5, dim, dim));
-        draw_hud_text(rc, cx, cy, format("{}", lv), 18.0 * scale, STAR_DEN_INK, font_hud(), false, 0.01, .center);
-        return;
-    }
+    pulled := pose.tau > 0.001;
 
-    if is_frontier {
-        for k in 0..2 {
-            raw := (clock + (k as f32) * 0.8) / 1.6;
-            t := raw - math.floor(raw);
-            fade := (1.0 - t) * (1.0 - t * 0.35);
-            ring_r := math.lerp(42.0, 66.0, t);
-            glow_a := math.clamp(fade * 140.0, 0.0, 255.0) as u8;
-            glow_w := math.lerp(4.6, 1.8, t);
-            rc.addStrokedRect(
-                Frame.make(cx - ring_r, cy - ring_r, ring_r * 2.0, ring_r * 2.0),
-                COLOR_TRANSPARENT, Color{ r = 255, g = 204, b = 86, a = glow_a }, glow_w, ring_r);
-
-            core_a := math.clamp(fade * 215.0, 0.0, 255.0) as u8;
-            core_w := math.lerp(1.9, 0.9, t);
-            rc.addStrokedRect(
-                Frame.make(cx - ring_r, cy - ring_r, ring_r * 2.0, ring_r * 2.0),
-                COLOR_TRANSPARENT, Color{ r = 255, g = 248, b = 216, a = core_a }, core_w, ring_r);
+    if locked {
+        dim := NODE_LOCKED_DIM * scale * pose.uniform_scale * extra_scale;
+        if pulled {
+            paint_tilted_moonstone_pebble(rc, c.x, c.y, dim * pose.tilt_x, dim * pose.tilt_y);
+            draw_pull_specular_lens(rc, c, dim * 0.5, pose);
+        } else {
+            paint_moonstone_pebble(rc, Frame.make(c.x - dim * 0.5, c.y - dim * 0.5, dim, dim));
         }
-
-        breath : f32 = 1.0 + 0.028 * (0.5 + 0.5 * math.sin(clock * 3.1));
-        dim := NODE_FRONTIER_DIM * scale * breath;
-        med := Frame.make(cx - dim * 0.5, cy - dim * 0.5, dim, dim);
-        pose := paint_jewel_medallion(rc, med, pal.hi, pal.mid, pal.lo, chrome_tex, pressed, clock, (lv as f32) * 0.73, true, anim_id);
-        num_sc := (pose.scale_x + pose.scale_y) * 0.5;
-        draw_medallion_numeral(rc, cx, cy + pose.dy, format("{}", lv), 24.0 * scale * breath * num_sc, gold_contour);
+        draw_hud_text(rc, c.x, c.y, format("{}", lv), 18.0 * scale * pose.numeral_scale * extra_scale, STAR_DEN_INK, font_hud(), false, 0.01, .center);
         return;
     }
 
-    dim := NODE_COMPLETED_DIM * scale;
-    med := Frame.make(cx - dim * 0.5, cy - dim * 0.5, dim, dim);
-    pose := paint_jewel_medallion(rc, med, pal.hi, pal.mid, pal.lo, chrome_tex, pressed, clock, (lv as f32) * 0.73, true, anim_id);
-    num_sc := (pose.scale_x + pose.scale_y) * 0.5;
-    draw_medallion_numeral(rc, cx, cy + pose.dy, format("{}", lv), 24.0 * scale * num_sc, gold_contour);
+    breath : f32 = if is_current and !pulled and math.abs(pose.uniform_scale - 1.0) < 0.002
+        then 1.0 + 0.028 * (0.5 + 0.5 * math.sin(clock * 3.1))
+        else 1.0;
+    base_dim : f32 = if is_current then NODE_FRONTIER_DIM else NODE_COMPLETED_DIM;
+    dim := base_dim * scale * pose.uniform_scale * extra_scale * breath;
 
-    stud_r := dim * 0.5 + 5.5 * scale;
-    stud_rx := stud_r * pose.scale_x;
-    stud_ry := stud_r * pose.scale_y;
-    stud_sz := 14.5 * scale * num_sc;
-    sh_d := stud_sz * 0.96;
-    angles : [3]f32 = .[
-        -32.0 * math.DEG2RAD,
-        0.0,
-        32.0 * math.DEG2RAD,
-    ];
-    sh_grad := RadialGradient{
-        center = Point{ x = 0.5, y = 0.5 },
-        radius = Size{ width = 0.5, height = 0.5 },
-        stops = .[
-            GradientStop{ at = 0.0,  color = Color{ r = 46, g = 18, b = 78, a = 112 } },
-            GradientStop{ at = 0.58, color = Color{ r = 46, g = 18, b = 78, a = 54 } },
-            GradientStop{ at = 1.0,  color = Color{ r = 46, g = 18, b = 78, a = 0 } },
-        ],
-    };
-    for s in 0..3 {
-        ang := angles[s];
-        sx := cx + stud_rx * math.sin(ang);
-        sy := cy + pose.dy + stud_ry * math.cos(ang);
-        rc.addRoundedRect(
-            Frame.make(sx - sh_d * 0.5, sy + 1.6 * scale - sh_d * 0.5, sh_d, sh_d),
-            sh_grad, sh_d * 0.5);
-        draw_chrome_star(rc, sx, sy, stud_sz, (s + 1) <= (stars as i64), chrome_tex);
+    if pulled {
+        paint_tilted_jewel_medallion(rc, c.x, c.y, dim * pose.tilt_x, dim * pose.tilt_y, pal, chrome_tex);
+        draw_pull_specular_lens(rc, c, dim * 0.5, pose);
+        draw_medallion_numeral(rc, c.x, c.y, format("{}", lv), 24.0 * scale * breath * pose.numeral_scale * extra_scale, gold_contour);
+        return;
     }
+
+    med := Frame.make(c.x - dim * 0.5, c.y - dim * 0.5, dim, dim);
+    p_pose := paint_jewel_medallion(rc, med, pal.hi, pal.mid, pal.lo, chrome_tex, false, clock, (lv as f32) * 0.73, true, null);
+    num_sc := (p_pose.scale_x + p_pose.scale_y) * 0.5;
+    draw_medallion_numeral(rc, c.x, c.y + p_pose.dy, format("{}", lv), 24.0 * scale * breath * pose.numeral_scale * extra_scale * num_sc, gold_contour);
 }
 
 private WorldMapCanvas :: @OpenVariant(View) {
@@ -763,9 +1440,8 @@ private WorldMapCanvas :: @OpenVariant(View) {
     session: *Session = null;
     map_state: *MapState = null;
     assets: *BoardAssets = null;
+    guide: *GuideState = null;
     clock: f32 = 0.0;
-    pressed_level: ?i64 = null;
-    node_ids: [LEVEL_COUNT]u64;
 
     fit :: (self: *WorldMapCanvas, proposal: ProposedSize) -> Size =>
         .{ width = self.bounds.size.width, height = self.bounds.size.height };
@@ -777,6 +1453,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
         if b.size.width <= 0.0 or b.size.height <= 0.0 return;
 
         m := map_metrics(b);
+        s := map_med_scale(b);
         scroll_y := if self.map_state != null then self.map_state.scroll_y else 0.0;
         scroll_frac := if m.max_scroll > 0.0 then math.clamp(scroll_y / m.max_scroll, 0.0, 1.0) else 0.5;
         wide := b.size.width > m.col_w + 1.0;
@@ -807,9 +1484,30 @@ private WorldMapCanvas :: @OpenVariant(View) {
         };
 
         art_y := b.origin.y + MAP_TOP_PAD - scroll_y;
+        art_bot := art_y + m.art_h;
+        sky_ext_grad := LinearGradient{
+            from = Point{ x = 0.5, y = 0.0 },
+            to = Point{ x = 0.5, y = 1.0 },
+            stops = .[
+                GradientStop{ at = 0.0, color = Color{ r = 158, g = 128, b = 202, a = 255 } },
+                GradientStop{ at = 1.0, color = Color{ r = 178, g = 148, b = 212, a = 255 } },
+            ],
+        };
+        ocean_ext_grad := LinearGradient{
+            from = Point{ x = 0.5, y = 0.0 },
+            to = Point{ x = 0.5, y = 1.0 },
+            stops = .[
+                GradientStop{ at = 0.0,  color = Color{ r = 92, g = 160, b = 204, a = 255 } },
+                GradientStop{ at = 0.45, color = Color{ r = 64, g = 142, b = 194, a = 255 } },
+                GradientStop{ at = 1.0,  color = Color{ r = 44, g = 114, b = 172, a = 255 } },
+            ],
+        };
 
         // Pre-blurred flank map avoids runtime backdrop blur and cross-seam bleed during slides.
         if wide {
+            if scroll_y < 0.0 {
+                rc.addRect(Frame.make(b.origin.x, b.origin.y - scroll_y - 240.0, b.size.width, 241.0), sky_ext_grad);
+            }
             rc.addRect(Frame.make(b.origin.x, b.origin.y - scroll_y, b.size.width, MAP_TOP_PAD + 2.0), sky_grad);
             full_art := Frame.make(b.origin.x, art_y, b.size.width, m.art_h);
             if self.assets != null and self.assets.map_blur_tex != 0 {
@@ -818,6 +1516,9 @@ private WorldMapCanvas :: @OpenVariant(View) {
                 rc.addImage(full_art, self.assets.map_tex);
             } else {
                 rc.addRect(full_art, fallback);
+            }
+            if scroll_y > m.max_scroll {
+                rc.addRect(Frame.make(b.origin.x, art_bot - 1.0, b.size.width, 241.0), ocean_ext_grad);
             }
             top_feather := LinearGradient{
                 from = Point{ x = 0.5, y = 0.0 },
@@ -856,6 +1557,9 @@ private WorldMapCanvas :: @OpenVariant(View) {
             draw_flank_atmosphere(rc, m, b, scroll_y, self.clock);
         }
 
+        if scroll_y < 0.0 {
+            rc.addRect(Frame.make(m.col_x, b.origin.y - scroll_y - 240.0, m.col_w, 241.0), sky_ext_grad);
+        }
         sky_frame := Frame.make(m.col_x, b.origin.y - scroll_y, m.col_w, MAP_TOP_PAD + 2.0);
         rc.addRect(sky_frame, sky_grad);
 
@@ -888,6 +1592,20 @@ private WorldMapCanvas :: @OpenVariant(View) {
             rc.addImage(art_frame, self.assets.map_tex);
         } else {
             rc.addRect(art_frame, fallback);
+        }
+        if scroll_y > m.max_scroll {
+            rc.addRect(Frame.make(m.col_x, art_bot - 1.0, m.col_w, 241.0), ocean_ext_grad);
+            over_t := math.clamp((scroll_y - m.max_scroll) / 24.0, 0.0, 1.0);
+            seam_a := math.clamp(over_t * 255.0 + 0.5, 0.0, 255.0) as u8;
+            bot_seam := LinearGradient{
+                from = Point{ x = 0.5, y = 0.0 },
+                to = Point{ x = 0.5, y = 1.0 },
+                stops = .[
+                    GradientStop{ at = 0.0, color = Color{ r = 92, g = 160, b = 204, a = 0 } },
+                    GradientStop{ at = 1.0, color = Color{ r = 92, g = 160, b = 204, a = seam_a } },
+                ],
+            };
+            rc.addRect(Frame.make(m.col_x, art_bot - 18.0, m.col_w, 19.0), bot_seam);
         }
 
         top_seam := LinearGradient{
@@ -943,20 +1661,27 @@ private WorldMapCanvas :: @OpenVariant(View) {
 
         draw_ambient_sparkles(rc, m, b, scroll_y, b.origin.y + self.safe.top + 8.0, self.clock);
 
+        anchors_map : [LEVEL_COUNT]Point;
+        radii : [LEVEL_COUNT]f32;
+        map_node_anchors_map(b, *anchors_map, *radii, self.session);
+
         pts : [LEVEL_COUNT]Point;
+        poses : [LEVEL_COUNT]MedRenderPose;
         for i in 0..LEVEL_COUNT {
-            pts[i] = node_screen_pos(i + 1, m, b, scroll_y);
+            lv := i + 1;
+            pts[i] = Point{ x = anchors_map[i].x, y = anchors_map[i].y - scroll_y };
+            poses[i] = if self.map_state != null
+                then self.map_state.medallions.render_pose(lv, pts[i], radii[i], s)
+                else MedRenderPose{ center = pts[i], numeral_pos = pts[i] };
         }
 
-        mask_top := b.origin.y + self.safe.top + 48.0;
-        mask_bot := b.maxY() - self.safe.bottom;
-        mask_h := math.max(0.0, mask_bot - mask_top);
+        mask_box := map_mask_bounds(b, self.safe);
+        mask_h := mask_box.size.height;
         if mask_h > 4.0 {
             fade_top := math.min(28.0, mask_h * 0.25);
             fade_bot := math.min(24.0, mask_h * 0.25);
             f_top := fade_top / mask_h;
             f_bot := 1.0 - fade_bot / mask_h;
-            mask_box := Frame.make(b.origin.x, mask_top, b.size.width, mask_h);
             mask_grad := LinearGradient{
                 from = Point{ x = 0.5, y = 0.0 },
                 to = Point{ x = 0.5, y = 1.0 },
@@ -969,7 +1694,10 @@ private WorldMapCanvas :: @OpenVariant(View) {
             };
             rc.pushMask(mask_box, mask_grad);
 
-            draw_saga_path(rc, *pts, self.session, self.map_state, mask_box, self.clock);
+            unlocked := self.session.unlocked();
+            cull_pad := 115.0 * s;
+
+            draw_saga_path(rc, *pts, *radii, self.session, self.map_state, mask_box, self.clock);
 
             draw_biome_gem(rc, .dewdrop_shore, Point{ x = pts[0].x - 58.0, y = pts[0].y + 34.0 }, self.assets, mask_box, self.clock, 0.0);
             boundary_segs : [4]i64 = .[2, 5, 8, 11];
@@ -983,20 +1711,76 @@ private WorldMapCanvas :: @OpenVariant(View) {
                 draw_biome_gem(rc, boundary_zones[k], mid, self.assets, mask_box, self.clock, (k + 1) as f32 * 1.25);
             }
 
+            draw_saga_gate_stones(rc, *pts, *radii, unlocked, mask_box);
+
+            for i in 0..LEVEL_COUNT {
+                if pts[i].y < mask_box.origin.y - cull_pad or pts[i].y > mask_box.maxY() + cull_pad continue;
+                lv := i + 1;
+                spec := level(lv);
+                locked := lv > unlocked;
+                is_current := map_node_is_current(self.session, lv);
+                stars := save_level_stars(self.session.save, lv) as i64;
+                draw_biome_socket(
+                    rc, spec.zone, pts[i], radii[i],
+                    locked, is_current, stars,
+                    poses[i].offset, poses[i].tau,
+                    self.clock, chrome_tex, false);
+            }
+            draw_saga_gate_posts(rc, *pts, *radii, *poses, unlocked, mask_box);
+
+            for i in 0..LEVEL_COUNT {
+                if pts[i].y < mask_box.origin.y - cull_pad or pts[i].y > mask_box.maxY() + cull_pad continue;
+                draw_medallion_shadow(rc, level(i + 1).zone, pts[i], radii[i], poses[i].offset, poses[i].tau);
+            }
+
+            for i in 0..LEVEL_COUNT {
+                if pts[i].y < mask_box.origin.y - cull_pad or pts[i].y > mask_box.maxY() + cull_pad continue;
+                lv := i + 1;
+                spec := level(lv);
+                locked := lv > unlocked;
+                draw_medallion_tethers(
+                    rc, spec.zone, pts[i], radii[i],
+                    poses[i].offset, poses[i].tau, locked, poses[i].tether_glint);
+            }
+
+            for i in 0..LEVEL_COUNT {
+                if pts[i].y < mask_box.origin.y - cull_pad or pts[i].y > mask_box.maxY() + cull_pad continue;
+                lv := i + 1;
+                if lv > unlocked or map_node_is_current(self.session, lv) continue;
+                stars := save_level_stars(self.session.save, lv) as i64;
+                if stars <= 0 continue;
+                draw_done_star_studs(rc, level(lv).zone, pts[i], radii[i], stars, poses[i].offset, poses[i].tau);
+            }
+
+            top_lv : ?i64 = if self.map_state != null then self.map_state.medallions.active_level else null;
             for i in 0..LEVEL_COUNT {
                 lv := i + 1;
-                draw_level_node(rc, lv, pts[i], self.session, self.map_state, chrome_tex, mask_box, self.clock, self.pressed_level == lv, self.node_ids[i]);
+                if top_lv == lv continue;
+                draw_level_node(rc, lv, radii[i], poses[i], self.session, self.map_state, chrome_tex, mask_box, self.clock, s);
+            }
+            if tlv := top_lv {
+                if 1 <= tlv <= LEVEL_COUNT {
+                    ti := tlv - 1;
+                    draw_level_node(rc, tlv, radii[ti], poses[ti], self.session, self.map_state, chrome_tex, mask_box, self.clock, s);
+                }
+            }
+
+            if self.map_state != null {
+                draw_medallion_bursts(rc, *self.map_state.medallions, scroll_y, mask_box);
             }
 
             frontier := self.session.frontier();
             if save_level_stars(self.session.save, frontier) == 0 {
                 bob := math.sin(self.clock * math.TAU * 0.5) * 3.0;
                 f_idx := frontier - 1;
-                hover_y_off : f32 = -(NODE_FRONTIER_DIM * 0.5 + 21.0);
-                swift_pos := Point{ x = pts[f_idx].x, y = pts[f_idx].y + hover_y_off + bob };
+                hover_y_off := -(radii[f_idx] + 21.0 * s);
+                dip := if frontier == 1 and self.guide != null
+                    then self.guide.swift_dip_offset(s)
+                    else 0.0;
+                swift_pos := Point{ x = pts[f_idx].x, y = pts[f_idx].y + hover_y_off + bob + dip };
 
                 if self.map_state != null and self.map_state.unlock_anim_level == frontier and f_idx > 0 {
-                    ut := math.clamp((self.clock - self.map_state.unlock_anim_since) / UNLOCK_PATH_DUR, 0.0, 1.0);
+                    ut := math.clamp(unlock_anim_age(self.map_state, self.clock) / UNLOCK_PATH_DUR, 0.0, 1.0);
                     if ut < 1.0 {
                         et := ease_out_cubic(ut);
                         c1 := Point.zero();
@@ -1013,6 +1797,27 @@ private WorldMapCanvas :: @OpenVariant(View) {
             rc.popMask();
         }
 
+        if self.map_state != null {
+            if fp := self.map_state.pull_finger_marker {
+                mr := 10.0 * s;
+                sw := 2.0 * s;
+                rc.addStrokedRect(
+                    Frame.make(fp.x - mr, fp.y - mr, mr * 2.0, mr * 2.0),
+                    Color{ r = 255, g = 248, b = 224, a = 36 },
+                    Color{ r = 255, g = 224, b = 128, a = 220 },
+                    sw + 1.0 * s, mr);
+                rc.addStrokedRect(
+                    Frame.make(fp.x - mr, fp.y - mr, mr * 2.0, mr * 2.0),
+                    COLOR_TRANSPARENT,
+                    Color{ r = 255, g = 255, b = 255, a = 245 },
+                    sw, mr);
+                dr := 2.2 * s;
+                rc.addRoundedRect(
+                    Frame.make(fp.x - dr, fp.y - dr, dr * 2.0, dr * 2.0),
+                    Color{ r = 255, g = 252, b = 232, a = 230 }, dr);
+            }
+        }
+
         rc.popClip();
     }
 }
@@ -1024,25 +1829,6 @@ private HitBox :: @OpenVariant(View) {
     layout :: (self: *HitBox, bounds: Frame) {}
 
     render :: (self: *HitBox, rc: *RenderContext, frame: Frame) {}
-}
-
-private ClipGroup :: @OpenVariant(View) {
-    clip: Frame = .zero();
-    children: List(View) = .{};
-
-    fit :: (self: *ClipGroup, proposal: ProposedSize) -> Size =>
-        .{ width = proposal.width ?? 0.0, height = proposal.height ?? 0.0 };
-
-    layout :: (self: *ClipGroup, bounds: Frame) {
-        for *c in self.children { c.layout(bounds); }
-    }
-
-    render :: (self: *ClipGroup, rc: *RenderContext, frame: Frame) {
-        if self.clip.size.width <= 0.0 or self.clip.size.height <= 0.0 return;
-        rc.pushClip(self.clip);
-        for *c in self.children { c.render(rc, frame); }
-        rc.popClip();
-    }
 }
 
 private StarTotalReadout :: @OpenVariant(View) {
@@ -1078,236 +1864,58 @@ private StarTotalReadout :: @OpenVariant(View) {
     }
 }
 
-private CharmKind :: enum {
-    sfx;
-    music;
-}
-
-private build_teardrop_path :: (p: *Path, top_y: f32, half_w: f32, h: f32) {
-    belly_y := top_y + h * 0.62;
-    bot_y := top_y + h;
-    p.moveTo(0.0, top_y);
-    p.cubicTo(half_w * 0.36, top_y + h * 0.16, half_w, top_y + h * 0.40, half_w, belly_y);
-    p.cubicTo(half_w, top_y + h * 0.85, half_w * 0.56, bot_y, 0.0, bot_y);
-    p.cubicTo(-half_w * 0.56, bot_y, -half_w, top_y + h * 0.85, -half_w, belly_y);
-    p.cubicTo(-half_w, top_y + h * 0.40, -half_w * 0.36, top_y + h * 0.16, 0.0, top_y);
-    p.close();
-}
-
-private CrystalCharmView :: @OpenVariant(View) {
-    kind: CharmKind = .sfx;
-    on: bool = true;
-    pressed: bool = false;
-    anchor: Point = .{ x = 0.0, y = 0.0 };
-    angle: f32 = 0.0;
+private GlobeOverlayView :: @OpenVariant(View) {
+    globes: *GlobeSim = null;
+    bounds: Frame = .zero();
+    sfx_on: bool = true;
+    music_on: bool = true;
     clock: f32 = 0.0;
-    anim_id: ?u64 = null;
 
-    fit :: (self: *CrystalCharmView, proposal: ProposedSize) -> Size =>
-        .{ width = proposal.width ?? 48.0, height = proposal.height ?? 54.0 };
+    fit :: (self: *GlobeOverlayView, proposal: ProposedSize) -> Size =>
+        .{ width = self.bounds.size.width, height = self.bounds.size.height };
 
-    layout :: (self: *CrystalCharmView, bounds: Frame) {}
+    layout :: (self: *GlobeOverlayView, bounds: Frame) {}
 
-    render :: (self: *CrystalCharmView, rc: *RenderContext, frame: Frame) {
-        pose := press_pose(self.anim_id, self.pressed, self.clock);
+    render :: (self: *GlobeOverlayView, rc: *RenderContext, frame: Frame) {
+        if self.globes == null return;
+        draw_globes_overlay(rc, self.globes, self.bounds, self.sfx_on, self.music_on, self.clock);
+    }
+}
 
-        // Negate angle: Affine.rotation maps (0, L) to (-L*sin, L*cos), while PendulumState
-        // defines positive angle as hanging toward +X.
-        rot_xf := Affine.rotation(-self.angle).then(Affine.translation(self.anchor.x, self.anchor.y));
-        xf := Affine.translation(0.0, -34.0)
-            .then(Affine.scaling(pose.scale_x, pose.scale_y))
-            .then(Affine.translation(0.0, 33.0 + pose.dy))
-            .then(rot_xf);
+private MapGuideOverlay :: @OpenVariant(View) {
+    guide: *GuideState = null;
+    bounds: Frame = .zero();
+    level1_pos: Point = .{ x = 0.0, y = 0.0 };
+    level1_r: f32 = MED_R_CURRENT;
+    scale: f32 = 1.0;
 
-        jr : f32 = 2.3;
-        rc.addStrokedRect(
-            Frame.make(self.anchor.x - jr, self.anchor.y - jr, jr * 2.0, jr * 2.0),
-            COLOR_TRANSPARENT, GOLD_BEZEL, 1.1, jr);
+    fit :: (self: *MapGuideOverlay, proposal: ProposedSize) -> Size =>
+        .{ width = self.bounds.size.width, height = self.bounds.size.height };
 
-        bail_top_y := (11.7 - 34.0) * pose.scale_y + 33.0 + pose.dy;
-        thread := Path.init();
-        defer thread.deinit();
-        thread.moveTo(0.0, jr - 0.1);
-        thread.lineTo(0.0, bail_top_y);
-        rc.addStroke(*thread, Color{ r = 218, g = 168, b = 58, a = 236 }, StrokeStyle{ width = 1.1, cap = .round }, rot_xf);
+    layout :: (self: *MapGuideOverlay, bounds: Frame) {}
 
-        drop := Path.init();
-        defer drop.deinit();
-        build_teardrop_path(*drop, 13.5, 14.0, 37.0);
+    render :: (self: *MapGuideOverlay, rc: *RenderContext, frame: Frame) {
+        if self.guide == null return;
+        guide_draw_map_overlay(rc, self.guide, self.bounds, self.level1_pos, self.level1_r, self.scale);
+    }
+}
 
-        sh_dy := math.lerp(3.6, 1.2, pose.shadow_t);
-        sh_a := math.clamp(math.lerp(66.0, 44.0, pose.shadow_t), 0.0, 255.0) as u8;
-        sh_xf := xf.then(Affine.translation(0.0, sh_dy));
-        rc.addFill(*drop, Color{ r = 48, g = 22, b = 82, a = sh_a }, .nonZero, sh_xf);
+private CrestGuideOverlay :: @OpenVariant(View) {
+    guide: *GuideState = null;
+    bounds: Frame = .zero();
+    card_rect: Frame = .zero();
+    top_finial_center: Point = .{ x = 0.0, y = 0.0 };
+    play_rect: Frame = .zero();
+    scale: f32 = 1.0;
 
-        hi := if self.kind == .sfx
-            then Color{ r = 168, g = 212, b = 255, a = 248 }
-            else Color{ r = 255, g = 180, b = 228, a = 248 };
-        mid := if self.kind == .sfx
-            then Color{ r = 90,  g = 76,  b = 224, a = 248 }
-            else Color{ r = 196, g = 62,  b = 184, a = 248 };
-        lo := if self.kind == .sfx
-            then Color{ r = 44,  g = 29,  b = 140, a = 252 }
-            else Color{ r = 106, g = 23,  b = 120, a = 252 };
+    fit :: (self: *CrestGuideOverlay, proposal: ProposedSize) -> Size =>
+        .{ width = self.bounds.size.width, height = self.bounds.size.height };
 
-        if self.on {
-            body_grad := RadialGradient{
-                center = Point{ x = 0.34, y = 0.34 },
-                radius = Size{ width = 0.72, height = 0.72 },
-                stops = .[
-                    GradientStop{ at = 0.0,  color = hi },
-                    GradientStop{ at = 0.48, color = mid },
-                    GradientStop{ at = 1.0,  color = lo },
-                ],
-            };
-            rc.addFill(*drop, body_grad, .nonZero, xf);
-        } else {
-            frost_grad := RadialGradient{
-                center = Point{ x = 0.36, y = 0.32 },
-                radius = Size{ width = 0.74, height = 0.74 },
-                stops = .[
-                    GradientStop{ at = 0.0, color = Color{ r = 234, g = 226, b = 246, a = 230 } },
-                    GradientStop{ at = 1.0, color = Color{ r = 170, g = 156, b = 202, a = 234 } },
-                ],
-            };
-            rc.addFill(*drop, frost_grad, .nonZero, xf);
-        }
+    layout :: (self: *CrestGuideOverlay, bounds: Frame) {}
 
-        bevel := Path.init();
-        defer bevel.deinit();
-        bevel.moveTo(0.0, 16.5);
-        bevel.lineTo(-10.8, 33.8);
-        bevel.lineTo(-5.2, 34.6);
-        bevel.lineTo(0.0, 22.8);
-        bevel.close();
-        bevel_grad := LinearGradient{
-            from = Point{ x = 0.2, y = 0.0 },
-            to = Point{ x = 0.8, y = 1.0 },
-            stops = .[
-                GradientStop{ at = 0.0, color = Color{ r = 255, g = 255, b = 255, a = if self.on then 132 else 92 } },
-                GradientStop{ at = 1.0, color = Color{ r = 255, g = 255, b = 255, a = if self.on then 24 else 18 } },
-            ],
-        };
-        rc.addFill(*bevel, bevel_grad, .nonZero, xf);
-
-        shade := Path.init();
-        defer shade.deinit();
-        shade.moveTo(-11.4, 35.6);
-        shade.lineTo(-6.2, 34.4);
-        shade.lineTo(0.0, 46.2);
-        shade.lineTo(-3.8, 49.0);
-        shade.lineTo(-9.6, 44.6);
-        shade.close();
-        shade_col := if self.on then lo.withAlpha(96) else Color{ r = 104, g = 88, b = 144, a = 62 };
-        rc.addFill(*shade, shade_col, .nonZero, xf);
-
-        kite := Path.init();
-        defer kite.deinit();
-        kite.moveTo(0.0, 22.8);
-        kite.lineTo(6.2, 34.4);
-        kite.lineTo(0.0, 46.2);
-        kite.lineTo(-6.2, 34.4);
-        kite.close();
-        kite_fill := if self.on then hi.withAlpha(42) else Color{ r = 255, g = 252, b = 255, a = 34 };
-        rc.addFill(*kite, kite_fill, .nonZero, xf);
-        rc.addStroke(*kite, Color{ r = 255, g = 255, b = 255, a = if self.on then 68 else 52 },
-            StrokeStyle{ width = 0.65, join = .round }, xf);
-
-        caustic := Path.init();
-        defer caustic.deinit();
-        caustic.moveTo(11.4, 37.8);
-        caustic.cubicTo(11.0, 44.4, 6.2, 49.0, 0.8, 49.2);
-        caustic.cubicTo(4.6, 46.2, 7.6, 42.2, 8.2, 36.8);
-        caustic.close();
-        caustic_col := if self.on then hi.withAlpha(112) else Color{ r = 248, g = 244, b = 255, a = 68 };
-        rc.addFill(*caustic, caustic_col, .nonZero, xf);
-
-        glint_a : u8 = if self.on then 215 else 145;
-        pin_halo := Path.init();
-        defer pin_halo.deinit();
-        pin_halo.addCircle(-5.6, 27.6, 3.8);
-        rc.addFill(*pin_halo, Color{ r = 255, g = 255, b = 255, a = glint_a / 3 }, .nonZero, xf);
-        pin := Path.init();
-        defer pin.deinit();
-        pin.addCircle(-5.6, 27.6, 1.5);
-        rc.addFill(*pin, Color{ r = 255, g = 255, b = 255, a = glint_a }, .nonZero, xf);
-
-        if self.on and pose.wash < 0.25 {
-            g_phase : f32 = if self.kind == .sfx then 0.5 else 3.0;
-            t_cycle := (self.clock + g_phase) - math.floor((self.clock + g_phase) / 5.0) * 5.0;
-            if t_cycle >= 0.0 and t_cycle < 0.35 {
-                env := math.sin((t_cycle / 0.35) * math.PI);
-                rc.addFill(*bevel, Color{ r = 255, g = 254, b = 244, a = math.clamp(env * 135.0, 0.0, 255.0) as u8 }, .nonZero, xf);
-            }
-        }
-
-        if pose.wash > 0.01 {
-            rc.addFill(*drop, Color{ r = 42, g = 16, b = 76, a = math.clamp(42.0 * pose.wash, 0.0, 255.0) as u8 }, .nonZero, xf);
-        }
-
-        rim_a : u8 = if self.on then 242 else 210;
-        rim_grad := LinearGradient{
-            from = Point{ x = 0.15, y = 0.0 },
-            to = Point{ x = 0.85, y = 1.0 },
-            stops = .[
-                GradientStop{ at = 0.0,  color = Color{ r = 255, g = 238, b = 176, a = rim_a } },
-                GradientStop{ at = 0.50, color = Color{ r = 238, g = 186, b = 70,  a = rim_a } },
-                GradientStop{ at = 1.0,  color = Color{ r = 158, g = 104, b = 22,  a = rim_a } },
-            ],
-        };
-        rc.addStroke(*drop, rim_grad, StrokeStyle{ width = if self.on then 1.45 else 1.25, join = .round }, xf);
-
-        bail := Path.init();
-        defer bail.deinit();
-        bail.addCircle(0.0, 12.6, 1.55);
-        rc.addStroke(*bail, GOLD_BEZEL, StrokeStyle{ width = 1.05 }, xf);
-
-        cap := Path.init();
-        defer cap.deinit();
-        cap.moveTo(-6.2, 19.6);
-        cap.cubicTo(-6.4, 15.2, -3.2, 12.8, 0.0, 12.8);
-        cap.cubicTo(3.2, 12.8, 6.4, 15.2, 6.2, 19.6);
-        cap.quadTo(4.1, 21.4, 2.1, 19.2);
-        cap.quadTo(0.0, 21.8, -2.1, 19.2);
-        cap.quadTo(-4.1, 21.4, -6.2, 19.6);
-        cap.close();
-        cap_grad := LinearGradient{
-            from = Point{ x = 0.0, y = 0.0 },
-            to = Point{ x = 1.0, y = 1.0 },
-            stops = .[
-                GradientStop{ at = 0.0, color = Color{ r = 255, g = 236, b = 174, a = 255 } },
-                GradientStop{ at = 0.5, color = Color{ r = 240, g = 188, b = 72,  a = 255 } },
-                GradientStop{ at = 1.0, color = Color{ r = 168, g = 112, b = 26,  a = 255 } },
-            ],
-        };
-        rc.addFill(*cap, cap_grad, .nonZero, xf);
-        rc.addStroke(*cap, Color{ r = 142, g = 90, b = 18, a = 230 }, StrokeStyle{ width = 0.9, join = .round }, xf);
-
-        cap_hi := Path.init();
-        defer cap_hi.deinit();
-        cap_hi.moveTo(-4.5, 18.2);
-        cap_hi.cubicTo(-4.3, 15.5, -2.4, 14.1, -0.6, 13.9);
-        rc.addStroke(*cap_hi, Color{ r = 255, g = 252, b = 232, a = 195 }, StrokeStyle{ width = 1.0, cap = .round }, xf);
-
-        glyph_col := if self.on then PEARL_INK else PLUM_INK.withAlpha(192);
-        glyph_sz : f32 = 14.5;
-        match self.kind {
-            case .sfx:   { draw_glyph_speaker(rc, 0.0, 35.6, glyph_sz, self.on, glyph_col, xf); }
-            case .music: { draw_glyph_music(rc, 0.0, 35.6, glyph_sz, self.on, glyph_col, xf); }
-        }
-
-        if bt := pose.burst_t {
-            tc := math.clamp(bt, 0.0, 1.0);
-            eu := ease_out_cubic(tc);
-            inv := 1.0 - tc;
-            ring_r := 16.0 + 10.0 * eu;
-            dc := rot_xf.apply(Point{ x = 0.0, y = 33.0 + pose.dy });
-            rc.addStrokedRect(
-                Frame.make(dc.x - ring_r, dc.y - ring_r, ring_r * 2.0, ring_r * 2.0),
-                COLOR_TRANSPARENT,
-                Color{ r = 255, g = 234, b = 152, a = math.clamp(inv * 120.0, 0.0, 255.0) as u8 },
-                math.lerp(1.8, 0.7, tc), ring_r);
-        }
+    render :: (self: *CrestGuideOverlay, rc: *RenderContext, frame: Frame) {
+        if self.guide == null return;
+        guide_draw_crest_overlay(rc, self.guide, self.card_rect, self.top_finial_center, self.play_rect, self.scale);
     }
 }
 
@@ -1316,6 +1924,7 @@ private PreviewPlayMedallion :: @OpenVariant(View) {
     pressed: bool = false;
     clock: f32 = 0.0;
     anim_id: ?u64 = null;
+    breath_scale: f32 = 1.0;
 
     fit :: (self: *PreviewPlayMedallion, proposal: ProposedSize) -> Size =>
         .{ width = proposal.width ?? 72.0, height = proposal.height ?? 72.0 };
@@ -1325,9 +1934,17 @@ private PreviewPlayMedallion :: @OpenVariant(View) {
     render :: (self: *PreviewPlayMedallion, rc: *RenderContext, frame: Frame) {
         cx := frame.midX();
         cy := frame.midY();
-        pose := paint_jewel_medallion(rc, frame, ROSE_HI, ROSE_MID, ROSE_LO, self.chrome_tex, self.pressed, self.clock, 2.5, true, self.anim_id);
+        bs := self.breath_scale;
+        draw_f := if math.abs(bs - 1.0) > 0.0005 {
+            bw := frame.size.width * bs;
+            bh := frame.size.height * bs;
+            Frame.make(cx - bw * 0.5, cy - bh * 0.5, bw, bh)
+        } else {
+            frame
+        };
+        pose := paint_jewel_medallion(rc, draw_f, ROSE_HI, ROSE_MID, ROSE_LO, self.chrome_tex, self.pressed, self.clock, 2.5, true, self.anim_id);
         g_xf := Affine.translation(-cx, -cy)
-            .then(Affine.scaling(pose.scale_x, pose.scale_y))
+            .then(Affine.scaling(pose.scale_x * bs, pose.scale_y * bs))
             .then(Affine.translation(cx, cy + pose.dy));
         draw_glyph_play(rc, cx, cy, 26.0, PEARL_INK, g_xf);
     }
@@ -1468,91 +2085,34 @@ private LevelPreviewCrest :: @OpenVariant(View) {
     }
 }
 
-build_menu :: (session: *Session, map_state: *MapState, assets: *BoardAssets, safe: EdgeInsets, frame: Frame, clock: f32, interactive: bool, ripples: *TouchRipples = null) -> View {
+build_menu :: (
+    session: *Session,
+    map_state: *MapState,
+    assets: *BoardAssets,
+    safe: EdgeInsets,
+    frame: Frame,
+    clock: f32,
+    interactive: bool,
+    ripples: *TouchRipples = null,
+    guide: *GuideState = null,
+) -> View {
     if map_state != null and !map_state.initialized and frame.size.width > 0.0 and frame.size.height > 0.0 {
         map_state.focus_level(session.frontier(), frame, false);
     }
 
-    m := map_metrics(frame);
     scroll_y := if map_state != null then map_state.scroll_y else 0.0;
     avail := frame.inset(safe);
     chrome_tex : u32 = if assets != null then assets.chrome_tex else 0;
-    modal_open := session.selected_preview_level != null;
-    map_interactive := interactive and !modal_open;
+    s := map_med_scale(frame);
+    globes_ptr : *GlobeSim = null;
+    if map_state != null { globes_ptr = *map_state.globes; }
 
     star_rect := Frame.make(avail.origin.x + 18.0, avail.origin.y + 18.0, 148.0, 28.0);
-    chrome := menu_chrome_anchors(frame, safe);
-
-    node_clip_top := avail.origin.y + 52.0;
-    node_clip_bot := avail.maxY();
-    node_clip := Frame.make(
-        frame.origin.x,
-        node_clip_top,
-        frame.size.width,
-        math.max(0.0, node_clip_bot - node_clip_top));
-
-    pressed_level : ?i64 = null;
-    node_ids : [LEVEL_COUNT]u64;
-    node_hits := ClipGroup{ clip = node_clip };
-    for i in 0..LEVEL_COUNT {
-        lv := i + 1;
-        pos := node_screen_pos(lv, m, frame, scroll_y);
-        hit_rect := Frame.make(pos.x - NODE_HIT_SIZE * 0.5, pos.y - NODE_HIT_SIZE * 0.5, NODE_HIT_SIZE, NODE_HIT_SIZE);
-        nid := elementId();
-        node_ids[i] = nid.value;
-        if map_interactive and lv <= session.unlocked() and isPressed(nid) and (map_state == null or map_state.drag_moved <= DRAG_TAP_SLOP) {
-            pressed_level = lv;
-        }
-        node_tap : ?Closure() = null;
-        if map_interactive {
-            node_tap = closure(||_{ lv, nid, session, map_state, clock } {
-                if map_state != null and map_state.drag_moved > DRAG_TAP_SLOP return;
-                if lv <= session.unlocked() {
-                    press_burst(nid.value, clock);
-                    haptic_tap();
-                    sfx_ui_tap();
-                    session.selected_preview_level = lv;
-                } else if map_state != null {
-                    haptic_error();
-                    sfx_bad_swap();
-                    map_state.locked_shake_level = lv;
-                    map_state.locked_shake_since = clock;
-                }
-            });
-        }
-        node_hits.children.append(at(tappable_id(HitBox{}, nid, node_tap), hit_rect));
+    l1_pos := map_level_node_screen_pos(1, frame, scroll_y);
+    if map_state != null {
+        l1_pos = l1_pos.add(map_state.medallions.nodes[0].u);
     }
-
-    sfx_id := elementId();
-    mus_id := elementId();
-    sfx_pressed := map_interactive and isPressed(sfx_id);
-    mus_pressed := map_interactive and isPressed(mus_id);
-
-    sfx_tap : ?Closure() = null;
-    mus_tap : ?Closure() = null;
-    if map_interactive {
-        sfx_tap = closure(||_{ sfx_id, session, map_state, clock } {
-            press_burst(sfx_id.value, clock);
-            session.toggle_sfx();
-            audio_apply_settings(session.save.sfx_on, session.save.music_on);
-            if map_state != null { map_state.sfx_pend.kick(-2.1); }
-            haptic_tap();
-            sfx_ui_tap();
-        });
-        mus_tap = closure(||_{ mus_id, session, map_state, clock } {
-            press_burst(mus_id.value, clock);
-            haptic_tap();
-            sfx_ui_tap();
-            session.toggle_music();
-            audio_apply_settings(session.save.sfx_on, session.save.music_on);
-            if map_state != null { map_state.mus_pend.kick(2.1); }
-        });
-    }
-
-    sfx_angle := if map_state != null then map_state.sfx_pend.angle else 0.0;
-    mus_angle := if map_state != null then map_state.mus_pend.angle else 0.0;
-    sfx_rect := charm_hit_rect(chrome.sfx_anchor, sfx_angle, frame);
-    mus_rect := charm_hit_rect(chrome.mus_anchor, mus_angle, frame);
+    l1_r := map_node_radius(session, 1, s);
 
     zstack(ALIGN_TOP_LEADING) {
         at(WorldMapCanvas{
@@ -1561,12 +2121,9 @@ build_menu :: (session: *Session, map_state: *MapState, assets: *BoardAssets, sa
             session = session,
             map_state = map_state,
             assets = assets,
+            guide = guide,
             clock = clock,
-            pressed_level = pressed_level,
-            node_ids = node_ids,
         }, frame);
-
-        node_hits;
 
         at(StarTotalReadout{
             stars = session.total_stars(),
@@ -1574,85 +2131,62 @@ build_menu :: (session: *Session, map_state: *MapState, assets: *BoardAssets, sa
             chrome_tex = chrome_tex,
         }, star_rect);
 
-        at(tappable_id(CrystalCharmView{
-            kind = .sfx,
-            on = session.save.sfx_on,
-            pressed = sfx_pressed,
-            anchor = chrome.sfx_anchor,
-            angle = sfx_angle,
+        at(GlobeOverlayView{
+            globes = globes_ptr,
+            bounds = frame,
+            sfx_on = session.save.sfx_on,
+            music_on = session.save.music_on,
             clock = clock,
-            anim_id = sfx_id.value,
-        }, sfx_id, sfx_tap), sfx_rect);
+        }, frame);
 
-        at(tappable_id(CrystalCharmView{
-            kind = .music,
-            on = session.save.music_on,
-            pressed = mus_pressed,
-            anchor = chrome.mus_anchor,
-            angle = mus_angle,
-            clock = clock,
-            anim_id = mus_id.value,
-        }, mus_id, mus_tap), mus_rect);
+        if session.selected_preview_level == null and guide != null {
+            at(MapGuideOverlay{
+                guide = guide,
+                bounds = frame,
+                level1_pos = l1_pos,
+                level1_r = l1_r,
+                scale = s,
+            }, frame);
+        }
 
         if preview_lv := session.selected_preview_level {
             spec := level(preview_lv);
             stars := save_level_stars(session.save, preview_lv);
             best := save_level_best(session.save, preview_lv);
-
-            // Reserve 80 pt vertical clearance for the half-overlapping top finial and bottom play medallion.
-            card_w := math.min(avail.size.width - 44.0, 300.0);
-            card_h := math.clamp(avail.size.height - 80.0, 210.0, 276.0);
-            compact := card_h < 248.0;
-            card_cy := avail.midY() - 4.0;
-            card_rect := Frame.make(
-                avail.midX() - card_w * 0.5,
-                card_cy - card_h * 0.5,
-                card_w, card_h);
-
-            fin_d : f32 = 56.0;
-            fin_rect := Frame.make(
-                card_rect.midX() - fin_d * 0.5,
-                card_rect.origin.y - fin_d * 0.5,
-                fin_d, fin_d);
-
-            play_d : f32 = 72.0;
-            play_rect := Frame.make(
-                card_rect.midX() - play_d * 0.5,
-                card_rect.maxY() - play_d * 0.5,
-                play_d, play_d);
-
-            dismiss_hit : f32 = 48.0;
-            dismiss_cx := math.min(avail.maxX() - dismiss_hit * 0.5, card_rect.maxX() + 2.0);
-            dismiss_cy := math.max(avail.origin.y + dismiss_hit * 0.5, card_rect.origin.y - 4.0);
-            dismiss_rect := Frame.make(
-                dismiss_cx - dismiss_hit * 0.5,
-                dismiss_cy - dismiss_hit * 0.5,
-                dismiss_hit, dismiss_hit);
+            crest := map_preview_crest_frames(frame, safe);
 
             play_id := elementId();
             dismiss_id := elementId();
             play_pressed := interactive and isPressed(play_id);
             dismiss_pressed := interactive and isPressed(dismiss_id);
+            breath_scale := if guide != null then guide.play_breath_scale() else 1.0;
 
             scrim_tap : ?Closure() = null;
             dismiss_tap : ?Closure() = null;
             play_modal_tap : ?Closure() = null;
             if interactive {
-                scrim_tap = closure(||_{ session } {
+                scrim_tap = closure(||_{ session, guide } {
                     haptic_tap();
                     sfx_ui_tap();
                     session.selected_preview_level = null;
+                    if guide != null { guide.on_crest_closed(); }
                 });
-                dismiss_tap = closure(||_{ dismiss_id, clock, session } {
+                dismiss_tap = closure(||_{ dismiss_id, clock, session, guide } {
                     press_burst(dismiss_id.value, clock);
                     haptic_tap();
                     sfx_ui_tap();
                     session.selected_preview_level = null;
+                    if guide != null { guide.on_crest_closed(); }
                 });
-                play_modal_tap = closure(||_{ play_id, clock, session, preview_lv } {
+                play_modal_tap = closure(||_{ play_id, clock, session, preview_lv, guide } {
                     press_burst(play_id.value, clock);
                     haptic_tap();
                     sfx_ui_tap();
+                    if guide != null {
+                        if guide.on_play_pressed(*session.save.seen_tips) {
+                            session.flush_save();
+                        }
+                    }
                     _ = session.play_level(preview_lv);
                 });
             }
@@ -1665,20 +2199,32 @@ build_menu :: (session: *Session, map_state: *MapState, assets: *BoardAssets, sa
                 best = best,
                 chrome_tex = chrome_tex,
                 clock = clock,
-                compact = compact,
-            }, null), card_rect);
-            at(tappable(HitBox{}, null), fin_rect);
+                compact = crest.compact,
+            }, null), crest.card_rect);
+            at(tappable(HitBox{}, null), crest.fin_rect);
             at(tappable_id(PreviewDismissView{
                 pressed = dismiss_pressed,
                 clock = clock,
                 anim_id = dismiss_id.value,
-            }, dismiss_id, dismiss_tap), dismiss_rect);
+            }, dismiss_id, dismiss_tap), crest.dismiss_rect);
             at(tappable_id(PreviewPlayMedallion{
                 chrome_tex = chrome_tex,
                 pressed = play_pressed,
                 clock = clock,
                 anim_id = play_id.value,
-            }, play_id, play_modal_tap), play_rect);
+                breath_scale = breath_scale,
+            }, play_id, play_modal_tap), crest.play_rect);
+
+            if guide != null {
+                at(CrestGuideOverlay{
+                    guide = guide,
+                    bounds = frame,
+                    card_rect = crest.card_rect,
+                    top_finial_center = crest.fin_center,
+                    play_rect = crest.play_rect,
+                    scale = s,
+                }, frame);
+            }
         }
 
         if interactive and ripples != null {

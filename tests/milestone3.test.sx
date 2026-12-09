@@ -1,0 +1,2568 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/test.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/path.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/fluent/identity.sx";
+@import "src/game/levels.sx";
+@import "src/game/board.sx";
+@import "src/game/board_layout.sx";
+@import "src/game/board_anim.sx";
+@import "src/game/board_fx.sx";
+@import "src/game/bot.sx";
+@import "src/game/guide.sx";
+@import "src/game/globes.sx";
+@import "src/game/medallions.sx";
+@import "src/platform/gyro.sx";
+@import "src/audio/synth.sx";
+@import "src/save/save.sx";
+@import "src/game/session.sx";
+@import "src/views/board_view.sx";
+@import "src/views/menu.sx";
+@import "tests/helpers.sx";
+
+m3Test :: scope {
+    H :f32: 1.0 / 240.0;
+    REF_VP :: Frame.make(0.0, 0.0, 402.0, 874.0);
+    REF_SAFE :: EdgeInsets{ top = 59.0, left = 0.0, bottom = 34.0, right = 0.0 };
+
+    fnv1a_u64 :: (h: u64, v: u64) -> u64 {
+        x := h ^ v;
+        p, _ := math.mulOverflow(x, 1099511628211 as u64);
+        p
+    }
+
+    hash_board :: (b: *Board) -> u64 {
+        h : u64 = 14695981039346656037;
+        for i in 0..BOARD_CELLS {
+            h = fnv1a_u64(h, (b.cells[i] as u64) | (if b.active[i] then 0x100 as u64 else 0 as u64));
+        }
+        h = fnv1a_u64(h, b.score as u64);
+        h = fnv1a_u64(h, b.moves_made as u64);
+        h = fnv1a_u64(h, b.rng.state as u64);
+        h
+    }
+
+    count_text_nodes :: (tree: *RenderTree) -> i64 {
+        n : i64 = 0;
+        for node in tree.nodes {
+            if node.type == .text { n += 1; }
+        }
+        n
+    }
+
+    masks_equal :: (a: *[BOARD_CELLS]bool, b: *[BOARD_CELLS]bool) -> bool {
+        for i in 0..BOARD_CELLS {
+            if a[i] != b[i] return false;
+        }
+        true
+    }
+
+    tactical_board :: (move_limit: i64 = 20) -> Board {
+        th.board_from_rows(.[
+            "RGYBPRGY",
+            "BPRGYBPR",
+            "GYBPRGYB",
+            "PRGYBPRG",
+            "YBPRGYBP",
+            "RGYBPRGY",
+            "BPRGYBPR",
+            "GYBPRGYB",
+        ], 42, move_limit, 50000)
+    }
+
+    ParityOutcome :: struct {
+        scroll_after_drag: f32 = 0.0;
+        scroll_after_coast: f32 = 0.0;
+        scroll_after_wheel: f32 = 0.0;
+        played_level: i64 = 0;
+        board_hash: u64 = 0;
+        score: i64 = 0;
+        moves_made: i64 = 0;
+        tips_triggered: i64 = 0;
+    }
+
+    run_parity_script :: (initial_seen_tips: u32) -> ParityOutcome {
+        out := ParityOutcome{};
+        save := save_defaults();
+        save.seen_tips = initial_seen_tips;
+        session := Session{};
+        session.start(save);
+
+        ms := MapState{};
+        ms.focus_level(1, REF_VP, false);
+        ms.globes.reset(REF_VP);
+        s := map_med_scale(REF_VP);
+
+        guide := GuideState.init();
+        guide.on_map_entered();
+
+        map_ctx := GuideMapContext{
+            map_visible = true,
+            map_settled = true,
+            level1_current = true,
+            total_stars = 0,
+            crest_open = false,
+            crest_settled = false,
+        };
+        for _ in 0..360 {
+            r := guide.tick_map(H, *session.save.seen_tips, *map_ctx);
+            if r.active != .none { out.tips_triggered += 1; }
+        }
+
+        guide.yield();
+        ms.on_pointer_down(1, 520.0);
+        for step in 1..=12 {
+            y := 520.0 - (step as f32) * 15.0;
+            ms.on_pointer_move(1, y, 1.0 / 60.0);
+            map_ctx.map_settled = false;
+            _ = guide.tick_map(1.0 / 60.0, *session.save.seen_tips, *map_ctx);
+        }
+        _ = ms.on_pointer_up(1);
+        out.scroll_after_drag = ms.scroll_y;
+
+        for k in 0..144 {
+            ms.tick(H, REF_VP, (k as f32) * H);
+            map_ctx.map_settled = ms.is_settled();
+            _ = guide.tick_map(H, *session.save.seen_tips, *map_ctx);
+        }
+        out.scroll_after_coast = ms.scroll_y;
+
+        ms.on_wheel(-2.0, REF_VP);
+        out.scroll_after_wheel = ms.scroll_y;
+
+        ms.focus_level(1, REF_VP, false);
+        anchors : [LEVEL_COUNT]Point;
+        radii : [LEVEL_COUNT]f32;
+        map_node_anchors_map(REF_VP, *anchors, *radii, *session);
+        l1_screen := Point{ x = anchors[0].x, y = anchors[0].y - ms.scroll_y };
+
+        guide.yield();
+        _ = ms.medallions.on_pointer_down(2, l1_screen, ms.scroll_y, ms.scroll_vel, anchors[..], radii[..], session.unlocked(), s);
+        for k in 0..12 { _ = ms.medallions.step_fixed(s); }
+        up := ms.medallions.on_pointer_up(2, session.unlocked(), s);
+        match up {
+            case .open_crest: |lv| {
+                session.selected_preview_level = lv;
+                _ = guide.on_crest_opened(*session.save.seen_tips, true);
+            }
+            else: {}
+        }
+
+        map_ctx.crest_open = true;
+        map_ctx.crest_settled = true;
+        for _ in 0..240 {
+            r := guide.tick_map(H, *session.save.seen_tips, *map_ctx);
+            if r.active != .none { out.tips_triggered += 1; }
+        }
+
+        guide.yield();
+        _ = guide.on_play_pressed(*session.save.seen_tips);
+        _ = session.play_level(session.selected_preview_level ?? 1);
+        out.played_level = session.level;
+
+        board : Board;
+        board.init_level(level(session.level));
+        guide.on_level_start(session.level);
+
+        for _mv in 0..20 {
+            if level_status(*board) != .in_progress break;
+
+            b_ctx := GuideBoardContext{
+                board = *board,
+                level = session.level,
+                moves_remaining = board.moves_remaining(),
+                settled = true,
+                cascade_running = false,
+            };
+            for _ in 0..240 {
+                r := guide.tick_board(H, *session.save.seen_tips, *b_ctx);
+                if r.active != .none { out.tips_triggered += 1; }
+            }
+
+            sw_opt := first_swap_hint_pair(*board);
+            sw := sw_opt ?? {
+                swaps := legal_swaps(*board);
+                defer swaps.deinit();
+                if swaps.len == 0 break;
+                swaps.items[0]
+            };
+
+            guide.yield();
+            ga := board.at(sw.a.col, sw.a.row);
+            gb := board.at(sw.b.col, sw.b.row);
+            tr := play_turn(*board, sw.a, sw.b);
+            if tr.move.legal {
+                _ = guide.on_matching_swap_committed(*session.save.seen_tips);
+                if gem_is_special(ga) and gem_is_special(gb) {
+                    _ = guide.on_mega_combo_activated(*session.save.seen_tips);
+                } else {
+                    if gem_is_special(ga) { _ = guide.on_special_activated(*session.save.seen_tips, ga); }
+                    if gem_is_special(gb) { _ = guide.on_special_activated(*session.save.seen_tips, gb); }
+                }
+            }
+
+            guide.on_board_unsettled();
+            b_ctx.settled = false;
+            b_ctx.cascade_running = true;
+            for _c in 0..24 {
+                _ = guide.tick_board(H, *session.save.seen_tips, *b_ctx);
+            }
+        }
+
+        out.board_hash = hash_board(*board);
+        out.score = board.score;
+        out.moves_made = board.moves_made;
+        out
+    }
+
+    splitmix64 :: (state: *u64) -> u64 {
+        s, _ := math.addOverflow(state.*, 0x9E3779B97F4A7C15 as u64);
+        state.* = s;
+        z1, _ := math.mulOverflow(s ^ (s >> 30), 0xBF58476D1CE4E5B9 as u64);
+        z2, _ := math.mulOverflow(z1 ^ (z1 >> 27), 0x94D049BB133111EB as u64);
+        z2 ^ (z2 >> 31)
+    }
+
+    rand_unit :: (state: *u64) -> f32 {
+        r := splitmix64(state);
+        ((r >> 40) as f32) / 16777216.0
+    }
+
+    // Hann-windowed Goertzel amplitude on strided stereo buffer (channel `ch_off`: 0=L, 1=R).
+    goertzel_mag :: (buf: []f32, ch_off: i64, start_frame: i64, n_frames: i64, freq_hz: f64, sr: f64) -> f64 {
+        w := math.TAU * freq_hz / sr;
+        cw := math.cos(w);
+        sw := math.sin(w);
+        coeff := 2.0 * cw;
+        s1 : f64 = 0.0;
+        s2 : f64 = 0.0;
+        inv_nm1 := 1.0 / ((n_frames - 1) as f64);
+        for k in 0..n_frames {
+            win := 0.5 * (1.0 - math.cos(math.TAU * (k as f64) * inv_nm1));
+            x := (buf[(start_frame + k) * 2 + ch_off] as f64) * win;
+            s0 := x + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        re := s1 - s2 * cw;
+        im := s2 * sw;
+        math.sqrt(re * re + im * im) * 2.0 / (0.5 * (n_frames as f64))
+    }
+
+    PeakResult :: struct {
+        freq_hz: f64;
+        mag: f64;
+    }
+
+    find_spectral_peak :: (
+        buf: []f32, ch_off: i64, start_frame: i64, n_frames: i64,
+        f_lo: f64, f_hi: f64, sr: f64,
+    ) -> PeakResult {
+        steps :: 48;
+        best : ?PeakResult = null;
+        df := (f_hi - f_lo) / (steps as f64);
+        for k in 0..=steps {
+            f := f_lo + (k as f64) * df;
+            m := goertzel_mag(buf, ch_off, start_frame, n_frames, f, sr);
+            if cur := best {
+                if m > cur.mag { best = PeakResult{ freq_hz = f, mag = m }; }
+            } else {
+                best = PeakResult{ freq_hz = f, mag = m };
+            }
+        }
+        coarse := best ?? PeakResult{ freq_hz = f_lo, mag = 0.0 };
+        fine_lo := math.max(f_lo, coarse.freq_hz - df);
+        fine_hi := math.min(f_hi, coarse.freq_hz + df);
+        fine_df := (fine_hi - fine_lo) / 32.0;
+        for k in 0..=32 {
+            f := fine_lo + (k as f64) * fine_df;
+            m := goertzel_mag(buf, ch_off, start_frame, n_frames, f, sr);
+            if cur := best {
+                if m > cur.mag { best = PeakResult{ freq_hz = f, mag = m }; }
+            }
+        }
+        best ?? coarse
+    }
+
+    eval_cubic :: (p0: Point, c1: Point, c2: Point, p3: Point, t: f32) -> Point {
+        u := 1.0 - t;
+        uu := u * u;
+        tt := t * t;
+        Point{
+            x = uu * u * p0.x + 3.0 * uu * t * c1.x + 3.0 * u * tt * c2.x + tt * t * p3.x,
+            y = uu * u * p0.y + 3.0 * uu * t * c1.y + 3.0 * u * tt * c2.y + tt * t * p3.y,
+        }
+    }
+
+    cubic_dist_t_start :: (p0: Point, c1: Point, c2: Point, p3: Point, stop_r: f32) -> f32 {
+        steps :: 32;
+        lo : f32 = 0.0;
+        hi : f32 = 1.0;
+        found := false;
+        for k in 1..=steps {
+            t := (k as f32) / (steps as f32);
+            if eval_cubic(p0, c1, c2, p3, t).distance(p0) >= stop_r {
+                lo = ((k - 1) as f32) / (steps as f32);
+                hi = t;
+                found = true;
+                break;
+            }
+        }
+        if !found return 1.0;
+        for _ in 0..12 {
+            mid := (lo + hi) * 0.5;
+            if eval_cubic(p0, c1, c2, p3, mid).distance(p0) >= stop_r { hi = mid; } else { lo = mid; }
+        }
+        hi
+    }
+
+    cubic_dist_t_end :: (p0: Point, c1: Point, c2: Point, p3: Point, stop_r: f32) -> f32 {
+        steps :: 32;
+        lo : f32 = 0.0;
+        hi : f32 = 1.0;
+        found := false;
+        k : i64 = steps - 1;
+        while k >= 0 {
+            t := (k as f32) / (steps as f32);
+            if eval_cubic(p0, c1, c2, p3, t).distance(p3) >= stop_r {
+                lo = t;
+                hi = ((k + 1) as f32) / (steps as f32);
+                found = true;
+                break;
+            }
+            k -= 1;
+        }
+        if !found return 0.0;
+        for _ in 0..12 {
+            mid := (lo + hi) * 0.5;
+            if eval_cubic(p0, c1, c2, p3, mid).distance(p3) >= stop_r { lo = mid; } else { hi = mid; }
+        }
+        lo
+    }
+    verify_tactician_biome :: (lo_id: i64, hi_id: i64, seeds: i64) -> !test.TestError {
+        ew_tot : i64 = 0;
+        tw_tot : i64 = 0;
+        es_tot : i64 = 0;
+        ts_tot : i64 = 0;
+        sw_tot : i64 = 0;
+        n_tot : i64 = 0;
+
+        for lv_id in lo_id..=hi_id {
+            st := run_tactician_audit_level(lv_id, seeds);
+            ew_tot += st.expert_wins;
+            tw_tot += st.tactician_wins;
+            es_tot += st.expert_stars_total;
+            ts_tot += st.tactician_stars_total;
+            sw_tot += st.tactical_swaps_used;
+            n_tot += st.seeds;
+
+            print("[T2.8] L{}: exp1*={:.1f}% tac1*={:.1f}% dWin={:.1f}pt | exp*={:.2f} tac*={:.2f} dStar={:.3f} | tac_swaps={}\n",
+                st.level_id, st.expert_win_pct, st.tactician_win_pct, st.win_delta_pts,
+                st.expert_mean_stars, st.tactician_mean_stars, st.stars_delta, st.tactical_swaps_used);
+
+            try test.expect(st.tactical_swaps_used > 0);
+            try test.expect(st.win_delta_pts >= -0.001 and st.win_delta_pts <= 10.001);
+            try test.expect(st.stars_delta <= 0.501);
+        }
+
+        nf := n_tot as f64;
+        biome_dwin := ((tw_tot - ew_tot) as f64) * 100.0 / nf;
+        biome_dstar := ((ts_tot - es_tot) as f64) / nf;
+        print("[T2.8] biome L{}..L{} ({} games): dWin={:.1f}pt [0..+6] dStar={:.3f} (<=+0.25) tac_swaps={}\n",
+            lo_id, hi_id, n_tot, biome_dwin, biome_dstar, sw_tot);
+        try test.expect(biome_dwin >= -0.001 and biome_dwin <= 6.001);
+        try test.expect(biome_dstar <= 0.2501);
+    }
+}
+
+@test("T1.1 guide overlays emit zero text nodes, zero hit regions, and zero text_draw_count across all 11 choreographies") {
+    vp := m3Test.REF_VP;
+    safe := m3Test.REF_SAFE;
+    lay := board_target_layout(vp, safe, false);
+    grid_f := lay.grid_frame();
+    moves_rect := Frame.make(326.0, 78.0, 56.0, 44.0);
+    crest := map_preview_crest_frames(vp, safe);
+    s := guide_scale(vp);
+
+    total_text_nodes : i64 = 0;
+    total_draw_nodes : i64 = 0;
+    total_hit_regions : i64 = 0;
+    max_text_draw_count : i64 = 0;
+
+    g_map := GuideState.init();
+    guide_freeze_for_scene(*g_map, .map_start, 1500.0, null);
+    try test.expectApproxEqual(g_map.effective_veil_alpha, 0.42 as f32, 0.03 as f32);
+    t_map := RenderTree.init();
+    defer t_map.deinit();
+    hits_map := List(HitRegion){};
+    defer hits_map.deinit();
+    rc_map := RenderContext.init(*t_map);
+    rc_map.hits = *hits_map;
+    guide_draw_map_overlay(*rc_map, *g_map, vp, Point{ x = 185.0, y = 620.0 }, MED_R_CURRENT, s);
+    try test.expect(t_map.nodes.len > 0);
+    try test.expectEqual(hits_map.len, 0);
+    total_draw_nodes += t_map.nodes.len;
+    total_text_nodes += m3Test.count_text_nodes(*t_map);
+    total_hit_regions += hits_map.len;
+    if g_map.text_draw_count > max_text_draw_count { max_text_draw_count = g_map.text_draw_count; }
+
+    guide_freeze_for_scene(*g_map, .map_start, 9000.0, null);
+    try test.expectApproxEqual(g_map.effective_veil_alpha, 0.20 as f32, 0.03 as f32);
+
+    g_crest := GuideState.init();
+    guide_freeze_for_scene(*g_crest, .crest_play, 1800.0, null);
+    try test.expectApproxEqual(g_crest.effective_veil_alpha, 0.18 as f32, 0.03 as f32);
+    t_crest := RenderTree.init();
+    defer t_crest.deinit();
+    hits_crest := List(HitRegion){};
+    defer hits_crest.deinit();
+    rc_crest := RenderContext.init(*t_crest);
+    rc_crest.hits = *hits_crest;
+    guide_draw_crest_overlay(*rc_crest, *g_crest, crest.card_rect, crest.fin_center, crest.play_rect, s);
+    try test.expect(t_crest.nodes.len > 0);
+    try test.expectEqual(hits_crest.len, 0);
+    total_draw_nodes += t_crest.nodes.len;
+    total_text_nodes += m3Test.count_text_nodes(*t_crest);
+    total_hit_regions += hits_crest.len;
+    if g_crest.text_draw_count > max_text_draw_count { max_text_draw_count = g_crest.text_draw_count; }
+
+    board_kinds : [8]GuideTipKind = .[
+        .first_swap,
+        .starlance_h,
+        .starlance_v,
+        .nightbloom,
+        .glass_swift,
+        .prism_orb,
+        .mega_combo,
+        .tactical_proactive,
+    ];
+    freeze_ms : [8]?f32 = .[ 1200.0, null, null, null, null, null, null, 1100.0 ];
+
+    for kind, idx in board_kinds, 0.. {
+        b : Board;
+        b.init_level(level(1));
+        match kind {
+            case .starlance_h: { b.set(3, 3, .rocket_h); }
+            case .starlance_v: { b.set(3, 3, .rocket_v); }
+            case .nightbloom:  { b.set(3, 3, .bomb); }
+            case .glass_swift: { b.set(3, 3, .seeker); }
+            case .prism_orb:   { b.set(3, 3, .disco); }
+            case .mega_combo:  { b.set(3, 3, .rocket_h); b.set(4, 3, .bomb); }
+            else: {}
+        }
+
+        ctx := GuideBoardContext{
+            board = *b,
+            level = TACTICAL_PROACTIVE_MIN_LEVEL,
+            moves_remaining = 18,
+            settled = true,
+            cascade_running = false,
+        };
+        g := GuideState.init();
+        guide_freeze_for_scene(*g, kind, freeze_ms[idx], *ctx);
+
+        match kind {
+            case .first_swap: {
+                try test.expectApproxEqual(g.effective_veil_alpha, 0.55 as f32, 0.03 as f32);
+            }
+            case .starlance_h: {
+                want : [BOARD_CELLS]bool;
+                special_line_cells(*b, Board.idx(3, 3), true, *want);
+                try test.expect(m3Test.masks_equal(*g.footprint_cells, *want));
+            }
+            case .starlance_v: {
+                want : [BOARD_CELLS]bool;
+                special_line_cells(*b, Board.idx(3, 3), false, *want);
+                try test.expect(m3Test.masks_equal(*g.footprint_cells, *want));
+            }
+            case .nightbloom: {
+                want : [BOARD_CELLS]bool;
+                special_blast_cells(*b, Board.idx(3, 3), *want);
+                try test.expect(m3Test.masks_equal(*g.footprint_cells, *want));
+            }
+            case .glass_swift: {
+                want_tgt := special_seeker_target(*b, Board.idx(3, 3));
+                try test.expectEqual(g.target_cell, want_tgt);
+            }
+            case .prism_orb: {
+                want : [BOARD_CELLS]bool;
+                special_prism_cells(*b, Board.idx(3, 3), g.target_color_idx, *want);
+                try test.expect(m3Test.masks_equal(*g.footprint_cells, *want));
+            }
+            case .mega_combo: {
+                want : [BOARD_CELLS]bool;
+                special_combo_cells(*b, Board.idx(3, 3), Board.idx(4, 3), *want);
+                try test.expect(m3Test.masks_equal(*g.footprint_cells, *want));
+            }
+            case .tactical_proactive: {
+                try test.expectApproxEqual(g.effective_veil_alpha, 0.35 as f32, 0.03 as f32);
+            }
+            else: {}
+        }
+
+        tree := RenderTree.init();
+        defer tree.deinit();
+        hits := List(HitRegion){};
+        defer hits.deinit();
+        rc := RenderContext.init(*tree);
+        rc.hits = *hits;
+        guide_draw_board_overlay(*rc, *g, vp, grid_f, lay.cell_size, moves_rect, s);
+        try test.expect(tree.nodes.len > 0);
+        try test.expectEqual(hits.len, 0);
+        total_draw_nodes += tree.nodes.len;
+        total_text_nodes += m3Test.count_text_nodes(*tree);
+        total_hit_regions += hits.len;
+        if g.text_draw_count > max_text_draw_count { max_text_draw_count = g.text_draw_count; }
+    }
+
+    b_tr := m3Test.tactical_board(12);
+    ctx_tr := GuideBoardContext{
+        board = *b_tr,
+        level = TACTICAL_PROACTIVE_MIN_LEVEL,
+        moves_remaining = 12,
+        settled = true,
+        tactical_tension = true,
+        tactical_q = 0.55,
+        tactical_a = Board.idx(1, 1),
+        tactical_b = Board.idx(2, 1),
+    };
+    g_tr := GuideState.init();
+    guide_freeze_for_scene(*g_tr, .tactical_reactive, 500.0, *ctx_tr);
+    try test.expectApproxEqual(g_tr.effective_veil_alpha, VEIL_ALPHA_TACTICAL, 0.03 as f32);
+    t_tr := RenderTree.init();
+    defer t_tr.deinit();
+    hits_tr := List(HitRegion){};
+    defer hits_tr.deinit();
+    rc_tr := RenderContext.init(*t_tr);
+    rc_tr.hits = *hits_tr;
+    guide_draw_board_overlay(*rc_tr, *g_tr, vp, grid_f, lay.cell_size, moves_rect, s);
+    try test.expect(t_tr.nodes.len > 0);
+    try test.expectEqual(hits_tr.len, 0);
+    total_draw_nodes += t_tr.nodes.len;
+    total_text_nodes += m3Test.count_text_nodes(*t_tr);
+    total_hit_regions += hits_tr.len;
+    if g_tr.text_draw_count > max_text_draw_count { max_text_draw_count = g_tr.text_draw_count; }
+
+    try test.expectEqual(max_text_draw_count, 0);
+    try test.expectEqual(total_text_nodes, 0);
+    try test.expectEqual(total_hit_regions, 0);
+    print("[T1.1] choreographies=11 text_draw_count={} text_nodes={} hit_regions={} overlay_nodes={}\n",
+        max_text_draw_count, total_text_nodes, total_hit_regions, total_draw_nodes);
+}
+
+@test("T1.2 recorded input script produces identical scroll offsets and board hash with seen_tips=0 vs 0xFFFFFFFF") {
+    r_on := m3Test.run_parity_script(0);
+    r_off := m3Test.run_parity_script(0xFFFFFFFF);
+
+    try test.expect(r_on.tips_triggered > 0);
+    try test.expectEqual(r_off.tips_triggered, 0);
+    try test.expectEqual(r_on.scroll_after_drag, r_off.scroll_after_drag);
+    try test.expectEqual(r_on.scroll_after_coast, r_off.scroll_after_coast);
+    try test.expectEqual(r_on.scroll_after_wheel, r_off.scroll_after_wheel);
+    try test.expectEqual(r_on.played_level, r_off.played_level);
+    try test.expectEqual(r_on.board_hash, r_off.board_hash);
+    try test.expectEqual(r_on.score, r_off.score);
+    try test.expectEqual(r_on.moves_made, r_off.moves_made);
+
+    scroll_diff := math.abs(r_on.scroll_after_coast - r_off.scroll_after_coast);
+    print("[T1.2] scroll_diff={:.6f} board_hash={} moves={} score={} tips_ticks_on={} off={}\n",
+        scroll_diff, r_on.board_hash, r_on.moves_made, r_on.score, r_on.tips_triggered, r_off.tips_triggered);
+}
+
+@test("T1.3 guide yield reduces effective_veil_alpha to <= 0.02 within 150 ms") {
+    seen : u32 = 0;
+
+    g_map := GuideState.init();
+    map_ctx := GuideMapContext{
+        map_visible = true, map_settled = true, level1_current = true, total_stars = 0,
+    };
+    for k in 0..360 { _ = g_map.tick_map(m3Test.H, *seen, *map_ctx); }
+    try test.expect(g_map.active == .map_start and g_map.effective_veil_alpha > 0.38);
+
+    g_map.yield();
+    for k in 0..36 { _ = g_map.tick_map(m3Test.H, *seen, *map_ctx); }
+    map_after := g_map.effective_veil_alpha;
+    try test.expect(map_after <= 0.02);
+
+    b : Board;
+    b.init_level(level(1));
+    g_brd := GuideState.init();
+    g_brd.on_level_start(1);
+    b_ctx := GuideBoardContext{ board = *b, level = 1, moves_remaining = b.moves_remaining(), settled = true };
+    for k in 0..360 { _ = g_brd.tick_board(m3Test.H, *seen, *b_ctx); }
+    try test.expect(g_brd.active == .first_swap and g_brd.effective_veil_alpha > 0.50);
+
+    g_brd.yield();
+    for k in 0..18 { _ = g_brd.tick_board(m3Test.H, *seen, *b_ctx); }
+    mid_75ms := g_brd.effective_veil_alpha;
+    try test.expect(0.20 < mid_75ms < 0.35);
+    for k in 0..18 { _ = g_brd.tick_board(m3Test.H, *seen, *b_ctx); }
+    brd_after := g_brd.effective_veil_alpha;
+    try test.expect(brd_after <= 0.02);
+
+    print("[T1.3] yield_150ms: map_veil={:.4f} board_veil={:.4f} (board_75ms={:.4f})\n",
+        map_after, brd_after, mid_75ms);
+}
+
+@test("T1.4 seen_tips bits 0..10 isolate events, bits 11..31 stay zero, save round-trips, and set bits emit zero nodes") {
+    vp := m3Test.REF_VP;
+    safe := m3Test.REF_SAFE;
+    lay := board_target_layout(vp, safe, false);
+    grid_f := lay.grid_frame();
+    moves_rect := Frame.make(326.0, 78.0, 56.0, 44.0);
+    crest := map_preview_crest_frames(vp, safe);
+    s := guide_scale(vp);
+    replay_nodes : i64 = 0;
+
+    seen0 : u32 = 0;
+    g := GuideState.init();
+    m_ctx := GuideMapContext{ map_visible = true, map_settled = true, level1_current = true, total_stars = 0 };
+    for k in 0..240 { _ = g.tick_map(m3Test.H, *seen0, *m_ctx); }
+    try test.expectEqual(g.active, .map_start);
+    try test.expectEqual(seen0, 0 as u32);
+    try test.expect(!g.on_crest_opened(*seen0, false));
+    try test.expectEqual(seen0, 0 as u32);
+    try test.expect(g.on_crest_opened(*seen0, true));
+    try test.expectEqual(seen0, tip_bit_mask(TIP_MAP_START));
+
+    g.on_map_entered();
+    for k in 0..360 { _ = g.tick_map(m3Test.H, *seen0, *m_ctx); }
+    try test.expectEqual(g.active, .none);
+    t0 := RenderTree.init();
+    defer t0.deinit();
+    rc0 := RenderContext.init(*t0);
+    guide_draw_map_overlay(*rc0, *g, vp, Point{ x = 185.0, y = 620.0 }, MED_R_CURRENT, s);
+    replay_nodes += t0.nodes.len;
+
+    seen1 : u32 = 0;
+    g.on_map_entered();
+    c_ctx := GuideMapContext{ map_visible = true, map_settled = true, crest_open = true, crest_settled = true };
+    for k in 0..200 { _ = g.tick_map(m3Test.H, *seen1, *c_ctx); }
+    try test.expectEqual(g.active, .crest_play);
+    try test.expectEqual(seen1, 0 as u32);
+    g.on_crest_closed();
+    try test.expectEqual(seen1, 0 as u32);
+    try test.expect(g.on_play_pressed(*seen1));
+    try test.expectEqual(seen1, tip_bit_mask(TIP_CREST_PLAY));
+
+    for k in 0..200 { _ = g.tick_map(m3Test.H, *seen1, *c_ctx); }
+    try test.expectEqual(g.active, .none);
+    t1 := RenderTree.init();
+    defer t1.deinit();
+    rc1 := RenderContext.init(*t1);
+    guide_draw_crest_overlay(*rc1, *g, crest.card_rect, crest.fin_center, crest.play_rect, s);
+    replay_nodes += t1.nodes.len;
+
+    seen2 : u32 = 0;
+    try test.expect(!tip_tactical_enabled(seen2));
+    b_fs : Board;
+    b_fs.init_level(level(1));
+    g.on_level_start(1);
+    b_ctx := GuideBoardContext{ board = *b_fs, level = 1, moves_remaining = 20, settled = true };
+    for k in 0..240 { _ = g.tick_board(m3Test.H, *seen2, *b_ctx); }
+    try test.expectEqual(g.active, .first_swap);
+    try test.expectEqual(seen2, 0 as u32);
+    try test.expect(g.on_matching_swap_committed(*seen2));
+    try test.expectEqual(seen2, tip_bit_mask(TIP_FIRST_SWAP));
+    try test.expect(tip_tactical_enabled(seen2));
+
+    g.on_level_start(1);
+    for k in 0..360 { _ = g.tick_board(m3Test.H, *seen2, *b_ctx); }
+    try test.expectEqual(g.active, .none);
+    t2 := RenderTree.init();
+    defer t2.deinit();
+    rc2 := RenderContext.init(*t2);
+    guide_draw_board_overlay(*rc2, *g, vp, grid_f, lay.cell_size, moves_rect, s);
+    replay_nodes += t2.nodes.len;
+
+    spec_gems : [5]Gem = .[ .rocket_h, .rocket_v, .bomb, .seeker, .disco ];
+    spec_bits : [5]u32 = .[ TIP_STARLANCE_H, TIP_STARLANCE_V, TIP_NIGHTBLOOM, TIP_GLASS_SWIFT, TIP_PRISM_ORB ];
+    spec_kinds : [5]GuideTipKind = .[ .starlance_h, .starlance_v, .nightbloom, .glass_swift, .prism_orb ];
+    for k in 0..5 {
+        sb : Board;
+        sb.init_level(level(1));
+        sb.set(3, 3, spec_gems[k]);
+        seen_s := tip_bit_mask(TIP_FIRST_SWAP);
+        g.on_level_start(1);
+        s_ctx := GuideBoardContext{ board = *sb, level = 1, moves_remaining = 20, settled = true };
+        for st in 0..160 { _ = g.tick_board(m3Test.H, *seen_s, *s_ctx); }
+        try test.expectEqual(g.active, spec_kinds[k]);
+        try test.expectEqual(seen_s, tip_bit_mask(TIP_FIRST_SWAP) | tip_bit_mask(spec_bits[k]));
+
+        g.on_level_start(1);
+        for st in 0..360 { _ = g.tick_board(m3Test.H, *seen_s, *s_ctx); }
+        try test.expectEqual(g.active, .none);
+        ts := RenderTree.init();
+        defer ts.deinit();
+        rcs := RenderContext.init(*ts);
+        guide_draw_board_overlay(*rcs, *g, vp, grid_f, lay.cell_size, moves_rect, s);
+        replay_nodes += ts.nodes.len;
+
+        seen_act : u32 = 0;
+        try test.expect(g.on_special_activated(*seen_act, spec_gems[k]));
+        try test.expectEqual(seen_act, tip_bit_mask(spec_bits[k]));
+    }
+
+    mb : Board;
+    mb.init_level(level(1));
+    mb.set(3, 3, .rocket_h);
+    mb.set(4, 3, .bomb);
+    seen8 := tip_bit_mask(TIP_FIRST_SWAP) | tip_bit_mask(TIP_STARLANCE_H) | tip_bit_mask(TIP_NIGHTBLOOM);
+    g.on_level_start(1);
+    mc_ctx := GuideBoardContext{ board = *mb, level = 1, moves_remaining = 20, settled = true };
+    for st in 0..160 { _ = g.tick_board(m3Test.H, *seen8, *mc_ctx); }
+    try test.expectEqual(g.active, .mega_combo);
+    try test.expectEqual(seen8, tip_bit_mask(TIP_FIRST_SWAP) | tip_bit_mask(TIP_STARLANCE_H) | tip_bit_mask(TIP_NIGHTBLOOM) | tip_bit_mask(TIP_MEGA_COMBO));
+    g.on_level_start(1);
+    for st in 0..360 { _ = g.tick_board(m3Test.H, *seen8, *mc_ctx); }
+    try test.expectEqual(g.active, .none);
+    tm := RenderTree.init();
+    defer tm.deinit();
+    rcm := RenderContext.init(*tm);
+    guide_draw_board_overlay(*rcm, *g, vp, grid_f, lay.cell_size, moves_rect, s);
+    replay_nodes += tm.nodes.len;
+
+    seen8_act : u32 = 0;
+    try test.expect(g.on_mega_combo_activated(*seen8_act));
+    try test.expectEqual(seen8_act, tip_bit_mask(TIP_MEGA_COMBO));
+
+    tb := m3Test.tactical_board(12);
+    for lv in 1..TACTICAL_PROACTIVE_MIN_LEVEL {
+        seen_low := tip_bit_mask(TIP_FIRST_SWAP);
+        g.on_level_start(lv);
+        low_ctx := GuideBoardContext{ board = *tb, level = lv, moves_remaining = 12, settled = true };
+        for st in 0..1440 { _ = g.tick_board(m3Test.H, *seen_low, *low_ctx); }
+        try test.expectEqual(g.active, .none);
+        try test.expectEqual(seen_low, tip_bit_mask(TIP_FIRST_SWAP));
+    }
+
+    seen_done := tip_bit_mask(TIP_FIRST_SWAP) | tip_bit_mask(TIP_TACTICAL_DONE);
+    g.on_level_start(TACTICAL_PROACTIVE_MIN_LEVEL);
+    done_ctx := GuideBoardContext{ board = *tb, level = TACTICAL_PROACTIVE_MIN_LEVEL, moves_remaining = 12, settled = true };
+    for st in 0..1440 { _ = g.tick_board(m3Test.H, *seen_done, *done_ctx); }
+    try test.expectEqual(g.active, .none);
+    try test.expect(!tip_seen(seen_done, TIP_TACTICAL_SHOWN));
+
+    seen9 := tip_bit_mask(TIP_FIRST_SWAP);
+    g.on_level_start(TACTICAL_PROACTIVE_MIN_LEVEL);
+    t_ctx := GuideBoardContext{ board = *tb, level = TACTICAL_PROACTIVE_MIN_LEVEL, moves_remaining = 12, settled = true };
+    for st in 0..1260 { _ = g.tick_board(m3Test.H, *seen9, *t_ctx); }
+    try test.expectEqual(g.active, .tactical_proactive);
+    try test.expectEqual(seen9, tip_bit_mask(TIP_FIRST_SWAP) | tip_bit_mask(TIP_TACTICAL_SHOWN));
+    g.on_level_start(TACTICAL_PROACTIVE_MIN_LEVEL);
+    for st in 0..1440 { _ = g.tick_board(m3Test.H, *seen9, *t_ctx); }
+    try test.expectEqual(g.active, .none);
+    tt := RenderTree.init();
+    defer tt.deinit();
+    rct := RenderContext.init(*tt);
+    guide_draw_board_overlay(*rct, *g, vp, grid_f, lay.cell_size, moves_rect, s);
+    replay_nodes += tt.nodes.len;
+
+    seen10 := tip_bit_mask(TIP_FIRST_SWAP) | tip_bit_mask(TIP_TACTICAL_SHOWN);
+    r_ctx := GuideBoardContext{
+        board = *tb, level = TACTICAL_PROACTIVE_MIN_LEVEL, moves_remaining = 12, settled = true,
+        tactical_tension = true, tactical_q = 0.5,
+        tactical_a = Board.idx(1, 1), tactical_b = Board.idx(2, 1),
+    };
+    _ = g.tick_board(m3Test.H, *seen10, *r_ctx);
+    try test.expectEqual(g.active, .tactical_reactive);
+    try test.expect(!tip_seen(seen10, TIP_TACTICAL_DONE));
+    try test.expect(g.on_tactical_commit(*seen10));
+    try test.expectEqual(seen10, tip_bit_mask(TIP_FIRST_SWAP) | tip_bit_mask(TIP_TACTICAL_SHOWN) | tip_bit_mask(TIP_TACTICAL_DONE));
+
+    seen_res : u32 = 0;
+    for bit in 11..32 {
+        try test.expect(!tip_mark_bit(*seen_res, bit as u32));
+    }
+    try test.expectEqual(seen_res, 0 as u32);
+    dirty : u32 = 0xFFFFFFFF;
+    _ = g.tick_board(m3Test.H, *dirty, *t_ctx);
+    try test.expectEqual(dirty & (~TIP_VALID_MASK), 0 as u32);
+    try test.expectEqual(dirty, TIP_VALID_MASK);
+
+    sd := save_defaults();
+    sd.seen_tips = 0x05A5;
+    enc := save_encode(sd);
+    defer context.allocator.free(enc);
+    dec := save_decode(enc);
+    try test.expectEqual(dec.seen_tips, 0x05A5 as u32);
+    try test.expectEqual(replay_nodes, 0);
+
+    print("[T1.4] bits_0..10=ok reserved_bits={} save_roundtrip={} replay_nodes={}\n",
+        dirty & (~TIP_VALID_MASK), dec.seen_tips, replay_nodes);
+}
+
+@test("T1.5 first-swap hint selects an exact 3-line swap whenever one exists across 1000 seeds and never starts during a cascade") {
+    legal_pairs : i64 = 0;
+    exact_three : i64 = 0;
+    no_exact3 : i64 = 0;
+
+    for seed in 1..=1000 {
+        b : Board;
+        b.init(seed);
+
+        sw := try test.expectNonNull(first_swap_hint_pair(*b));
+        try test.expect(swap_legal(*b, sw.a, sw.b));
+        legal_pairs += 1;
+
+        fs := try test.expectNonNull(guide_find_first_swap(*b));
+        ca := Cell{ col = fs.mover % BOARD_COLS, row = fs.mover / BOARD_COLS };
+        cb := Cell{ col = fs.dest % BOARD_COLS, row = fs.dest / BOARD_COLS };
+        try test.expect(swap_legal(*b, ca, cb));
+
+        has_e3 := board_has_exact3_line_swap(*b);
+        if has_e3 {
+            try test.expect(fs.exact3_line);
+            exact_three += 1;
+        } else {
+            try test.expect(!fs.exact3_line);
+            no_exact3 += 1;
+        }
+
+        sim := b;
+        swap(*sim, ca, cb);
+        m := find_matches(*sim);
+        try test.expect(fs.hole_mask[fs.mover] and fs.hole_mask[fs.dest]);
+        hole_count : i64 = 0;
+        for i in 0..BOARD_CELLS {
+            if m.cells[i] { try test.expect(fs.hole_mask[i]); }
+            if fs.hole_mask[i] { hole_count += 1; }
+        }
+        if fs.exact3_line {
+            try test.expectEqual(m.count(), 3);
+            try test.expectEqual(hole_count, 4);
+            try test.expect(m.cells[fs.dest] and m.cells[fs.match_a] and m.cells[fs.match_b]);
+        }
+    }
+
+    cb : Board;
+    cb.init_level(level(2));
+    cb.set(3, 3, .rocket_h);
+    cb.set(4, 3, .bomb);
+    g := GuideState.init();
+    g.on_level_start(2);
+    seen : u32 = 0;
+    cascade_starts : i64 = 0;
+    ctx := GuideBoardContext{
+        board = *cb, level = 2, moves_remaining = 18,
+        settled = true, cascade_running = true,
+    };
+    for _ in 0..2400 {
+        r := g.tick_board(m3Test.H, *seen, *ctx);
+        if r.active != .none { cascade_starts += 1; }
+    }
+    try test.expectEqual(cascade_starts, 0);
+    try test.expectEqual(seen, 0 as u32);
+    try test.expectEqual(legal_pairs, 1000);
+    try test.expectEqual(exact_three + no_exact3, 1000);
+
+    print("[T1.5] seeds=1000 legal_pairs={} exact3={} no_exact3_boards={} cascade_starts={}\n",
+        legal_pairs, exact_three, no_exact3, cascade_starts);
+}
+
+@test("T1.6 special scene lit cells match engine resolution across all 6 specials and map-start hole centers on L1") {
+    pal5 : [5]Gem = .[ .orange, .yellow, .green, .blue, .purple ];
+    pal6 : [6]Gem = .[ .red, .orange, .yellow, .green, .blue, .purple ];
+
+    special_kinds : [6]GuideTipKind = .[
+        .starlance_h,
+        .starlance_v,
+        .nightbloom,
+        .glass_swift,
+        .prism_orb,
+        .mega_combo,
+    ];
+    specials_matched : i64 = 0;
+
+    for kind in special_kinds {
+        b : Board;
+        b.init_level(level(8));
+        b.rng = rng_seeded(0x6D337465);
+        reserve_red := kind == .prism_orb;
+        for r in 0..BOARD_ROWS {
+            for c in 0..BOARD_COLS {
+                if !b.is_active_cell(c, r) {
+                    b.set(c, r, .empty);
+                    continue;
+                }
+                if reserve_red {
+                    b.set(c, r, pal5[(c + r * 2) % 5]);
+                } else {
+                    b.set(c, r, pal6[(c + r * 2) % 6]);
+                }
+            }
+        }
+
+        orig : i64 = Board.idx(3, 4);
+        partner : ?i64 = null;
+        eng_mask : [BOARD_CELLS]bool;
+
+        match kind {
+            case .starlance_h: {
+                b.set(3, 4, .rocket_h);
+                special_line_cells(*b, orig, true, *eng_mask);
+            }
+            case .starlance_v: {
+                b.set(3, 4, .rocket_v);
+                special_line_cells(*b, orig, false, *eng_mask);
+            }
+            case .nightbloom: {
+                b.set(3, 4, .bomb);
+                special_blast_cells(*b, orig, *eng_mask);
+            }
+            case .glass_swift: {
+                orig = Board.idx(1, 6);
+                b.set(1, 6, .seeker);
+                b.set(6, 0, .yellow);
+                b.set(6, 1, .yellow);
+                b.set(5, 2, .yellow);
+                b.set(7, 2, .yellow);
+                b.set(6, 3, .yellow);
+                eng_mask[orig] = true;
+                tgt := try test.expectNonNull(special_seeker_target(*b, orig));
+                eng_mask[tgt] = true;
+            }
+            case .prism_orb: {
+                b.set(3, 4, .disco);
+                reds : [13]Cell = .[
+                    .{ col = 4, row = 4 },
+                    .{ col = 0, row = 2 }, .{ col = 2, row = 2 }, .{ col = 5, row = 2 }, .{ col = 7, row = 2 },
+                    .{ col = 1, row = 3 }, .{ col = 6, row = 3 },
+                    .{ col = 1, row = 5 }, .{ col = 5, row = 5 },
+                    .{ col = 0, row = 6 }, .{ col = 3, row = 6 }, .{ col = 6, row = 6 },
+                    .{ col = 2, row = 7 },
+                ];
+                for rc in reds {
+                    if b.is_active_cell(rc.col, rc.row) { b.set(rc.col, rc.row, .red); }
+                }
+                nb := try test.expectNonNull(special_prism_best_neighbor(*b, orig));
+                ci := gem_color_index(b.at(nb.col, nb.row));
+                special_prism_cells(*b, orig, ci, *eng_mask);
+            }
+            case .mega_combo: {
+                b.set(3, 4, .rocket_h);
+                b.set(4, 4, .bomb);
+                p := Board.idx(4, 4);
+                partner = p;
+                special_combo_cells(*b, orig, p, *eng_mask);
+                eng_mask[orig] = true;
+                eng_mask[p] = true;
+            }
+            else: {}
+        }
+
+        ctx := GuideBoardContext{
+            board = *b,
+            level = 8,
+            moves_remaining = b.moves_remaining(),
+            settled = true,
+        };
+        g := GuideState.init();
+        guide_freeze_for_scene(*g, kind, null, *ctx);
+
+        lit : [BOARD_CELLS]bool;
+        guide_lit_cells(*g, *lit);
+        fp := guide_resolve_demo_footprint(*b, kind, orig, partner);
+
+        lit_count : i64 = 0;
+        for i in 0..BOARD_CELLS {
+            if lit[i] {
+                try test.expect(b.active[i]);
+                lit_count += 1;
+            }
+        }
+        try test.expect(lit_count > 0);
+        try test.expect(m3Test.masks_equal(*lit, *fp.cells));
+        try test.expect(m3Test.masks_equal(*lit, *eng_mask));
+
+        if kind != .glass_swift {
+            sim := b;
+            rounds := List(AnimRound){};
+            defer {
+                for *rd in rounds { rd.deinit(); }
+                rounds.deinit();
+            }
+            act : MoveAction = match kind {
+                case .prism_orb: {
+                    nb := try test.expectNonNull(special_prism_best_neighbor(*sim, orig));
+                    .swap(Swap{ a = Cell{ col = orig % BOARD_COLS, row = orig / BOARD_COLS }, b = nb })
+                }
+                case .mega_combo: {
+                    p := try test.expectNonNull(partner);
+                    .swap(Swap{
+                        a = Cell{ col = orig % BOARD_COLS, row = orig / BOARD_COLS },
+                        b = Cell{ col = p % BOARD_COLS, row = p / BOARD_COLS },
+                    })
+                }
+                else: .activate(orig);
+            };
+            rep := commit_action_recorded(*sim, act, *rounds);
+            try test.expect(rep.legal and rounds.len > 0 and rounds.items[0].events.len > 0);
+            try test.expect(m3Test.masks_equal(*lit, *rounds.items[0].events.items[0].hit_cells));
+        }
+
+        specials_matched += 1;
+    }
+
+    vp := m3Test.REF_VP;
+    ms := MapState{};
+    ms.focus_level(1, vp, false);
+    s := map_med_scale(vp);
+    l1_pos := map_level_node_screen_pos(1, vp, ms.scroll_y);
+    hole := guide_map_start_hole(l1_pos, s);
+    hole_off := Point{ x = hole.cx, y = hole.cy }.distance(l1_pos);
+    try test.expect(hole_off <= 2.0);
+    try test.expectEqual(specials_matched, 6);
+
+    print("[T1.6] specials_matched={}/6 map_start_hole_offset={:.2f}pt\n", specials_matched, hole_off);
+}
+
+@test("T2.1 flicks on a tactical pair across 4 durations x 3 travels produce 0 commits") {
+    durs_ms : [4]f32 = .[ 60.0, 120.0, 180.0, 250.0 ];
+    travels : [3]f32 = .[ 0.6, 1.0, 1.5 ];
+    a := th.cell(1, 1);
+    b := th.cell(2, 1);
+
+    commits : i64 = 0;
+    for dur_ms in durs_ms {
+        for travel in travels {
+            board := m3Test.tactical_board(20);
+            orig_cells := board.cells;
+            orig_moves := board.moves_remaining();
+
+            tac := TacticalGesture{};
+            try test.expect(tac.begin_drag(1, a, b, 1.0, 0.0, *board, true));
+            steps := math.max(1 as i64, math.round((dur_ms / 1000.0) / m3Test.H) as i64);
+            for k in 1..=steps {
+                d := travel * ((k as f32) / (steps as f32));
+                _ = tac.update_drag(d, *board, true);
+                _ = tac.tick(m3Test.H, *board, true);
+            }
+            res := tac.release(*board, true);
+            if res.kind == .commit { commits += 1; }
+            try test.expectEqual(res.kind, .reject);
+            try test.expect(board.cells == orig_cells);
+            try test.expectEqual(board.moves_remaining(), orig_moves);
+        }
+    }
+
+    try test.expectEqual(commits, 0);
+    print("[T2.1] flick_matrix=12 commits={} board_and_moves_unchanged=true\n", commits);
+}
+
+@test("T2.2 drag 0.8c hold 300ms rejects while hold 330ms commits, swaps cells, costs 2 moves, and leaves score and combo unchanged") {
+    a := th.cell(1, 1);
+    b := th.cell(2, 1);
+
+    b300 := m3Test.tactical_board(20);
+    orig_cells := b300.cells;
+    tac300 := TacticalGesture{};
+    try test.expect(tac300.begin_drag(1, a, b, 1.0, 0.0, *b300, true));
+    _ = tac300.update_drag(0.8, *b300, true);
+    for k in 0..72 { _ = tac300.tick(m3Test.H, *b300, true); }
+    q300 := tac300.q;
+    try test.expectEqual(tac300.phase, .tension);
+    res300 := tac300.release(*b300, true);
+    try test.expectEqual(res300.kind, .reject);
+    try test.expect(b300.cells == orig_cells);
+    try test.expectEqual(b300.moves_remaining(), 20);
+
+    b330 := m3Test.tactical_board(20);
+    b330.score = 1234;
+    ga0 := b330.at(a.col, a.row);
+    gb0 := b330.at(b.col, b.row);
+    tac330 := TacticalGesture{};
+    try test.expect(tac330.begin_drag(2, a, b, 1.0, 0.0, *b330, true));
+    ev_in := tac330.update_drag(0.8, *b330, true);
+    try test.expect(ev_in.entered_tension);
+    for k in 0..80 { _ = tac330.tick(m3Test.H, *b330, true); }
+    q330 := tac330.q;
+    try test.expectEqual(tac330.phase, .charged);
+    res330 := tac330.release(*b330, true);
+    try test.expectEqual(res330.kind, .commit);
+    sw := try test.expectNonNull(res330.swap);
+
+    rep := commit_tactical_swap(*b330, sw, true);
+    try test.expect(rep.legal and rep.tactical);
+    try test.expectEqual(b330.at(a.col, a.row), gb0);
+    try test.expectEqual(b330.at(b.col, b.row), ga0);
+    try test.expectEqual(b330.moves_remaining(), 18);
+    try test.expectEqual(b330.score, 1234);
+    try test.expectEqual(rep.awarded, 0);
+    try test.expectEqual(rep.max_link, 0);
+
+    print("[T2.2] hold_300ms_q={:.3f} commit=0 | hold_330ms_q={:.3f} commit=1 moves_delta=-2 score_delta=0\n",
+        q300, q330);
+}
+
+@test("T2.3 charged tactical gesture dragged back under 0.40c cancels with zero commits") {
+    board := m3Test.tactical_board(20);
+    a := th.cell(1, 1);
+    b := th.cell(2, 1);
+
+    tac := TacticalGesture{};
+    try test.expect(tac.begin_drag(1, a, b, 1.0, 0.0, *board, true));
+    _ = tac.update_drag(0.8, *board, true);
+    for k in 0..80 { _ = tac.tick(m3Test.H, *board, true); }
+    try test.expectEqual(tac.phase, .charged);
+    try test.expectEqual(tac.q, 1.0 as f32);
+
+    ev_back := tac.update_drag(0.39, *board, true);
+    try test.expect(ev_back.left_tension);
+    try test.expectEqual(tac.phase, .follow);
+
+    _ = tac.tick(0.08, *board, true);
+    q_drained := tac.q;
+    try test.expect(q_drained < 0.6);
+
+    res := tac.release(*board, true);
+    try test.expectEqual(res.kind, .reject);
+    try test.expectEqual(board.moves_remaining(), 20);
+
+    print("[T2.3] charged_pullback_0.39c: left_tension=true q_after_80ms={:.3f} commits=0\n", q_drained);
+}
+
+@test("T2.4 tactical swap refuses at 1 and 2 moves with 1 warning pulse and commits at 3 moves leaving 1") {
+    a := th.cell(1, 1);
+    b := th.cell(2, 1);
+
+    pulses_1 : i64 = 0;
+    pulses_2 : i64 = 0;
+    stop_x : f32 = 0.0;
+
+    for mv_rem in 1..=2 {
+        board := m3Test.tactical_board(mv_rem);
+        try test.expectEqual(swap_kind(*board, a, b, true), .refused);
+
+        tac := TacticalGesture{};
+        try test.expect(tac.begin_drag(1, a, b, 1.0, 0.0, *board, true));
+        ev0 := tac.update_drag(0.8, *board, true);
+        if ev0.refused_pulse {
+            if mv_rem == 1 { pulses_1 += 1; } else { pulses_2 += 1; }
+        }
+        try test.expectEqual(tac.phase, .refused);
+        stop_x = tac.gem_displacement();
+        try test.expectApproxEqual(stop_x, TAC_REFUSED_STOP, 0.001 as f32);
+
+        for _ in 0..24 {
+            ev1 := tac.update_drag(1.1, *board, true);
+            ev2 := tac.tick(m3Test.H, *board, true);
+            if ev1.refused_pulse or ev2.refused_pulse {
+                if mv_rem == 1 { pulses_1 += 1; } else { pulses_2 += 1; }
+            }
+        }
+        res := tac.release(*board, true);
+        try test.expectEqual(res.kind, .reject);
+        try test.expectEqual(board.moves_remaining(), mv_rem);
+
+        direct := commit_tactical_swap(*board, Swap{ a = a, b = b }, true);
+        try test.expect(!direct.legal);
+        try test.expectEqual(board.moves_remaining(), mv_rem);
+    }
+
+    cfx := TacticalCounterFx{};
+    cfx.trigger_refused_pulse();
+    cfx.tick(TAC_REFUSED_PULSE_DUR * 0.5);
+    try test.expectApproxEqual(cfx.refused_scale(), 1.18 as f32, 0.005 as f32);
+
+    b3 := m3Test.tactical_board(3);
+    try test.expectEqual(swap_kind(*b3, a, b, true), .tactical);
+    tac3 := TacticalGesture{};
+    try test.expect(tac3.begin_drag(3, a, b, 1.0, 0.0, *b3, true));
+    _ = tac3.update_drag(0.8, *b3, true);
+    for k in 0..80 { _ = tac3.tick(m3Test.H, *b3, true); }
+    res3 := tac3.release(*b3, true);
+    try test.expectEqual(res3.kind, .commit);
+    rep3 := commit_tactical_swap(*b3, try test.expectNonNull(res3.swap), true);
+    try test.expect(rep3.legal and rep3.tactical);
+    try test.expectEqual(b3.moves_remaining(), 1);
+    try test.expectEqual(pulses_1, 1);
+    try test.expectEqual(pulses_2, 1);
+
+    print("[T2.4] moves1_pulses={} moves2_pulses={} refused_stop={:.3f} peak_scale={:.2f} moves3_left={}\n",
+        pulses_1, pulses_2, stop_x, cfx.refused_scale(), b3.moves_remaining());
+}
+
+@test("T2.5 pairs with any special, same-color pairs, and matching pairs are never classed tactical") {
+    board := th.board_from_rows(.[
+        "RROGOGOG",
+        "GGROGOGO",
+        "OGOGOGOG",
+        "GOGOGOGO",
+        "OGOGOGOG",
+        "GOGOGOGO",
+        "OGOGOGOG",
+        "GOGOGOGO",
+    ], 11, 20, 50000);
+
+    try test.expectEqual(swap_kind(*board, th.cell(2, 0), th.cell(2, 1), true), .match);
+    try test.expect(!swap_is_tactical_candidate(*board, th.cell(2, 0), th.cell(2, 1), true));
+
+    try test.expectEqual(swap_kind(*board, th.cell(0, 0), th.cell(1, 0), true), .refused);
+    try test.expect(!swap_is_tactical_candidate(*board, th.cell(0, 0), th.cell(1, 0), true));
+
+    specials : [5]Gem = .[ .rocket_h, .rocket_v, .bomb, .seeker, .disco ];
+    special_tac : i64 = 0;
+    for sp in specials {
+        sb := board;
+        sb.set(4, 4, sp);
+        if swap_kind(*sb, th.cell(4, 4), th.cell(5, 4), true) == .tactical { special_tac += 1; }
+        if swap_is_tactical_candidate(*sb, th.cell(4, 4), th.cell(5, 4), true) { special_tac += 1; }
+        sb.set(5, 4, .bomb);
+        if swap_kind(*sb, th.cell(4, 4), th.cell(5, 4), true) == .tactical { special_tac += 1; }
+        if swap_is_tactical_candidate(*sb, th.cell(4, 4), th.cell(5, 4), true) { special_tac += 1; }
+    }
+    try test.expectEqual(special_tac, 0);
+
+    tb := m3Test.tactical_board(20);
+    try test.expectEqual(swap_kind(*tb, th.cell(1, 1), th.cell(2, 1), false), .refused);
+    try test.expectEqual(swap_kind(*tb, th.cell(1, 1), th.cell(2, 1), true), .tactical);
+
+    print("[T2.5] special_pairs_tac={} same_color=refused matching=match gated=refused\n", special_tac);
+}
+
+@test("T2.6 tactical commit leaving no legal move triggers a free reshuffle") {
+    // Row 0 has (0,0) and (1,0) exchanged from a deadlocked board so (1,2)<->(2,2) is legal;
+    // tactically swapping (0,0) and (1,0) destroys that move and forces a free reshuffle.
+    b := th.board_from_rows(.[
+        "ORYGBPRO",
+        "PROYGBPR",
+        "BPROYGBP",
+        "GBPROYGB",
+        "YGBPROYG",
+        "OYGBPROY",
+        "ROYGBPRO",
+        "PROYGBPR",
+    ], 1337, 10, 50000);
+
+    try test.expectEqual(find_matches(*b).count(), 0);
+    try test.expect(has_legal_swap(*b));
+    try test.expectEqual(swap_kind(*b, th.cell(0, 0), th.cell(1, 0), true), .tactical);
+
+    rep := commit_tactical_swap(*b, Swap{ a = th.cell(0, 0), b = th.cell(1, 0) }, true);
+    try test.expect(rep.legal and rep.tactical);
+    try test.expect(rep.reshuffled);
+    try test.expect(has_legal_swap(*b));
+    try test.expectEqual(find_matches(*b).count(), 0);
+    try test.expectEqual(b.moves_remaining(), 8);
+    try test.expectEqual(b.score, 0);
+
+    post_swaps := legal_swaps(*b);
+    defer post_swaps.deinit();
+    try test.expect(post_swaps.len > 0);
+
+    print("[T2.6] reshuffled=true post_legal_swaps={} moves_remaining={} score={}\n",
+        post_swaps.len, b.moves_remaining(), b.score);
+}
+
+@test("T2.7 casual and expert calibration on Milestone 2 seeds matches baseline across all 15 levels") {
+    CAL_SEED_SALT :: 0x6D337465;
+    N_CASUAL :: 20;
+    N_EXPERT :: 10;
+
+    M2_LEVEL_HASH : [LEVEL_COUNT]u64 : .[
+        13562556162202309741, 9932072870985139806,  3063878257061823123,
+        3065703596657361625,  6082213834735107990,  8261413517564222780,
+        7582728091131396061,  12331954073622682068, 17634723315203122710,
+        8458131891941869569,  15431937070257886718, 413698323900997917,
+        7954561222228841654,  17695114304047269346, 8513555781830471439,
+    ];
+    M2_CASUAL_WINS : [LEVEL_COUNT]i64 : .[ 19, 17, 17, 16, 18, 14, 16, 16, 14, 15, 16, 15, 14, 13, 13 ];
+    M2_EXPERT_WINS : [LEVEL_COUNT]i64 : .[ 10, 10, 10, 10, 10, 9,  10, 10, 10, 10, 10, 10, 10, 9,  10 ];
+
+    total_c_wins : i64 = 0;
+    total_e_wins : i64 = 0;
+    combined_hash : u64 = 14695981039346656037;
+
+    for lv_id in 1..=LEVEL_COUNT {
+        lv := level(lv_id);
+        base_seed := CAL_SEED_SALT ^ lv_id;
+        h : u64 = 14695981039346656037;
+        cw : i64 = 0;
+        ew : i64 = 0;
+        for g in 0..N_CASUAL {
+            sim := lv;
+            sim.seed = base_seed + g * 997;
+            rc := bot_play_level(sim, .casual, base_seed + 100003 + g * 43, false);
+            h = m3Test.fnv1a_u64(h, rc.score as u64);
+            h = m3Test.fnv1a_u64(h, (rc.stars as u64) | ((rc.moves_used as u64) << 8));
+            if rc.won { cw += 1; }
+        }
+        for g in 0..N_EXPERT {
+            sim := lv;
+            sim.seed = base_seed + g * 997;
+            re := bot_play_level(sim, .expert, base_seed + 200003 + g * 47, false);
+            h = m3Test.fnv1a_u64(h, re.score as u64);
+            h = m3Test.fnv1a_u64(h, (re.stars as u64) | ((re.moves_used as u64) << 8));
+            if re.won { ew += 1; }
+        }
+        idx := lv_id - 1;
+        try test.expectEqual(h, M2_LEVEL_HASH[idx]);
+        try test.expectEqual(cw, M2_CASUAL_WINS[idx]);
+        try test.expectEqual(ew, M2_EXPERT_WINS[idx]);
+        combined_hash = m3Test.fnv1a_u64(combined_hash, h);
+        total_c_wins += cw;
+        total_e_wins += ew;
+    }
+
+    print("[T2.7] m2_baseline_15_levels=exact combined_hash={} casual_wins={}/300 expert_wins={}/150\n",
+        combined_hash, total_c_wins, total_e_wins);
+}
+
+@test("T2.8 tactician vs expert audit on level 1 stays within win-rate and star bands") {
+    try m3Test.verify_tactician_biome(1, 1, 10);
+}
+
+@test("T2.8 tactician vs expert audit on level 2 stays within win-rate and star bands") {
+    try m3Test.verify_tactician_biome(2, 2, 10);
+}
+
+@test("T2.8 tactician vs expert audit on level 3 stays within win-rate and star bands") {
+    try m3Test.verify_tactician_biome(3, 3, 10);
+}
+
+@test("T2.8 tactician vs expert audit on levels 4-6 (Clover Glade) stays within win-rate and star bands") {
+    try m3Test.verify_tactician_biome(4, 6, 10);
+}
+
+@test("T2.8 tactician vs expert audit on levels 7-9 (Amethyst Grove) stays within win-rate and star bands") {
+    try m3Test.verify_tactician_biome(7, 9, 10);
+}
+
+@test("T2.8 tactician vs expert audit on levels 10-12 (Ruby Cliffs) stays within win-rate and star bands") {
+    try m3Test.verify_tactician_biome(10, 12, 10);
+}
+
+@test("T2.8 tactician vs expert audit on levels 13-15 (Star Summit) stays within win-rate and star bands") {
+    try m3Test.verify_tactician_biome(13, 15, 10);
+}
+
+@test("T3.1 globe rest centers settle at y=103.0 and y=127.0 within 0.1 pt") {
+    vp := m3Test.REF_VP;
+    sim := GlobeSim{};
+    sim.reset(vp);
+
+    try test.expectApproxEqual(sim.globes[GLOBE_SFX].anchor.x, 309.0 as f32, 0.01 as f32);
+    try test.expectApproxEqual(sim.globes[GLOBE_MUSIC].anchor.x, 366.0 as f32, 0.01 as f32);
+    try test.expectEqual(sim.globes[GLOBE_SFX].anchor.y, 0.0 as f32);
+    try test.expectEqual(sim.globes[GLOBE_MUSIC].anchor.y, 0.0 as f32);
+
+    sim.wake();
+    for k in 0..480 {
+        _ = sim.step_fixed(MotionSample{}, false);
+    }
+
+    y0 := sim.globes[GLOBE_SFX].pos.y;
+    y1 := sim.globes[GLOBE_MUSIC].pos.y;
+    try test.expectApproxEqual(y0, 103.0 as f32, 0.1 as f32);
+    try test.expectApproxEqual(y1, 127.0 as f32, 0.1 as f32);
+    try test.expectApproxEqual(sim.globes[GLOBE_SFX].pos.x, sim.globes[GLOBE_SFX].anchor.x, 0.05 as f32);
+    try test.expectApproxEqual(sim.globes[GLOBE_MUSIC].pos.x, sim.globes[GLOBE_MUSIC].anchor.x, 0.05 as f32);
+
+    print("[T3.1] rest_y: sfx={:.3f} (103.0±0.1) music={:.3f} (127.0±0.1)\n", y0, y1);
+}
+
+@test("T3.2 3-deg globe swings match periods, 5-period decay ratios, and 5% settle times") {
+    vp := m3Test.REF_VP;
+    theta0 : f32 = 3.0 * math.DEG2RAD;
+    e_eq := globe_rest_stretch(GLOBE_G);
+
+    want_period : [2]f32 = .[ 1.302, 1.447 ];
+    want_amp5   : [2]f32 = .[ 0.251, 0.215 ];
+    want_t5     : [2]f32 = .[ 14.3,  14.5 ];
+
+    got_period : [2]f32;
+    got_amp5   : [2]f32;
+    got_t5     : [2]f32;
+
+    for idx in 0..GLOBE_COUNT {
+        sim := GlobeSim{};
+        sim.reset(vp);
+        g : *Globe = *sim.globes[idx];
+        r_eq := g.rest_len + e_eq;
+        g.pos = Point{
+            x = g.anchor.x + r_eq * math.sin(theta0),
+            y = g.anchor.y + r_eq * math.cos(theta0),
+        };
+        g.vel = Point.zero();
+        g.asleep = false;
+        g.quiet_s = 0.0;
+
+        prev2_a := theta0;
+        prev_a := theta0;
+        pos_peaks : i64 = 0;
+        t_peak1 : f32 = 0.0;
+        amp_peak5 : f32 = 0.0;
+        last_above5_t : f32 = 0.0;
+
+        for step in 1..=4800 {
+            _ = sim.step_fixed(MotionSample{}, false);
+            t := (step as f32) * m3Test.H;
+            d := g.pos.sub(g.anchor);
+            ang := math.atan2(d.x, d.y);
+
+            if math.abs(ang) >= 0.05 * theta0 {
+                last_above5_t = t;
+            }
+            if step >= 2 and prev_a > prev2_a and prev_a >= ang and prev_a > 0.0 {
+                pos_peaks += 1;
+                t_pk := ((step - 1) as f32) * m3Test.H;
+                if pos_peaks == 1 { t_peak1 = t_pk; }
+                if pos_peaks == 5 { amp_peak5 = prev_a / theta0; }
+            }
+            prev2_a = prev_a;
+            prev_a = ang;
+        }
+
+        got_period[idx] = t_peak1;
+        got_amp5[idx] = amp_peak5;
+        got_t5[idx] = last_above5_t;
+
+        try test.expectApproxEqual(t_peak1, want_period[idx], want_period[idx] * 0.02);
+        try test.expectApproxEqual(amp_peak5, want_amp5[idx], want_amp5[idx] * 0.10);
+        try test.expectApproxEqual(last_above5_t, want_t5[idx], want_t5[idx] * 0.10);
+    }
+
+    print("[T3.2] sfx: T={:.3f}s amp5={:.3f} t5%={:.2f}s | mus: T={:.3f}s amp5={:.3f} t5%={:.2f}s\n",
+        got_period[0], got_amp5[0], got_t5[0], got_period[1], got_amp5[1], got_t5[1]);
+}
+
+@test("T3.3 straight-down cord pulls reach reference slack speeds for e=24, 48, 80 and e=80 hits top edge") {
+    vp := m3Test.REF_VP;
+    stretches : [3]f32 = .[ 24.0, 48.0, 80.0 ];
+    wants     : [3]f32 = .[ 394.0, 958.0, 1861.0 ];
+    gots      : [3]f32;
+    hit_top_80 := false;
+
+    for k in 0..3 {
+        sim := GlobeSim{};
+        sim.reset(vp);
+        g : *Globe = *sim.globes[GLOBE_SFX];
+        g.pos = Point{ x = g.anchor.x, y = g.anchor.y + g.rest_len + stretches[k] };
+        g.vel = Point.zero();
+        g.asleep = false;
+        g.quiet_s = 0.0;
+
+        prev_l := g.rest_len + stretches[k];
+        prev_spd : f32 = 0.0;
+        slack_spd : ?f32 = null;
+
+        for _ in 0..480 {
+            ev := sim.step_fixed(MotionSample{}, false);
+            l := g.pos.distance(g.anchor);
+            spd := math.hypot(g.vel.x, g.vel.y);
+            if slack_spd == null and l <= g.rest_len {
+                denom := prev_l - l;
+                frac := if denom > 1e-5 then math.clamp((prev_l - g.rest_len) / denom, 0.0, 1.0) else 1.0;
+                slack_spd = math.lerp(prev_spd, spd, frac);
+            }
+            if k == 2 {
+                if ed := ev.edge {
+                    if ed.globe == GLOBE_SFX and ed.contact.y <= GLOBE_WALL_MARGIN + 1.0 {
+                        hit_top_80 = true;
+                    }
+                }
+            }
+            prev_l = l;
+            prev_spd = spd;
+        }
+
+        v := try test.expectNonNull(slack_spd);
+        gots[k] = v;
+        try test.expectApproxEqual(v, wants[k], wants[k] * 0.05);
+    }
+
+    try test.expect(hit_top_80);
+    print("[T3.3] slack_speeds: e24={:.1f} (394) e48={:.1f} (958) e80={:.1f} (1861) e80_top_hit={}\n",
+        gots[0], gots[1], gots[2], hit_top_80);
+}
+
+@test("T3.4 10000 seeded throws up to VMAX produce 0 NaNs, 0 bound violations, and sleep within 40 s") {
+    vp := m3Test.REF_VP;
+    pad := GLOBE_RADIUS + GLOBE_WALL_MARGIN;
+    min_x := vp.origin.x + pad;
+    max_x := vp.maxX() - pad;
+    min_y := vp.origin.y + pad;
+    max_y := vp.maxY() - pad;
+
+    THROWS :: 10000;
+    MAX_STEPS :: 9600; // 40.0 s at h = 1/240
+
+    rng : u64 = 0x51A7C0DECAFEBABE;
+    nans : i64 = 0;
+    bound_violations : i64 = 0;
+    awake_at_40s : i64 = 0;
+    max_sleep_steps : i64 = 0;
+    motion := MotionSample{};
+
+    sim := GlobeSim{};
+    for tr_i in 0..THROWS {
+        sim.reset(vp);
+        for i in 0..GLOBE_COUNT {
+            g : *Globe = *sim.globes[i];
+            ang := m3Test.rand_unit(*rng) * math.TAU;
+            spd := m3Test.rand_unit(*rng) * GLOBE_VMAX;
+            ox := (m3Test.rand_unit(*rng) - 0.5) * 80.0;
+            oy := (m3Test.rand_unit(*rng) - 0.5) * 80.0;
+            g.pos.x = math.clamp(g.pos.x + ox, min_x, max_x);
+            g.pos.y = math.clamp(g.pos.y + oy, min_y, max_y);
+            g.vel = Point{ x = math.cos(ang) * spd, y = math.sin(ang) * spd };
+            g.asleep = false;
+            g.quiet_s = 0.0;
+        }
+
+        slept_at : ?i64 = null;
+        for step in 1..=MAX_STEPS {
+            _ = sim.step_fixed(motion, false);
+            for i in 0..GLOBE_COUNT {
+                g := sim.globes[i];
+                px := g.pos.x;
+                py := g.pos.y;
+                vx := g.vel.x;
+                vy := g.vel.y;
+                if !(px == px and py == py and vx == vx and vy == vy) {
+                    nans += 1;
+                }
+                if px < min_x - 0.01 or px > max_x + 0.01 or py < min_y - 0.01 or py > max_y + 0.01 {
+                    bound_violations += 1;
+                }
+            }
+            if sim.is_asleep() {
+                slept_at = step;
+                break;
+            }
+        }
+        if s_step := slept_at {
+            if s_step > max_sleep_steps { max_sleep_steps = s_step; }
+        } else {
+            awake_at_40s += 1;
+        }
+    }
+
+    try test.expectEqual(nans, 0);
+    try test.expectEqual(bound_violations, 0);
+    try test.expectEqual(awake_at_40s, 0);
+
+    print("[T3.4] throws={} nans={} bound_violations={} awake_at_40s={} max_sleep={:.2f}s\n",
+        THROWS, nans, bound_violations, awake_at_40s, (max_sleep_steps as f32) * m3Test.H);
+}
+
+@test("T3.5 globe collision at 600 pt/s yields 42 and 558 pt/s with conserved momentum and restitution 0.30 below 20 pt/s") {
+    vp := m3Test.REF_VP;
+    sim := GlobeSim{};
+    sim.reset(vp);
+
+    sim.globes[0].pos = Point{ x = 200.0, y = 200.0 };
+    sim.globes[0].vel = Point{ x = 600.0, y = 0.0 };
+    sim.globes[0].asleep = false;
+    sim.globes[1].pos = Point{ x = 229.5, y = 200.0 };
+    sim.globes[1].vel = Point.zero();
+    sim.globes[1].asleep = false;
+
+    p_before := sim.globes[0].vel.x + sim.globes[1].vel.x;
+    ev := GlobeStepEvents{};
+    sim.resolve_contact(*ev);
+
+    v0 := sim.globes[0].vel.x;
+    v1 := sim.globes[1].vel.x;
+    p_after := v0 + v1;
+    p_err_pct := math.abs(p_after - p_before) / p_before * 100.0;
+
+    try test.expectApproxEqual(v0, 42.0 as f32, 2.0 as f32);
+    try test.expectApproxEqual(v1, 558.0 as f32, 2.0 as f32);
+    try test.expect(p_err_pct < 0.1);
+    cl := try test.expectNonNull(ev.clink);
+    try test.expectApproxEqual(cl.speed, 600.0 as f32, 0.5 as f32);
+
+    sim.reset(vp);
+    sim.globes[0].pos = Point{ x = 200.0, y = 200.0 };
+    sim.globes[0].vel = Point{ x = 15.0, y = 0.0 };
+    sim.globes[1].pos = Point{ x = 229.5, y = 200.0 };
+    sim.globes[1].vel = Point.zero();
+    ev_lo := GlobeStepEvents{};
+    sim.resolve_contact(*ev_lo);
+    restit_lo := (sim.globes[1].vel.x - sim.globes[0].vel.x) / 15.0;
+    try test.expectApproxEqual(restit_lo, 0.30 as f32, 0.005 as f32);
+
+    print("[T3.5] impact_600: v0={:.2f} v1={:.2f} p_err={:.4f}% | impact_15: e={:.3f}\n",
+        v0, v1, p_err_pct, restit_lo);
+}
+
+@test("T3.6 globe tap matrix toggles across 0/4/7 pt x 50/150/290 ms and rejects 9 pt, 310 ms, and return-drag") {
+    vp := m3Test.REF_VP;
+    travels : [3]f32 = .[ 0.0, 4.0, 7.0 ];
+    durs_ms : [3]f32 = .[ 50.0, 150.0, 290.0 ];
+    toggles : i64 = 0;
+
+    for tr in travels {
+        for dur in durs_ms {
+            sim := GlobeSim{};
+            sim.reset(vp);
+            p0 := sim.globes[GLOBE_SFX].pos;
+            p1 := Point{ x = p0.x + tr, y = p0.y };
+            try test.expect(sim.on_pointer_down(1, p0, 1.0, vp));
+            try test.expect(sim.on_pointer_move(1, p1, 1.0 + dur * 0.0005));
+            ev := sim.on_pointer_up(1, p1, 1.0 + dur * 0.001);
+            try test.expectEqual(ev, .toggle(GLOBE_SFX));
+            toggles += 1;
+        }
+    }
+    try test.expectEqual(toggles, 9);
+
+    sim9 := GlobeSim{};
+    sim9.reset(vp);
+    p9 := sim9.globes[GLOBE_SFX].pos;
+    try test.expect(sim9.on_pointer_down(2, p9, 1.0, vp));
+    try test.expect(sim9.on_pointer_move(2, Point{ x = p9.x + 9.0, y = p9.y }, 1.05));
+    ev9 := sim9.on_pointer_up(2, Point{ x = p9.x + 9.0, y = p9.y }, 1.10);
+    try test.expectEqual(ev9, .drag_release(GLOBE_SFX));
+
+    sim310 := GlobeSim{};
+    sim310.reset(vp);
+    p310 := sim310.globes[GLOBE_MUSIC].pos;
+    try test.expect(sim310.on_pointer_down(3, p310, 1.0, vp));
+    try test.expect(sim310.on_pointer_move(3, Point{ x = p310.x + 2.0, y = p310.y }, 1.15));
+    ev310 := sim310.on_pointer_up(3, Point{ x = p310.x + 2.0, y = p310.y }, 1.310);
+    try test.expectEqual(ev310, .catch_release(GLOBE_MUSIC));
+
+    sim_ret := GlobeSim{};
+    sim_ret.reset(vp);
+    pr := sim_ret.globes[GLOBE_SFX].pos;
+    try test.expect(sim_ret.on_pointer_down(4, pr, 1.0, vp));
+    try test.expect(sim_ret.on_pointer_move(4, Point{ x = pr.x, y = pr.y + 25.0 }, 1.05));
+    try test.expect(sim_ret.on_pointer_move(4, pr, 1.10));
+    ev_ret := sim_ret.on_pointer_up(4, pr, 1.12);
+    try test.expectEqual(ev_ret, .drag_release(GLOBE_SFX));
+
+    print("[T3.6] tap_toggles={}/9 travel_9pt=drag press_310ms=catch drag_return=drag\n", toggles);
+}
+
+@test("T3.7 200 pt downward globe drag leaves map scroll unchanged and never enters medallion Press") {
+    vp := m3Test.REF_VP;
+    session := Session{};
+    session.start(save_defaults());
+    ms := MapState{};
+    ms.focus_level(8, vp, false);
+    ms.globes.reset(vp);
+    s := map_med_scale(vp);
+
+    anchors : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    map_node_anchors_map(vp, *anchors, *radii, *session);
+
+    scroll_before := ms.scroll_y;
+    p0 := ms.globes.globes[GLOBE_SFX].pos;
+    ptr : u64 = 7;
+
+    captured := ms.globes.on_pointer_down(ptr, p0, 0.0, vp);
+    try test.expect(captured);
+    if !captured {
+        _ = ms.medallions.on_pointer_down(ptr, p0, ms.scroll_y, ms.scroll_vel, anchors[..], radii[..], session.unlocked(), s);
+        ms.on_pointer_down(ptr, p0.y);
+    }
+
+    for k in 1..=20 {
+        t := (k as f32) * 0.016;
+        pos := Point{ x = p0.x, y = p0.y + (k as f32) * 10.0 };
+        moved_globe := ms.globes.on_pointer_move(ptr, pos, t);
+        try test.expect(moved_globe);
+        if !moved_globe {
+            ms.on_pointer_move(ptr, pos.y, 0.016);
+        }
+        _ = ms.globes.step(0.016, vp, MotionSample{}, false);
+        try test.expectEqual(ms.scroll_y, scroll_before);
+        try test.expectEqual(ms.medallions.phase, .idle);
+    }
+
+    disp := ms.globes.globes[GLOBE_SFX].pos.y - p0.y;
+    rel := ms.globes.on_pointer_up(ptr, Point{ x = p0.x, y = p0.y + 200.0 }, 0.33);
+    try test.expectEqual(rel, .drag_release(GLOBE_SFX));
+    try test.expectEqual(ms.scroll_y, scroll_before);
+    try test.expect(!ms.dragging);
+    try test.expectEqual(ms.medallions.phase, .idle);
+    for n in ms.medallions.nodes { try test.expect(!n.pressed); }
+
+    bg_ptr : u64 = 8;
+    try test.expect(!ms.globes.on_pointer_down(bg_ptr, Point{ x = 50.0, y = 400.0 }, 1.0, vp));
+    try test.expect(!ms.globes.on_pointer_move(bg_ptr, ms.globes.globes[GLOBE_MUSIC].pos, 1.05));
+
+    print("[T3.7] globe_drag_200pt: scroll_delta={:.4f} globe_dy={:.1f} med_phase=idle\n",
+        ms.scroll_y - scroll_before, disp);
+}
+
+@test("T3.8 scripted sensors satisfy jerk_right, roll_right, flat hang, and orientation axis mapping") {
+    vp := m3Test.REF_VP;
+
+    sim_j := GlobeSim{};
+    sim_j.reset(vp);
+    first_dx : [2]?f32 = .[ null, null ];
+    min_dx_j : [2]f32 = .[ 0.0, 0.0 ];
+    for step in 1..=60 {
+        t := (step as f32) * m3Test.H;
+        _ = sim_j.step_fixed(gyro_sample_script_kind(.jerk_right, t), false);
+        for i in 0..2 {
+            dx := sim_j.globes[i].pos.x - sim_j.globes[i].anchor.x;
+            if dx < min_dx_j[i] { min_dx_j[i] = dx; }
+            if first_dx[i] == null and math.abs(dx) > 0.5 { first_dx[i] = dx; }
+        }
+    }
+    fj0 := try test.expectNonNull(first_dx[0]);
+    fj1 := try test.expectNonNull(first_dx[1]);
+    try test.expect(fj0 < 0.0 and fj1 < 0.0);
+    try test.expect(min_dx_j[0] < -2.0 and min_dx_j[1] < -2.0);
+
+    sim_r := GlobeSim{};
+    sim_r.reset(vp);
+    min_dx_r : [2]f32 = .[ 0.0, 0.0 ];
+    max_dx_r : [2]f32 = .[ 0.0, 0.0 ];
+    for step in 1..=600 {
+        t := (step as f32) * m3Test.H;
+        _ = sim_r.step_fixed(gyro_sample_script_kind(.roll_right, t), false);
+        for i in 0..2 {
+            dx := sim_r.globes[i].pos.x - sim_r.globes[i].anchor.x;
+            if dx < min_dx_r[i] { min_dx_r[i] = dx; }
+            if dx > max_dx_r[i] { max_dx_r[i] = dx; }
+        }
+    }
+    // globes[1] sits 19 pt from the right screen edge (402 - 17 - 366 = 19), so it reaches the wall.
+    try test.expect(max_dx_r[0] > 20.0 and max_dx_r[1] > 18.0);
+    try test.expect(min_dx_r[0] >= -1.0 and min_dx_r[1] >= -1.0);
+
+    sim_f := GlobeSim{};
+    sim_f.reset(vp);
+    sim_f.globes[0].pos.x += 12.0;
+    sim_f.globes[1].pos.x -= 12.0;
+    sim_f.wake();
+    for step in 1..=4800 {
+        t := (step as f32) * m3Test.H;
+        _ = sim_f.step_fixed(gyro_sample_script_kind(.flat, t), false);
+    }
+    try test.expect(math.abs(sim_f.globes[0].pos.x - sim_f.globes[0].anchor.x) < 1.0);
+    try test.expect(math.abs(sim_f.globes[1].pos.x - sim_f.globes[1].anchor.x) < 1.0);
+    try test.expect(sim_f.globes[0].pos.y > sim_f.globes[0].rest_len);
+    try test.expect(sim_f.globes[1].pos.y > sim_f.globes[1].rest_len);
+
+    orients : [4]ScreenOrient = .[ .portrait, .portrait_upside_down, .landscape_top_right, .landscape_top_left ];
+    gx_in   : [4]f32 = .[  0.0,  0.0,  1.0, -1.0 ];
+    gy_in   : [4]f32 = .[ -1.0,  1.0,  0.0,  0.0 ];
+    ux_in   : [4]f32 = .[ -1.0,  1.0,  0.0,  0.0 ];
+    uy_in   : [4]f32 = .[  0.0,  0.0, -1.0,  1.0 ];
+    for k in 0..4 {
+        ms := gyro_map_motion(gx_in[k], gy_in[k], ux_in[k], uy_in[k], 0.0, 0.0, 0.0, orients[k]);
+        try test.expectApproxEqual(ms.g2.x, 0.0 as f32, 0.001 as f32);
+        try test.expectApproxEqual(ms.g2.y, 1.0 as f32, 0.001 as f32);
+        try test.expectApproxEqual(ms.a_true.x, 1.0 as f32, 0.001 as f32);
+        try test.expectApproxEqual(ms.a_true.y, 0.0 as f32, 0.001 as f32);
+    }
+
+    print("[T3.8] jerk_dx=({:.2f},{:.2f}) roll_min=({:.3f},{:.3f}) roll_max=({:.1f},{:.1f}) flat_y=({:.1f},{:.1f}) orients=4\n",
+        fj0, fj1, min_dx_r[0], min_dx_r[1], max_dx_r[0], max_dx_r[1],
+        sim_f.globes[0].pos.y, sim_f.globes[1].pos.y);
+}
+
+@test("T3.9 offline clink at |vn|=645 matches B6/D7 peaks, partial ratios, -8 dB peak, and mutes when SFX is off") {
+    sr : i64 = 48000;
+    frames := synth_globe_clink_frames(sr);
+    buf := context.allocator.alloc(f32, frames * 2);
+    defer context.allocator.free(buf);
+
+    n_on := synth_render_globe_clink(645.0, true, 12345, sr, buf);
+    try test.expectEqual(n_on, frames);
+
+    peak_l : f64 = 0.0;
+    peak_r : f64 = 0.0;
+    for i in 0..n_on {
+        al := math.abs(buf[i * 2] as f64);
+        ar := math.abs(buf[i * 2 + 1] as f64);
+        if al > peak_l { peak_l = al; }
+        if ar > peak_r { peak_r = ar; }
+    }
+    peak_amp := math.max(peak_l, peak_r);
+    peak_db := 20.0 * math.log10(peak_amp);
+    try test.expectApproxEqual(peak_db, -8.0 as f64, 1.0 as f64);
+    try test.expect(peak_r > peak_l);
+
+    // Start past the 4-ms noise tick on the right (unity-pan) channel.
+    start_f : i64 = 240;
+    win_f : i64 = 4096;
+    sr_f := sr as f64;
+    p_b6 := m3Test.find_spectral_peak(buf, 1, start_f, win_f, 1900.0, 2050.0, sr_f);
+    p_d7 := m3Test.find_spectral_peak(buf, 1, start_f, win_f, 2260.0, 2440.0, sr_f);
+
+    try test.expectApproxEqual(p_b6.freq_hz, GLOBE_CLINK_B6_HZ, GLOBE_CLINK_B6_HZ * 0.01);
+    try test.expectApproxEqual(p_d7.freq_hz, GLOBE_CLINK_D7_HZ, GLOBE_CLINK_D7_HZ * 0.01);
+    try test.expect(p_b6.mag > 0.01 and p_d7.mag > 0.01);
+
+    early_start : i64 = 240;
+    early_win : i64 = 1536;
+    got_ratios : [3]f64;
+    for k in 1..4 {
+        want_r := GLOBE_CLINK_PARTIAL_RATIOS[k];
+        fb_est := p_b6.freq_hz * want_r;
+        pb := m3Test.find_spectral_peak(buf, 1, early_start, early_win, fb_est * 0.97, fb_est * 1.03, sr_f);
+        got_r := pb.freq_hz / p_b6.freq_hz;
+        got_ratios[k - 1] = got_r;
+        try test.expectApproxEqual(got_r, want_r, want_r * 0.01);
+        try test.expect(pb.mag > 0.001);
+
+        fd_est := p_d7.freq_hz * want_r;
+        pd := m3Test.find_spectral_peak(buf, 1, early_start, early_win, fd_est * 0.97, fd_est * 1.03, sr_f);
+        try test.expectApproxEqual(pd.freq_hz / p_d7.freq_hz, want_r, want_r * 0.01);
+        try test.expect(pd.mag > 0.001);
+    }
+
+    n_off := synth_render_globe_clink(645.0, false, 12345, sr, buf);
+    try test.expectEqual(n_off, frames);
+    peak_off : f32 = 0.0;
+    for s in buf {
+        a := math.abs(s);
+        if a > peak_off { peak_off = a; }
+    }
+    try test.expectEqual(peak_off, 0.0 as f32);
+
+    print("[T3.9] peak={:.2f}dB (-8±1) B6={:.1f}Hz D7={:.1f}Hz ratios=({:.2f},{:.2f},{:.2f}) sfx_off={:.1f}\n",
+        peak_db, p_b6.freq_hz, p_d7.freq_hz, got_ratios[0], got_ratios[1], got_ratios[2], peak_off);
+}
+
+@test("T3.10 clink at |vn|=645 peaks at 14.0±0.5 pt glint and cord end stays within 0.5 pt of eyelet across all 5 states") {
+    vp := m3Test.REF_VP;
+    span_645 := globe_clink_glint_span(645.0);
+    try test.expectApproxEqual(span_645, 14.0 as f32, 0.5 as f32);
+
+    max_eyelet_err : f32 = 0.0;
+    sim := GlobeSim{};
+
+    sim.reset(vp);
+    for i in 0..GLOBE_COUNT {
+        err := globe_eyelet_pos(*sim, i).distance(globe_cord_end_pos(*sim, i));
+        if err > max_eyelet_err { max_eyelet_err = err; }
+    }
+
+    sim.reset(vp);
+    for step in 0..480 {
+        _ = sim.step_fixed(gyro_sample_script_kind(.tilt20, (step as f32) * m3Test.H), false);
+    }
+    try test.expect(sim.globes[GLOBE_SFX].pos.x - sim.globes[GLOBE_SFX].anchor.x > 20.0);
+    for i in 0..GLOBE_COUNT {
+        err := globe_eyelet_pos(*sim, i).distance(globe_cord_end_pos(*sim, i));
+        if err > max_eyelet_err { max_eyelet_err = err; }
+    }
+
+    sim.reset(vp);
+    ang_s : f32 = -18.0 * math.DEG2RAD;
+    l_pull := sim.globes[GLOBE_SFX].rest_len + GLOBE_STRETCH_SOFT * sim.scale;
+    stretch_pos := Point{
+        x = sim.globes[GLOBE_SFX].anchor.x + math.sin(ang_s) * l_pull,
+        y = sim.globes[GLOBE_SFX].anchor.y + math.cos(ang_s) * l_pull,
+    };
+    sim.set_stretch_preview(GLOBE_SFX, stretch_pos);
+    try test.expectApproxEqual(
+        sim.globes[GLOBE_SFX].pos.distance(sim.globes[GLOBE_SFX].anchor) - sim.globes[GLOBE_SFX].rest_len,
+        GLOBE_STRETCH_SOFT, 0.5 as f32);
+    for i in 0..GLOBE_COUNT {
+        err := globe_eyelet_pos(*sim, i).distance(globe_cord_end_pos(*sim, i));
+        if err > max_eyelet_err { max_eyelet_err = err; }
+    }
+
+    sim.reset(vp);
+    s := sim.scale;
+    g0_s : *Globe = *sim.globes[GLOBE_SFX];
+    sim.set_slack_preview(
+        GLOBE_SFX,
+        Point{ x = g0_s.anchor.x - 28.0 * s, y = g0_s.anchor.y + 86.0 * s },
+        Point{ x = -340.0 * s, y = -560.0 * s },
+    );
+    for k in 0..12 {
+        _ = sim.step_fixed(MotionSample{}, false);
+    }
+    try test.expect(g0_s.pos.distance(g0_s.anchor) < g0_s.rest_len);
+    for i in 0..GLOBE_COUNT {
+        err := globe_eyelet_pos(*sim, i).distance(globe_cord_end_pos(*sim, i));
+        if err > max_eyelet_err { max_eyelet_err = err; }
+    }
+    sim.set_slack_preview(GLOBE_SFX, g0_s.pos, g0_s.vel);
+    for i in 0..GLOBE_COUNT {
+        err := globe_eyelet_pos(*sim, i).distance(globe_cord_end_pos(*sim, i));
+        if err > max_eyelet_err { max_eyelet_err = err; }
+    }
+
+    sim.reset(vp);
+    r_s := GLOBE_RADIUS * sim.scale;
+    g0 : *Globe = *sim.globes[GLOBE_SFX];
+    g1 : *Globe = *sim.globes[GLOBE_MUSIC];
+    mid_y := (g0.pos.y + g1.pos.y) * 0.5;
+    g1.pos = Point{ x = g1.anchor.x, y = mid_y };
+    g1.vel = Point.zero();
+    g0.pos = Point{ x = g1.pos.x - 2.0 * r_s - 1.0 * sim.scale, y = mid_y };
+    g0.vel = Point{ x = 663.0 * sim.scale, y = 0.0 };
+    g0.asleep = false;
+    g1.asleep = false;
+
+    clink_ev : ?GlobeClinkEvent = null;
+    for _ in 0..24 {
+        ev := sim.step_fixed(MotionSample{}, false);
+        if ev.clink != null {
+            clink_ev = ev.clink;
+            break;
+        }
+    }
+    cl := try test.expectNonNull(clink_ev);
+    try test.expectApproxEqual(cl.speed, 645.0 as f32, 5.0 as f32);
+    for i in 0..GLOBE_COUNT {
+        err := globe_eyelet_pos(*sim, i).distance(globe_cord_end_pos(*sim, i));
+        if err > max_eyelet_err { max_eyelet_err = err; }
+    }
+
+    // Contact frame: glint starts at full 14.0±0.5 pt span right on contact.
+    fx_contact := sim.clinks[0];
+    try test.expect(fx_contact.active);
+    try test.expectApproxEqual(fx_contact.age, 0.0 as f32, 0.005 as f32);
+    span_contact := fx_contact.size * globe_clink_glint_scale(fx_contact.age);
+    try test.expectApproxEqual(fx_contact.size, 14.0 as f32, 0.5 as f32);
+    try test.expectApproxEqual(span_contact, 14.0 as f32, 0.5 as f32);
+
+    // Eases out smoothly to 0 over 180 ms while cord stays attached to the eyelet.
+    steps_90 := math.round(0.090 / m3Test.H) as i64;
+    for k in 0..steps_90 {
+        _ = sim.step_fixed(MotionSample{}, false);
+    }
+    for i in 0..GLOBE_COUNT {
+        err := globe_eyelet_pos(*sim, i).distance(globe_cord_end_pos(*sim, i));
+        if err > max_eyelet_err { max_eyelet_err = err; }
+    }
+    fx_mid := sim.clinks[0];
+    try test.expect(fx_mid.active);
+    try test.expect(fx_mid.age < GLOBE_LIMB_LIFE_S);
+    span_mid := fx_mid.size * globe_clink_glint_scale(fx_mid.age);
+    try test.expect(span_mid > 0.0 and span_mid < span_contact);
+
+    for k in 0..(steps_90 + 2) {
+        _ = sim.step_fixed(MotionSample{}, false);
+    }
+    span_end := fx_contact.size * globe_clink_glint_scale(GLOBE_GLINT_LIFE_S);
+    try test.expectApproxEqual(span_end, 0.0 as f32, 0.01 as f32);
+    try test.expect(!sim.clinks[0].active);
+    try test.expect(max_eyelet_err <= 0.5);
+
+    print("[T3.10] glint_contact_645={:.2f}pt glint_90ms={:.2f}pt glint_180ms={:.2f}pt max_eyelet_err={:.2f}pt\n",
+        span_contact, span_mid, span_end, max_eyelet_err);
+}
+
+@test("T4.1 medallion follow law matches 9.6, 21.5, 29.4, 33.4 and stays strictly below 34.0 at 500 pt") {
+    d10  := med_follow_offset(Point{ x = 10.0,  y = 0.0 }, 1.0).x;
+    d30  := med_follow_offset(Point{ x = 30.0,  y = 0.0 }, 1.0).x;
+    d60  := med_follow_offset(Point{ x = 60.0,  y = 0.0 }, 1.0).x;
+    d120 := med_follow_offset(Point{ x = 120.0, y = 0.0 }, 1.0).x;
+    d500 := med_follow_offset(Point{ x = 500.0, y = 0.0 }, 1.0).x;
+
+    try test.expectApproxEqual(d10,  9.6 as f32,  0.1 as f32);
+    try test.expectApproxEqual(d30,  21.5 as f32, 0.1 as f32);
+    try test.expectApproxEqual(d60,  29.4 as f32, 0.1 as f32);
+    try test.expectApproxEqual(d120, 33.4 as f32, 0.1 as f32);
+    try test.expect(d500 < 34.0 and d500 > 33.9);
+
+    ang45 : f32 = math.PI * 0.25;
+    diag := med_follow_offset(Point{ x = 90.0 * math.cos(ang45), y = 90.0 * math.sin(ang45) }, 1.0);
+    try test.expectApproxEqual(math.hypot(diag.x, diag.y), 32.3 as f32, 0.1 as f32);
+
+    print("[T4.1] follow: 10->{:.2f} 30->{:.2f} 60->{:.2f} 120->{:.2f} 500->{:.4f} (<34.0)\n",
+        d10, d30, d60, d120, d500);
+}
+
+@test("T4.2 hardening spring release from 33.7 pt hits extrema -13.9@121ms, +4.1@267ms, -1.1@421ms and settles within 0.5 pt at 529ms") {
+    sim := MedallionSim.init();
+    sim.release_from_offset(1, Point{ x = 200.0, y = 400.0 }, Point{ x = 33.7, y = 0.0 }, 1.0);
+
+    prev_u : f32 = 33.7;
+    prev_v : f32 = 0.0;
+    zero_ms : ?f32 = null;
+    burst_fired := false;
+    ext_val : [3]f32;
+    ext_ms  : [3]f32;
+    ext_n : i64 = 0;
+    last_env_over_half_ms : f32 = 0.0;
+    max_u_after_529 : f32 = 0.0;
+
+    for step in 1..=240 {
+        ev := sim.step_fixed(1.0);
+        t_ms := (step as f32) * m3Test.H * 1000.0;
+        u := sim.nodes[0].u.x;
+        v := sim.nodes[0].vel.x;
+
+        if ev.burst_count > 0 { burst_fired = true; }
+        if zero_ms == null and prev_u > 0.0 and u <= 0.0 {
+            frac := prev_u / (prev_u - u);
+            zero_ms = ((step - 1) as f32 + frac) * m3Test.H * 1000.0;
+        }
+        if step >= 2 and ext_n < 3 {
+            if (prev_v < 0.0 and v >= 0.0) or (prev_v > 0.0 and v <= 0.0) {
+                ext_val[ext_n] = prev_u;
+                ext_ms[ext_n] = ((step - 1) as f32) * m3Test.H * 1000.0;
+                ext_n += 1;
+            }
+        }
+        env := math.hypot(u, v / MED_SPRING_OMEGA);
+        if env > 0.5 { last_env_over_half_ms = t_ms; }
+        if t_ms >= 529.0 and math.abs(u) > max_u_after_529 { max_u_after_529 = math.abs(u); }
+
+        prev_u = u;
+        prev_v = v;
+    }
+
+    try test.expect(burst_fired);
+    try test.expectEqual(ext_n, 3);
+    z_ms := try test.expectNonNull(zero_ms);
+    try test.expectApproxEqual(z_ms, 62.0 as f32, 5.0 as f32);
+
+    try test.expectApproxEqual(ext_val[0], -13.9 as f32, 13.9 * 0.05);
+    try test.expectApproxEqual(ext_ms[0],  121.0 as f32, 121.0 * 0.05);
+    try test.expectApproxEqual(ext_val[1],   4.1 as f32, 4.1 * 0.05);
+    try test.expectApproxEqual(ext_ms[1],  267.0 as f32, 267.0 * 0.05);
+    try test.expectApproxEqual(ext_val[2],  -1.1 as f32, 1.1 * 0.05);
+    try test.expectApproxEqual(ext_ms[2],  421.0 as f32, 421.0 * 0.05);
+    try test.expectApproxEqual(last_env_over_half_ms, 529.0 as f32, 20.0 as f32);
+    try test.expect(max_u_after_529 <= 0.5);
+
+    print("[T4.2] zero={:.1f}ms e1={:.2f}@{:.1f}ms e2={:.2f}@{:.1f}ms e3={:.2f}@{:.1f}ms env0.5={:.1f}ms max_u_529+={:.2f}\n",
+        z_ms, ext_val[0], ext_ms[0], ext_val[1], ext_ms[1], ext_val[2], ext_ms[2], last_env_over_half_ms, max_u_after_529);
+}
+
+@test("T4.3 vertical swipe from a medallion matches swipe beside it within 0.5 pt and keeps crest closed") {
+    vp := m3Test.REF_VP;
+    session := Session{};
+    session.start(save_defaults());
+    for i in 0..8 { session.save.stars[i] = 2; }
+    s := map_med_scale(vp);
+
+    ms_med := MapState{};
+    ms_med.focus_level(5, vp, false);
+    ms_bg := MapState{};
+    ms_bg.focus_level(5, vp, false);
+
+    anchors : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    map_node_anchors_map(vp, *anchors, *radii, *session);
+
+    med_pt := Point{ x = anchors[4].x, y = anchors[4].y - ms_med.scroll_y };
+    bg_pt := Point{ x = med_pt.x + 110.0, y = med_pt.y };
+
+    down_m := ms_med.medallions.on_pointer_down(1, med_pt, ms_med.scroll_y, ms_med.scroll_vel, anchors[..], radii[..], session.unlocked(), s);
+    try test.expectEqual(down_m, .claimed_press(5));
+
+    down_b := ms_bg.medallions.on_pointer_down(2, bg_pt, ms_bg.scroll_y, ms_bg.scroll_vel, anchors[..], radii[..], session.unlocked(), s);
+    try test.expectEqual(down_b, .not_medallion);
+    ms_bg.on_pointer_down(2, bg_pt.y);
+
+    handed_off := false;
+    for step in 1..=72 {
+        _ = ms_med.medallions.step_fixed(s);
+        // Cross 10 pt slop at step 14 (~58.3 ms), then travel to 180 pt by 300 ms.
+        dy : f32 = if step <= 14
+            then -10.2 * ((step as f32) / 14.0)
+            else -10.2 - 169.8 * (((step - 14) as f32) / 58.0);
+
+        cur_m := Point{ x = med_pt.x, y = med_pt.y + dy };
+        cur_b := Point{ x = bg_pt.x, y = bg_pt.y + dy };
+
+        if !handed_off {
+            mv := ms_med.medallions.on_pointer_move(1, cur_m, ms_med.scroll_y, m3Test.H, s);
+            if mv.kind == .handoff_to_scroll {
+                ms_med.map_scroll_to_medallion_handoff(1, cur_m.y, mv.total_dy, m3Test.H);
+                handed_off = true;
+            }
+        } else {
+            ms_med.on_pointer_move(1, cur_m.y, m3Test.H);
+        }
+        ms_bg.on_pointer_move(2, cur_b.y, m3Test.H);
+    }
+
+    try test.expect(handed_off);
+    diff_release := math.abs(ms_med.scroll_y - ms_bg.scroll_y);
+    try test.expect(diff_release <= 0.5);
+
+    up_m := ms_med.medallions.on_pointer_up(1, session.unlocked(), s);
+    try test.expectEqual(up_m, .none);
+    _ = ms_med.on_pointer_up(1);
+    _ = ms_bg.on_pointer_up(2);
+
+    for step in 0..120 {
+        t := (step as f32) * m3Test.H;
+        ms_med.tick(m3Test.H, vp, t);
+        ms_bg.tick(m3Test.H, vp, t);
+    }
+    diff_coast := math.abs(ms_med.scroll_y - ms_bg.scroll_y);
+    try test.expect(diff_coast <= 0.5);
+
+    print("[T4.3] scroll_med={:.2f} scroll_bg={:.2f} diff_rel={:.4f}pt diff_coast={:.4f}pt crest=closed\n",
+        ms_med.scroll_y, ms_bg.scroll_y, diff_release, diff_coast);
+}
+
+@test("T4.4 60 ms directional cone classifies horizontal and 36 deg as Pull and 34 deg as Scroll") {
+    vp := m3Test.REF_VP;
+    session := Session{};
+    session.start(save_defaults());
+    s := map_med_scale(vp);
+
+    anchors : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    map_node_anchors_map(vp, *anchors, *radii, *session);
+
+    angles_from_vert : [3]f32 = .[ 90.0, 36.0, 34.0 ];
+    want_pull : [3]bool = .[ true, true, false ];
+
+    for deg, idx in angles_from_vert, 0.. {
+        ms := MapState{};
+        ms.focus_level(1, vp, false);
+        scroll0 := ms.scroll_y;
+        p0 := Point{ x = anchors[0].x, y = anchors[0].y - ms.scroll_y };
+
+        down := ms.medallions.on_pointer_down(1, p0, ms.scroll_y, 0.0, anchors[..], radii[..], session.unlocked(), s);
+        try test.expectEqual(down, .claimed_press(1));
+        for k in 0..14 { _ = ms.medallions.step_fixed(s); }
+
+        rad := deg * math.DEG2RAD;
+        dist : f32 = 15.0 * s;
+        p1 := Point{ x = p0.x + dist * math.sin(rad), y = p0.y - dist * math.cos(rad) };
+        mv := ms.medallions.on_pointer_move(1, p1, ms.scroll_y, m3Test.H, s);
+        if want_pull[idx] {
+            try test.expectEqual(mv.kind, .pulling);
+            try test.expectEqual(ms.medallions.phase, .pull);
+            try test.expectEqual(ms.scroll_y, scroll0);
+        } else {
+            try test.expectEqual(mv.kind, .handoff_to_scroll);
+            try test.expectEqual(ms.medallions.phase, .scroll_handoff);
+        }
+    }
+
+    print("[T4.4] cone_60ms: horiz=pull deg36=pull deg34=scroll\n");
+}
+
+@test("T4.5 holding a medallion 200 ms then dragging straight up enters Pull with scroll unchanged") {
+    vp := m3Test.REF_VP;
+    session := Session{};
+    session.start(save_defaults());
+    ms := MapState{};
+    ms.focus_level(1, vp, false);
+    s := map_med_scale(vp);
+    scroll0 := ms.scroll_y;
+
+    anchors : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    map_node_anchors_map(vp, *anchors, *radii, *session);
+    p0 := Point{ x = anchors[0].x, y = anchors[0].y - ms.scroll_y };
+
+    down := ms.medallions.on_pointer_down(1, p0, ms.scroll_y, 0.0, anchors[..], radii[..], session.unlocked(), s);
+    try test.expectEqual(down, .claimed_press(1));
+
+    gripped := false;
+    for _ in 0..48 {
+        ev := ms.medallions.step_fixed(s);
+        if ev.gripped_level == 1 { gripped = true; }
+    }
+    try test.expect(gripped);
+    try test.expectEqual(ms.medallions.phase, .gripped);
+
+    mv := ms.medallions.on_pointer_move(1, Point{ x = p0.x, y = p0.y - 40.0 }, ms.scroll_y, m3Test.H, s);
+    try test.expectEqual(mv.kind, .pulling);
+    try test.expectEqual(ms.medallions.phase, .pull);
+    try test.expect(ms.medallions.nodes[0].u.y < -20.0);
+    try test.expectEqual(ms.scroll_y, scroll0);
+
+    print("[T4.5] hold_200ms_drag_up: gripped=true phase=pull u_y={:.2f} scroll_delta=0.0\n",
+        ms.medallions.nodes[0].u.y);
+}
+
+@test("T4.6 50 ms and 900 ms taps open crest, pull released over medallion stays closed, and locked shakes") {
+    vp := m3Test.REF_VP;
+    session := Session{};
+    session.start(save_defaults());
+    s := map_med_scale(vp);
+
+    anchors : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    map_node_anchors_map(vp, *anchors, *radii, *session);
+
+    hold_steps : [2]i64 = .[ 12, 216 ];
+    for steps in hold_steps {
+        ms := MapState{};
+        ms.focus_level(1, vp, false);
+        p0 := Point{ x = anchors[0].x, y = anchors[0].y - ms.scroll_y };
+        try test.expectEqual(
+            ms.medallions.on_pointer_down(1, p0, ms.scroll_y, 0.0, anchors[..], radii[..], session.unlocked(), s),
+            .claimed_press(1));
+        for k in 0..steps { _ = ms.medallions.step_fixed(s); }
+        _ = ms.medallions.on_pointer_move(1, Point{ x = p0.x + 3.0, y = p0.y + 4.0 }, ms.scroll_y, m3Test.H, s);
+        try test.expectEqual(ms.medallions.on_pointer_up(1, session.unlocked(), s), .open_crest(1));
+    }
+
+    ms_pull := MapState{};
+    ms_pull.focus_level(1, vp, false);
+    p0 := Point{ x = anchors[0].x, y = anchors[0].y - ms_pull.scroll_y };
+    try test.expectEqual(
+        ms_pull.medallions.on_pointer_down(2, p0, ms_pull.scroll_y, 0.0, anchors[..], radii[..], session.unlocked(), s),
+        .claimed_press(1));
+    mv_out := ms_pull.medallions.on_pointer_move(2, Point{ x = p0.x + 45.0, y = p0.y }, ms_pull.scroll_y, m3Test.H, s);
+    try test.expectEqual(mv_out.kind, .pulling);
+    _ = ms_pull.medallions.on_pointer_move(2, p0, ms_pull.scroll_y, m3Test.H, s);
+    try test.expectEqual(ms_pull.medallions.on_pointer_up(2, session.unlocked(), s), .pull_released(1));
+
+    ms_lock := MapState{};
+    ms_lock.focus_level(2, vp, false);
+    p2 := Point{ x = anchors[1].x, y = anchors[1].y - ms_lock.scroll_y };
+    try test.expectEqual(
+        ms_lock.medallions.on_pointer_down(3, p2, ms_lock.scroll_y, 0.0, anchors[..], radii[..], session.unlocked(), s),
+        .claimed_press(2));
+    for k in 0..12 { _ = ms_lock.medallions.step_fixed(s); }
+    try test.expectEqual(ms_lock.medallions.on_pointer_up(3, session.unlocked(), s), .locked_shake(2));
+    try test.expect(ms_lock.medallions.nodes[1].shaking);
+    _ = ms_lock.medallions.tick(0.024, s);
+    pose := ms_lock.medallions.render_pose(2, p2, radii[1], s);
+    try test.expect(math.abs(pose.shake_angle) > 0.01 and math.abs(pose.shake_angle) <= MED_SHAKE_ANGLE + 0.001);
+
+    print("[T4.6] tap_50ms=open tap_900ms=open pull_return=closed locked_shake_deg={:.2f}\n",
+        pose.shake_angle / math.DEG2RAD);
+}
+
+@test("T4.7 pointer-down on a medallion during a 600 pt/s fling stops scroll and keeps crest closed") {
+    vp := m3Test.REF_VP;
+    session := Session{};
+    session.start(save_defaults());
+    ms := MapState{};
+    ms.focus_level(5, vp, false);
+    ms.scroll_vel = 600.0;
+    s := map_med_scale(vp);
+
+    anchors : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    map_node_anchors_map(vp, *anchors, *radii, *session);
+    p1 := Point{ x = anchors[0].x, y = anchors[0].y - ms.scroll_y };
+
+    down := ms.medallions.on_pointer_down(1, p1, ms.scroll_y, ms.scroll_vel, anchors[..], radii[..], session.unlocked(), s);
+    try test.expectEqual(down, .caught_scroll);
+    ms.on_catch_scroll_down(1, p1.y);
+    try test.expectEqual(ms.scroll_vel, 0.0 as f32);
+
+    for k in 0..12 { _ = ms.medallions.step_fixed(s); }
+    up := ms.medallions.on_pointer_up(1, session.unlocked(), s);
+    try test.expectEqual(up, .none);
+    was_scroll := ms.on_pointer_up(1);
+    try test.expect(was_scroll);
+    try test.expectEqual(ms.scroll_vel, 0.0 as f32);
+
+    print("[T4.7] fling_600_catch: vel_after={:.1f} med_up=none was_scroll=true\n", ms.scroll_vel);
+}
+
+@test("T4.8 all 5 biome sockets stay <= 1.75 R across all 3 radii at tau=1.0 and peak breath with zero path dashes inside sockets") {
+    zones : [5]Zone = .[ .dewdrop_shore, .clover_glade, .amethyst_grove, .ruby_cliffs, .star_summit ];
+    radii_test : [3]f32 = .[ MED_R_LOCKED, MED_R_DONE, MED_R_CURRENT ];
+    taus_test : [2]f32 = .[ 0.0, 1.0 ];
+    anchor := Point{ x = 200.0, y = 200.0 };
+
+    max_socket_mul : f32 = 0.0;
+    for z in zones {
+        for r in radii_test {
+            om := med_socket_outer_r(z, r) / r;
+            if om > max_socket_mul { max_socket_mul = om; }
+            try test.expect(med_socket_outer_r(z, r) <= 1.75 * r + 0.001);
+
+            for tau in taus_test {
+                pull_u := if tau > 0.0 then Point{ x = MED_RMAX, y = 0.0 } else Point.zero();
+                // Peak breath occurs at clock=1.0 (sin(pi/2) = +1).
+                tree := RenderTree.init();
+                defer tree.deinit();
+                rc := RenderContext.init(*tree);
+                draw_biome_socket(*rc, z, anchor, r, false, true, 3, pull_u, tau, 1.0, 0, true);
+                try test.expect(tree.nodes.len > 0);
+                limit := 1.75 * r + 0.001;
+                pi : i64 = 0;
+                cur := anchor;
+                for v in tree.pathVerbs {
+                    match v {
+                        case .move: {
+                            cur = tree.pathPoints.items[pi];
+                            pi += 1;
+                            d := cur.distance(anchor);
+                            if d / r > max_socket_mul { max_socket_mul = d / r; }
+                            try test.expect(d <= limit);
+                        }
+                        case .line: {
+                            cur = tree.pathPoints.items[pi];
+                            pi += 1;
+                            d := cur.distance(anchor);
+                            if d / r > max_socket_mul { max_socket_mul = d / r; }
+                            try test.expect(d <= limit);
+                        }
+                        case .quad: {
+                            c := tree.pathPoints.items[pi];
+                            e := tree.pathPoints.items[pi + 1];
+                            pi += 2;
+                            for k in 1..=8 {
+                                t := (k as f32) / 8.0;
+                                u := 1.0 - t;
+                                pt := Point{
+                                    x = u * u * cur.x + 2.0 * u * t * c.x + t * t * e.x,
+                                    y = u * u * cur.y + 2.0 * u * t * c.y + t * t * e.y,
+                                };
+                                d := pt.distance(anchor);
+                                if d / r > max_socket_mul { max_socket_mul = d / r; }
+                                try test.expect(d <= limit);
+                            }
+                            cur = e;
+                        }
+                        case .cubic: {
+                            c1 := tree.pathPoints.items[pi];
+                            c2 := tree.pathPoints.items[pi + 1];
+                            e  := tree.pathPoints.items[pi + 2];
+                            pi += 3;
+                            for k in 1..=8 {
+                                t := (k as f32) / 8.0;
+                                pt := m3Test.eval_cubic(cur, c1, c2, e, t);
+                                d := pt.distance(anchor);
+                                if d / r > max_socket_mul { max_socket_mul = d / r; }
+                                try test.expect(d <= limit);
+                            }
+                            cur = e;
+                        }
+                        case .close: {}
+                    }
+                }
+            }
+        }
+    }
+
+    vp := m3Test.REF_VP;
+    session := Session{};
+    session.start(save_defaults());
+    anchors : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    map_node_anchors_map(vp, *anchors, *radii, *session);
+
+    dash_violations : i64 = 0;
+    cap_pad : f32 = 3.5;
+    for i in 0..(LEVEL_COUNT - 1) {
+        p0 := anchors[math.max(0, i - 1)];
+        p1 := anchors[i];
+        p2 := anchors[i + 1];
+        p3 := anchors[math.min(LEVEL_COUNT - 1, i + 2)];
+        c1 := Point{ x = p1.x + (p2.x - p0.x) / 6.0, y = p1.y + (p2.y - p0.y) / 6.0 };
+        c2 := Point{ x = p2.x - (p3.x - p1.x) / 6.0, y = p2.y - (p3.y - p1.y) / 6.0 };
+
+        dir_a := map_segment_gate_dir(*anchors, *radii, i, false);
+        dir_b := map_segment_gate_dir(*anchors, *radii, i, true);
+        stop_a := med_path_stop_r_at(level(i + 1).zone, radii[i], math.atan2(dir_a.y, dir_a.x)) + cap_pad;
+        stop_b := med_path_stop_r_at(level(i + 2).zone, radii[i + 1], math.atan2(dir_b.y, dir_b.x)) + cap_pad;
+        t0 := m3Test.cubic_dist_t_start(p1, c1, c2, p2, stop_a);
+        t1 := m3Test.cubic_dist_t_end(p1, c1, c2, p2, stop_b);
+        try test.expect(t0 < t1);
+
+        for k in 0..=100 {
+            t := math.lerp(t0, t1, (k as f32) / 100.0);
+            pt := m3Test.eval_cubic(p1, c1, c2, p2, t);
+            for j in 0..LEVEL_COUNT {
+                sock_r := med_socket_outer_r(level(j + 1).zone, radii[j]);
+                if pt.distance(anchors[j]) < sock_r + 2.25 {
+                    dash_violations += 1;
+                }
+            }
+        }
+    }
+    try test.expectEqual(dash_violations, 0);
+
+    print("[T4.8] dashes_inside={} max_socket_r={:.3f}R\n", dash_violations, max_socket_mul);
+}
+
+@test("T4.9 all 28 gates across all 15 sockets embed landing stone 3.0±0.5 pt inside rim and snap posts within 0.5 pt") {
+    vp := m3Test.REF_VP;
+    session := Session{};
+    session.start(save_defaults());
+    for i in 0..7 { session.save.stars[i] = 2; }
+
+    anchors : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    map_node_anchors_map(vp, *anchors, *radii, *session);
+
+    gates_ok : i64 = 0;
+    stone_depth_min : ?f32 = null;
+    stone_depth_max : ?f32 = null;
+    max_post_rim_err : f32 = 0.0;
+
+    for seg in 0..(LEVEL_COUNT - 1) {
+        ends : [2]bool = .[ false, true ];
+        for at_end in ends {
+            idx := if at_end then seg + 1 else seg;
+            z := level(idx + 1).zone;
+            dir := map_segment_gate_dir(*anchors, *radii, seg, at_end);
+            g := compute_socket_gate(z, anchors[idx], radii[idx], dir);
+
+            try test.expectApproxEqual(g.stone_inner_depth, 3.0 as f32, 0.5 as f32);
+            try test.expect(g.post_l_rim_err <= 0.5);
+            try test.expect(g.post_r_rim_err <= 0.5);
+
+            if mn := stone_depth_min {
+                if g.stone_inner_depth < mn { stone_depth_min = g.stone_inner_depth; }
+            } else {
+                stone_depth_min = g.stone_inner_depth;
+            }
+            if mx := stone_depth_max {
+                if g.stone_inner_depth > mx { stone_depth_max = g.stone_inner_depth; }
+            } else {
+                stone_depth_max = g.stone_inner_depth;
+            }
+            err := math.max(g.post_l_rim_err, g.post_r_rim_err);
+            if err > max_post_rim_err { max_post_rim_err = err; }
+            gates_ok += 1;
+        }
+    }
+
+    try test.expectEqual(gates_ok, 28);
+    dmin := try test.expectNonNull(stone_depth_min);
+    dmax := try test.expectNonNull(stone_depth_max);
+    print("[T4.9] gates={}/28 stone_depth_min={:.3f} stone_depth_max={:.3f} max_post_rim_err={:.4f}pt\n",
+        gates_ok, dmin, dmax, max_post_rim_err);
+}
+
+@test("tactical release rejects direct pullback under 0.40c and preserves had_tension after q drains") {
+    a := th.cell(1, 1);
+    b := th.cell(2, 1);
+
+    board := m3Test.tactical_board(20);
+    tac := TacticalGesture{};
+    try test.expect(tac.begin_drag(1, a, b, 1.0, 0.0, *board, true));
+    _ = tac.update_drag(0.8, *board, true);
+    for k in 0..80 { _ = tac.tick(m3Test.H, *board, true); }
+    try test.expectEqual(tac.phase, .charged);
+    try test.expect(tac.had_tension);
+
+    res_direct := tac.release(*board, true, 0.35);
+    try test.expectEqual(res_direct.kind, .reject);
+    try test.expectEqual(board.moves_remaining(), 20);
+    try test.expect(!tac.had_tension);
+
+    try test.expect(tac.begin_drag(2, a, b, 1.0, 0.0, *board, true));
+    ev_in := tac.update_drag(0.8, *board, true);
+    try test.expect(ev_in.entered_tension);
+    try test.expect(tac.had_tension);
+    _ = tac.tick(0.10, *board, true);
+    try test.expect(tac.q > 0.2);
+
+    ev_out := tac.update_drag(0.10, *board, true);
+    try test.expect(ev_out.left_tension);
+    try test.expectEqual(tac.phase, .follow);
+    for k in 0..96 { _ = tac.tick(m3Test.H, *board, true); }
+    try test.expectEqual(tac.q, 0.0 as f32);
+    try test.expect(tac.had_tension);
+
+    res_drain := tac.release(*board, true, 0.05);
+    try test.expectEqual(res_drain.kind, .reject);
+    try test.expect(!tac.had_tension);
+
+    b_low := m3Test.tactical_board(2);
+    try test.expect(tac.begin_drag(3, a, b, 1.0, 0.0, *b_low, true));
+    ev_ref := tac.update_drag(0.8, *b_low, true);
+    try test.expect(ev_ref.refused_pulse);
+    try test.expect(tac.had_tension);
+}
+
+@test("GlobeSim wakes from sleep on slow continuous tilt and sleeps while resting against the wall") {
+    vp := m3Test.REF_VP;
+    sim := GlobeSim{};
+    sim.reset(vp);
+    try test.expect(sim.is_asleep());
+
+    // Ramp gravity from 0 to 10 deg in 480 steps (dg2 ~ 0.00036/step < 0.015 single-step threshold).
+    woke := false;
+    for step in 1..=480 {
+        ang := (10.0 * math.DEG2RAD) * ((step as f32) / 480.0);
+        m := MotionSample{
+            g2 = Point{ x = math.sin(ang), y = math.cos(ang) },
+        };
+        _ = sim.step_fixed(m, false);
+        if !sim.is_asleep() { woke = true; }
+    }
+    try test.expect(woke);
+    try test.expect(sim.globes[GLOBE_SFX].pos.x - sim.globes[GLOBE_SFX].anchor.x > 10.0);
+
+    sim_w := GlobeSim{};
+    sim_w.reset(vp);
+    ang35 : f32 = 35.0 * math.DEG2RAD;
+    tilt35 := MotionSample{ g2 = Point{ x = math.sin(ang35), y = math.cos(ang35) } };
+    slept := false;
+    for k in 0..9600 {
+        _ = sim_w.step_fixed(tilt35, false);
+        if sim_w.is_asleep() {
+            slept = true;
+            break;
+        }
+    }
+    max_x := vp.maxX() - (GLOBE_RADIUS + GLOBE_WALL_MARGIN) * sim_w.scale;
+    try test.expect(slept);
+    try test.expect(sim_w.globes[GLOBE_MUSIC].asleep);
+    try test.expect(sim_w.globes[GLOBE_MUSIC].pos.x >= max_x - 0.1);
+}
+
+@test("MapState rubber-bands drag overscroll, cushions momentum flings, and settles at both 0 and max_scroll") {
+    vp := m3Test.REF_VP;
+    ms := MapState{};
+    ms.focus_level(15, vp, false);
+    ms.tick(1.0 / 60.0, vp, 0.0);
+    max_scroll := try test.expectNonNull(ms.last_max_scroll);
+    try test.expect(max_scroll > 500.0);
+
+    ms.scroll_y = 0.0;
+    ms.scroll_vel = 0.0;
+    ms.on_pointer_down(1, 200.0);
+    for step in 1..=15 {
+        ms.on_pointer_move(1, 200.0 + (step as f32) * 20.0, 1.0 / 60.0);
+    }
+    top_over := ms.scroll_y;
+    try test.expect(top_over < -20.0 and top_over > -MAP_OVERSCROLL_DRAG_MAX);
+    try test.expect(ms.is_overscrolled() and !ms.is_settled());
+    _ = ms.on_pointer_up(1);
+    for k in 1..=120 { ms.tick(1.0 / 60.0, vp, (k as f32) / 60.0); }
+    try test.expectEqual(ms.scroll_y, 0.0 as f32);
+    try test.expectEqual(ms.scroll_vel, 0.0 as f32);
+    try test.expect(ms.is_settled());
+
+    ms.scroll_y = max_scroll;
+    ms.scroll_vel = 0.0;
+    ms.on_pointer_down(2, 600.0);
+    for step in 1..=15 {
+        ms.on_pointer_move(2, 600.0 - (step as f32) * 20.0, 1.0 / 60.0);
+    }
+    bot_over := ms.scroll_y - max_scroll;
+    try test.expect(bot_over > 20.0 and bot_over < MAP_OVERSCROLL_DRAG_MAX);
+    try test.expect(ms.is_overscrolled() and !ms.is_settled());
+    _ = ms.on_pointer_up(2);
+    for k in 1..=120 { ms.tick(1.0 / 60.0, vp, (k as f32) / 60.0); }
+    try test.expectEqual(ms.scroll_y, max_scroll);
+    try test.expectEqual(ms.scroll_vel, 0.0 as f32);
+    try test.expect(ms.is_settled());
+
+    ms.scroll_y = 40.0;
+    ms.scroll_vel = -1800.0;
+    min_top_y : f32 = 40.0;
+    for k in 1..=150 {
+        ms.tick(1.0 / 60.0, vp, (k as f32) / 60.0);
+        if ms.scroll_y < min_top_y { min_top_y = ms.scroll_y; }
+    }
+    try test.expect(min_top_y < -10.0 and min_top_y >= -MAP_OVERSCROLL_MAX - 0.01);
+    try test.expectEqual(ms.scroll_y, 0.0 as f32);
+    try test.expectEqual(ms.scroll_vel, 0.0 as f32);
+    try test.expect(ms.is_settled());
+
+    ms.scroll_y = max_scroll - 40.0;
+    ms.scroll_vel = 1800.0;
+    max_bot_over : f32 = 0.0;
+    for k in 1..=150 {
+        ms.tick(1.0 / 60.0, vp, (k as f32) / 60.0);
+        over := ms.scroll_y - max_scroll;
+        if over > max_bot_over { max_bot_over = over; }
+    }
+    try test.expect(max_bot_over > 10.0 and max_bot_over <= MAP_OVERSCROLL_MAX + 0.01);
+    try test.expectEqual(ms.scroll_y, max_scroll);
+    try test.expectEqual(ms.scroll_vel, 0.0 as f32);
+    try test.expect(ms.is_settled());
+}

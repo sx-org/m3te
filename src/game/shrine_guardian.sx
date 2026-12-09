@@ -357,6 +357,7 @@ ShrineChoirState :: struct {
     pair_duet_phase: f32 = 0.0;
 
     birds: [SHRINE_CHOIR_MAX]ShrineChoirBird;
+    bone_caches: [SHRINE_CHOIR_MAX]SwiftBoneCache;
     flecks: [SHRINE_FLECK_MAX]ShrineFeatherFleck;
     fleck_cursor: i64 = 0;
     vortex_rings: [SHRINE_VORTEX_MAX]ShrineVortexRing;
@@ -448,6 +449,23 @@ ShrineChoirState :: struct {
         if !self.initialized return false;
         self.birds[SHRINE_IDX_PIONEER].join_state != .inactive
     }
+
+    // A swoop, scatter, wary spell, battle act or friend handoff that must run to its end while the Shrine is off-screen.
+    has_active_offscreen_work :: (self: *ShrineChoirState) -> bool {
+        if !self.initialized return false;
+        if self.awaken_swoop_active or self.scatter_active or self.wary_timer > 0.0 return true;
+        if self.act == .fight_back or self.act == .chromatic_battle return true;
+        for i in SHRINE_IDX_FRIEND_0..SHRINE_CHOIR_MAX {
+            b : *ShrineChoirBird = *self.birds[i];
+            if b.join_state != .inactive or b.handed_back return true;
+        }
+        false
+    }
+
+    // `was_hosting_pioneer` keeps the tick on the frame the Shrine scrolls off-screen, so Pioneer leaves the choir
+    // on that frame and the World Map takes it back.
+    needs_map_tick :: (self: *ShrineChoirState, on_screen: bool, was_hosting_pioneer: bool, ceremony_active: bool) -> bool =>
+        on_screen or was_hosting_pioneer or ceremony_active or self.has_active_offscreen_work();
 
     mate_ceremony_phase :: (self: *ShrineChoirState) -> MateCeremonyPhase {
         if !self.mate_ceremony_active return .none;
@@ -5273,8 +5291,40 @@ private guardian_orient_mat_pitched :: (vel: math.Vec3, bank: f32, extra_pitch: 
     )
 }
 
+private ShrineRimContour :: struct {
+    color: Color;
+    width: f32;
+}
+
+private shrine_bird_contour :: (co: *ShrineChoirState, idx: i64, b: *ShrineChoirBird, air_w: f32, u_px: f32) -> ?ShrineRimContour {
+    perch_w := 1.0 - air_w;
+    if idx == SHRINE_IDX_GUARDIAN {
+        if air_w <= 0.03 return null;
+        return ShrineRimContour{ color = Color.rgba(0x7A, 0x3C, 0x06, clamp_u8(120.0 * b.alpha * air_w)), width = 1.05 * u_px };
+    }
+    if idx == SHRINE_IDX_PIONEER and perch_w > 0.03 and (co.victory_phase == .globe_ignition or (co.victory_phase == .mate_ceremony and co.mate_ceremony_t < 1.70)) {
+        fade_c : f32 = if co.victory_phase == .mate_ceremony then 1.0 - smoothstep(1.35, 1.70, co.mate_ceremony_t) else 1.0;
+        if fade_c <= 0.02 return null;
+        return ShrineRimContour{ color = Color.rgba(0x7A, 0x16, 0x34, clamp_u8(135.0 * b.alpha * perch_w * fade_c)), width = 1.25 * u_px };
+    }
+    if air_w <= 0.03 return null;
+    if idx == SHRINE_IDX_PIONEER {
+        if !(co.act == .fight_back or co.act == .chromatic_battle or co.brake_flip_t > 0.0 or co.mate_ceremony_active) return null;
+        hb_boost : f32 = if co.beat_hit_t > 0.0 and (co.beat_is_cadence or (co.beat_note_count % 3) == 0)
+            then 1.0 + 0.30 * math.clamp(co.beat_hit_t / 0.24, 0.0 as f32, 1.0 as f32)
+            else 1.0;
+        p_rim_a : f32 = if co.brake_flip_t > 0.0 then 190.0 else math.min(220.0 as f32, 125.0 * hb_boost);
+        return ShrineRimContour{ color = Color.rgba(0xFA, 0x24, 0x3C, clamp_u8(p_rim_a * b.alpha * air_w)), width = (1.35 * hb_boost) * u_px };
+    }
+    if idx == SHRINE_IDX_MATE {
+        return ShrineRimContour{ color = Color.rgba(0xF6, 0xEE, 0xFF, clamp_u8(135.0 * b.alpha * air_w)), width = 1.25 * u_px };
+    }
+    null
+}
+
 private shrine_choir_fill_bird_bones :: (
     b: *ShrineChoirBird,
+    cache: *SwiftBoneCache,
     root_rot: math.Mat4,
     out: *[SWIFT_BONES_PER_BIRD]BoneMatrix,
 ) {
@@ -5298,7 +5348,7 @@ private shrine_choir_fill_bird_bones :: (
         tail_roll = b.tail_roll,
     };
     local : [SWIFT_BONES_PER_BIRD]BoneMatrix = ---;
-    swift_fill_bones_local(*art, *local, false);
+    cache.fill(*art, *local, false);
 
     // Regal wide wingspan aspect for Golden Guardian; graceful slender stretch for Black Mate.
     sx := if b.idx == SHRINE_IDX_GUARDIAN then b.scale * 1.12 else b.scale;
@@ -6153,7 +6203,7 @@ shrine_guardian_draw :: (
             if i == SHRINE_IDX_PIONEER and cfg.hide_pioneer continue;
             if b.join_state == .inactive or b.join_state == .summoning or b.alpha <= 0.01 continue;
 
-            shrine_choir_fill_bird_bones(b, rig.root_rot, *bird_bones[i]);
+            shrine_choir_fill_bird_bones(b, *co.bone_caches[i], rig.root_rot, *bird_bones[i]);
             base_t := shrine_choir_base_tints(b, cfg);
             d_heart := b.pos.sub(heart_c).length();
             glow_w := (1.0 - smoothstep(0.25, 1.15, d_heart)) * 0.24 * math.clamp(sanc_fl, 0.35 as f32, 1.30 as f32) * ch.sanctuary_t;
@@ -6378,39 +6428,26 @@ shrine_guardian_draw :: (
             for pos_i in lo..hi {
                 idx := ordered_b.*[pos_i];
                 b : *ShrineChoirBird = *co_b.birds[idx];
-                lm := swift_compute_landmarks(bones_arr.*[idx][0..SWIFT_BONES_PER_BIRD], rig_b.proj_params);
-                g_cs := 28.0 * u_px_b * (b.scale / GUARDIAN_SCALE);
-                chrome_a : f32 = if idx == SHRINE_IDX_MATE then 0.14 as f32 else if idx == SHRINE_IDX_PIONEER or idx == SHRINE_IDX_GUARDIAN then 0.18 as f32 else 0.50 as f32;
-                swift_draw_chrome(ctx_b, g_cs, *lm, .standard, chrome_a * b.alpha, true, scratch_b);
-
                 air_w := shrine_bird_air_weight(b);
-                perch_w := 1.0 - air_w;
+                chrome_a : f32 = if idx == SHRINE_IDX_MATE then 0.14 as f32 else if idx == SHRINE_IDX_PIONEER or idx == SHRINE_IDX_GUARDIAN then 0.18 as f32 else 0.50 as f32;
+                need_chrome := air_w > 0.03;
+                contour := shrine_bird_contour(co_b, idx, b, air_w, u_px_b);
+                gl_a := math.clamp((eff_rim_b * (if idx <= SHRINE_IDX_MATE then 1.0 as f32 else 0.45 as f32) + b.ictus_glint) * b.alpha, 0.0 as f32, 1.0 as f32);
+                need_glint := gl_a > 0.02;
+                bones_b := bones_arr.*[idx][0..SWIFT_BONES_PER_BIRD];
 
-                if idx == SHRINE_IDX_GUARDIAN {
-                    if air_w > 0.03 {
-                        swift_draw_contour(ctx_b, *lm, Color.rgba(0x7A, 0x3C, 0x06, clamp_u8(120.0 * b.alpha * air_w)), 1.05 * u_px_b, scratch_b);
+                if need_chrome or contour != null {
+                    lm := swift_compute_landmarks(bones_b, rig_b.proj_params);
+                    if need_chrome {
+                        g_cs := 28.0 * u_px_b * (b.scale / GUARDIAN_SCALE);
+                        swift_draw_chrome(ctx_b, g_cs, *lm, .standard, chrome_a * b.alpha * air_w, true, scratch_b);
                     }
-                } else if idx == SHRINE_IDX_PIONEER and perch_w > 0.03 and (co_b.victory_phase == .globe_ignition or (co_b.victory_phase == .mate_ceremony and co_b.mate_ceremony_t < 1.70)) {
-                    fade_c : f32 = if co_b.victory_phase == .mate_ceremony then 1.0 - smoothstep(1.35, 1.70, co_b.mate_ceremony_t) else 1.0;
-                    if fade_c > 0.02 {
-                        swift_draw_contour(ctx_b, *lm, Color.rgba(0x7A, 0x16, 0x34, clamp_u8(135.0 * b.alpha * perch_w * fade_c)), 1.25 * u_px_b, scratch_b);
-                    }
-                } else if air_w > 0.03 {
-                    if idx == SHRINE_IDX_PIONEER {
-                        if co_b.act == .fight_back or co_b.act == .chromatic_battle or co_b.brake_flip_t > 0.0 or co_b.mate_ceremony_active {
-                            hb_boost : f32 = if co_b.beat_hit_t > 0.0 and (co_b.beat_is_cadence or (co_b.beat_note_count % 3) == 0)
-                                then 1.0 + 0.30 * math.clamp(co_b.beat_hit_t / 0.24, 0.0 as f32, 1.0 as f32)
-                                else 1.0;
-                            p_rim_a : f32 = if co_b.brake_flip_t > 0.0 then 190.0 else math.min(220.0 as f32, 125.0 * hb_boost);
-                            swift_draw_contour(ctx_b, *lm, Color.rgba(0xFA, 0x24, 0x3C, clamp_u8(p_rim_a * b.alpha * air_w)), (1.35 * hb_boost) * u_px_b, scratch_b);
-                        }
-                    } else if idx == SHRINE_IDX_MATE {
-                        swift_draw_contour(ctx_b, *lm, Color.rgba(0xF6, 0xEE, 0xFF, clamp_u8(135.0 * b.alpha * air_w)), 1.25 * u_px_b, scratch_b);
+                    if ct := contour {
+                        swift_draw_contour(ctx_b, *lm, ct.color, ct.width, scratch_b);
                     }
                 }
 
-                gl_a := math.clamp((eff_rim_b * (if idx <= SHRINE_IDX_MATE then 1.0 as f32 else 0.45 as f32) + b.ictus_glint) * b.alpha, 0.0 as f32, 1.0 as f32);
-                if gl_a > 0.02 {
+                if need_glint {
                     glint_col := if idx == SHRINE_IDX_GUARDIAN
                         then Color.rgba(0xFF, 0xFA, 0xCC, clamp_u8(gl_a * 255.0))
                         else if idx == SHRINE_IDX_MATE
@@ -6419,8 +6456,10 @@ shrine_guardian_draw :: (
                                 then Color.rgba(0xFF, 0xE6, 0xE8, clamp_u8(gl_a * 255.0))
                                 else swift_level_accent_color((idx - SHRINE_IDX_FRIEND_0) + 1).withAlpha(clamp_u8(gl_a * 240.0));
                     r_g := (2.4 + 1.5 * b.ictus_glint) * u_px_b * (b.scale / GUARDIAN_SCALE);
-                    swift_draw_star_glint(ctx_b, lm.wingtip_r.x, lm.wingtip_r.y, r_g, glint_col, clock_b * 2.0 + (idx as f32), scratch_b);
-                    swift_draw_star_glint(ctx_b, lm.wingtip_l.x, lm.wingtip_l.y, r_g * 0.82, glint_col, -clock_b * 2.0 - (idx as f32), scratch_b);
+                    tip_r := swift_wingtip_r(bones_b, rig_b.proj_params);
+                    tip_l := swift_wingtip_l(bones_b, rig_b.proj_params);
+                    swift_draw_star_glint(ctx_b, tip_r.x, tip_r.y, r_g, glint_col, clock_b * 2.0 + (idx as f32), scratch_b);
+                    swift_draw_star_glint(ctx_b, tip_l.x, tip_l.y, r_g * 0.82, glint_col, -clock_b * 2.0 - (idx as f32), scratch_b);
                 }
             }
         }

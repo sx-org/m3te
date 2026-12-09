@@ -1460,6 +1460,49 @@ swift_fill_bones_local :: (pose: *SwiftPose, out: *[SWIFT_BONES_PER_BIRD]BoneMat
     out.*[SWIFT_BONE_TAIL_R]     = m_tail_r;
 }
 
+SWIFT_BONE_CACHE_ANGLE_EPS :f32: 0.001;
+SWIFT_BONE_CACHE_SCALE_EPS :f32: 0.003;
+
+private swift_bone_cache_angle_close :: (a: f32, b: f32) -> bool => math.abs(a - b) < SWIFT_BONE_CACHE_ANGLE_EPS;
+
+private swift_pose_local_close :: (a: *SwiftPose, b: *SwiftPose) -> bool =>
+    swift_bone_cache_angle_close(a.yaw, b.yaw)
+    and swift_bone_cache_angle_close(a.pitch, b.pitch)
+    and swift_bone_cache_angle_close(a.roll, b.roll)
+    and swift_bone_cache_angle_close(a.head_yaw, b.head_yaw)
+    and swift_bone_cache_angle_close(a.head_pitch, b.head_pitch)
+    and swift_bone_cache_angle_close(a.head_roll, b.head_roll)
+    and swift_bone_cache_angle_close(a.wing_in_flap, b.wing_in_flap)
+    and swift_bone_cache_angle_close(a.wing_in_sweep, b.wing_in_sweep)
+    and swift_bone_cache_angle_close(a.wing_in_twist, b.wing_in_twist)
+    and swift_bone_cache_angle_close(a.wing_out_flap, b.wing_out_flap)
+    and swift_bone_cache_angle_close(a.wing_out_sweep, b.wing_out_sweep)
+    and swift_bone_cache_angle_close(a.tail_spread, b.tail_spread)
+    and swift_bone_cache_angle_close(a.tail_steer, b.tail_steer)
+    and swift_bone_cache_angle_close(a.tail_lift, b.tail_lift)
+    and swift_bone_cache_angle_close(a.tail_roll, b.tail_roll)
+    and swift_bone_cache_angle_close(a.wing_asym, b.wing_asym)
+    and math.abs(a.body_scale_y - b.body_scale_y) < SWIFT_BONE_CACHE_SCALE_EPS;
+
+// Local bones of one bird, kept while the pose stays within the cache epsilons of `pose`:
+// the error stays bounded because `pose` is the pose the bones came from, not the last pose seen.
+SwiftBoneCache :: struct {
+    valid: bool = false;
+    pose: SwiftPose = .{};
+    include_board_tilt: bool = true;
+    bones: [SWIFT_BONES_PER_BIRD]BoneMatrix = ---;
+
+    fill :: (self: *SwiftBoneCache, pose: *SwiftPose, out: *[SWIFT_BONES_PER_BIRD]BoneMatrix, include_board_tilt: bool = true) {
+        if !self.valid or self.include_board_tilt != include_board_tilt or !swift_pose_local_close(*self.pose, pose) {
+            swift_fill_bones_local(pose, *self.bones, include_board_tilt);
+            self.pose = pose.*;
+            self.include_board_tilt = include_board_tilt;
+            self.valid = true;
+        }
+        out.* = self.bones;
+    }
+}
+
 swift_fill_bones :: (pose: *SwiftPose, slot_idx: i64, palette: *[GPU_MAX_BONES]BoneMatrix, include_board_tilt: bool = true) {
     slot := math.clamp(slot_idx, 0, SWIFT_BANK_SLOTS - 1);
     base := slot * SWIFT_BONES_PER_BIRD;
@@ -1849,14 +1892,27 @@ swift_breast_pos :: (bones: []BoneMatrix, p: SwiftProjParams) -> Point =>
 swift_crest_tip :: (bones: []BoneMatrix, p: SwiftProjParams) -> Point =>
     swift_project_point(p, swift_bone_transform_pos(bones[SWIFT_BONE_HEAD], v3(0.0, 0.265, 0.200)));
 
+private SWIFT_OUTLINE_WINGTIP_R :: 8;
+private SWIFT_OUTLINE_WINGTIP_L :: 30;
+
+swift_wingtip_r :: (bones: []BoneMatrix, p: SwiftProjParams) -> Point {
+    spec := OUTLINE_SPEC[SWIFT_OUTLINE_WINGTIP_R];
+    swift_project_point(p, swift_bone_transform_pos(bones[spec.bone], spec.pos))
+}
+
+swift_wingtip_l :: (bones: []BoneMatrix, p: SwiftProjParams) -> Point {
+    spec := OUTLINE_SPEC[SWIFT_OUTLINE_WINGTIP_L];
+    swift_project_point(p, swift_bone_transform_pos(bones[spec.bone], spec.pos))
+}
+
 swift_compute_landmarks :: (bones: []BoneMatrix, p: SwiftProjParams) -> SwiftLandmarks {
     lm : SwiftLandmarks = ---;
     for i in 0..SWIFT_OUTLINE_POINTS {
         spec := OUTLINE_SPEC[i];
         lm.outline[i] = swift_project_point(p, swift_bone_transform_pos(bones[spec.bone], spec.pos));
     }
-    lm.wingtip_r = lm.outline[8];
-    lm.wingtip_l = lm.outline[30];
+    lm.wingtip_r = lm.outline[SWIFT_OUTLINE_WINGTIP_R];
+    lm.wingtip_l = lm.outline[SWIFT_OUTLINE_WINGTIP_L];
     lm.tailtip_r = lm.outline[17];
     lm.tailtip_l = lm.outline[21];
     lm.crest_tip = swift_project_point(p, swift_bone_transform_pos(bones[SWIFT_BONE_HEAD], v3(0.0, 0.265, 0.200)));
@@ -2237,6 +2293,10 @@ private ribbon_normal_at :: (pts: []Point, i: i64) -> Point {
     Point{ x = -dy / len, y = dx / len }
 }
 
+SWIFT_RIBBON_BANDS :: 3;
+
+// Fills the trail as up to SWIFT_RIBBON_BANDS closed tapered polygons, each in the solid colour and alpha of its midpoint.
+// The non-zero fill keeps a band solid where a looping or U-turning trail crosses itself.
 swift_draw_tapered_ribbon :: (ctx: *RenderContext, pts: []Point, w0: f32,
                               col_head: Color, col_tail: Color, a0: f32,
                               scratch: ?*Path = null) {
@@ -2246,35 +2306,47 @@ swift_draw_tapered_ribbon :: (ctx: *RenderContext, pts: []Point, w0: f32,
     defer { if scratch == null { owned.deinit(); } }
 
     n := pts.len;
-    inv_nm1 := 1.0 / ((n - 1) as f32);
-    n0 := ribbon_normal_at(pts, 0);
-    for i in 0..(n - 1) {
-        n1 := ribbon_normal_at(pts, i + 1);
-        p0 := pts[i];
-        p1 := pts[i + 1];
-        dx := p1.x - p0.x;
-        dy := p1.y - p0.y;
-        if dx * dx + dy * dy >= 0.0025 {
-            f0 := (i as f32) * inv_nm1;
-            f1 := ((i + 1) as f32) * inv_nm1;
-            hw0 := 0.5 * w0 * (1.0 - f0);
-            hw1 := 0.5 * w0 * (1.0 - f1);
-            fm := 0.5 * (f0 + f1);
-            col := Color{
-                r = clamp_u8(math.lerp(col_head.r as f32, col_tail.r as f32, fm)),
-                g = clamp_u8(math.lerp(col_head.g as f32, col_tail.g as f32, fm)),
-                b = clamp_u8(math.lerp(col_head.b as f32, col_tail.b as f32, fm)),
-                a = clamp_u8(a0 * (1.0 - fm) * 255.0),
-            };
-            path.reset();
-            path.moveTo(p0.x + n0.x * hw0, p0.y + n0.y * hw0);
-            path.lineTo(p1.x + n1.x * hw1, p1.y + n1.y * hw1);
-            path.lineTo(p1.x - n1.x * hw1, p1.y - n1.y * hw1);
-            path.lineTo(p0.x - n0.x * hw0, p0.y - n0.y * hw0);
-            path.close();
-            ctx.addFill(path, col);
+    segs := n - 1;
+    inv_nm1 := 1.0 / (segs as f32);
+    bands := math.min(SWIFT_RIBBON_BANDS, segs);
+    for k in 0..bands {
+        i0 := (segs * k) / bands;
+        i1 := (segs * (k + 1)) / bands;
+        has_len := false;
+        for i in i0..i1 {
+            dx := pts[i + 1].x - pts[i].x;
+            dy := pts[i + 1].y - pts[i].y;
+            if dx * dx + dy * dy >= 0.0025 {
+                has_len = true;
+                break;
+            }
         }
-        n0 = n1;
+        if !has_len continue;
+        fm := 0.5 * ((i0 + i1) as f32) * inv_nm1;
+        col := Color{
+            r = clamp_u8(math.lerp(col_head.r as f32, col_tail.r as f32, fm)),
+            g = clamp_u8(math.lerp(col_head.g as f32, col_tail.g as f32, fm)),
+            b = clamp_u8(math.lerp(col_head.b as f32, col_tail.b as f32, fm)),
+            a = clamp_u8(a0 * (1.0 - fm) * 255.0),
+        };
+        if col.a == 0 continue;
+        path.reset();
+        for i in i0..=i1 {
+            nrm := ribbon_normal_at(pts, i);
+            hw := 0.5 * w0 * (1.0 - (i as f32) * inv_nm1);
+            x := pts[i].x + nrm.x * hw;
+            y := pts[i].y + nrm.y * hw;
+            if i == i0 then path.moveTo(x, y) else path.lineTo(x, y);
+        }
+        i := i1;
+        while i >= i0 {
+            nrm := ribbon_normal_at(pts, i);
+            hw := 0.5 * w0 * (1.0 - (i as f32) * inv_nm1);
+            path.lineTo(pts[i].x - nrm.x * hw, pts[i].y - nrm.y * hw);
+            i -= 1;
+        }
+        path.close();
+        ctx.addFill(path, col);
     }
 }
 

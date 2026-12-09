@@ -20,6 +20,8 @@ private g_sfx_enabled   : atomic.Atomic(i64) = .{ value = 1 };
 private g_music_enabled : atomic.Atomic(i64) = .{ value = 0 };
 private g_audio_bg      : atomic.Atomic(i64) = .{ value = 0 };
 
+private AUDIO_IDLE_SILENCE_MS       :: 2000;
+private AUDIO_IDLE_MUTED_SILENCE_MS :: 100;
 private HINGE_AUDIO_RATE       :: 44100;
 private HINGE_AUDIO_MAX_FRAMES :: 132300;
 private HINGE_TAIL_CLAMP_FADE  :: 661;
@@ -53,6 +55,7 @@ GameAudio :: struct {
         if !self.loaded or g_audio_bg.load(.acquire) != 0 or g_sfx_enabled.load(.acquire) == 0 return;
         inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @host.os == .wasm {
             mixer_play_cue_scaled(cue, gain, pan);
+            audio_wake_if_idle();
         } else {
             _ = cue;
             _ = gain;
@@ -73,6 +76,7 @@ GameAudio :: struct {
         if !self.loaded or g_audio_bg.load(.acquire) != 0 or g_sfx_enabled.load(.acquire) == 0 return;
         inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @host.os == .wasm {
             mixer_play_cue_at(cue, gain, pan, delay_ms);
+            audio_wake_if_idle();
         } else {
             _ = cue;
             _ = gain;
@@ -116,6 +120,7 @@ audio_apply_settings :: (sfx_on: bool, music_on: bool) {
             mixer_set_page_breath(0.0, 0.0);
             mixer_set_cord_stretch(0.0, 0.0, 0.0, 0.0);
         }
+        if audio_music_audible() { audio_wake_if_idle(); }
     }
 }
 
@@ -139,21 +144,59 @@ audio_on_background :: () {
 }
 
 audio_on_foreground :: () {
-    g_audio_bg.store(0, .release);
     inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @host.os == .wasm {
         mixer_set_sfx_on(g_sfx_enabled.load(.acquire) != 0);
         mixer_set_music_on(g_music_enabled.load(.acquire) != 0);
+        mixer_reset_silence();
     }
     inline match @host.os {
-        case .ios:     ios_audio_resume();
-        case .android: android_audio_resume();
+        case .ios:     ios_audio_resume(audio_music_audible());
+        case .android: android_audio_resume(audio_music_audible());
         case .macos:   sdl_audio_resume();
         case .wasm:    sdl_audio_resume();
         else: {}
     }
+    // Sounds and wakes stay off until the backend has resumed.
+    g_audio_bg.store(0, .release);
 }
 
-audio_tick :: () {}
+// A muted stream waits until the output buffers that hold the end of the music fade have played.
+audio_idle_due :: (silent_frames: i64, rate: i64, muted: bool) -> bool =>
+    silent_frames > (if muted then AUDIO_IDLE_MUTED_SILENCE_MS else AUDIO_IDLE_SILENCE_MS) * rate / 1000;
+
+audio_tick :: () {
+    inline if @host.os == .ios or @host.os == .android {
+        if g_audio == null or !g_audio.loaded or g_audio_bg.load(.acquire) != 0 return;
+        muted := g_sfx_enabled.load(.acquire) == 0 and g_music_enabled.load(.acquire) == 0;
+        if !audio_idle_due(mixer_silent_frames(), mixer_output_rate(), muted) return;
+        inline match @host.os {
+            case .ios:     ios_audio_idle_pause();
+            case .android: android_audio_idle_pause();
+            else: {}
+        }
+    }
+}
+
+// The silence count drops to 0 before the stream starts, so the next audio_tick cannot stop
+// the stream again before its first callback runs.
+audio_wake_if_idle :: () {
+    inline if @host.os == .ios or @host.os == .android {
+        if g_audio == null or !g_audio.loaded or g_audio_bg.load(.acquire) != 0 return;
+        mixer_reset_silence();
+        inline match @host.os {
+            case .ios:     ios_audio_idle_resume();
+            case .android: android_audio_idle_resume();
+            else: {}
+        }
+    }
+}
+
+private audio_music_audible :: () -> bool {
+    inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @host.os == .wasm {
+        return g_music_enabled.load(.acquire) != 0 and mixer_music_volume() > 0.0;
+    }
+    false
+}
 
 audio_shutdown :: () {
     g_audio_bg.store(0, .release);
@@ -227,7 +270,7 @@ private fade_hinge_tail_if_clamped :: (buf: []f32, n: i64, natural: i64) {
 private submit_pcm :: (samples: []f32, gain: f32 = 1.0, pan: f32 = 0.0, bus: PcmBus = .melodic, delay_ms: f32 = 0.0) {
     if g_audio_bg.load(.acquire) != 0 return;
     inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @host.os == .wasm {
-        _ = mixer_play_pcm_ex(samples, gain, pan, bus, delay_ms);
+        if mixer_play_pcm_ex(samples, gain, pan, bus, delay_ms) { audio_wake_if_idle(); }
     } else {
         _ = samples;
         _ = gain;
@@ -392,6 +435,7 @@ audio_set_volumes :: (sfx_vol: f32, music_vol: f32) {
     inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @host.os == .wasm {
         mixer_set_sfx_volume(sv);
         mixer_set_music_volume(mv);
+        if audio_music_audible() { audio_wake_if_idle(); }
     } else {
         _ = sv;
         _ = mv;
@@ -402,6 +446,7 @@ audio_set_cord_stretch :: (tension: f32, pull_vel: f32, gain_scale: f32 = 1.0, p
     if g_audio_bg.load(.acquire) != 0 return;
     inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @host.os == .wasm {
         mixer_set_cord_stretch(tension, pull_vel, gain_scale, pan);
+        if tension > 0.005 and g_sfx_enabled.load(.acquire) != 0 { audio_wake_if_idle(); }
     } else {
         _ = tension;
         _ = pull_vel;
@@ -422,6 +467,7 @@ audio_set_page_breath :: (theta: f32, omega_abs: f32) {
     if g_audio == null or !g_audio.loaded or g_audio_bg.load(.acquire) != 0 return;
     inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @host.os == .wasm {
         mixer_set_page_breath(theta, omega_abs);
+        if math.abs(omega_abs) > 0.001 and g_sfx_enabled.load(.acquire) != 0 { audio_wake_if_idle(); }
     } else {
         _ = theta;
         _ = omega_abs;

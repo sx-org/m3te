@@ -431,9 +431,10 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     private g_lim_dq_tail          : i64 = 0;
     private g_lim_seq              : i64 = 0;
 
-    private g_cue_q    : [CUE_RING]CueCmd;
-    private g_cue_head : atomic.Atomic(i64) = .{ value = 0 };
-    private g_cue_tail : atomic.Atomic(i64) = .{ value = 0 };
+    private g_cue_q           : [CUE_RING]CueCmd;
+    private g_cue_head        : atomic.Atomic(i64) = .{ value = 0 };
+    private g_cue_tail        : atomic.Atomic(i64) = .{ value = 0 };
+    private g_cue_stop_queued : [AUDIO_CUE_COUNT]bool; // game thread only
 
     private g_pcm_pool        : [PCM_POOL_SLOTS]PcmSlot;
     private g_pcm_voices      : [PCM_MAX_VOICES]PcmVoice;
@@ -442,7 +443,6 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     private g_pcm_q           : [PCM_RING_CAP]i64;
     private g_pcm_head        : atomic.Atomic(i64) = .{ value = 0 };
     private g_pcm_tail        : atomic.Atomic(i64) = .{ value = 0 };
-    private g_stop_pcm        : atomic.Atomic(i64) = .{ value = 0 };
     private g_pcm_bus_epoch   : [3]atomic.Atomic(i64) = .[
         .{ value = 0 },
         .{ value = 0 },
@@ -479,6 +479,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     private g_music_on           : atomic.Atomic(i64) = .{ value = 0 };
     private g_sfx_on             : atomic.Atomic(i64) = .{ value = 1 };
     private g_clear_voices       : atomic.Atomic(i64) = .{ value = 0 };
+    private g_mixer_silent_frames : atomic.Atomic(i64) = .{ value = 0 };
 
     private reset_limiter_for_rate :: (rate: i64) {
         mem.zero(g_lim_buf_l[..]);
@@ -704,11 +705,12 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         reset_limiter_for_rate(MIXER_BASE_RATE);
         g_cue_head.store(0, .relaxed);
         g_cue_tail.store(0, .relaxed);
+        mem.zero(g_cue_stop_queued[..]);
         g_pcm_head.store(0, .relaxed);
         g_pcm_tail.store(0, .relaxed);
-        g_stop_pcm.store(0, .relaxed);
         for *ep in g_pcm_bus_epoch { ep.store(0, .relaxed); }
         g_clear_voices.store(0, .relaxed);
+        g_mixer_silent_frames.store(0, .relaxed);
         g_music_duck_q16.store(65536, .relaxed);
         g_sfx_vol_q16.store(65536, .relaxed);
         g_music_vol_q16.store(65536, .relaxed);
@@ -794,6 +796,10 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         r := g_output_rate.load(.acquire);
         if r > 0 then r else MIXER_BASE_RATE
     }
+
+    // Frames of exact digital silence mixed since the last audible or draining mix, queued sound, or reset.
+    mixer_silent_frames :: () -> i64 => g_mixer_silent_frames.load(.acquire);
+    mixer_reset_silence :: ()        => g_mixer_silent_frames.store(0, .release);
 
     mixer_set_sfx_on   :: (on: bool) => g_sfx_on.store(if on then 1 else 0, .release);
     mixer_set_music_on :: (on: bool) => g_music_on.store(if on then 1 else 0, .release);
@@ -907,12 +913,15 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         g_pcm_pool[slot_idx].state.store(PCM_SLOT_QUEUED, .release);
         g_pcm_q[head] = slot_idx;
         g_pcm_head.store(next, .release);
+        mixer_reset_silence();
         true
     }
 
     mixer_play_pcm :: (samples: []f32) -> bool => mixer_play_pcm_ex(samples, 1.0, 0.0, .melodic, 0.0);
 
-    mixer_stop_pcm :: () => g_stop_pcm.store(1, .release);
+    mixer_stop_pcm :: () {
+        for *ep in g_pcm_bus_epoch { _ = ep.fetchAdd(1, .acqRel); }
+    }
 
     mixer_stop_pcm_bus :: (bus: PcmBus) {
         _ = g_pcm_bus_epoch[bus as i64].fetchAdd(1, .acqRel);
@@ -1244,7 +1253,6 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         pcm_fade_frames := math.max((out_rate * PCM_FADE_MS) / 1000, 2);
 
         clear_all := g_clear_voices.swap(0, .acqRel) != 0;
-        stop_pcm := g_stop_pcm.swap(0, .acqRel) != 0;
         sfx_on := g_sfx_on.load(.acquire) != 0;
 
         if clear_all {
@@ -1284,7 +1292,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
             g_pcm_bus_epoch[1].load(.acquire),
             g_pcm_bus_epoch[2].load(.acquire),
         ];
-        if clear_all or stop_pcm or !sfx_on {
+        if !sfx_on {
             for *v in g_pcm_voices { retire_pcm_voice_to_fade(v, pcm_fade_frames); }
             while pcm_tail != pcm_head {
                 slot_i := g_pcm_q[pcm_tail];
@@ -1358,9 +1366,9 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         sfx_vol := if g_mix_frame == 0 then target_sfx_vol else g_sfx_vol_cur;
         sfx_vol_step := 1.0 / (fade_frames as f32);
 
-        cord_target_t := if sfx_on and !clear_all then (g_cord_tension_q16.load(.acquire) as f32) / 65536.0 else 0.0;
-        cord_target_v := if sfx_on and !clear_all then (g_cord_vel_q16.load(.acquire) as f32) / 65536.0 else 0.0;
-        cord_gain_sc  := if sfx_on and !clear_all then (g_cord_gain_q16.load(.acquire) as f32) / 65536.0 else 0.0;
+        cord_target_t := if sfx_on then (g_cord_tension_q16.load(.acquire) as f32) / 65536.0 else 0.0;
+        cord_target_v := if sfx_on then (g_cord_vel_q16.load(.acquire) as f32) / 65536.0 else 0.0;
+        cord_gain_sc  := if sfx_on then (g_cord_gain_q16.load(.acquire) as f32) / 65536.0 else 0.0;
         cord_target_pan := (g_cord_pan_q16.load(.acquire) as f32) / 65536.0;
         cord_pan      := g_cord_pan_cur;
         cord_state    := g_cord_voice;
@@ -1368,7 +1376,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         cord_coeffs   := g_cord_coeffs;
 
         b_theta := (g_breath_theta_q16.load(.acquire) as f32) / 65536.0;
-        b_omega : f32 = if sfx_on and !clear_all then (g_breath_omega_q16.load(.acquire) as f32) / 65536.0 else 0.0;
+        b_omega : f32 = if sfx_on then (g_breath_omega_q16.load(.acquire) as f32) / 65536.0 else 0.0;
         breath_active := b_omega > 0.001 or g_breath_filter.env > 0.00001;
         breath_pos : i64 = 0;
         breath_len : i64 = 0;
@@ -1430,6 +1438,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
             and lim_gain >= 0.9999
         {
             mem.zero(out[0..frames * ch]);
+            _ = g_mixer_silent_frames.fetchAdd(frames, .release);
             g_mix_frame += frames;
             g_sfx_vol_cur = target_sfx_vol;
             g_density_gain = 1.0;
@@ -1761,6 +1770,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
             }
         }
 
+        g_mixer_silent_frames.store(0, .release);
         g_mix_frame += frames;
         for t in 0..MUSIC_TRACK_COUNT {
             g_music_phases[t] = music_phases[t];
@@ -1784,13 +1794,20 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         g_lim_silent_frames = lim_silent_frames;
     }
 
-    private enqueue_cmd :: (cmd: CueCmd) {
+    private enqueue_cmd :: (cmd: CueCmd) -> bool {
         head := g_cue_head.load(.relaxed);
         next := (head + 1) % CUE_RING;
-        if next != g_cue_tail.load(.acquire) {
-            g_cue_q[head] = cmd;
-            g_cue_head.store(next, .release);
-        }
+        if next == g_cue_tail.load(.acquire) return false;
+        g_cue_q[head] = cmd;
+        g_cue_head.store(next, .release);
+        true
+    }
+
+    // After a stop, a cue has no voice until a play of it is queued, so a second stop does nothing.
+    // Skipping it keeps the ring from filling while an idle stream does not drain it.
+    private enqueue_stop :: (cue: AudioCue, fade_ms: ?f32) {
+        if g_cue_stop_queued[cue] return;
+        if enqueue_cmd(.{ kind = .stop, cue = cue, fade_ms = fade_ms }) { g_cue_stop_queued[cue] = true; }
     }
 
     // Lock-free SPSC enqueue from the game thread; drops the cue if the ring is full.
@@ -1798,20 +1815,18 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         mixer_play_cue_at(cue, gain, pan, 0.0);
     }
 
-    mixer_stop_cue :: (cue: AudioCue) {
-        enqueue_cmd(.{ kind = .stop, cue = cue, fade_ms = null });
-    }
+    mixer_stop_cue :: (cue: AudioCue) => enqueue_stop(cue, null);
 
     mixer_play_cue_at :: (cue: AudioCue, gain: f32 = 1.0, pan: f32 = 0.0, delay_ms: f32 = 0.0) {
         if g_sfx_on.load(.acquire) == 0 return;
-        enqueue_cmd(.{ kind = .play, cue = cue, gain = gain, pan = pan, delay_ms = math.max(delay_ms, 0.0 as f32) });
+        if !enqueue_cmd(.{ kind = .play, cue = cue, gain = gain, pan = pan, delay_ms = math.max(delay_ms, 0.0 as f32) }) return;
+        g_cue_stop_queued[cue] = false;
+        mixer_reset_silence();
     }
 
-    mixer_stop_cue_faded :: (cue: AudioCue, fade_ms: f32) {
-        enqueue_cmd(.{ kind = .stop, cue = cue, fade_ms = math.max(fade_ms, 0.0 as f32) });
-    }
+    mixer_stop_cue_faded :: (cue: AudioCue, fade_ms: f32) => enqueue_stop(cue, math.max(fade_ms, 0.0 as f32));
 
     mixer_set_cue_loop :: (cue: AudioCue, on: bool) {
-        enqueue_cmd(.{ kind = .set_loop, cue = cue, loop = on });
+        _ = enqueue_cmd(.{ kind = .set_loop, cue = cue, loop = on });
     }
 }

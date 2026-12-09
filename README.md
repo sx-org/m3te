@@ -87,10 +87,10 @@ Open `http://localhost:8000` in a browser. Browser autoplay pauses audio until t
 `main.sx` initializes `UiRoot` and `UIRenderer` and routes pointer, scroll, and lifecycle events into the fluent view tree.
 
 - **Fluent view layer** (`modules/ui/fluent`): Screens, crests, medallions, buttons, and overlays build as `View` trees.
-- **Diegetic storybook chrome** (`src/views/candy.sx`): This module renders jewel medallions, gold bezels, parchment crests, halo labels, and elastic press springs.
+- **Diegetic storybook chrome** (`src/views/candy.sx`): This module renders jewel medallions, gold bezels, parchment crests, Fraunces typography with gradient paints and contours, and elastic press springs.
 - **World map** (`src/views/menu.sx`): This screen renders the scrolling 5-biome map, level nodes, unlock animations, level preview crests, and hanging crystal charms.
 - **Pendulum physics** (`src/platform/gyro.sx`): This module reads CoreMotion gravity and rotation rate on iOS to swing the hanging map charms.
-- **Board view** (`src/views/board_view.sx`): This screen renders the twilight velvet board, astrolabe special halos, icon-first crests, and match particle FX (`FxOverlay`). Portrait mode draws a golden score arch above the board, and landscape mode draws a vertical score thread.
+- **Board view** (`src/views/board_view.sx`): This screen renders the twilight velvet board, astrolabe special halos, icon-first crests, vector crystal FX (`BoardGridView`), score popups (`BoardPopupOverlay`), and the hardware-skinned 3D Glass Swift (`SwiftOverlayLayer`). Portrait mode draws a plucked golden score arch above the board, and landscape mode draws a vertical score thread.
 - **App compositor** (`src/views/app_view.sx`): `AppSlide` animates the horizontal slide between `menu.sx` and `board_view.sx` with per-page clipping.
 
 ---
@@ -101,11 +101,11 @@ Open `http://localhost:8000` in a browser. Browser autoplay pauses audio until t
 |------|------|
 | `main.sx` | Entry point, frame loop, GPU init, `UiRoot` and `UIRenderer` runtime, `M3TE_*` capture hooks |
 | `build.sx` | Per-target build, framework, link flag, and asset bundle configuration |
-| `src/game/` | Headless game model: board, combo pieces, 15 levels, bot calibrator, layout, animation, FX, session, swipe |
+| `src/game/` | Headless game model: board, combo pieces, 15 levels, bot calibrator, layout, animation, vector FX, 3D Glass Swift (`swift3d.sx`), session, swipe |
 | `src/platform/gyro.sx` | iOS CoreMotion gravity and gyroscope reader plus damped pendulum physics |
-| `src/views/candy.sx` | Diegetic storybook chrome, jewel medallions, parchment crests, and elastic press springs |
+| `src/views/candy.sx` | Diegetic storybook chrome, Fraunces typography, jewel medallions, parchment crests, and elastic press springs |
 | `src/views/menu.sx` | Scrolling 5-biome world map, level preview modal, and hanging crystal charms |
-| `src/views/board_view.sx` | Twilight velvet board, astrolabe special halos, golden score arch, icon-first crests, and FX overlay |
+| `src/views/board_view.sx` | Twilight velvet board, astrolabe special halos, plucked golden score arch, icon-first crests, vector FX, popups, and 3D Swift overlay |
 | `src/views/app_view.sx` | Horizontal page slide compositor (`AppSlide`) between map and board |
 | `src/audio/` | Pure-`sx` QOA decoder (`qoa.sx`), 23-cue G-major SFX bank, shared mixer, iOS AVFoundation / Android AAudio / SDL3 backends, and iOS haptics (`haptics.sx`) |
 | `src/save/` | Atomic v2 local persistence (`stars[15]`, `level_best[15]`, `sfx_on`, `music_on`, `seen_tips`) for files and web `localStorage` (`save_wasm.c`) |
@@ -140,9 +140,13 @@ On `simctl launch`, prefix each variable with `SIMCTL_CHILD_` and pass `--termin
 | `M3TE_TARGET=score` | Override the current board target score (`0` triggers a win state) |
 | `M3TE_MOVE_LIMIT=n` | Override the current board move limit (`0` triggers a lose state) |
 | `M3TE_RESTART=1` | Restart the board on seed `1337` after applying overrides |
-| `M3TE_FORCE_WIN=stars` | Show a completed win crest (`>=3` for 3 stars, `1` or `2` for 2 stars) with new-best state |
+| `M3TE_SCENE=id` | Launch a deterministic verification scene (`F1`, `F3`, `F3_L15`, `S1`–`S3`, `V1_L1`, `V1_L5`, `V2`, `V3_CROSS`, `V3_MEGA`, `V4`–`V9`, `B1`–`B5`, `B6_ROCKET`, `B6_BOMB`, `X1`) at `M3TE_ANIM_TIME` |
+| `M3TE_ANNOTATE=1` | Draw ground-point, shadow, and altitude telemetry overlays on active 3D Swifts |
+| `M3TE_FORCE_WIN=stars` | Show a completed win crest (`2` for 2 stars, any other nonzero value for 3 stars) with new-best state |
 | `M3TE_FORCE_LOSE=1` | Show a completed lose crest at 82% of the 1-star score goal |
 | `M3TE_FPS=1` | Show the corner FPS overlay (triggers capture mode: mutes audio and skips save writes) |
+
+On debuggable Android builds, `SxApp.onCreate` also reads matching launch intent extras (`--es m3te_scene <id> --es m3te_time <t> --es m3te_annotate 1`). Release Android builds ignore these intent extras.
 
 Two additional environment variables control runtime behavior without entering capture mode. `M3TE_OPENGL=1` selects OpenGL on macOS, and `M3TE_SAVE_DIR=<path>` overrides the local save directory.
 
@@ -165,10 +169,10 @@ xcrun simctl spawn "$udid" log show --last 30s \
 
 ## Assets
 
-- **Art**: Original hand-painted crystal sprites (`assets/gems/gems.png`, `assets/gems/specials.png`), UI chrome atlas (`assets/ui/chrome.png`), and particle sprite (`assets/fx/particle.png`). Original map and icon art live in `assets/map/world_map.jpg` (5-biome map), `assets/map/world_map_blur.jpg` (board backdrop), and `icons/AppIcon.png`.
+- **Art**: Original hand-painted crystal sprites (`assets/gems/gems.png`, `assets/gems/specials.png`) and UI chrome atlas (`assets/ui/chrome.png`). Match shards, glints, blast rings, and filaments render procedurally as vector paths. Original map and icon art live in `assets/map/world_map.jpg` (5-biome map), `assets/map/world_map_blur.jpg` (board backdrop), and `icons/AppIcon.png`.
 - **SFX**: 23 original warm G-major clips in `assets/audio/` (44100 Hz, mono, signed 16-bit PCM WAV). See `assets/audio/LICENSE.txt` for the full cue list and ownership. Measure clip pitch with `python3 tools/measure_pitch.py <file.wav>`.
 - **Music**: `assets/audio/pastel-puzzle-time.qoa`. `src/audio/qoa.sx` decodes this 32 kHz mono QOA loop in pure `sx`. Toggle music and SFX with the hanging charms on the world map.
-- **Font**: Lato Regular (`assets/fonts/default.ttf`), licensed under SIL OFL 1.1 (`assets/fonts/OFL.txt`).
+- **Font**: Fraunces static cuts (`assets/fonts/Fraunces_9pt_Soft-SemiBold.ttf` and `assets/fonts/Fraunces_72pt_Soft-Bold.ttf`), licensed under SIL OFL 1.1 (`assets/fonts/OFL.txt`).
 
 ---
 

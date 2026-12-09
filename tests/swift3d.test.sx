@@ -1,0 +1,388 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/test.sx";
+@import "modules/gpu/types.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "src/game/board.sx";
+@import "src/game/swift3d.sx";
+@import "tests/helpers.sx";
+
+@test("swift3d 192-triangle template has finite vertices, outward unit CCW normals, and 5 material ranges") {
+    bank := SwiftMeshBank{};
+    swift_build_template(*bank);
+    try test.expect(bank.built);
+    try test.expectEqual(SWIFT_TRIS, 192);
+    try test.expectEqual(SWIFT_VERTS, 576);
+    try test.expectEqual(SWIFT_MAT_COUNT, 5);
+    try test.expectApproxEqual(SWIFT_BASE_SCALE, 0.59 as f32, 0.0001 as f32);
+
+    want_tris : [SWIFT_MAT_COUNT]i32 = .[ 40, 50, 54, 30, 18 ];
+    cursor : i32 = 0;
+    for m in 0..SWIFT_MAT_COUNT {
+        r := SWIFT_MAT_RANGES[m];
+        try test.expectEqual(r.first, cursor);
+        try test.expectEqual(r.count, want_tris[m] * 3);
+        for i in (r.first as i64)..((r.first + r.count) as i64) {
+            try test.expectEqual(bank.template[i].mat, m);
+        }
+        cursor += r.count;
+    }
+    try test.expectEqual(cursor as i64, SWIFT_VERTS);
+
+    for t in 0..SWIFT_TRIS {
+        v0 := bank.template[t * 3 + 0];
+        v1 := bank.template[t * 3 + 1];
+        v2 := bank.template[t * 3 + 2];
+
+        for v in .[v0, v1, v2] {
+            try test.expect(math.isFinite(v.pos.x) and math.isFinite(v.pos.y) and math.isFinite(v.pos.z));
+            try test.expect(math.isFinite(v.normal.x) and math.isFinite(v.normal.y) and math.isFinite(v.normal.z));
+            try test.expect(0 <= v.bone < SWIFT_BONES_PER_BIRD);
+            try test.expect(0 <= v.mat < SWIFT_MAT_COUNT);
+            try test.expectApproxEqual(v.normal.length(), 1.0 as f32, 0.0005 as f32);
+        }
+
+        try test.expectEqual(v0.mat, v1.mat);
+        try test.expectEqual(v1.mat, v2.mat);
+        try test.expectApproxEqual(v0.normal.dot(v1.normal), 1.0 as f32, 0.0005 as f32);
+        try test.expectApproxEqual(v1.normal.dot(v2.normal), 1.0 as f32, 0.0005 as f32);
+
+        ccw := v1.pos.sub(v0.pos).cross(v2.pos.sub(v0.pos));
+        try test.expect(ccw.length() > 0.000001);
+        try test.expect(ccw.normalize().dot(v0.normal) > 0.999);
+    }
+}
+
+@test("swift_build_proj maps origin to anchor and keeps 8 slot depth slabs disjoint inside (0.05, 0.95)") {
+    bank := SwiftMeshBank{};
+    swift_build_template(*bank);
+
+    board_origin := Point{ x = 40.0, y = 200.0 };
+    cs : f32 = 44.0;
+    view_w : f32 = 390.0;
+    view_h : f32 = 844.0;
+
+    palette : [GPU_MAX_BONES]BoneMatrix = ---;
+    samples : [7]f32 = .[ 0.0, 0.07, 0.30, 0.48, 0.64, 0.80, 0.92 ];
+    slot_min_z : [SWIFT_MAX_SLOTS]f32;
+    slot_max_z : [SWIFT_MAX_SLOTS]f32;
+
+    for slot in 0..SWIFT_MAX_SLOTS {
+        min_z : f32 = 1.0;
+        max_z : f32 = 0.0;
+        for u in samples {
+            spec := SwiftFlightSpec{
+                origin_cell = th.cell(1, 6),
+                target_cell = th.cell(6, 1),
+                u = u,
+                variant = .standard,
+                slot_idx = slot,
+            };
+            pose := swift_eval_pose(*spec);
+            swift_fill_bones(*pose, slot, *palette, true);
+            pp := swift_proj_params(board_origin, cs, view_w, view_h, *pose, 1.0, slot);
+            proj := swift_build_proj(pp);
+
+            c0 := proj.mulVec4(math.Vec4{ x = 0.0, y = 0.0, z = 0.0, w = 1.0 });
+            try test.expectApproxEqual(c0.w, 1.0 as f32, 0.0001 as f32);
+            sx0 := (c0.x / c0.w + 1.0) * 0.5 * view_w;
+            sy0 := (1.0 - c0.y / c0.w) * 0.5 * view_h;
+            try test.expectApproxEqual(sx0, pp.ax, 0.005 as f32);
+            try test.expectApproxEqual(sy0, pp.ay, 0.005 as f32);
+            z0 := c0.z / c0.w;
+            try test.expect(0.05 < z0 < 0.95);
+
+            base := slot * SWIFT_BONES_PER_BIRD;
+            for i in 0..SWIFT_VERTS {
+                tv := bank.template[i];
+                wp := swift_bone_transform_pos(palette[base + tv.bone], tv.pos);
+                cl := proj.mulVec4(math.Vec4{ x = wp.x, y = wp.y, z = wp.z, w = 1.0 });
+                try test.expect(cl.w > 0.1);
+                z_ndc := cl.z / cl.w;
+                try test.expect(0.05 < z_ndc < 0.95);
+                if z_ndc < min_z { min_z = z_ndc; }
+                if z_ndc > max_z { max_z = z_ndc; }
+                sx := (cl.x / cl.w + 1.0) * 0.5 * view_w;
+                sy := (1.0 - cl.y / cl.w) * 0.5 * view_h;
+                pt := swift_project_point(pp, wp);
+                try test.expectApproxEqual(sx, pt.x, 0.01 as f32);
+                try test.expectApproxEqual(sy, pt.y, 0.01 as f32);
+            }
+        }
+        slot_min_z[slot] = min_z;
+        slot_max_z[slot] = max_z;
+        try test.expect(0.05 < min_z and min_z < max_z and max_z < 0.95);
+    }
+    for slot in 0..(SWIFT_MAX_SLOTS - 1) {
+        try test.expect(slot_max_z[slot + 1] < slot_min_z[slot]);
+    }
+}
+
+@test("swift3d flight poses, sprite dissolve, breast glint, frame metrics, variants, and CPU rendering run leak-free") {
+    origin := th.cell(1, 5);
+    target := th.cell(6, 2);
+    spec := SwiftFlightSpec{ origin_cell = origin, target_cell = target, u = 0.0, variant = .standard };
+
+    try test.expectApproxEqual(swift_sprite_dissolve_alpha(0.0, SWIFT_FLIGHT_DUR), 1.0 as f32, 0.0001 as f32);
+    try test.expectApproxEqual(swift_sprite_dissolve_alpha(0.045 / SWIFT_FLIGHT_DUR, SWIFT_FLIGHT_DUR), 0.5 as f32, 0.001 as f32);
+    try test.expectEqual(swift_sprite_dissolve_alpha(0.090 / SWIFT_FLIGHT_DUR, SWIFT_FLIGHT_DUR), 0.0 as f32);
+    try test.expectEqual(swift_sprite_dissolve_alpha(-0.1, SWIFT_FLIGHT_DUR), 0.0 as f32);
+    try test.expectEqual(swift_sprite_dissolve_scale(0.0, SWIFT_FLIGHT_DUR), 1.0 as f32);
+    try test.expectApproxEqual(swift_sprite_dissolve_scale(0.045 / SWIFT_FLIGHT_DUR, SWIFT_FLIGHT_DUR), 1.03 as f32, 0.001 as f32);
+    try test.expectApproxEqual(swift_sprite_dissolve_scale(0.090 / SWIFT_FLIGHT_DUR, SWIFT_FLIGHT_DUR), 1.06 as f32, 0.001 as f32);
+
+    try test.expectApproxEqual(try test.expectNonNull(swift_breast_glint_t(0.0, SWIFT_FLIGHT_DUR)), 0.0 as f32, 0.0001 as f32);
+    try test.expectApproxEqual(try test.expectNonNull(swift_breast_glint_t(0.030 / SWIFT_FLIGHT_DUR, SWIFT_FLIGHT_DUR)), 0.5 as f32, 0.001 as f32);
+    try test.expectNull(swift_breast_glint_t(0.060 / SWIFT_FLIGHT_DUR, SWIFT_FLIGHT_DUR));
+    try test.expectNull(swift_breast_glint_t(-0.01, SWIFT_FLIGHT_DUR));
+
+    board_origin := Point{ x = 20.0, y = 180.0 };
+    cs : f32 = 44.0;
+
+    p0 := swift_eval_pose(*spec);
+    try test.expect(p0.visible);
+    try test.expectApproxEqual(p0.gx, 1.5 as f32, 0.0001 as f32);
+    try test.expectApproxEqual(p0.gy, 5.5 as f32, 0.0001 as f32);
+    try test.expectApproxEqual(p0.z, 0.0 as f32, 0.0001 as f32);
+    try test.expectApproxEqual(p0.off_x_cs, SWIFT_U0_OFF_X_CS, 0.0001 as f32);
+    try test.expectApproxEqual(p0.off_y_cs, SWIFT_U0_OFF_Y_CS, 0.0001 as f32);
+    fm0 := swift_frame_metrics(board_origin, cs, *p0);
+    try test.expectEqual(fm0.z_cs, 0.0 as f32);
+    try test.expectEqual(fm0.sep_cs, 0.0 as f32);
+    try test.expectEqual(fm0.bird_pt, fm0.shadow_pt);
+
+    spec.u = 0.035;
+    p_crouch := swift_eval_pose(*spec);
+    try test.expect(p_crouch.body_scale_y < 0.95);
+
+    spec.u = 0.07;
+    p_lift := swift_eval_pose(*spec);
+    try test.expectApproxEqual(p_lift.gx, 1.5 as f32, 0.0001 as f32);
+    try test.expectApproxEqual(p_lift.gy, 5.5 as f32, 0.0001 as f32);
+    try test.expectApproxEqual(swift_altitude(.standard, 0.07), 0.0 as f32, 0.0001 as f32);
+
+    spec.u = 0.48;
+    p_apex := swift_eval_pose(*spec);
+    try test.expectApproxEqual(swift_altitude(.standard, 0.48), 3.4 as f32, 0.001 as f32);
+    try test.expectApproxEqual(p_apex.z, 3.4 as f32, 0.001 as f32);
+    fm_apex := swift_frame_metrics(board_origin, cs, *p_apex);
+    try test.expectApproxEqual(fm_apex.z_cs, 3.4 as f32, 0.001 as f32);
+    try test.expect(fm_apex.sep_cs >= 2.5);
+    try test.expect(fm_apex.bird_pt.y < fm_apex.ground_pt.y and fm_apex.ground_pt.y < fm_apex.shadow_pt.y);
+
+    spec.u = 0.64;
+    p_dive0 := swift_eval_pose(*spec);
+    try test.expectApproxEqual(swift_altitude(.standard, 0.64), 2.9 as f32, 0.001 as f32);
+
+    spec.u = 0.76;
+    p_tuck := swift_eval_pose(*spec);
+    try test.expect(p_tuck.wing_in_sweep > p_dive0.wing_in_sweep + 0.3);
+    try test.expect(p_tuck.wing_out_sweep > p_dive0.wing_out_sweep + 0.5);
+    try test.expect(p_tuck.z < p_dive0.z);
+
+    spec.u = 0.90;
+    try test.expect(swift_target_gem_scale(*spec) > 1.0);
+    tr := swift_target_gem_tremble(*spec, 44.0);
+    try test.expect(math.hypot(tr.x, tr.y) > 0.0);
+
+    spec.u = 0.92;
+    p_hit := swift_eval_pose(*spec);
+    try test.expect(p_hit.visible);
+    try test.expectApproxEqual(p_hit.gx, 6.5 as f32, 0.0001 as f32);
+    try test.expectApproxEqual(p_hit.gy, 2.5 as f32, 0.0001 as f32);
+    try test.expectApproxEqual(p_hit.z, 0.0 as f32, 0.0001 as f32);
+
+    spec.u = 0.95;
+    p_post := swift_eval_pose(*spec);
+    try test.expect(!p_post.visible);
+    try test.expectEqual(swift_target_gem_scale(*spec), 1.0 as f32);
+    try test.expectEqual(swift_target_gem_tremble(*spec, 44.0), Point.zero());
+
+    try test.expectApproxEqual(swift_lock_u(.standard), 0.44 as f32, 0.0001 as f32);
+    try test.expectApproxEqual(swift_lock_u(.triple_leader), 0.44 as f32, 0.0001 as f32);
+    try test.expectApproxEqual(swift_lock_u(.triple_wing_l), 0.50 as f32, 0.0001 as f32);
+    try test.expectApproxEqual(swift_lock_u(.triple_wing_r), 0.56 as f32, 0.0001 as f32);
+
+    sp_tl := SwiftFlightSpec{ origin_cell = origin, target_cell = target, u = 0.44, variant = .triple_leader };
+    sp_wl := SwiftFlightSpec{ origin_cell = origin, target_cell = target, u = 0.44, variant = .triple_wing_l };
+    sp_wr := SwiftFlightSpec{ origin_cell = origin, target_cell = target, u = 0.44, variant = .triple_wing_r };
+    g_tl := swift_ground_pos(*sp_tl, 0.44);
+    g_wl := swift_ground_pos(*sp_wl, 0.44);
+    g_wr := swift_ground_pos(*sp_wr, 0.44);
+    try test.expect(g_tl.distance(g_wl) > 1.5 and g_wl.distance(g_wr) > 1.5 and g_wr.distance(g_tl) > 1.5);
+    try test.expectEqual(swift_ground_pos(*sp_wl, 0.92), Point{ x = 6.5, y = 2.5 });
+
+    try test.expectApproxEqual(swift_flight_duration(.standard), SWIFT_FLIGHT_DUR, 0.0001 as f32);
+    try test.expectApproxEqual(swift_flight_duration(.guided_rocket), SWIFT_FLIGHT_DUR, 0.0001 as f32);
+    try test.expectApproxEqual(swift_flight_duration(.guided_bomb), SWIFT_BOMB_FLIGHT_DUR, 0.0001 as f32);
+    try test.expectApproxEqual(swift_altitude(.guided_bomb, 0.48), 3.0 as f32, 0.001 as f32);
+
+    sp_gr_v := SwiftFlightSpec{ origin_cell = origin, target_cell = target, u = 0.78, variant = .guided_rocket, blast_axis_v = true };
+    sp_gr_h := SwiftFlightSpec{ origin_cell = origin, target_cell = target, u = 0.78, variant = .guided_rocket, blast_axis_v = false };
+    p_gr_v := swift_eval_pose(*sp_gr_v);
+    p_gr_h := swift_eval_pose(*sp_gr_h);
+    try test.expect(math.abs(math.sin(p_gr_v.yaw)) < 0.01);
+    try test.expect(math.abs(math.cos(p_gr_h.yaw)) < 0.01);
+
+    bank := SwiftMeshBank{};
+    palette : [GPU_MAX_BONES]BoneMatrix = ---;
+    tree := RenderTree.init();
+    defer tree.deinit();
+    rc := RenderContext.init(*tree);
+    tray_clip := Frame.make(10.0, 170.0, cs * 8.0 + 20.0, cs * 8.0 + 20.0);
+
+    variants : [5]SwiftVariant = .[ .standard, .triple_leader, .guided_rocket, .guided_bomb, .standard ];
+    us : [5]f32 = .[ 0.48, 0.41, 0.78, 0.72, 0.95 ];
+    for k in 0..5 {
+        sp := SwiftFlightSpec{
+            origin_cell = origin,
+            target_cell = target,
+            u = us[k],
+            variant = variants[k],
+            blast_axis_v = true,
+            slot_idx = k,
+        };
+        pose := swift_eval_pose(*sp);
+        swift_fill_bones(*pose, k, *palette, true);
+        pp := swift_proj_params(board_origin, cs, 390.0, 844.0, *pose, 1.0, k);
+        base := k * SWIFT_BONES_PER_BIRD;
+        bird_bones := palette[base..base + SWIFT_BONES_PER_BIRD];
+
+        swift_draw_shadow(*rc, board_origin, cs, *pose, 1.0, tray_clip);
+        swift_draw_reticle(*rc, board_origin, cs, *sp);
+        if pose.visible {
+            swift_draw_mesh(*rc, *bank, bird_bones, pp, k, variants[k], false);
+        }
+        swift_draw_overlays(*rc, board_origin, cs, 390.0, 844.0, *sp, *pose, bird_bones, pp);
+    }
+
+    swift_draw_turntable(*rc, *bank, *palette, Frame.make(20.0, 20.0, 120.0, 120.0), 390.0, 844.0, 0.4, 0.1, 0.0, 0, .standard, false, true, false);
+    swift_draw_turntable(*rc, *bank, *palette, Frame.make(160.0, 20.0, 120.0, 120.0), 390.0, 844.0, 0.0, 0.0, 0.0, 1, .guided_bomb, false, true, true);
+    try test.expect(tree.nodes.len > 500);
+}
+
+@test("swift3d tints, apex dorsal rim, climb roll cap, and triple seeker orbit and C1 peel hold") {
+    gold_want := Color.rgb(0xFF, 0xC7, 0x5C);
+    std_want : [SWIFT_MAT_COUNT]Color = .[
+        Color.rgb(0xF7, 0xF3, 0xFF),
+        Color.rgb(0xA8, 0xDC, 0xFF),
+        Color.rgb(0x7F, 0xEF, 0xE3),
+        Color.rgb(0x5C, 0x9E, 0xFF),
+        gold_want,
+    ];
+    rocket_want : [SWIFT_MAT_COUNT]Color = .[
+        Color.rgb(0xF5, 0xEC, 0xFF),
+        Color.rgb(0xD0, 0xBA, 0xFF),
+        Color.rgb(0xB7, 0x9C, 0xFF),
+        Color.rgb(0x8F, 0x6E, 0xE8),
+        gold_want,
+    ];
+    bomb_want : [SWIFT_MAT_COUNT]Color = .[
+        Color.rgb(0x88, 0x74, 0xB2),
+        Color.rgb(0x5F, 0x4B, 0x8E),
+        Color.rgb(0x4B, 0x39, 0x78),
+        Color.rgb(0x3A, 0x2A, 0x66),
+        gold_want,
+    ];
+
+    for m in 0..SWIFT_MAT_COUNT {
+        c_std := swift_material_tint(m, .standard);
+        c_rkt := swift_material_tint(m, .guided_rocket);
+        c_bmb := swift_material_tint(m, .guided_bomb);
+        try test.expectEqual(c_std, std_want[m]);
+        try test.expectEqual(c_rkt, rocket_want[m]);
+        try test.expectEqual(c_bmb, bomb_want[m]);
+        if m != SWIFT_MAT_GOLD {
+            try test.expect(c_rkt != c_std and c_bmb != c_std and c_rkt != c_bmb);
+        }
+    }
+    all_variants : [6]SwiftVariant = .[
+        .standard, .triple_leader, .triple_wing_l, .triple_wing_r, .guided_rocket, .guided_bomb,
+    ];
+    for v in all_variants {
+        try test.expectEqual(swift_material_tint(SWIFT_MAT_GOLD, v), gold_want);
+    }
+
+    board_origin := Point{ x = 20.0, y = 180.0 };
+    cs : f32 = 44.0;
+    palette : [GPU_MAX_BONES]BoneMatrix = ---;
+    apex_variants : [2]SwiftVariant = .[ .standard, .guided_bomb ];
+    for v in apex_variants {
+        sp := SwiftFlightSpec{
+            origin_cell = th.cell(1, 6),
+            target_cell = th.cell(6, 1),
+            u = 0.48,
+            variant = v,
+        };
+        pose := swift_eval_pose(*sp);
+        swift_fill_bones(*pose, 0, *palette, true);
+        pp := swift_proj_params(board_origin, cs, 390.0, 844.0, *pose, 1.0, 0);
+        lm := swift_compute_landmarks(palette[0..SWIFT_BONES_PER_BIRD], pp);
+        try test.expect(math.abs(lm.dorsal_z) >= 0.45);
+    }
+
+    diags : [4][2]Cell = .[
+        .[ th.cell(1, 6), th.cell(6, 1) ],
+        .[ th.cell(6, 6), th.cell(1, 1) ],
+        .[ th.cell(1, 1), th.cell(6, 6) ],
+        .[ th.cell(6, 1), th.cell(1, 6) ],
+    ];
+    climb_roll_lim : f32 = 40.0 * math.DEG2RAD + 0.001;
+    for d in diags {
+        for step in 0..=27 {
+            u := 0.07 + (step as f32) * 0.01;
+            sp := SwiftFlightSpec{ origin_cell = d[0], target_cell = d[1], u = u, variant = .standard };
+            pose := swift_eval_pose(*sp);
+            try test.expect(math.abs(pose.roll) <= climb_roll_lim);
+        }
+    }
+
+    triple_vars : [3]SwiftVariant = .[ .triple_leader, .triple_wing_l, .triple_wing_r ];
+    triple_peels : [3]f32 = .[ 0.55, 0.57, 0.59 ];
+    triple_targets : [3]Cell = .[ th.cell(6, 1), th.cell(1, 2), th.cell(5, 6) ];
+    t_origin := th.cell(3, 4);
+    orbit_roll_lim : f32 = 20.0 * math.DEG2RAD + 0.001;
+
+    for step in 0..=11 {
+        u := 0.44 + (step as f32) * 0.01;
+        pts : [3]Point = ---;
+        for k in 0..3 {
+            sp := SwiftFlightSpec{
+                origin_cell = t_origin,
+                target_cell = triple_targets[k],
+                u = u,
+                variant = triple_vars[k],
+            };
+            pose := swift_eval_pose(*sp);
+            try test.expect(math.abs(pose.roll) <= orbit_roll_lim);
+            pts[k] = Point{ x = pose.gx, y = pose.gy };
+        }
+        cx := (pts[0].x + pts[1].x + pts[2].x) / 3.0;
+        cy := (pts[0].y + pts[1].y + pts[2].y) / 3.0;
+        center := Point{ x = cx, y = cy };
+        for k in 0..3 {
+            try test.expectApproxEqual(pts[k].distance(center), 1.2 as f32, 0.02 as f32);
+        }
+    }
+
+    eps : f32 = 0.0005;
+    for k in 0..3 {
+        sp := SwiftFlightSpec{
+            origin_cell = t_origin,
+            target_cell = triple_targets[k],
+            u = triple_peels[k],
+            variant = triple_vars[k],
+        };
+        peel := triple_peels[k];
+        pm := swift_ground_pos(*sp, peel);
+        p_lo := swift_ground_pos(*sp, peel - eps);
+        p_hi := swift_ground_pos(*sp, peel + eps);
+        vx_lo := (pm.x - p_lo.x) / eps;
+        vy_lo := (pm.y - p_lo.y) / eps;
+        vx_hi := (p_hi.x - pm.x) / eps;
+        vy_hi := (p_hi.y - pm.y) / eps;
+        try test.expectApproxEqual(vx_lo, vx_hi, 0.05 as f32);
+        try test.expectApproxEqual(vy_lo, vy_hi, 0.05 as f32);
+    }
+}

@@ -36,6 +36,9 @@ inline match @host.os {
         @import "modules/platform/jni_env.sx";
         @import "src/audio/audio_android.sx";
         private gAndroidPlat : *AndroidPlatform = null;
+        private g_android_scene : ?string = null;
+        private g_android_time : ?f32 = null;
+        private g_android_annotate : bool = false;
 
         private FilesContext :: @JniClass("android/content/Context") @extern() {
             getFilesDir :: (self: *Self) -> *JFile;
@@ -50,6 +53,7 @@ inline match @host.os {
 @import "src/game/board_anim.sx";
 @import "src/game/board_fx.sx";
 @import "src/game/gem_anim.sx";
+@import "src/game/swift3d.sx";
 @import "src/game/swipe.sx";
 @import "src/audio/audio.sx";
 @import "src/audio/haptics.sx";
@@ -70,6 +74,14 @@ private CLEAR_G :f32: 0.733;
 private CLEAR_B :f32: 0.933;
 private CLEAR_COLOR :: ClearColor{ r = CLEAR_R, g = CLEAR_G, b = CLEAR_B, a = 1.0 };
 
+private CaptureViewMode :: enum {
+    normal;
+    specimen_f1;
+    turntable_b1;
+    realsize_b2;
+    compare_b3;
+}
+
 private g_plat : ?Platform = null;
 private g_delta_time : f32 = 0.016;
 private g_viewport_w : f32 = 800.0;
@@ -84,6 +96,11 @@ private g_glyphs : *GlyphCache = null;
 private FPS_DT_SMOOTH :f32: 0.9;
 private g_fps_on : bool = false;
 private g_fps_avg_dt : f32 = 0.016;
+private g_show_frame_ms : bool = false;
+private g_last_frame_ms : f32 = 0.0;
+private g_last_skinned_draws : i64 = 0;
+private g_last_path_count : i64 = 0;
+private g_x1_frames : i64 = 0;
 
 inline match @host.os {
     case .ios:     { private g_metal_gpu : *MetalGPU = null; }
@@ -98,10 +115,17 @@ private g_sel    : *BoardSelection = null;
 private g_drag   : *DragInput      = null;
 private g_anim   : *BoardAnim      = null;
 private g_fx     : *BoardFx        = null;
-private g_fxassets : *BoardFxAssets = null;
 private g_motion : *GemMotion      = null;
 private g_orient : *OrientAnim     = null;
 private g_ripples : *TouchRipples  = null;
+
+private g_hitstop : HitStopState;
+private g_rumble  : RumbleState;
+
+private g_swift_bank      : *SwiftMeshBank = null;
+private g_swift_palette   : [GPU_MAX_BONES]BoneMatrix;
+private g_swift_gpu_ready : bool = false;
+private g_swift_state     : *SwiftRenderState = null;
 
 private g_map_state : *MapState = null;
 private g_map_seeded : bool = false;
@@ -111,6 +135,14 @@ private g_anim_prev_active : bool = false;
 private g_round_sfx_fired : i64 = 0;
 private g_sfx_wave_round : ?i64 = null;
 private g_sfx_wave_last : i64 = 0;
+private g_pair_hitstop_fired : bool = false;
+private g_event_fx_round : ?i64 = null;
+private g_event_impact_fired : [64]bool;
+private g_fall_land_round : ?i64 = null;
+private g_fall_land_stamped : [BOARD_CELLS]bool;
+private g_link_sfx_round : ?i64 = null;
+private g_link_sfx_fired : [64]bool;
+
 private g_banner_prev_up : bool = false;
 private g_banner_since : ?f32 = null;
 private g_banner_stars_played : i64 = 0;
@@ -119,12 +151,26 @@ private g_banner_skip_pointer : ?u64 = null;
 private g_session : *Session = null;
 private g_applied_seq : ?i64 = null;
 private g_capture : bool = false;
+private g_capture_mode : CaptureViewMode = .normal;
 
 private TRANS_DUR :f32: 0.60;
 private g_trans_dir : SlideDir = .idle;
 private g_trans_t0 : f32 = 0.0;
 private g_prev_in_menu : bool = true;
 private g_pending_unlock_level : ?i64 = null;
+
+private reset_move_trackers :: () {
+    g_round_sfx_fired = 0;
+    g_sfx_wave_round = null;
+    g_sfx_wave_last = 0;
+    g_pair_hitstop_fired = false;
+    g_event_fx_round = null;
+    mem.fill(g_event_impact_fired, false);
+    g_fall_land_round = null;
+    mem.fill(g_fall_land_stamped, false);
+    g_link_sfx_round = null;
+    mem.fill(g_link_sfx_fired, false);
+}
 
 private start_level :: (i: i64) {
     lv := level(i);
@@ -133,11 +179,16 @@ private start_level :: (i: i64) {
     g_drag.init();
     g_anim.init();
     g_fx.clear();
+    g_fx.arch.reset(0, lv.t1, lv.t2, lv.t3);
+    g_hitstop.reset();
+    g_rumble.reset();
     g_motion.reset_landings();
+    if g_swift_state != null {
+        g_swift_state.active_slots = 0;
+        g_swift_state.extra_count = 0;
+    }
     g_anim_prev_active = false;
-    g_round_sfx_fired = 0;
-    g_sfx_wave_round = null;
-    g_sfx_wave_last = 0;
+    reset_move_trackers();
     g_banner_prev_up = false;
     g_banner_since = null;
     g_banner_stars_played = 0;
@@ -192,12 +243,192 @@ private round_max_wave :: (rd: *AnimRound) -> i64 {
 
 private round_max_ready_wave :: (rd: *AnimRound, clear_elapsed: f32) -> i64 {
     max_w : i64 = 0;
-    for *ev in rd.events {
-        if ev.wave > max_w and clear_elapsed >= wave_start_offset(ev.wave, ev.kind == .finale_convert) {
+    for *ev, ei in rd.events, 0.. {
+        if ev.wave > max_w and clear_elapsed >= event_start_time(rd, ei) {
             max_w = ev.wave;
         }
     }
     max_w
+}
+
+private step_board_simulation :: (real_dt: f32, play_audio: bool) {
+    if real_dt <= 0.0 return;
+    if g_motion != null { g_motion.clock += real_dt; }
+    clock := if g_motion != null then g_motion.clock else 0.0;
+
+    g_rumble.tick(real_dt);
+    board_dt := g_hitstop.advance(real_dt);
+
+    if g_anim != null and g_anim.active {
+        prev_e := g_anim.elapsed;
+        g_anim.tick(board_dt);
+        cur_e := g_anim.elapsed;
+        mv := *g_anim.move;
+
+        if mv.legal and mv.pair_combo != null and mv.pair_combo != .bomb_bomb and !g_pair_hitstop_fired and cur_e >= PAIR_FOREPLAY_DUR {
+            g_pair_hitstop_fired = true;
+            origin_idx := Board.idx(mv.b.col, mv.b.row);
+            g_hitstop.trigger(HITSTOP_PAIR_DUR, origin_idx);
+            dx := (mv.b.col - mv.a.col) as f32;
+            dy := (mv.b.row - mv.a.row) as f32;
+            if dx == 0.0 and dy == 0.0 { dx = 1.0; }
+            amp := event_rumble_amp(.bomb, mv.pair_combo);
+            g_rumble.trigger(amp, dx, dy);
+        }
+
+        for *rd, k in mv.rounds, 0.. {
+            t_round := round_start_time(mv, k);
+            cdur := round_clear_dur(rd);
+            t_fall := t_round + cdur;
+            t_end := t_fall + round_fall_dur(rd);
+
+            if cur_e < t_round continue;
+
+            if g_event_fx_round != k and prev_e <= t_fall {
+                g_event_fx_round = k;
+                mem.fill(g_event_impact_fired, false);
+                g_link_sfx_round = k;
+                mem.fill(g_link_sfx_fired, false);
+            }
+
+            if g_event_fx_round == k {
+                clear_e := cur_e - t_round;
+                for *ev, ei in rd.events, 0.. {
+                    if ei >= 64 break;
+                    if g_event_impact_fired[ei] continue;
+                    ev_t0 := event_start_time(rd, ei);
+                    ev_dur := event_duration(rd, ev);
+                    trigger_at := match ev.kind {
+                        case .bomb:           ev_t0 + 0.110;
+                        case .mega_bomb:      ev_t0 + 0.180;
+                        case .rocket_h:       ev_t0 + 0.050;
+                        case .rocket_v:       ev_t0 + 0.050;
+                        case .rocket_cross:   ev_t0 + 0.050;
+                        case .mega_cross:     ev_t0 + 0.050;
+                        case .seeker_flight:  ev_t0 + 0.92 * ev_dur;
+                        case .disco_beams:    ev_t0 + 0.420;
+                        case .disco_wipe:     ev_t0 + 0.040;
+                        case .finale_convert: ev_t0;
+                    };
+                    if clear_e >= trigger_at {
+                        g_event_impact_fired[ei] = true;
+                        oc := (ev.origin % BOARD_COLS) as f32;
+                        orow := (ev.origin / BOARD_COLS) as f32;
+                        match ev.kind {
+                            case .bomb: {
+                                g_hitstop.trigger(HITSTOP_BOMB_DUR, ev.origin);
+                                g_rumble.trigger(RUMBLE_NIGHTBLOOM, 0.707, 0.707);
+                                if g_motion != null {
+                                    g_motion.stamp_knockback(oc, orow, KNOCK_NIGHTBLOOM_R, KNOCK_NIGHTBLOOM_PEAK, clock);
+                                }
+                            }
+                            case .mega_bomb: {
+                                g_hitstop.trigger(HITSTOP_MEGA_BOMB_DUR, ev.origin);
+                                g_rumble.trigger(RUMBLE_MEGA, 0.707, 0.707);
+                                if g_motion != null {
+                                    g_motion.stamp_knockback(oc, orow, KNOCK_MEGA_BOMB_R, KNOCK_NIGHTBLOOM_PEAK, clock);
+                                }
+                            }
+                            case .rocket_h: {
+                                g_rumble.trigger(RUMBLE_STARLANCE, 1.0, 0.0);
+                            }
+                            case .rocket_v: {
+                                g_rumble.trigger(RUMBLE_STARLANCE, 0.0, 1.0);
+                            }
+                            case .rocket_cross: {
+                                g_rumble.trigger(RUMBLE_PAIR, 0.707, 0.707);
+                            }
+                            case .mega_cross: {
+                                g_rumble.trigger(RUMBLE_MEGA, 0.707, 0.707);
+                            }
+                            case .disco_beams: {
+                                g_rumble.trigger(RUMBLE_NIGHTBLOOM, 0.8, 0.6);
+                            }
+                            case .disco_wipe: {
+                                g_rumble.trigger(RUMBLE_MEGA, 0.707, 0.707);
+                            }
+                            case .seeker_flight: {
+                                if tgt := ev.target {
+                                    tc := (tgt % BOARD_COLS) as f32;
+                                    trow := (tgt / BOARD_COLS) as f32;
+                                    g_hitstop.trigger(HITSTOP_SWIFT_DUR, tgt);
+                                    g_rumble.trigger(RUMBLE_STARLANCE, tc - oc, trow - orow);
+                                    if g_motion != null {
+                                        g_motion.stamp_knockback(tc, trow, KNOCK_SWIFT_R, KNOCK_SWIFT_PEAK, clock);
+                                    }
+                                }
+                            }
+                            case .finale_convert: {}
+                        }
+                    }
+                }
+
+                if play_audio and g_link_sfx_round == k {
+                    for *ls, li in rd.link_scores, 0.. {
+                        if li >= 64 break;
+                        if g_link_sfx_fired[li] continue;
+                        wt := round_wave_start_time(rd, ls.wave);
+                        if clear_e >= wt {
+                            g_link_sfx_fired[li] = true;
+                            if ls.link >= 2 and !rd.is_finale {
+                                sfx_cascade(ls.link - 1);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if cur_e >= t_fall {
+                if g_fall_land_round != k and prev_e <= t_end {
+                    g_fall_land_round = k;
+                    mem.fill(g_fall_land_stamped, false);
+                }
+                if g_fall_land_round == k {
+                    for cell in 0..BOARD_CELLS {
+                        if g_fall_land_stamped[cell] continue;
+                        if rd.after[cell] == .empty continue;
+                        row := cell / BOARD_COLS;
+                        dist := row - rd.src[cell];
+                        if dist <= 0 {
+                            g_fall_land_stamped[cell] = true;
+                            continue;
+                        }
+                        lt := move_cell_land_time(mv, k, cell);
+                        if cur_e >= lt {
+                            g_fall_land_stamped[cell] = true;
+                            vel := cell_fall_impact_vel(dist as f32);
+                            col := cell % BOARD_COLS;
+                            if g_motion != null {
+                                g_motion.stamp_land_vel_at(col, row, vel, clock - (cur_e - lt));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if g_fx != null {
+        g_fx.tick_split(real_dt, board_dt);
+        if g_board != null {
+            g_fx.arch.sync_thresholds(g_board.target_score, g_board.target_2, g_board.target_3);
+            if (g_anim == null or !g_anim.active) and !g_fx.has_active() and !g_fx.arch.score_rolling {
+                if g_fx.arch.target_score != g_board.score {
+                    g_fx.arch.snap_to_score(g_board.score);
+                }
+            }
+        }
+    }
+}
+
+private advance_capture_to :: (target_s: f32) {
+    if target_s <= 0.0 return;
+    rem := target_s;
+    while rem > 0.00001 {
+        h := math.min(rem, 1.0 / 120.0);
+        step_board_simulation(h, false);
+        rem -= h;
+    }
 }
 
 private commit_board_action :: (act: MoveAction) {
@@ -211,14 +442,13 @@ private commit_board_action :: (act: MoveAction) {
     };
     play_match := is_swap and mv.pair_combo == null
         and (mv.rounds.len == 0 or mv.rounds.items[0].events.len == 0);
-    g_round_sfx_fired = 0;
-    g_sfx_wave_round = null;
-    g_sfx_wave_last = 0;
+    reset_move_trackers();
     if g_anim != null {
         g_anim.begin(mv);
         if g_fx != null { g_fx.begin(*g_anim.move); }
-    } else if reshuffled {
-        sfx_shuffle();
+    } else {
+        mv.deinit();
+        if reshuffled { sfx_shuffle(); }
     }
     if legal {
         if is_swap { sfx_swap(); }
@@ -242,6 +472,51 @@ private commit_board_action :: (act: MoveAction) {
 private build_app :: (root_frame: Frame) -> AppSlide {
     fps : f32 = if g_fps_avg_dt > 0.0 then 1.0 / g_fps_avg_dt else 0.0;
     clock : f32 = if g_motion != null then g_motion.clock else 0.0;
+
+    if g_capture_mode != .normal {
+        pages := List(SlidePage){};
+        board_update_orient(g_orient, root_frame, g_safe_insets, clock);
+        match g_capture_mode {
+            case .specimen_f1: {
+                pages.append(SlidePage{
+                    view = FontSpecimenView{ assets = g_assets, safe = g_safe_insets },
+                    clip = null,
+                });
+            }
+            case .turntable_b1: {
+                pages.append(SlidePage{
+                    view = SwiftTurntableView{ swift_state = g_swift_state, safe = g_safe_insets },
+                    clip = null,
+                });
+            }
+            case .realsize_b2: {
+                pages.append(SlidePage{
+                    view = SwiftRealSizeView{
+                        assets = g_assets,
+                        swift_state = g_swift_state,
+                        lay = g_orient.disp_layout,
+                        safe = g_safe_insets,
+                    },
+                    clip = null,
+                });
+            }
+            case .compare_b3: {
+                pages.append(SlidePage{
+                    view = SwiftSwapCompareView{
+                        assets = g_assets,
+                        swift_state = g_swift_state,
+                        lay = g_orient.disp_layout,
+                        safe = g_safe_insets,
+                        anim_time = clock,
+                    },
+                    clip = null,
+                });
+            }
+            else: {}
+        }
+        return AppSlide{ pages = pages };
+    }
+
     t : f32 = 1.0;
     if g_trans_dir != .idle {
         t = (clock - g_trans_t0) / TRANS_DUR;
@@ -280,11 +555,19 @@ private build_app :: (root_frame: Frame) -> AppSlide {
         board_update_orient(g_orient, board_frame, g_safe_insets, clock);
         b_age : f32 = 0.0;
         if s := g_banner_since { b_age = math.max(0.0, clock - s); }
+        readout_opt : ?FrameReadout = if g_show_frame_ms
+            then FrameReadout{
+                frame_ms = g_last_frame_ms,
+                skinned_draws = g_last_skinned_draws,
+                path_count = g_last_path_count,
+            }
+            else null;
         pages.append(SlidePage{
             view = build_board_screen(
-                g_board, g_assets, g_sel, g_anim, g_fx, g_fxassets, g_motion, g_orient,
+                g_board, g_assets, g_sel, g_anim, g_fx, g_motion, g_orient,
                 g_safe_insets, g_session, g_fps_on, fps,
-                board_frame, !sliding and !g_session.in_menu, b_age, g_drag, g_ripples),
+                board_frame, !sliding and !g_session.in_menu, b_age, g_drag, g_ripples,
+                *g_hitstop, *g_rumble, g_swift_state, readout_opt),
             clip = if sliding then board_frame else null,
         });
     }
@@ -422,10 +705,26 @@ private board_gesture :: (ev: *InputEvent) -> bool {
     false
 }
 
-private env_is_set :: (name: string) -> bool {
+private env_nonempty :: (name: string) -> ?string {
     if v := process.env(name) {
+        if v.len > 0 return v;
+        context.allocator.free(v);
+    }
+    null
+}
+
+private env_is_set :: (name: string) -> bool {
+    if v := env_nonempty(name) {
         context.allocator.free(v);
         return true;
+    }
+    false
+}
+
+private env_flag_on :: (name: string) -> bool {
+    if v := env_nonempty(name) {
+        defer context.allocator.free(v);
+        return (strconv.parseInt(i64, v) catch 0) != 0;
     }
     false
 }
@@ -454,6 +753,9 @@ private illegal_swaps :: (board: *Board) -> List(Swap) {
 }
 
 private render_scene :: () {
+    if g_swift_gpu_ready and g_swift_state != null and g_swift_state.active_slots > 0 {
+        g_renderer.setBonePalette(g_swift_palette[0..SWIFT_TOTAL_BONES]);
+    }
     g_renderer.begin(g_viewport_w, g_viewport_h, g_glyphs.textureId());
     g_renderer.process(*g_root.snapshot.scene);
     g_glyphs.uploadAtlasToGpu();
@@ -462,6 +764,7 @@ private render_scene :: () {
 
 private frame :: () {
     plat := g_plat ?? return;
+    t_frame_start := time.monoNs();
 
     inline if @host.os == .android {
         pw := gAndroidPlat.pixelW;
@@ -626,58 +929,15 @@ private frame :: () {
         android_audio_watchdog(g_delta_time);
     }
 
-    if g_motion != null and !g_motion.pinned {
+    pinned := g_motion != null and g_motion.pinned;
+
+    if g_session.in_menu and g_motion != null and !pinned {
         g_motion.clock += g_delta_time;
-    }
-    clock := if g_motion != null then g_motion.clock else 0.0;
-
-    if g_session.in_menu != g_prev_in_menu {
-        g_map_state.dragging = false;
-        g_map_state.drag_moved = 0.0;
-        g_map_state.pointer = null;
-        g_drag.clear();
-        g_sel.clear();
-        g_banner_skip_pointer = null;
-
-        g_trans_dir = if g_session.in_menu then .to_menu else .to_game;
-        g_trans_t0 = clock;
-        g_prev_in_menu = g_session.in_menu;
-        if g_session.in_menu {
-            g_anim.init();
-            g_fx.clear();
-            g_anim_prev_active = false;
-            g_round_sfx_fired = 0;
-            g_sfx_wave_round = null;
-            g_sfx_wave_last = 0;
-            g_banner_prev_up = true;
-            if u := g_session.just_unlocked_level {
-                g_pending_unlock_level = u;
-                g_session.just_unlocked_level = null;
-            }
-            g_map_state.focus_level(g_session.level, root_frame, true);
-        } else {
-            g_pending_unlock_level = null;
-            if g_orient != null { g_orient.seeded = false; }
-        }
-    }
-
-    if g_trans_dir != .idle and (clock - g_trans_t0) / TRANS_DUR >= 1.0 {
-        g_trans_dir = .idle;
-    }
-
-    if g_session.in_menu and g_trans_dir == .idle {
-        if u := g_pending_unlock_level {
-            g_pending_unlock_level = null;
-            g_map_state.begin_unlock_anim(u, clock, root_frame);
-            sfx_unlock();
-            if !g_capture { haptic_success(); }
-        }
     }
 
     if !g_session.in_menu {
-        if g_motion == null or !g_motion.pinned {
-            if g_anim != null { g_anim.tick(g_delta_time); }
-            if g_fx != null { g_fx.tick(g_delta_time); }
+        if !pinned {
+            step_board_simulation(g_delta_time, true);
         }
 
         if g_anim != null and (g_anim.active or g_anim_prev_active) and g_anim.move.rounds.len > 0 {
@@ -698,9 +958,6 @@ private frame :: () {
                 ridx := g_round_sfx_fired;
                 g_round_sfx_fired += 1;
                 rd : *AnimRound = *g_anim.move.rounds.items[ridx];
-                if ridx >= 1 and !rd.is_finale {
-                    sfx_cascade(ridx);
-                }
                 if !round_has_finale_convert(rd) {
                     has_spawn := false;
                     for ci in 0..BOARD_CELLS {
@@ -729,17 +986,9 @@ private frame :: () {
             if !g_anim.active { g_sfx_wave_round = null; }
         }
 
-        if g_motion != null and g_anim != null {
+        if g_anim != null {
             if g_anim_prev_active and !g_anim.active {
                 mv := *g_anim.move;
-                total := g_anim.total();
-                last := mv.rounds.len - 1;
-                for i in 0..BOARD_CELLS {
-                    if m := delivering_round(mv, i, last) {
-                        col := i % BOARD_COLS;
-                        g_motion.stamp_land_at(i, g_motion.clock - (total - move_round_land_time(mv, m, col)));
-                    }
-                }
                 if mv.reshuffled { sfx_shuffle(); }
                 if mv.legal and level_status(g_board) == .in_progress {
                     rem := g_board.moves_remaining();
@@ -748,7 +997,54 @@ private frame :: () {
             }
             g_anim_prev_active = g_anim.active;
         }
+    }
 
+    clock := if g_motion != null then g_motion.clock else 0.0;
+
+    if g_session.in_menu != g_prev_in_menu {
+        g_map_state.dragging = false;
+        g_map_state.drag_moved = 0.0;
+        g_map_state.pointer = null;
+        g_drag.clear();
+        g_sel.clear();
+        g_banner_skip_pointer = null;
+
+        g_trans_dir = if g_session.in_menu then .to_menu else .to_game;
+        g_trans_t0 = clock;
+        g_prev_in_menu = g_session.in_menu;
+        if g_session.in_menu {
+            g_anim.init();
+            g_fx.clear();
+            g_hitstop.reset();
+            g_rumble.reset();
+            g_anim_prev_active = false;
+            reset_move_trackers();
+            g_banner_prev_up = true;
+            if u := g_session.just_unlocked_level {
+                g_pending_unlock_level = u;
+                g_session.just_unlocked_level = null;
+            }
+            g_map_state.focus_level(g_session.level, root_frame, true);
+        } else {
+            g_pending_unlock_level = null;
+            if g_orient != null { g_orient.seeded = false; }
+        }
+    }
+
+    if g_trans_dir != .idle and (clock - g_trans_t0) / TRANS_DUR >= 1.0 {
+        g_trans_dir = .idle;
+    }
+
+    if g_session.in_menu and g_trans_dir == .idle {
+        if u := g_pending_unlock_level {
+            g_pending_unlock_level = null;
+            g_map_state.begin_unlock_anim(u, clock, root_frame);
+            sfx_unlock();
+            if !g_capture { haptic_success(); }
+        }
+    }
+
+    if !g_session.in_menu {
         // Win/lose persistence already ran at move commit; banner arrival triggers SFX and star reveal.
         banner_now := banner_up(g_board, g_anim);
         if banner_now and !g_banner_prev_up {
@@ -781,11 +1077,11 @@ private frame :: () {
         g_banner_prev_up = banner_now;
     }
 
-    if (g_session.in_menu or g_trans_dir != .idle) and (g_motion == null or !g_motion.pinned) {
+    if (g_session.in_menu or g_trans_dir != .idle) and !pinned {
         g_map_state.tick(g_delta_time, root_frame, clock);
     }
 
-    if g_motion == null or !g_motion.pinned {
+    if !pinned {
         gyro_tick(g_delta_time);
         if g_map_state != null {
             g_map_state.tick_charms(g_delta_time, gyro_gravity_angle(), gyro_rotation_z(), clock);
@@ -810,6 +1106,17 @@ private frame :: () {
         tree : View = app;
         g_root.commit(*tree);
         g_root.store.commitBuild();
+    }
+
+    if g_show_frame_ms {
+        sk_cnt : i64 = 0;
+        pa_cnt : i64 = 0;
+        for *node in g_root.snapshot.scene.nodes {
+            if node.type == .skinnedMesh { sk_cnt += 1; }
+            else if node.type == .fillPath or node.type == .strokePath { pa_cnt += 1; }
+        }
+        g_last_skinned_draws = sk_cnt;
+        g_last_path_count = pa_cnt;
     }
 
     inline match @host.os {
@@ -864,6 +1171,15 @@ private frame :: () {
         }
     }
     plat.endFrame();
+    g_last_frame_ms = ((time.monoNs() - t_frame_start) as f32) / 1000000.0;
+    if g_show_frame_ms {
+        g_x1_frames += 1;
+        if g_x1_frames == 2 {
+            tenths := (g_last_frame_ms * 10.0 + 0.5) as i64;
+            print("[X1] frame_ms={}.{} skinned_draws={} paths={}\n",
+                tenths / 10, tenths % 10, g_last_skinned_draws, g_last_path_count);
+        }
+    }
 }
 
 inline if @host.os == .android {
@@ -885,6 +1201,54 @@ inline if @host.os == .android {
                             dir := jniStringUtf8(context.jni, jpath as *void);
                             save_init_dir(dir);
                             context.allocator.free(dir);
+                            jniDeleteLocalRef(context.jni, jpath as *void);
+                        }
+                        jniDeleteLocalRef(context.jni, fdir as *void);
+                    }
+                    app_info := ctx.getApplicationInfo();
+                    debuggable := false;
+                    if app_info != null {
+                        // ApplicationInfo.FLAG_DEBUGGABLE = 0x2; release APKs ignore capture extras.
+                        debuggable = (jniIntField(context.jni, app_info as *void, "flags") & 2) != 0;
+                        jniDeleteLocalRef(context.jni, app_info as *void);
+                    }
+                    if debuggable {
+                        intent := a.getIntent();
+                        if intent != null {
+                            k_scene := jniString(context.jni, "m3te_scene") as *JString;
+                            v_scene := intent.getStringExtra(k_scene);
+                            jniDeleteLocalRef(context.jni, k_scene as *void);
+                            if v_scene != null {
+                                s := jniStringUtf8(context.jni, v_scene as *void);
+                                jniDeleteLocalRef(context.jni, v_scene as *void);
+                                if s.len > 0 {
+                                    if old := g_android_scene { context.allocator.free(old); }
+                                    g_android_scene = s;
+                                } else {
+                                    context.allocator.free(s);
+                                }
+                            }
+                            k_time := jniString(context.jni, "m3te_time") as *JString;
+                            v_time := intent.getStringExtra(k_time);
+                            jniDeleteLocalRef(context.jni, k_time as *void);
+                            if v_time != null {
+                                ts := jniStringUtf8(context.jni, v_time as *void);
+                                jniDeleteLocalRef(context.jni, v_time as *void);
+                                if ts.len > 0 {
+                                    g_android_time = strconv.parseFloat(f32, ts) catch 0.0;
+                                }
+                                context.allocator.free(ts);
+                            }
+                            k_ann := jniString(context.jni, "m3te_annotate") as *JString;
+                            v_ann := intent.getStringExtra(k_ann);
+                            jniDeleteLocalRef(context.jni, k_ann as *void);
+                            if v_ann != null {
+                                as_s := jniStringUtf8(context.jni, v_ann as *void);
+                                jniDeleteLocalRef(context.jni, v_ann as *void);
+                                g_android_annotate = (strconv.parseInt(i64, as_s) catch 0) != 0;
+                                context.allocator.free(as_s);
+                            }
+                            jniDeleteLocalRef(context.jni, intent as *void);
                         }
                     }
                 }
@@ -951,18 +1315,643 @@ private apply_demo_progress :: (sess: *Session, n_raw: i64) {
     sess.level = sess.frontier();
 }
 
+// Match-free Latin fill on Level 8; `reserve_red` omits red so scenes can place red targets cleanly.
+private fill_safe_l8_board :: (b: *Board, reserve_red: bool = false) {
+    pal5 : [5]Gem = .[ .orange, .yellow, .green, .blue, .purple ];
+    pal6 : [6]Gem = .[ .red, .orange, .yellow, .green, .blue, .purple ];
+    for r in 0..BOARD_ROWS {
+        for c in 0..BOARD_COLS {
+            if !b.is_active_cell(c, r) {
+                b.set(c, r, .empty);
+                continue;
+            }
+            if reserve_red {
+                b.set(c, r, pal5[(c + r * 2) % 5]);
+            } else {
+                b.set(c, r, pal6[(c + r * 2) % 6]);
+            }
+        }
+    }
+}
+
+private start_scene_move :: (act: MoveAction, skip_swap: bool, target_s: f32) {
+    mv := plan_and_commit_action(g_board, act);
+    reset_move_trackers();
+    g_anim.begin(mv);
+    g_fx.begin(*g_anim.move);
+    if skip_swap {
+        sdur := move_swap_dur(*g_anim.move);
+        if sdur > 0.0 {
+            g_anim.elapsed = sdur;
+            g_fx.elapsed = sdur;
+            g_pair_hitstop_fired = true;
+        }
+    }
+    advance_capture_to(target_s);
+}
+
+private print_scene_score_log :: (scene: string, mv: *AnimMove) {
+    print("[S4] scene={} awarded={} rounds={}\n", scene, mv.awarded, mv.rounds.len);
+    for *rd, k in mv.rounds, 0.. {
+        for *ls in rd.link_scores {
+            print("[S4]   round={} link={} M=x{} wave={} base={} raw={} points={} focal={} swift={}\n",
+                k, ls.link, ls.mult, ls.wave, ls.base_points, ls.raw_points, ls.points, ls.focal_cell, ls.swift_ev_idx != null);
+        }
+    }
+}
+
+private setup_scene_s1 :: (target_s: f32) {
+    start_level(8);
+    g_board.score_scale_x20 = SCORE_SCALE_UNIT;
+    g_board.rng = rng_seeded(0x6D337465);
+    fill_safe_l8_board(g_board, false);
+
+    // Explicit 6-round AnimMove keeps refill randomness out of the 6-pass 3-match cascade.
+    base_cells := g_board.cells;
+    rounds := List(AnimRound){};
+    cols_start : [6]i64 = .[ 0, 2, 4, 5, 4, 3 ];
+    colors     : [6]Gem = .[ .red, .orange, .yellow, .blue, .red, .orange ];
+    cur := base_cells;
+    total_pts : i64 = 0;
+
+    for pass in 0..6 {
+        c0 := cols_start[pass];
+        gem := colors[pass];
+        row : i64 = 7;
+        for dc in 0..3 {
+            cur[Board.idx(c0 + dc, row)] = gem;
+        }
+        before := cur;
+        cleared : [BOARD_CELLS]bool;
+        spawned : [BOARD_CELLS]Gem;
+        src : [BOARD_CELLS]i64;
+        for i in 0..BOARD_CELLS { src[i] = i / BOARD_COLS; }
+
+        for dc in 0..3 {
+            ci := Board.idx(c0 + dc, row);
+            cleared[ci] = true;
+            cur[ci] = .empty;
+        }
+
+        for dc in 0..3 {
+            col := c0 + dc;
+            top_r : i64 = 0;
+            while top_r < BOARD_ROWS and !g_board.is_active_cell(col, top_r) { top_r += 1; }
+            r := row;
+            while r > top_r {
+                cur[Board.idx(col, r)] = cur[Board.idx(col, r - 1)];
+                src[Board.idx(col, r)] = r - 1;
+                r -= 1;
+            }
+            cur[Board.idx(col, top_r)] = ((pass + col) % GEM_COUNT) as Gem;
+            src[Board.idx(col, top_r)] = top_r - 1;
+        }
+
+        link := pass + 1;
+        mult := link_multiplier(link);
+        pts := 60 * mult;
+        total_pts += pts;
+        ls := List(LinkScore){};
+        ls.append(LinkScore{
+            link = link,
+            mult = mult,
+            wave = 0,
+            base_points = 60,
+            raw_points = pts,
+            points = pts,
+            focal_cell = Board.idx(c0 + 1, row),
+        });
+        rounds.append(AnimRound{
+            before = before,
+            cleared = cleared,
+            spawned = spawned,
+            src = src,
+            after = cur,
+            depth = link,
+            score = pts,
+            is_finale = false,
+            events = List(SpecialEvent){},
+            link_scores = ls,
+        });
+    }
+
+    g_board.cells = cur;
+    g_board.score = total_pts;
+    g_board.moves_made = 1;
+    mv := AnimMove{
+        legal = true,
+        action = .swap(Swap{ a = Cell{ col = 0, row = 6 }, b = Cell{ col = 0, row = 7 } }),
+        a = Cell{ col = 0, row = 6 },
+        b = Cell{ col = 0, row = 7 },
+        pre = base_cells,
+        rounds = rounds,
+        final = cur,
+        awarded = total_pts,
+        pair_combo = null,
+        finale_triggered = false,
+        reshuffled = false,
+    };
+    reset_move_trackers();
+    g_anim.begin(mv);
+    g_fx.begin(*g_anim.move);
+    g_anim.elapsed = move_swap_dur(*g_anim.move);
+    g_fx.elapsed = g_anim.elapsed;
+    print_scene_score_log("S1", *g_anim.move);
+    advance_capture_to(target_s);
+}
+
+private setup_scene_s2 :: (target_s: f32) {
+    start_level(8);
+    g_board.score_scale_x20 = SCORE_SCALE_UNIT;
+    g_board.rng = rng_seeded(0x6D337465);
+    fill_safe_l8_board(g_board, true);
+
+    g_board.set(0, 2, .red);
+    g_board.set(0, 3, .red);
+    g_board.set(0, 4, .rocket_h);
+    g_board.set(1, 4, .red);
+    g_board.set(3, 4, .bomb);
+    g_board.set(5, 5, .rocket_v);
+
+    mv := plan_and_commit(g_board, Cell{ col = 1, row = 4 }, Cell{ col = 0, row = 4 });
+    reset_move_trackers();
+    g_anim.begin(mv);
+    g_fx.begin(*g_anim.move);
+    g_anim.elapsed = move_swap_dur(*g_anim.move);
+    g_fx.elapsed = g_anim.elapsed;
+    print_scene_score_log("S2", *g_anim.move);
+    advance_capture_to(target_s);
+}
+
+private setup_scene_s3 :: (target_s: f32, log_s4: bool = true) {
+    start_level(8);
+    g_board.rng = rng_seeded(0x6D337465);
+    fill_safe_l8_board(g_board, true);
+    g_board.set(3, 4, .disco);
+    g_board.set(4, 4, .bomb);
+
+    reds : [9]Cell = .[
+        .{ col = 0, row = 2 }, .{ col = 2, row = 2 }, .{ col = 5, row = 2 },
+        .{ col = 7, row = 2 }, .{ col = 1, row = 5 }, .{ col = 6, row = 5 },
+        .{ col = 0, row = 7 }, .{ col = 3, row = 7 }, .{ col = 7, row = 7 },
+    ];
+    for rc in reds { g_board.set(rc.col, rc.row, .red); }
+
+    mv := plan_and_commit(g_board, Cell{ col = 3, row = 4 }, Cell{ col = 4, row = 4 });
+    reset_move_trackers();
+    g_anim.begin(mv);
+    g_fx.begin(*g_anim.move);
+    sdur := move_swap_dur(*g_anim.move);
+    g_anim.elapsed = sdur;
+    g_fx.elapsed = sdur;
+    g_pair_hitstop_fired = true;
+    if log_s4 { print_scene_score_log("S3", *g_anim.move); }
+    advance_capture_to(target_s);
+}
+
+private apply_verification_scene :: (scene: string, sess: *Session, target_s: f32) {
+    g_motion.pinned = true;
+    g_motion.clock = 0.0;
+
+    if scene == "F1" {
+        sess.level = 8;
+        sess.in_menu = false;
+        g_capture_mode = .specimen_f1;
+        return;
+    }
+    if scene == "B1" {
+        sess.level = 8;
+        sess.in_menu = false;
+        g_capture_mode = .turntable_b1;
+        return;
+    }
+    if scene == "B2" {
+        sess.level = 8;
+        sess.in_menu = false;
+        g_capture_mode = .realsize_b2;
+        return;
+    }
+    if scene == "B3" {
+        sess.level = 8;
+        sess.in_menu = false;
+        g_motion.clock = target_s;
+        g_capture_mode = .compare_b3;
+        return;
+    }
+
+    sess.level = 8;
+    sess.in_menu = false;
+    g_applied_seq = sess.level_seq;
+
+    if scene == "F3" or scene == "F3_L15" {
+        f3_lvl : i64 = if scene == "F3_L15" then 15 else 8;
+        if slv := env_nonempty("M3TE_START_LEVEL") {
+            defer context.allocator.free(slv);
+            f3_lvl = math.clamp(strconv.parseInt(i64, slv) catch f3_lvl, 1, LEVEL_COUNT);
+        }
+        sess.level = f3_lvl;
+        start_level(f3_lvl);
+        lv := level(f3_lvl);
+        roll_target := lv.t1 + 450;
+        g_board.score = roll_target;
+        g_fx.arch.reset(0, lv.t1, lv.t2, lv.t3);
+        g_fx.arch.on_score_impact(roll_target, .p3, true);
+        advance_capture_to(target_s);
+        return;
+    }
+    if scene == "S1" { setup_scene_s1(target_s); return; }
+    if scene == "S2" { setup_scene_s2(target_s); return; }
+    if scene == "S3" { setup_scene_s3(target_s); return; }
+
+    if scene == "V1_L1" or scene == "V1_L5" {
+        start_level(8);
+        g_board.rng = rng_seeded(0x6D337465);
+        fill_safe_l8_board(g_board, true);
+        g_board.set(2, 4, .red);
+        g_board.set(3, 4, .red);
+        g_board.set(4, 3, .red);
+        mv := plan_and_commit(g_board, Cell{ col = 4, row = 3 }, Cell{ col = 4, row = 4 });
+        if scene == "V1_L5" and mv.rounds.len > 0 and mv.rounds.items[0].link_scores.len > 0 {
+            rd0 : *AnimRound = *mv.rounds.items[0];
+            ls0 : *LinkScore = *rd0.link_scores.items[0];
+            pts := scale_points(660, g_board.score_scale_x20);
+            delta := pts - ls0.points;
+            ls0.link = 5;
+            ls0.mult = 11;
+            ls0.base_points = 60;
+            ls0.raw_points = 660;
+            ls0.points = pts;
+            rd0.score += delta;
+            mv.awarded += delta;
+            g_board.score += delta;
+        }
+        reset_move_trackers();
+        g_anim.begin(mv);
+        g_fx.begin(*g_anim.move);
+        sdur := move_swap_dur(*g_anim.move);
+        g_anim.elapsed = sdur;
+        g_fx.elapsed = sdur;
+        advance_capture_to(target_s);
+        return;
+    }
+
+    if scene == "V2" {
+        start_level(8);
+        g_board.rng = rng_seeded(0x6D337465);
+        fill_safe_l8_board(g_board, false);
+        g_board.set(3, 4, .rocket_h);
+        start_scene_move(.activate(Board.idx(3, 4)), true, target_s);
+        return;
+    }
+    if scene == "V3_CROSS" {
+        start_level(8);
+        g_board.rng = rng_seeded(0x6D337465);
+        fill_safe_l8_board(g_board, false);
+        g_board.set(3, 4, .rocket_h);
+        g_board.set(4, 4, .rocket_v);
+        start_scene_move(.swap(Swap{ a = Cell{ col = 3, row = 4 }, b = Cell{ col = 4, row = 4 } }), true, target_s);
+        return;
+    }
+    if scene == "V3_MEGA" {
+        start_level(8);
+        g_board.rng = rng_seeded(0x6D337465);
+        fill_safe_l8_board(g_board, false);
+        g_board.set(3, 4, .rocket_h);
+        g_board.set(4, 4, .bomb);
+        start_scene_move(.swap(Swap{ a = Cell{ col = 3, row = 4 }, b = Cell{ col = 4, row = 4 } }), true, target_s);
+        return;
+    }
+    if scene == "V4" {
+        start_level(8);
+        g_board.rng = rng_seeded(0x6D337465);
+        fill_safe_l8_board(g_board, false);
+        g_board.set(3, 4, .bomb);
+        start_scene_move(.activate(Board.idx(3, 4)), true, target_s);
+        return;
+    }
+    if scene == "V5" {
+        start_level(8);
+        g_board.rng = rng_seeded(0x6D337465);
+        fill_safe_l8_board(g_board, false);
+        g_board.set(3, 4, .bomb);
+        g_board.set(4, 4, .bomb);
+        start_scene_move(.swap(Swap{ a = Cell{ col = 3, row = 4 }, b = Cell{ col = 4, row = 4 } }), true, target_s);
+        return;
+    }
+    if scene == "V6" {
+        start_level(8);
+        g_board.rng = rng_seeded(0x6D337465);
+        fill_safe_l8_board(g_board, true);
+        g_board.set(3, 4, .disco);
+        g_board.set(4, 4, .red);
+        reds : [8]Cell = .[
+            .{ col = 0, row = 2 }, .{ col = 2, row = 2 }, .{ col = 6, row = 2 },
+            .{ col = 1, row = 5 }, .{ col = 6, row = 5 }, .{ col = 0, row = 7 },
+            .{ col = 3, row = 7 }, .{ col = 7, row = 7 },
+        ];
+        for rc in reds { g_board.set(rc.col, rc.row, .red); }
+        start_scene_move(.swap(Swap{ a = Cell{ col = 3, row = 4 }, b = Cell{ col = 4, row = 4 } }), true, target_s);
+        return;
+    }
+    if scene == "V7" {
+        start_level(8);
+        g_board.rng = rng_seeded(0x6D337465);
+        fill_safe_l8_board(g_board, false);
+        g_board.set(3, 4, .disco);
+        g_board.set(4, 4, .disco);
+        start_scene_move(.swap(Swap{ a = Cell{ col = 3, row = 4 }, b = Cell{ col = 4, row = 4 } }), true, target_s);
+        return;
+    }
+    if scene == "V8" {
+        start_level(8);
+        g_board.rng = rng_seeded(0x6D337465);
+        fill_safe_l8_board(g_board, false);
+        g_board.set(3, 4, .rocket_h);
+        g_board.set(4, 4, .bomb);
+        start_scene_move(.swap(Swap{ a = Cell{ col = 3, row = 4 }, b = Cell{ col = 4, row = 4 } }), false, target_s);
+        return;
+    }
+    if scene == "V9" {
+        start_level(8);
+        g_board.rng = rng_seeded(0x6D337465);
+        fill_safe_l8_board(g_board, true);
+        g_board.set(3, 5, .bomb);
+        g_board.set(4, 5, .bomb);
+        mv := plan_and_commit_action(g_board, .activate(Board.idx(3, 5)));
+        if mv.rounds.len > 1 {
+            // Keep only the gravity-fall round so V9 isolates landing squash, ripple, and sparks cleanly.
+            for k in 1..mv.rounds.len { mv.rounds.items[k].deinit(); }
+            mv.rounds.len = 1;
+            mv.final = mv.rounds.items[0].after;
+            g_board.cells = mv.final;
+        }
+        reset_move_trackers();
+        g_anim.begin(mv);
+        g_fx.begin(*g_anim.move);
+        if g_anim.move.rounds.len > 0 {
+            t_fall := move_swap_dur(*g_anim.move) + round_clear_dur(*g_anim.move.rounds.items[0]);
+            g_anim.elapsed = t_fall;
+            g_fx.elapsed = t_fall;
+            g_fx.shards.len = 0;
+            g_fx.glints.len = 0;
+            g_fx.rings.len = 0;
+            g_fx.sparks.len = 0;
+            g_fx.hairlines.len = 0;
+            g_fx.popups.len = 0;
+            g_fx.motes.len = 0;
+            pw : i64 = 0;
+            for *cue in g_fx.pending {
+                if cue.at >= t_fall {
+                    g_fx.pending.items[pw] = cue.*;
+                    pw += 1;
+                }
+            }
+            g_fx.pending.len = pw;
+            // Anchor V9 capture time relative to the first heavy-drop landing (target_s = offset after landing).
+            land_ref : f32 = round_fall_dur(*g_anim.move.rounds.items[0]);
+            rd0 : *AnimRound = *g_anim.move.rounds.items[0];
+            for idx in 0..BOARD_CELLS {
+                if rd0.after[idx] == .empty continue;
+                row := idx / BOARD_COLS;
+                dist := row - rd0.src[idx];
+                if dist >= 3 {
+                    lt := cell_fall_land_offset(rd0.src[idx], row);
+                    if lt < land_ref { land_ref = lt; }
+                }
+            }
+            advance_capture_to(land_ref + target_s);
+            return;
+        }
+        advance_capture_to(target_s);
+        return;
+    }
+    if scene == "B4" {
+        start_level(8);
+        g_board.rng = rng_seeded(0x6D337465);
+        fill_safe_l8_board(g_board, false);
+        g_board.set(1, 6, .seeker);
+        mv := plan_and_commit_action(g_board, .activate(Board.idx(1, 6)));
+        if mv.rounds.len > 0 {
+            rd : *AnimRound = *mv.rounds.items[0];
+            tgt := Board.idx(6, 1);
+            for *ev in rd.events {
+                if ev.kind == .seeker_flight {
+                    if old_t := ev.target {
+                        ev.hit_cells[old_t] = false;
+                        rd.cleared[old_t] = false;
+                    }
+                    ev.target = tgt;
+                    ev.hit_cells[tgt] = true;
+                    rd.cleared[tgt] = true;
+                    break;
+                }
+            }
+            for *ls in rd.link_scores {
+                if ls.swift_ev_idx != null { ls.focal_cell = tgt; }
+            }
+        }
+        reset_move_trackers();
+        g_anim.begin(mv);
+        g_fx.begin(*g_anim.move);
+        sdur := move_swap_dur(*g_anim.move);
+        g_anim.elapsed = sdur;
+        g_fx.elapsed = sdur;
+        advance_capture_to(target_s);
+        return;
+    }
+    if scene == "B5" {
+        start_level(8);
+        g_board.rng = rng_seeded(0x6D337465);
+        fill_safe_l8_board(g_board, false);
+        g_board.set(3, 5, .seeker);
+        g_board.set(4, 5, .seeker);
+        start_scene_move(.swap(Swap{ a = Cell{ col = 3, row = 5 }, b = Cell{ col = 4, row = 5 } }), true, target_s);
+        return;
+    }
+    if scene == "B6_ROCKET" {
+        start_level(8);
+        g_board.rng = rng_seeded(0x6D337465);
+        fill_safe_l8_board(g_board, false);
+        g_board.set(1, 6, .seeker);
+        g_board.set(2, 6, .rocket_h);
+        start_scene_move(.swap(Swap{ a = Cell{ col = 1, row = 6 }, b = Cell{ col = 2, row = 6 } }), true, target_s);
+        return;
+    }
+    if scene == "B6_BOMB" {
+        start_level(8);
+        g_board.rng = rng_seeded(0x6D337465);
+        fill_safe_l8_board(g_board, false);
+        g_board.set(1, 6, .seeker);
+        g_board.set(2, 6, .bomb);
+        start_scene_move(.swap(Swap{ a = Cell{ col = 1, row = 6 }, b = Cell{ col = 2, row = 6 } }), true, target_s);
+        return;
+    }
+    if scene == "X1" {
+        g_show_frame_ms = true;
+        setup_scene_s3(0.0, false);
+        g_board.score_scale_x20 = SCORE_SCALE_UNIT;
+        if g_anim.move.rounds.len > 0 and g_anim.move.rounds.items[0].link_scores.len > 0 {
+            rd0 : *AnimRound = *g_anim.move.rounds.items[0];
+            ls0 : *LinkScore = *rd0.link_scores.items[0];
+            delta := 26800 - ls0.points;
+            ls0.link = 3;
+            ls0.mult = 4;
+            ls0.base_points = 6700;
+            ls0.raw_points = 26800;
+            ls0.points = 26800;
+            rd0.score += delta;
+            g_anim.move.awarded += delta;
+            g_board.score += delta;
+            g_fx.clear();
+            g_fx.begin(*g_anim.move);
+            g_fx.elapsed = g_anim.elapsed;
+        }
+        advance_capture_to(if target_s > 0.0 then target_s else 0.34);
+        if g_swift_state != null {
+            g_swift_state.extra_count = 3;
+            g_swift_state.extra_specs[0] = SwiftFlightSpec{
+                origin_cell = .{ col = 1, row = 6 }, target_cell = .{ col = 6, row = 1 },
+                u = 0.28, variant = .triple_leader, slot_idx = 0, scale_mul = 0.90,
+            };
+            g_swift_state.extra_specs[1] = SwiftFlightSpec{
+                origin_cell = .{ col = 0, row = 5 }, target_cell = .{ col = 5, row = 2 },
+                u = 0.50, variant = .triple_wing_l, slot_idx = 1, scale_mul = 0.90,
+            };
+            g_swift_state.extra_specs[2] = SwiftFlightSpec{
+                origin_cell = .{ col = 6, row = 6 }, target_cell = .{ col = 1, row = 2 },
+                u = 0.78, variant = .triple_wing_r, slot_idx = 2, scale_mul = 0.90,
+            };
+        }
+    }
+}
+
+private AndroidCaptureHook :: struct {
+    scene: ?string = null;
+    anim_time: ?f32 = null;
+    annotate: bool = false;
+
+    deinit :: (self: *AndroidCaptureHook) {
+        if sc := self.scene {
+            context.allocator.free(sc);
+            self.scene = null;
+        }
+    }
+}
+
+private read_android_capture_hook :: () -> AndroidCaptureHook {
+    hook := AndroidCaptureHook{};
+    inline if @host.os == .android {
+        if sc := g_android_scene {
+            hook.scene = sc;
+            g_android_scene = null;
+        }
+        hook.anim_time = g_android_time;
+        g_android_time = null;
+        hook.annotate = g_android_annotate;
+        g_android_annotate = false;
+    }
+    hook
+}
+
+private shutdown_globals :: () {
+    if g_audio != null {
+        audio_apply_settings(false, false);
+        context.allocator.free(g_audio);
+        g_audio = null;
+    }
+    if g_session != null { context.allocator.free(g_session); g_session = null; }
+    if g_map_state != null { context.allocator.free(g_map_state); g_map_state = null; }
+    if g_ripples != null { context.allocator.free(g_ripples); g_ripples = null; }
+    if g_orient != null { context.allocator.free(g_orient); g_orient = null; }
+    if g_motion != null { context.allocator.free(g_motion); g_motion = null; }
+    if g_fx != null {
+        g_fx.deinit();
+        context.allocator.free(g_fx);
+        g_fx = null;
+    }
+    if g_anim != null {
+        g_anim.deinit();
+        context.allocator.free(g_anim);
+        g_anim = null;
+    }
+    if g_drag != null { context.allocator.free(g_drag); g_drag = null; }
+    if g_sel != null { context.allocator.free(g_sel); g_sel = null; }
+    if g_assets != null { context.allocator.free(g_assets); g_assets = null; }
+    if g_board != null { context.allocator.free(g_board); g_board = null; }
+    if g_root != null {
+        g_root.deinit();
+        context.allocator.free(g_root);
+        g_root = null;
+    }
+    if g_swift_state != null { context.allocator.free(g_swift_state); g_swift_state = null; }
+    if g_swift_bank != null { context.allocator.free(g_swift_bank); g_swift_bank = null; }
+    setGlobalFont(null);
+    if g_glyphs != null { context.allocator.free(g_glyphs); g_glyphs = null; }
+    if g_renderer != null { context.allocator.free(g_renderer); g_renderer = null; }
+    inline match @host.os {
+        case .ios: {
+            if g_metal_gpu != null {
+                g_metal_gpu.shutdown();
+                context.allocator.free(g_metal_gpu);
+                g_metal_gpu = null;
+            }
+            if gUikitPlat != null {
+                context.allocator.free(gUikitPlat);
+                gUikitPlat = null;
+            }
+        }
+        case .macos: {
+            if g_metal_gpu != null {
+                g_metal_gpu.shutdown();
+                context.allocator.free(g_metal_gpu);
+                g_metal_gpu = null;
+            }
+            if gSdlPlat != null {
+                context.allocator.free(gSdlPlat);
+                gSdlPlat = null;
+            }
+        }
+        case .android: {
+            if g_gles3_gpu != null {
+                g_gles3_gpu.shutdown();
+                context.allocator.free(g_gles3_gpu);
+                g_gles3_gpu = null;
+            }
+            if sc := g_android_scene {
+                context.allocator.free(sc);
+                g_android_scene = null;
+            }
+        }
+        else: {
+            if gSdlPlat != null {
+                context.allocator.free(gSdlPlat);
+                gSdlPlat = null;
+            }
+        }
+    }
+    g_plat = null;
+}
+
 main :: () {
     inline match @host.os {
         case .ios: {
             u := context.allocator.make(UIKitPlatform{});
             u.gpuMode = .metal;
-            if !u.init("m3te", 800, 600) return;
+            if !u.init("m3te", 800, 600) {
+                context.allocator.free(u);
+                return;
+            }
             g_plat = u as Platform;
             gUikitPlat = u;
             u.delegateClassName = "SxAppDelegate";
 
             g_metal_gpu = context.allocator.make(MetalGPU{});
-            if !g_metal_gpu.init(null, 0, 0) { print("metal init failed\n"); return; }
+            if !g_metal_gpu.init(null, 0, 0) {
+                print("metal init failed\n");
+                u.shutdown();
+                shutdown_globals();
+                return;
+            }
         }
         case .android: {
             if gAndroidPlat == null return;
@@ -972,18 +1961,28 @@ main :: () {
         case .macos: {
             s := context.allocator.make(SdlPlatform{});
             s.gpuMode = if env_is_set("M3TE_OPENGL") then .opengl else .metal;
-            if !s.init("m3te", 800, 600) return;
-            if s.gpuMode == .metal {
-                g_metal_gpu = context.allocator.make(MetalGPU{});
-                if !g_metal_gpu.init(null, 0, 0) return;
+            if !s.init("m3te", 800, 600) {
+                context.allocator.free(s);
+                return;
             }
             g_plat = s as Platform;
             gSdlPlat = s;
+            if s.gpuMode == .metal {
+                g_metal_gpu = context.allocator.make(MetalGPU{});
+                if !g_metal_gpu.init(null, 0, 0) {
+                    s.shutdown();
+                    shutdown_globals();
+                    return;
+                }
+            }
         }
         else: {
             s := context.allocator.make(SdlPlatform{});
             s.gpuMode = .opengl;
-            if !s.init("m3te", 800, 600) return;
+            if !s.init("m3te", 800, 600) {
+                context.allocator.free(s);
+                return;
+            }
             g_plat = s as Platform;
             gSdlPlat = s;
         }
@@ -1018,8 +2017,24 @@ main :: () {
     g_glyphs.gpu = gpu;
     g_renderer.init();
     g_renderer.dpiScale = fc.dpiScale;
+
+    g_swift_bank = context.allocator.make(SwiftMeshBank{});
+    g_swift_gpu_ready = swift_upload_mesh(g_swift_bank, g_renderer);
+    g_swift_state = context.allocator.make(SwiftRenderState{
+        bank = g_swift_bank,
+        palette = *g_swift_palette,
+        gpu_ready = g_swift_gpu_ready,
+    });
+
     g_glyphs.init();
-    g_glyphs.addFace("assets/fonts/default.ttf", "default");
+    hud_font_path :: "assets/fonts/Fraunces_9pt_Soft-SemiBold.ttf";
+    disp_font_path :: "assets/fonts/Fraunces_72pt_Soft-Bold.ttf";
+    if !g_glyphs.addFace(hud_font_path, FONT_HUD_FAMILY, WEIGHT_SEMIBOLD) {
+        print("WARNING: could not load font: {}\n", hud_font_path);
+    }
+    if !g_glyphs.addFace(disp_font_path, FONT_DISPLAY_FAMILY, WEIGHT_BOLD) {
+        print("WARNING: could not load font: {}\n", disp_font_path);
+    }
     g_glyphs.setDpiScale(fc.dpiScale);
     setGlobalFont(g_glyphs);
 
@@ -1037,45 +2052,53 @@ main :: () {
     g_drag = context.allocator.make(DragInput{});
     g_anim = context.allocator.make(BoardAnim{});
     g_fx = context.allocator.make(BoardFx{});
-
-    g_fxassets = context.allocator.make(BoardFxAssets{});
-    g_fxassets.load(gpu);
+    lv1 := level(1);
+    g_fx.arch.reset(0, lv1.t1, lv1.t2, lv1.t3);
 
     g_motion = context.allocator.make(GemMotion{});
     g_orient = context.allocator.make(OrientAnim{});
     g_ripples = context.allocator.make(TouchRipples{});
     g_map_state = context.allocator.make(MapState{});
 
+    android_hook := read_android_capture_hook();
+    defer android_hook.deinit();
+
+    has_scene := env_is_set("M3TE_SCENE") or android_hook.scene != null;
     has_map_hook := env_is_set("M3TE_DEMO_PROGRESS") or env_is_set("M3TE_MAP_FOCUS") or env_is_set("M3TE_MAP_PREVIEW");
-    has_board_hook := env_is_set("M3TE_START_LEVEL") or env_is_set("M3TE_SELECT")
+    has_board_hook := has_scene or env_is_set("M3TE_START_LEVEL") or env_is_set("M3TE_SELECT")
         or env_is_set("M3TE_SELECT_LIVE") or env_is_set("M3TE_FX")
         or env_is_set("M3TE_BADSWAP") or env_is_set("M3TE_TARGET")
-        or env_is_set("M3TE_MOVE_LIMIT") or env_is_set("M3TE_RESTART")
-        or env_is_set("M3TE_FPS") or env_is_set("M3TE_TRANS")
-        or env_is_set("M3TE_SHOW_COMBOS") or env_is_set("M3TE_FORCE_WIN")
-        or env_is_set("M3TE_FORCE_LOSE");
-    g_capture = has_map_hook or has_board_hook or env_is_set("M3TE_ANIM_TIME");
-    start_on_board := has_board_hook or (env_is_set("M3TE_ANIM_TIME") and !has_map_hook);
+        or env_is_set("M3TE_MOVE_LIMIT") or env_flag_on("M3TE_RESTART")
+        or env_flag_on("M3TE_FPS") or env_is_set("M3TE_TRANS")
+        or env_flag_on("M3TE_SHOW_COMBOS") or env_flag_on("M3TE_FORCE_WIN")
+        or env_flag_on("M3TE_FORCE_LOSE");
+    has_anim_hook := env_is_set("M3TE_ANIM_TIME") or android_hook.anim_time != null;
+    g_capture = has_map_hook or has_board_hook or has_anim_hook;
+    start_on_board := has_board_hook or (has_anim_hook and !has_map_hook);
+
+    if android_hook.annotate or env_flag_on("M3TE_ANNOTATE") {
+        g_swift_state.annotate_swift = true;
+    }
 
     g_persist_capture = g_capture;
     sess := context.allocator.make(Session{});
     sess.start(if g_capture then save_defaults() else save_load());
 
-    if dp := process.env("M3TE_DEMO_PROGRESS") {
+    if dp := env_nonempty("M3TE_DEMO_PROGRESS") {
         defer context.allocator.free(dp);
         apply_demo_progress(sess, strconv.parseInt(i64, dp) catch 0);
     }
 
     g_initial_map_focus = sess.frontier();
-    if mf := process.env("M3TE_MAP_FOCUS") {
+    if mf := env_nonempty("M3TE_MAP_FOCUS") {
         defer context.allocator.free(mf);
         g_initial_map_focus = math.clamp(strconv.parseInt(i64, mf) catch 0, 1, LEVEL_COUNT);
-    } else if mp := process.env("M3TE_MAP_PREVIEW") {
+    } else if mp := env_nonempty("M3TE_MAP_PREVIEW") {
         defer context.allocator.free(mp);
         g_initial_map_focus = math.clamp(strconv.parseInt(i64, mp) catch 0, 1, LEVEL_COUNT);
     }
 
-    if mp := process.env("M3TE_MAP_PREVIEW") {
+    if mp := env_nonempty("M3TE_MAP_PREVIEW") {
         defer context.allocator.free(mp);
         sess.selected_preview_level = math.clamp(strconv.parseInt(i64, mp) catch 0, 1, LEVEL_COUNT);
     }
@@ -1086,9 +2109,28 @@ main :: () {
     audio_apply_settings(sess.save.sfx_on and !g_capture, sess.save.music_on and !g_capture);
     gyro_init();
 
-    if start_on_board {
+    anim_time : ?f32 = null;
+    if ht := android_hook.anim_time {
+        anim_time = ht;
+        g_motion.pinned = true;
+        g_motion.clock = ht;
+    }
+    if t := env_nonempty("M3TE_ANIM_TIME") {
+        defer context.allocator.free(t);
+        at := strconv.parseFloat(f32, t) catch 0.0;
+        anim_time = at;
+        g_motion.pinned = true;
+        g_motion.clock = at;
+    }
+
+    if sc_name := env_nonempty("M3TE_SCENE") {
+        defer context.allocator.free(sc_name);
+        apply_verification_scene(sc_name, sess, anim_time ?? 0.0);
+    } else if sc_android := android_hook.scene {
+        apply_verification_scene(sc_android, sess, anim_time ?? 0.0);
+    } else if start_on_board {
         lvl : i64 = 1;
-        if slv := process.env("M3TE_START_LEVEL") {
+        if slv := env_nonempty("M3TE_START_LEVEL") {
             defer context.allocator.free(slv);
             lvl = math.clamp(strconv.parseInt(i64, slv) catch 0, 1, LEVEL_COUNT);
         }
@@ -1099,12 +2141,7 @@ main :: () {
     }
     g_prev_in_menu = sess.in_menu;
 
-    if t := process.env("M3TE_ANIM_TIME") {
-        defer context.allocator.free(t);
-        g_motion.pinned = true;
-        g_motion.clock = strconv.parseFloat(f32, t) catch 0.0;
-    }
-    if sc := process.env("M3TE_SELECT") {
+    if sc := env_nonempty("M3TE_SELECT") {
         defer context.allocator.free(sc);
         idx := strconv.parseInt(i64, sc) catch 0;
         if 0 <= idx < BOARD_CELLS {
@@ -1113,7 +2150,7 @@ main :: () {
             g_sel.since = g_motion.clock;
         }
     }
-    if sl := process.env("M3TE_SELECT_LIVE") {
+    if sl := env_nonempty("M3TE_SELECT_LIVE") {
         defer context.allocator.free(sl);
         idx := strconv.parseInt(i64, sl) catch 0;
         if 0 <= idx < BOARD_CELLS {
@@ -1123,7 +2160,7 @@ main :: () {
         }
     }
 
-    if tr := process.env("M3TE_TRANS") {
+    if tr := env_nonempty("M3TE_TRANS") {
         defer context.allocator.free(tr);
         g_motion.pinned = true;
         g_trans_dir = .to_game;
@@ -1131,23 +2168,19 @@ main :: () {
         if g_orient != null { g_orient.seeded = false; }
     }
 
-    if fp := process.env("M3TE_FPS") {
-        defer context.allocator.free(fp);
-        if (strconv.parseInt(i64, fp) catch 0) != 0 { g_fps_on = true; }
+    if env_flag_on("M3TE_FPS") {
+        g_fps_on = true;
     }
 
-    if sc := process.env("M3TE_SHOW_COMBOS") {
-        defer context.allocator.free(sc);
-        if (strconv.parseInt(i64, sc) catch 0) != 0 {
-            g_board.set(1, 3, .rocket_h);
-            g_board.set(2, 3, .rocket_v);
-            g_board.set(3, 3, .bomb);
-            g_board.set(4, 3, .seeker);
-            g_board.set(5, 3, .disco);
-        }
+    if env_flag_on("M3TE_SHOW_COMBOS") {
+        g_board.set(1, 3, .rocket_h);
+        g_board.set(2, 3, .rocket_v);
+        g_board.set(3, 3, .bomb);
+        g_board.set(4, 3, .seeker);
+        g_board.set(5, 3, .disco);
     }
 
-    if fx := process.env("M3TE_FX") {
+    if fx := env_nonempty("M3TE_FX") {
         defer context.allocator.free(fx);
         swaps := legal_swaps(g_board);
         defer swaps.deinit();
@@ -1155,14 +2188,15 @@ main :: () {
             n := math.clamp(strconv.parseInt(i64, fx) catch 0, 1, swaps.len);
             sw := swaps.items[n - 1];
             mv := plan_and_commit(g_board, sw.a, sw.b);
+            reset_move_trackers();
             g_anim.begin(mv);
             g_fx.begin(*g_anim.move);
-            g_anim.tick(g_motion.clock);
-            g_fx.tick(g_motion.clock);
+            g_motion.clock = 0.0;
+            advance_capture_to(anim_time ?? 0.0);
         }
     }
 
-    if bs := process.env("M3TE_BADSWAP") {
+    if bs := env_nonempty("M3TE_BADSWAP") {
         defer context.allocator.free(bs);
         bad := illegal_swaps(g_board);
         defer bad.deinit();
@@ -1170,47 +2204,54 @@ main :: () {
             n := math.clamp(strconv.parseInt(i64, bs) catch 0, 1, bad.len);
             sw := bad.items[n - 1];
             mv := plan_and_commit(g_board, sw.a, sw.b);
+            reset_move_trackers();
             g_anim.begin(mv);
-            g_anim.tick(g_motion.clock);
+            g_anim.tick(anim_time ?? 0.0);
         }
     }
 
-    if tg := process.env("M3TE_TARGET") {
+    if tg := env_nonempty("M3TE_TARGET") {
         defer context.allocator.free(tg);
         g_board.target_score = strconv.parseInt(i64, tg) catch 0;
+        g_fx.arch.sync_thresholds(g_board.target_score, g_board.target_2, g_board.target_3);
     }
-    if ml := process.env("M3TE_MOVE_LIMIT") {
+    if ml := env_nonempty("M3TE_MOVE_LIMIT") {
         defer context.allocator.free(ml);
         g_board.move_limit = strconv.parseInt(i64, ml) catch 0;
     }
-    if rs := process.env("M3TE_RESTART") {
-        defer context.allocator.free(rs);
-        if (strconv.parseInt(i64, rs) catch 0) != 0 { g_board.restart(BOARD_SEED); }
+    if env_flag_on("M3TE_RESTART") {
+        g_board.restart(BOARD_SEED);
+        g_fx.arch.reset(0, g_board.target_score, g_board.target_2, g_board.target_3);
     }
 
-    if fw := process.env("M3TE_FORCE_WIN") {
+    if fw := env_nonempty("M3TE_FORCE_WIN") {
         defer context.allocator.free(fw);
         wval := strconv.parseInt(i64, fw) catch 0;
         if wval != 0 {
             lv := level(sess.level);
-            g_board.score = if wval >= 3 then lv.t3 + 450 else lv.t2 + 350;
-            g_board.moves_made = if lv.moves > 4 then lv.moves - 4 else lv.moves;
-            g_board.finale_move_bonus = 4 * lv.move_bonus;
+            if wval == 2 {
+                g_board.score = lv.t2 + 350;
+                g_board.moves_made = lv.moves;
+                g_board.finale_move_bonus = 0;
+            } else {
+                g_board.score = lv.t3 + 450;
+                g_board.moves_made = lv.moves;
+                g_board.finale_move_bonus = 4 * lv.move_bonus;
+            }
+            g_fx.arch.reset(g_board.score, lv.t1, lv.t2, lv.t3);
             sess.last_earned_stars = g_board.stars_earned();
             sess.last_was_new_best = true;
             g_banner_since = g_motion.clock - 2.0;
         }
     }
-    if fl := process.env("M3TE_FORCE_LOSE") {
-        defer context.allocator.free(fl);
-        if (strconv.parseInt(i64, fl) catch 0) != 0 {
-            lv := level(sess.level);
-            g_board.score = ((lv.t1 * 82) / 100 / 50) * 50;
-            g_board.moves_made = g_board.move_limit;
-            sess.last_earned_stars = 0;
-            sess.last_was_new_best = false;
-            g_banner_since = g_motion.clock - 2.0;
-        }
+    if env_flag_on("M3TE_FORCE_LOSE") {
+        lv := level(sess.level);
+        g_board.score = ((lv.t1 * 82) / 100 / 50) * 50;
+        g_board.moves_made = g_board.move_limit;
+        g_fx.arch.reset(g_board.score, lv.t1, lv.t2, lv.t3);
+        sess.last_earned_stars = 0;
+        sess.last_was_new_best = false;
+        g_banner_since = g_motion.clock - 2.0;
     }
 
     // Publish only after save load and hook overrides so Android onPause never flushes defaults.
@@ -1218,4 +2259,5 @@ main :: () {
 
     plat.runFrameLoop(frame);
     plat.shutdown();
+    shutdown_globals();
 }

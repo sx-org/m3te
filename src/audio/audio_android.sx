@@ -45,6 +45,7 @@ private g_channels            : atomic.Atomic(i32) = .{ value = 2 };
 private g_android_bank_loaded : bool = false;
 private g_android_inited      : bool = false;
 private g_android_bg          : atomic.Atomic(i64) = .{ value = 0 };
+private g_android_idle_paused : bool = false; // guarded by g_stream_mu
 private g_watchdog_t          : f32 = 0.0;
 private g_watchdog_last       : ?i32 = null;
 private g_set_usage_probed    : bool = false;
@@ -141,6 +142,7 @@ android_audio_init :: () -> bool {
         g_android_bank_loaded = true;
     }
     g_android_inited = true;
+    g_android_idle_paused = false;
     if g_android_bg.load(.acquire) != 0 return true;
     _ = android_audio_open_stream();
     true
@@ -159,6 +161,7 @@ android_audio_shutdown :: () {
         g_android_bank_loaded = false;
     }
     g_android_inited = false;
+    g_android_idle_paused = false;
     g_watchdog_t = 0.0;
     g_watchdog_last = null;
 }
@@ -172,10 +175,8 @@ android_audio_pause :: () {
     }
 }
 
-android_audio_resume :: () {
-    g_android_bg.store(0, .release);
-    android_audio_lock();
-    defer android_audio_unlock();
+// Caller holds g_stream_mu.
+private android_audio_start_locked :: () {
     if g_stream != null {
         if AAudioStream_getState(g_stream) == AAUDIO_STATE_DISCONNECTED
         or AAudioStream_requestStart(g_stream) != 0 {
@@ -190,9 +191,40 @@ android_audio_resume :: () {
     }
 }
 
+// The stream starts again unless it was idle-paused before the background; `wake` ends that idle pause.
+android_audio_resume :: (wake: bool) {
+    g_android_bg.store(0, .release);
+    android_audio_lock();
+    defer android_audio_unlock();
+    if wake { g_android_idle_paused = false; }
+    if g_android_idle_paused return;
+    android_audio_start_locked();
+}
+
+// Stop drains the buffered silence, so the stream starts again with an empty buffer.
+android_audio_idle_pause :: () {
+    android_audio_lock();
+    defer android_audio_unlock();
+    if g_android_idle_paused or g_android_bg.load(.acquire) != 0 return;
+    g_android_idle_paused = true;
+    if g_stream != null {
+        _ = AAudioStream_requestStop(g_stream);
+    }
+}
+
+android_audio_idle_resume :: () {
+    android_audio_lock();
+    defer android_audio_unlock();
+    if !g_android_idle_paused return;
+    g_android_idle_paused = false;
+    if g_android_bg.load(.acquire) != 0 return;
+    android_audio_start_locked();
+}
+
 // Polls AAudio state ~1/s: route changes pause or disconnect the callback stream
 // without signaling an error, so transient states are skipped while paused/stopped
 // streams restart and disconnected streams reopen without reloading audio assets.
+// An idle-paused stream stays stopped until android_audio_idle_resume.
 android_audio_watchdog :: (dt: f32) {
     g_watchdog_t += dt;
     if g_watchdog_t < 1.0 return;
@@ -201,7 +233,7 @@ android_audio_watchdog :: (dt: f32) {
 
     android_audio_lock();
     defer android_audio_unlock();
-    if !g_android_inited or g_android_bg.load(.acquire) != 0 return;
+    if !g_android_inited or g_android_bg.load(.acquire) != 0 or g_android_idle_paused return;
 
     if g_stream == null {
         _ = android_audio_open_stream();

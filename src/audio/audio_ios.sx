@@ -95,7 +95,7 @@ private IOS_MAX_FRAMES_SLICE      :u32: 4096;
 
 private g_ios_au_unit    : ?*void = null;
 private g_ios_au_rate    : i32 = 48000;
-private g_ios_au_running : bool = false;
+private g_ios_au_idle    : bool = false;
 private g_ios_au_muted   : atomic.Atomic(i64) = .{ value = 0 };
 
 private ios_au_render_cb :: (
@@ -151,7 +151,6 @@ private ios_au_close_unit :: () {
         _ = AudioComponentInstanceDispose(u);
         g_ios_au_unit = null;
     }
-    g_ios_au_running = false;
 }
 
 private ios_au_open_unit :: (rate: i32) -> bool {
@@ -208,59 +207,84 @@ private ios_au_open_unit :: (rate: i32) -> bool {
         return false;
     }
 
-    mixer_set_output_rate(rate);
+    g_ios_au_unit = unit;
     g_ios_au_rate = rate;
+    true
+}
+
+private ios_au_start :: () -> bool {
+    u := g_ios_au_unit ?? return false;
+    mixer_set_output_rate(g_ios_au_rate);
     g_ios_au_muted.store(0, .release);
-    if AudioOutputUnitStart(unit) != 0 {
-        _ = AudioUnitUninitialize(unit);
-        _ = AudioComponentInstanceDispose(unit);
+    if AudioOutputUnitStart(u) != 0 {
+        g_ios_au_muted.store(1, .release);
         mx_log("[sx] audio: RemoteIO start failed");
         return false;
     }
-
-    g_ios_au_unit = unit;
-    g_ios_au_running = true;
-    mx_log("[sx] audio: RemoteIO started");
     true
+}
+
+private ios_au_stop :: () {
+    g_ios_au_muted.store(1, .release);
+    if u := g_ios_au_unit {
+        _ = AudioOutputUnitStop(u);
+    }
+}
+
+private ios_au_run :: (rate: i32) {
+    if g_ios_au_unit == null or rate != g_ios_au_rate {
+        if !ios_au_open_unit(rate) return;
+    }
+    if ios_au_start() return;
+    if ios_au_open_unit(rate) { _ = ios_au_start(); }
 }
 
 ios_audio_init :: () -> bool {
     ios_audio_shutdown();
     if !mixer_load_bank() return false;
     rate := ios_audio_session_activate();
-    if !ios_au_open_unit(rate) {
+    if !ios_au_open_unit(rate) or !ios_au_start() {
+        ios_au_close_unit();
         mixer_unload_bank();
         return false;
     }
+    mx_log("[sx] audio: RemoteIO started");
     true
 }
 
 ios_audio_shutdown :: () {
     ios_au_close_unit();
+    g_ios_au_idle = false;
     mixer_unload_bank();
 }
 
 ios_audio_pause :: () {
-    g_ios_au_muted.store(1, .release);
-    if u := g_ios_au_unit {
-        _ = AudioOutputUnitStop(u);
-    }
-    g_ios_au_running = false;
+    ios_au_stop();
+    pool := objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    _ = IosAudioSession.sharedInstance().setActive_error(0, null);
 }
 
-ios_audio_resume :: () {
+// The unit starts again unless it was idle-paused before the background; `wake` ends that idle pause.
+ios_audio_resume :: (wake: bool) {
     rate := ios_audio_session_activate();
-    if g_ios_au_unit == null or rate != g_ios_au_rate {
-        _ = ios_au_open_unit(rate);
+    if wake { g_ios_au_idle = false; }
+    if g_ios_au_idle {
+        if g_ios_au_unit == null or rate != g_ios_au_rate { _ = ios_au_open_unit(rate); }
         return;
     }
-    if u := g_ios_au_unit {
-        mixer_set_output_rate(rate);
-        g_ios_au_muted.store(0, .release);
-        if AudioOutputUnitStart(u) != 0 {
-            _ = ios_au_open_unit(rate);
-            return;
-        }
-        g_ios_au_running = true;
-    }
+    ios_au_run(rate);
+}
+
+// The session stays active, so a wake only starts the unit and the audio route does not pop.
+ios_audio_idle_pause :: () {
+    if g_ios_au_idle return;
+    g_ios_au_idle = true;
+    ios_au_stop();
+}
+
+ios_audio_idle_resume :: () {
+    if !g_ios_au_idle return;
+    g_ios_au_idle = false;
+    ios_au_run(g_ios_au_rate);
 }

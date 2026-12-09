@@ -9,6 +9,7 @@
 @import "src/platform/gyro.sx";
 @import "src/platform/hinge.sx";
 @import "layout_tier.sx";
+@import "circle_quads.sx";
 @import "src/views/candy.sx";
 
 GLOBE_COUNT         :: 2;
@@ -24,6 +25,9 @@ GLOBE_RADIUS        :f32: 15.0;
 GLOBE_EYELET_DIST   :f32: GLOBE_RADIUS + 4.0;
 GLOBE_HIT_RADIUS    :f32: 26.0;
 GLOBE_WALL_MARGIN   :f32: 2.0;
+// |sx - sy| below which a globe draws as a circle of equal area. The gravity stretch of a hanging globe
+// reaches 0.0224; a circle matches that ellipse within 0.2 pt.
+GLOBE_ROUND_SQUASH  :f32: 0.025;
 
 GLOBE_G             :f32: 2400.0;
 GLOBE_K             :f32: 800.0;
@@ -2225,6 +2229,40 @@ private globe_transform :: (sim: *GlobeSim, g: *Globe, s: f32, off: Point) -> Af
         .then(Affine.translation(g.pos.x + off.x, g.pos.y + off.y))
 }
 
+// A globe that draws round on screen: its body discs are SDF quads around `center`, `scale` points per
+// globe unit, and a gradient point of the globe turns by `turn` in the screen box.
+private GlobeDisc :: struct {
+    center: Point;
+    scale: f32;
+    turn: f32;
+}
+
+// The screen disc of a globe whose squash is below GLOBE_ROUND_SQUASH; null while the cord squashes it.
+private globe_disc :: (sim: *GlobeSim, g: *Globe, xf: Affine) -> ?GlobeDisc {
+    sq := globe_squash(sim, g);
+    if math.abs(sq.x - sq.y) >= GLOBE_ROUND_SQUASH return null;
+    GlobeDisc{ center = xf.apply(Point.zero()), scale = xf.lengthScale(), turn = -g.wobble_angle }
+}
+
+// `c`, a point of a globe-space gradient box, in the screen box of `disc`.
+private globe_grad_center :: (disc: ?GlobeDisc, c: Point) -> Point {
+    d := disc ?? return c;
+    off := Affine.rotation(d.turn).apply(Point{ x = c.x - 0.5, y = c.y - 0.5 });
+    Point{ x = 0.5 + off.x, y = 0.5 + off.y }
+}
+
+// Fills the globe-space disc of `radius` around the globe center: an SDF quad while the globe is round,
+// else a tessellated path through `xf`.
+private fill_globe_disc :: (rc: *RenderContext, disc: ?GlobeDisc, xf: Affine, radius: f32, paint: Paint, p: *Path) {
+    if d := disc {
+        add_disc_quad(rc, d.center, radius * d.scale, paint);
+        return;
+    }
+    p.reset();
+    p.addCircle(0.0, 0.0, radius);
+    rc.addFill(p, paint, .nonZero, xf);
+}
+
 // Rigid cap transform keeps the eyelet ring centered at E = p + (r + 4) * a_hat without squash/stretch drift.
 private globe_cap_transform :: (sim: *GlobeSim, g: *Globe, s: f32, off: Point) -> Affine {
     ds := s * globe_depth_scale(sim, g);
@@ -2243,7 +2281,7 @@ private globe_shadow_offset :: (sim: *GlobeSim, g: *Globe, vis_s: f32) -> Point 
 }
 
 private draw_globe_glass_shadow :: (
-    rc: *RenderContext, sim: *GlobeSim, idx: i64, g: *Globe, vis_s: f32, off: Point, on: bool, p: *Path,
+    rc: *RenderContext, sim: *GlobeSim, idx: i64, g: *Globe, vis_s: f32, off: Point, on: bool,
 ) {
     z_anc := math.max(1.0, GLOBE_CUBOID_ANCHOR_Z * sim.scale);
     h_ratio := math.clamp(g.z / z_anc, 0.0, GLOBE_CUBOID_DEPTH / GLOBE_CUBOID_ANCHOR_Z);
@@ -2258,8 +2296,6 @@ private draw_globe_glass_shadow :: (
     if front_vis > 0.01 {
         sh_r := GLOBE_RADIUS * (0.94 + 0.14 * h_ratio) * ds;
         base_a : f32 = (if g.drag != null then 44.0 else math.lerp(72.0, 56.0, math.clamp(h_ratio * 0.75, 0.0, 1.0))) * front_vis;
-        p.reset();
-        p.addCircle(cx + sh_off.x, cy + sh_off.y, sh_r);
         sh_grad := RadialGradient{
             center = Point{ x = 0.5, y = 0.5 },
             radius = Size{ width = 0.5, height = 0.5 },
@@ -2269,13 +2305,11 @@ private draw_globe_glass_shadow :: (
                 GradientStop{ at = 1.0,  color = Color{ r = 46, g = 20, b = 80, a = 0 } },
             ],
         };
-        rc.addFill(p, sh_grad, .nonZero);
+        add_disc_quad(rc, Point{ x = cx + sh_off.x, y = cy + sh_off.y }, sh_r, sh_grad);
     }
 
     if contact_t > 0.01 and front_vis > 0.01 {
         occ_r := GLOBE_RADIUS * 0.84 * ds;
-        p.reset();
-        p.addCircle(cx, cy + 0.9 * ds, occ_r);
         occ_a := math.clamp(contact_t * 108.0 * front_vis + 0.5, 0.0, 255.0) as u8;
         occ_grad := RadialGradient{
             center = Point{ x = 0.5, y = 0.5 },
@@ -2286,12 +2320,12 @@ private draw_globe_glass_shadow :: (
                 GradientStop{ at = 1.0,  color = Color{ r = 36, g = 14, b = 64, a = 0 } },
             ],
         };
-        rc.addFill(p, occ_grad, .nonZero);
+        add_disc_quad(rc, Point{ x = cx, y = cy + 0.9 * ds }, occ_r, occ_grad);
     }
 }
 
 private draw_globe_contact_caustic :: (
-    rc: *RenderContext, sim: *GlobeSim, idx: i64, g: *Globe, vis_s: f32, off: Point, on: bool, p: *Path,
+    rc: *RenderContext, sim: *GlobeSim, idx: i64, g: *Globe, vis_s: f32, off: Point, on: bool,
 ) {
     z_anc := math.max(1.0, GLOBE_CUBOID_ANCHOR_Z * sim.scale);
     h_ratio := math.clamp(g.z / z_anc, 0.0, GLOBE_CUBOID_DEPTH / GLOBE_CUBOID_ANCHOR_Z);
@@ -2304,8 +2338,6 @@ private draw_globe_contact_caustic :: (
     hi := if idx == GLOBE_SFX then SFX_HI else MUS_HI;
     caust_col := if on then hi else Color{ r = 246, g = 240, b = 255, a = 255 };
     caust_a := math.clamp(contact_t * (if on then 120.0 else 72.0) * math.lerp(1.0 as f32, 0.78 as f32, bt) + 0.5, 0.0, 255.0) as u8;
-    p.reset();
-    p.addCircle(cx + 4.4 * ds, cy + 5.2 * ds, 6.4 * ds);
     caust_grad := RadialGradient{
         center = Point{ x = 0.45, y = 0.45 },
         radius = Size{ width = 0.5, height = 0.5 },
@@ -2315,7 +2347,7 @@ private draw_globe_contact_caustic :: (
             GradientStop{ at = 1.0, color = caust_col.withAlpha(0) },
         ],
     };
-    rc.addFill(p, caust_grad, .nonZero);
+    add_disc_quad(rc, Point{ x = cx + 4.4 * ds, y = cy + 5.2 * ds }, 6.4 * ds, caust_grad);
 }
 
 private draw_globe_cord_shadow :: (rc: *RenderContext, sim: *GlobeSim, g: *Globe, s: f32, vis_s: f32, off: Point, p: *Path) {
@@ -2344,7 +2376,7 @@ private draw_globe_cord_shadow :: (rc: *RenderContext, sim: *GlobeSim, g: *Globe
     }
 }
 
-private draw_globe_glass_fx :: (rc: *RenderContext, sim: *GlobeSim, s: f32, off: Point, p: *Path) {
+private draw_globe_glass_fx :: (rc: *RenderContext, sim: *GlobeSim, s: f32, off: Point) {
     r_s := sim.globe_radius();
     for k in 0..GLOBE_FX_SLOTS {
         fx := sim.glass_fx[k];
@@ -2358,14 +2390,8 @@ private draw_globe_glass_fx :: (rc: *RenderContext, sim: *GlobeSim, s: f32, off:
 
         ring_a := math.clamp(fade * 170.0 + 0.5, 0.0, 255.0) as u8;
         if ring_a > 2 {
-            p.reset();
-            p.addCircle(c.x, c.y, rad);
-            rc.addStroke(p, hi.withAlpha(ring_a), StrokeStyle{ width = (1.6 - 0.8 * t) * s });
-
-            p.reset();
-            p.addCircle(c.x, c.y, rad * 0.86);
-            rc.addStroke(p, Color{ r = 255, g = 255, b = 255, a = (ring_a * 2) / 3 },
-                StrokeStyle{ width = (0.9 - 0.4 * t) * s });
+            add_ring_quad(rc, c, rad, (1.6 - 0.8 * t) * s, hi.withAlpha(ring_a));
+            add_ring_quad(rc, c, rad * 0.86, (0.9 - 0.4 * t) * s, Color{ r = 255, g = 255, b = 255, a = (ring_a * 2) / 3 });
         }
     }
 }
@@ -2572,15 +2598,13 @@ private draw_globe_3d_crystal :: (
         fl_r := math.lerp(0.85, 1.45, front_t);
         fl_a := math.clamp(rot_blend * front_t * (if on then 190.0 else 115.0) + 0.5, 0.0, 255.0) as u8;
         if fl_a > 2 {
-            p.reset();
-            p.addCircle(rx, ry, fl_r);
-            rc.addFill(p, Color{ r = 255, g = 255, b = 255, a = fl_a }, .nonZero, xf);
+            add_disc_quad(rc, xf.apply(Point{ x = rx, y = ry }), fl_r * xf.lengthScale(), Color{ r = 255, g = 255, b = 255, a = fl_a });
         }
     }
 }
 
 private draw_globe_body :: (
-    rc: *RenderContext, idx: i64, g: *Globe, xf: Affine, cap_xf: Affine, on: bool, clock: f32, p: *Path, p2: *Path,
+    rc: *RenderContext, idx: i64, g: *Globe, xf: Affine, cap_xf: Affine, disc: ?GlobeDisc, on: bool, clock: f32, p: *Path, p2: *Path,
     reduce_motion: bool = false,
     bt: f32 = 0.0,
 ) {
@@ -2590,8 +2614,6 @@ private draw_globe_body :: (
 
     if on {
         aura_a := math.clamp(math.lerp(64.0 as f32, 28.0 as f32, bt) + 0.5, 0.0, 255.0) as u8;
-        p.reset();
-        p.addCircle(0.0, 0.0, GLOBE_RADIUS + 4.5);
         aura_grad := RadialGradient{
             center = Point{ x = 0.5, y = 0.5 },
             radius = Size{ width = 0.5, height = 0.5 },
@@ -2600,12 +2622,10 @@ private draw_globe_body :: (
                 GradientStop{ at = 1.0,  color = hi.withAlpha(0) },
             ],
         };
-        rc.addFill(p, aura_grad, .nonZero, xf);
+        fill_globe_disc(rc, disc, xf, GLOBE_RADIUS + 4.5, aura_grad, p);
 
-        p.reset();
-        p.addCircle(0.0, 0.0, GLOBE_RADIUS);
         body_grad := RadialGradient{
-            center = Point{ x = 0.34, y = 0.32 },
+            center = globe_grad_center(disc, Point{ x = 0.34, y = 0.32 }),
             radius = Size{ width = 0.72, height = 0.72 },
             stops = .[
                 GradientStop{ at = 0.0,  color = hi },
@@ -2613,29 +2633,27 @@ private draw_globe_body :: (
                 GradientStop{ at = 1.0,  color = lo },
             ],
         };
-        rc.addFill(p, body_grad, .nonZero, xf);
+        fill_globe_disc(rc, disc, xf, GLOBE_RADIUS, body_grad, p);
 
         inner_glow := RadialGradient{
-            center = Point{ x = 0.50, y = 0.54 },
+            center = globe_grad_center(disc, Point{ x = 0.50, y = 0.54 }),
             radius = Size{ width = 0.52, height = 0.52 },
             stops = .[
                 GradientStop{ at = 0.0, color = hi.withAlpha(118) },
                 GradientStop{ at = 1.0, color = hi.withAlpha(0) },
             ],
         };
-        rc.addFill(p, inner_glow, .nonZero, xf);
+        fill_globe_disc(rc, disc, xf, GLOBE_RADIUS, inner_glow, p);
     } else {
-        p.reset();
-        p.addCircle(0.0, 0.0, GLOBE_RADIUS);
         frost_grad := RadialGradient{
-            center = Point{ x = 0.36, y = 0.32 },
+            center = globe_grad_center(disc, Point{ x = 0.36, y = 0.32 }),
             radius = Size{ width = 0.74, height = 0.74 },
             stops = .[
                 GradientStop{ at = 0.0, color = Color{ r = 234, g = 226, b = 246, a = 230 } },
                 GradientStop{ at = 1.0, color = Color{ r = 170, g = 156, b = 202, a = 234 } },
             ],
         };
-        rc.addFill(p, frost_grad, .nonZero, xf);
+        fill_globe_disc(rc, disc, xf, GLOBE_RADIUS, frost_grad, p);
     }
 
     p.reset();
@@ -2697,12 +2715,10 @@ private draw_globe_body :: (
     rc.addFill(p, caustic_col, .nonZero, xf);
 
     glint_a := math.clamp(math.lerp(if on then 215.0 as f32 else 135.0 as f32, if on then 165.0 as f32 else 108.0 as f32, bt) + 0.5, 0.0, 255.0) as u8;
-    p.reset();
-    p.addCircle(-5.6, -6.2, 3.6);
-    rc.addFill(p, Color{ r = 255, g = 255, b = 255, a = glint_a / 3 }, .nonZero, xf);
-    p.reset();
-    p.addCircle(-5.6, -6.2, 1.45);
-    rc.addFill(p, Color{ r = 255, g = 255, b = 255, a = glint_a }, .nonZero, xf);
+    glint_c := xf.apply(Point{ x = -5.6, y = -6.2 });
+    glint_s := xf.lengthScale();
+    add_disc_quad(rc, glint_c, 3.6 * glint_s, Color{ r = 255, g = 255, b = 255, a = glint_a / 3 });
+    add_disc_quad(rc, glint_c, 1.45 * glint_s, Color{ r = 255, g = 255, b = 255, a = glint_a });
 
     if on and g.drag == null and !reduce_motion {
         g_phase : f32 = if idx == GLOBE_SFX then 0.5 else 3.0;
@@ -2721,14 +2737,11 @@ private draw_globe_body :: (
     }
 
     if g.drag != null {
-        p.reset();
-        p.addCircle(0.0, 0.0, GLOBE_RADIUS);
-        rc.addFill(p, Color{ r = 42, g = 16, b = 76, a = 32 }, .nonZero, xf);
+        fill_globe_disc(rc, disc, xf, GLOBE_RADIUS, Color{ r = 42, g = 16, b = 76, a = 32 }, p);
     }
 
-    p.reset();
-    p.addCircle(0.0, -GLOBE_EYELET_DIST, 1.85);
-    rc.addStroke(p, GOLD_BEZEL, StrokeStyle{ width = 1.15 }, cap_xf);
+    cap_s := cap_xf.lengthScale();
+    add_ring_quad(rc, cap_xf.apply(Point{ x = 0.0, y = -GLOBE_EYELET_DIST }), 1.85 * cap_s, 1.15 * cap_s, GOLD_BEZEL);
 
     p.reset();
     p.moveTo(-6.0, -11.4);
@@ -2911,7 +2924,7 @@ private draw_globe_fx :: (rc: *RenderContext, sim: *GlobeSim, rg: *[GLOBE_COUNT]
 
 // Screen-locked clear-glass diagonal sheen clipped inside the globe silhouette.
 private draw_globe_pane_sheen :: (
-    rc: *RenderContext, sim: *GlobeSim, g: *Globe, xf: Affine, vis_s: f32, off: Point, contact_t: f32, p: *Path,
+    rc: *RenderContext, sim: *GlobeSim, g: *Globe, xf: Affine, disc: ?GlobeDisc, vis_s: f32, off: Point, contact_t: f32, p: *Path,
 ) {
     bt := math.clamp(sim.behind_glass_t, 0.0 as f32, 1.0 as f32);
     if bt <= 0.01 return;
@@ -2923,9 +2936,7 @@ private draw_globe_pane_sheen :: (
     // Subtle cool-crystal glass pane veil matching the exact deformed globe silhouette.
     pane_a := math.clamp(bt * 11.0 * (1.0 - 0.55 * contact_t) + 0.5, 0.0, 255.0) as u8;
     if pane_a > 1 {
-        p.reset();
-        p.addCircle(0.0, 0.0, GLOBE_RADIUS - 0.4);
-        rc.addFill(p, Color{ r = 228, g = 242, b = 255, a = pane_a }, .nonZero, xf);
+        fill_globe_disc(rc, disc, xf, GLOBE_RADIUS - 0.4, Color{ r = 228, g = 242, b = 255, a = pane_a }, p);
     }
 
     // Screen-locked 32-degree diagonal glass glint driven by device and hinge tilt, stationary in screen space.
@@ -2993,6 +3004,7 @@ draw_globes_overlay :: (
     rg : [GLOBE_COUNT]Globe;
     xfs : [GLOBE_COUNT]Affine;
     cap_xfs : [GLOBE_COUNT]Affine;
+    discs : [GLOBE_COUNT]?GlobeDisc;
     contacts : [GLOBE_COUNT]f32;
     for i in 0..GLOBE_COUNT {
         rg[i] = sim.globes[i];
@@ -3006,6 +3018,7 @@ draw_globes_overlay :: (
         }
         xfs[i] = globe_transform(sim, *rg[i], vis_s, off);
         cap_xfs[i] = globe_cap_transform(sim, *rg[i], vis_s, off);
+        discs[i] = globe_disc(sim, *rg[i], xfs[i]);
         h_ratio := math.clamp(rg[i].z / z_anc, 0.0 as f32, GLOBE_CUBOID_DEPTH / GLOBE_CUBOID_ANCHOR_Z);
         contacts[i] = 1.0 - smoothstep(0.0, 0.45, h_ratio);
     }
@@ -3023,13 +3036,13 @@ draw_globes_overlay :: (
     for idx in order {
         on := if idx == GLOBE_SFX then sfx_on else music_on;
         draw_globe_cord_shadow(rc, sim, *rg[idx], s, vis_s, off, *p);
-        draw_globe_glass_shadow(rc, sim, idx, *rg[idx], vis_s, off, on, *p);
+        draw_globe_glass_shadow(rc, sim, idx, *rg[idx], vis_s, off, on);
         if !behind {
-            draw_globe_contact_caustic(rc, sim, idx, *rg[idx], vis_s, off, on, *p);
+            draw_globe_contact_caustic(rc, sim, idx, *rg[idx], vis_s, off, on);
         }
     }
     if !behind {
-        draw_globe_glass_fx(rc, sim, s, off, *p);
+        draw_globe_glass_fx(rc, sim, s, off);
     }
 
     for idx in order {
@@ -3044,21 +3057,21 @@ draw_globes_overlay :: (
         glass_op := math.lerp(1.0 as f32, math.lerp(0.84 as f32, 0.96 as f32, contacts[idx]), bt);
         prev_op := rc.opacity;
         if glass_op < 0.999 { rc.pushOpacity(glass_op); }
-        draw_globe_body(rc, idx, *rg[idx], xfs[idx], cap_xfs[idx], on, clock, *p, *p2, reduce_motion, bt);
+        draw_globe_body(rc, idx, *rg[idx], xfs[idx], cap_xfs[idx], discs[idx], on, clock, *p, *p2, reduce_motion, bt);
         if glass_op < 0.999 { rc.popOpacity(prev_op); }
     }
 
     if behind {
         for idx in order {
             on := if idx == GLOBE_SFX then sfx_on else music_on;
-            draw_globe_contact_caustic(rc, sim, idx, *rg[idx], vis_s, off, on, *p);
+            draw_globe_contact_caustic(rc, sim, idx, *rg[idx], vis_s, off, on);
         }
-        draw_globe_glass_fx(rc, sim, s, off, *p);
+        draw_globe_glass_fx(rc, sim, s, off);
     }
 
     if bt > 0.01 {
         for idx in order {
-            draw_globe_pane_sheen(rc, sim, *rg[idx], xfs[idx], vis_s, off, contacts[idx], *p);
+            draw_globe_pane_sheen(rc, sim, *rg[idx], xfs[idx], discs[idx], vis_s, off, contacts[idx], *p);
         }
     }
     draw_globe_fx(rc, sim, *rg, s, off, *p);

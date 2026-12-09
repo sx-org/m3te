@@ -18,6 +18,7 @@
 @import "src/game/globes.sx";
 @import "src/game/medallions.sx";
 @import "src/game/swift3d.sx";
+@import "src/game/sparrow_sim.sx";
 @import "src/game/map_swift.sx";
 @import "src/game/map_perspective.sx";
 @import "src/game/map_cutouts.sx";
@@ -154,7 +155,7 @@ private SagaLocalCache :: struct {
     col_w: f32 = 0.0;
     art_h: f32 = 0.0;
     scale_s: f32 = 0.0;
-    current_lv: i64 = -1;
+    current_lv: ?i64 = null;
     segs: [LEVEL_COUNT - 1]SagaLocalSeg;
 }
 
@@ -494,12 +495,14 @@ MapTransitionState :: struct {
     disp_spec: MapLayoutSpec = .{};
     active_w0: f32 = LAYOUT_SPRING_W0_RESIZE;
     transitioning: bool = false;
+    globe_rigid_snap: bool = false;
 
     plate_cx_sp: LayoutScalarSpring = .{};
     scale_sp: LayoutScalarSpring = .{ val = 1.0, pos_eps = LAYOUT_SPRING_UNIT_POS_EPS, vel_eps = LAYOUT_SPRING_UNIT_VEL_EPS };
     star_x_sp: LayoutScalarSpring = .{};
     star_y_sp: LayoutScalarSpring = .{};
     globe_right_x_sp: LayoutScalarSpring = .{};
+    globe_left_x_sp: LayoutScalarSpring = .{};
     globe_diam_sp: LayoutScalarSpring = .{ val = 36.0 };
     globe_k_sp: LayoutScalarSpring = .{ val = 1.0, pos_eps = LAYOUT_SPRING_UNIT_POS_EPS, vel_eps = LAYOUT_SPRING_UNIT_VEL_EPS };
 
@@ -509,6 +512,7 @@ MapTransitionState :: struct {
         self.star_x_sp.snap(spec.star_origin.x);
         self.star_y_sp.snap(spec.star_origin.y);
         self.globe_right_x_sp.snap(spec.globe_right_x);
+        self.globe_left_x_sp.snap(spec.globe_left_x);
         self.globe_diam_sp.snap(spec.globe_diam);
         self.globe_k_sp.snap(spec.globe_k);
         self.disp_spec = spec.*;
@@ -522,6 +526,7 @@ MapTransitionState :: struct {
             and self.star_x_sp.settled(t.star_origin.x)
             and self.star_y_sp.settled(t.star_origin.y)
             and self.globe_right_x_sp.settled(t.globe_right_x)
+            and self.globe_left_x_sp.settled(t.globe_left_x)
             and self.globe_diam_sp.settled(t.globe_diam)
             and self.globe_k_sp.settled(t.globe_k)
     }
@@ -542,6 +547,7 @@ MapTransitionState :: struct {
         cur.path_dash_off = 9.0 * s;
         cur.star_origin = Point{ x = self.star_x_sp.val, y = self.star_y_sp.val };
         cur.globe_right_x = self.globe_right_x_sp.val;
+        cur.globe_left_x = self.globe_left_x_sp.val;
         cur.globe_diam = math.max(12.0, self.globe_diam_sp.val);
         cur.globe_k = math.max(0.25, self.globe_k_sp.val);
         self.disp_spec = cur;
@@ -573,20 +579,34 @@ MapTransitionState :: struct {
         self.solve_count += 1;
 
         if !self.seeded or reduce_motion {
+            was_seeded := self.seeded;
             self.seeded = true;
             self.target_spec = next;
             self.active_w0 = LAYOUT_SPRING_W0_RESIZE;
             self.snap_springs(*self.target_spec);
+            if was_seeded { self.globe_rigid_snap = true; }
             return true;
         }
 
         topo_changed := next.tier != self.target_spec.tier
             or next.fold.orientation != self.target_spec.fold.orientation
-            or next.fold.is_cover != self.target_spec.fold.is_cover;
+            or next.fold.is_cover != self.target_spec.fold.is_cover
+            or next.globe_on_left != self.target_spec.globe_on_left;
+        aspect_flipped := (w > h) != (self.target_spec.window.size.width > self.target_spec.window.size.height);
+        big_jump := math.abs(w - self.target_spec.window.size.width) > 96.0
+            or math.abs(h - self.target_spec.window.size.height) > 96.0;
         if topo_changed {
             self.active_w0 = LAYOUT_SPRING_W0_TOPOLOGY;
         } else if !self.transitioning {
             self.active_w0 = LAYOUT_SPRING_W0_RESIZE;
+        }
+        if topo_changed or aspect_flipped or big_jump {
+            // Snap frame-pinned globe anchors across display, orientation, and tier jumps.
+            self.globe_right_x_sp.snap(next.globe_right_x);
+            self.globe_left_x_sp.snap(next.globe_left_x);
+            self.globe_diam_sp.snap(next.globe_diam);
+            self.globe_k_sp.snap(next.globe_k);
+            self.globe_rigid_snap = true;
         }
         self.target_spec = next;
         self.transitioning = !self.is_at_target();
@@ -618,9 +638,10 @@ MapTransitionState :: struct {
         m3 := self.star_x_sp.step(t.star_origin.x, dt, w0);
         m4 := self.star_y_sp.step(t.star_origin.y, dt, w0);
         m7 := self.globe_right_x_sp.step(t.globe_right_x, dt, w0);
+        m7l := self.globe_left_x_sp.step(t.globe_left_x, dt, w0);
         m8 := self.globe_diam_sp.step(t.globe_diam, dt, w0);
         m9 := self.globe_k_sp.step(t.globe_k, dt, w0);
-        self.transitioning = m1 or m2 or m3 or m4 or m7 or m8 or m9;
+        self.transitioning = m1 or m2 or m3 or m4 or m7 or m7l or m8 or m9;
         self.apply_springs_to_disp();
     }
 }
@@ -730,10 +751,16 @@ MapState :: struct {
         globes_stale := !self.globes.initialized
             or math.abs(self.globes.bounds.size.width - frame.size.width) > 0.5
             or math.abs(self.globes.bounds.size.height - frame.size.height) > 0.5
-            or (self.globes.hud_configured and math.abs(self.globes.hud_right_x - spec.globe_right_x) > 0.5);
+            or (self.globes.hud_configured and (
+                self.globes.hud_on_left != spec.globe_on_left
+                or math.abs(self.globes.hud_right_x - spec.globe_right_x) > 0.5
+                or math.abs(self.globes.hud_left_x - spec.globe_left_x) > 0.5));
         if (needs_snap or globes_stale) and frame.size.width > 0.0 and frame.size.height > 0.0 {
             self.globes.reset(frame);
-            self.globes.configure_map_hud(spec.globe_right_x, spec.globe_diam, spec.globe_k, frame, true);
+            self.globes.configure_map_hud(
+                spec.globe_right_x, spec.globe_diam, spec.globe_k, frame, true,
+                spec.globe_on_left, spec.globe_left_x, safe, true, spec.globe_behind_glass);
+            self.trans.globe_rigid_snap = false;
         }
         spec
     }
@@ -814,7 +841,7 @@ MapState :: struct {
         reduce_motion: bool = false,
         session: *Session = null,
     ) {
-        step := math.clamp(dt, 0.0, 0.1);
+        step := if math.isFinite(dt) then math.clamp(dt, 0.0, 0.1) else 0.0;
         self.last_frame = frame;
         self.trans.update(frame, safe, fold, step, reduce_motion);
         self.sync_layout_cache();
@@ -1545,16 +1572,18 @@ MapState :: struct {
             };
             pb_m := self.swift.pioneer.body;
             p_flat := Point{ x = pb_m.pos.x, y = pb_m.pos.y - self.scroll_y };
+            p_vis := true;
             p_scr := if cam.active {
                 pr := cam.project(p_flat, pb_m.z / MAP_SWIFT_HOVER_Z);
+                p_vis = pr.visible;
                 if pr.visible
                     then Point{ x = pr.pos.x, y = pr.pos.y - 0.42 * cs_map_ho * pr.k * pb_m.z }
-                    else Point{ x = m.path_cx, y = mask_box.maxY() + 64.0 * s_eff }
+                    else Point{ x = m.path_cx, y = mask_box.maxY() + 140.0 * s_eff }
             } else {
                 Point{ x = p_flat.x, y = p_flat.y - 0.42 * cs_map_ho * pb_m.z }
             };
-            p_below := p_scr.y > mask_box.maxY() + 24.0 * s_eff;
-            p_above := p_scr.y < mask_box.origin.y - 48.0 * s_eff;
+            p_below := !p_vis or p_scr.y > mask_box.maxY() + 100.0 * s_eff;
+            p_above := p_vis and p_scr.y < mask_box.origin.y - 100.0 * s_eff;
             arrived_p := self.swift.summon_member_to_shrine(0, entry_map, s_eff);
             if arrived_p and self.swift.pioneer.state == .shrine_summon {
                 fwd_p := Point{ x = -math.sin(pb_m.heading), y = -math.cos(pb_m.heading) };
@@ -1565,7 +1594,7 @@ MapState :: struct {
                 if self.swift.pioneer.state == .shrine_summon and (p_below or p_above) {
                     edge_scr := Point{
                         x = math.clamp(p_scr.x, mask_box.origin.x + 28.0 * s_eff, mask_box.maxX() - 28.0 * s_eff),
-                        y = if p_below then mask_box.maxY() + 20.0 * s_eff else mask_box.origin.y - 24.0 * s_eff,
+                        y = if p_below then mask_box.maxY() + 92.0 * s_eff else mask_box.origin.y - 92.0 * s_eff,
                     };
                     edge_map := if cam.active {
                         k_b := cam.scale_at_screen_y(edge_scr.y);
@@ -1585,8 +1614,9 @@ MapState :: struct {
                     if math.hypot(dx_e, dy_e) > 1e-3 {
                         hdg := math.atan2(-dx_e, -dy_e);
                         self.swift.pioneer.body.heading = hdg;
-                        spd := math.max(120.0 * s_eff, math.hypot(self.swift.pioneer.body.vel.x, self.swift.pioneer.body.vel.y));
+                        spd := math.clamp(math.hypot(self.swift.pioneer.body.vel.x, self.swift.pioneer.body.vel.y), SWALLOW_V_CRUISE * s_eff, SWALLOW_V_MAX * s_eff);
                         self.swift.pioneer.body.vel = Point{ x = -math.sin(hdg) * spd, y = -math.cos(hdg) * spd };
+                        self.swift.pioneer.body.speed = spd;
                     }
                     self.swift.pioneer.trail_count = 0;
                     self.swift.pioneer.trail_head = 0;
@@ -1630,7 +1660,9 @@ MapState :: struct {
                 } else {
                     Point{ x = scr0.x, y = scr0.y + 0.42 * cs_map_ho * z_rel + self.scroll_y }
                 };
-                self.swift.accept_pioneer_handoff(rel_map, z_rel, rel_yaw, 132.0 * s_eff, pb.wing_phase, false);
+                rel_spd := math.clamp(math.hypot(dx, dy) * 10.0, SWALLOW_V_MIN * s_eff, SWALLOW_V_MAX * s_eff);
+                self.swift.accept_pioneer_handoff(rel_map, z_rel, rel_yaw, rel_spd, pb.wing_phase, false);
+                self.swift.pioneer.body.roll = math.clamp(pb.bank, -46.0 * math.DEG2RAD, 46.0 * math.DEG2RAD);
                 self.swift.pioneer.state = .follow_viewport;
             } else if self.shrine_choir.hosts_pioneer() {
                 self.swift.mark_member_shrine_hosted(0);
@@ -1676,18 +1708,20 @@ MapState :: struct {
                 {
                     rb := self.swift.level_flocks[rec_v.level_idx][rec_v.slot_idx].body;
                     r_flat := Point{ x = rb.pos.x, y = rb.pos.y - self.scroll_y };
+                    r_vis := true;
                     r_scr := if cam.active {
                         rp := cam.project(r_flat, rb.z / MAP_SWIFT_HOVER_Z);
+                        r_vis = rp.visible;
                         if rp.visible
                             then Point{ x = rp.pos.x, y = rp.pos.y - 0.42 * cs_map_ho * rp.k * rb.z }
-                            else Point{ x = m.path_cx, y = mask_box.maxY() + 64.0 * s_eff }
+                            else Point{ x = m.path_cx, y = mask_box.maxY() + 140.0 * s_eff }
                     } else {
                         Point{ x = r_flat.x, y = r_flat.y - 0.42 * cs_map_ho * rb.z }
                     };
                     live_scr = r_scr;
-                    rec_offscreen = r_scr.y > mask_box.maxY() + 18.0 * s_eff or r_scr.y < mask_box.origin.y - 36.0 * s_eff;
+                    rec_offscreen = !r_vis or r_scr.y > mask_box.maxY() + 92.0 * s_eff or r_scr.y < mask_box.origin.y - 92.0 * s_eff;
                 }
-                summon_lim : f32 = if ((ci - SHRINE_IDX_FRIEND_0) / 3) == 4 then 0.95 as f32 else 0.42 as f32;
+                summon_lim : f32 = if ((ci - SHRINE_IDX_FRIEND_0) / 3) == 4 then 2.80 as f32 else 2.20 as f32;
                 timeout_offscreen := rec_offscreen and b.summon_age >= summon_lim;
                 if arrived or timeout_offscreen {
                     fwd2 := Point{ x = 0.0, y = -1.0 };
@@ -1698,7 +1732,7 @@ MapState :: struct {
                     rig_opt : ?*ShrineCameraRig = if rig.visible then *rig else null;
                     self.shrine_choir.complete_map_handoff_in(ci, fwd2, wph, false, arrived, rig_opt, live_scr);
                     self.swift.mark_member_shrine_hosted(mm);
-                } else if b.summon_age >= 3.5 {
+                } else if b.summon_age >= 6.2 {
                     self.swift.cancel_shrine_summon(mm);
                     b.join_state = .inactive;
                     b.summon_age = 0.0;
@@ -1937,7 +1971,7 @@ map_pioneer_live_screen_snapshot :: (
             dx := scr1.x - scr.x;
             dy := scr1.y - scr.y;
             hdg : f32 = if math.hypot(dx, dy) > 1e-3 then math.atan2(-dx, -dy) else 0.0;
-            spd : f32 = math.clamp(math.hypot(dx, dy) * 10.0, 95.0 * s, 240.0 * s);
+            spd : f32 = math.clamp(math.hypot(dx, dy) * 10.0, SWALLOW_V_MIN * s, SWALLOW_V_MAX * s);
             sh_k := math.clamp(rig.proj_params.sc / math.max(1.0 as f32, SHRINE_UNIT_PX * s), 0.55 as f32, 1.25 as f32);
             return PioneerScreenSnapshot{
                 screen_pos = scr,
@@ -4244,8 +4278,6 @@ private GlobeOverlayView :: @OpenVariant(View) {
     bounds: Frame = .zero();
     sfx_on: bool = true;
     music_on: bool = true;
-    sfx_vol: f32 = 1.0;
-    music_vol: f32 = 1.0;
     clock: f32 = 0.0;
     opacity: f32 = 1.0;
     reduce_motion: bool = false;
@@ -4261,7 +4293,7 @@ private GlobeOverlayView :: @OpenVariant(View) {
         use_op := self.opacity < 0.999;
         if use_op { rc.pushOpacity(self.opacity); }
         defer { if use_op { rc.popOpacity(prev_op); } }
-        draw_globes_overlay(rc, self.globes, self.bounds, self.sfx_on, self.music_on, self.clock, self.sfx_vol, self.music_vol, self.reduce_motion);
+        draw_globes_overlay(rc, self.globes, self.bounds, self.sfx_on, self.music_on, self.clock, self.reduce_motion);
     }
 }
 
@@ -4366,7 +4398,11 @@ build_menu :: (
         or layout_spec.tier != .t1
         or (globes_ptr != null and globes_ptr.hud_configured);
     if globes_ptr != null and use_tier_globes and frame.size.width > 0.0 and frame.size.height > 0.0 {
-        globes_ptr.configure_map_hud(layout_spec.globe_right_x, layout_spec.globe_diam, layout_spec.globe_k, frame);
+        rigid_now := if map_state != null then map_state.trans.globe_rigid_snap else false;
+        if map_state != null { map_state.trans.globe_rigid_snap = false; }
+        globes_ptr.configure_map_hud(
+            layout_spec.globe_right_x, layout_spec.globe_diam, layout_spec.globe_k, frame, reduce_motion,
+            layout_spec.globe_on_left, layout_spec.globe_left_x, safe, rigid_now, layout_spec.globe_behind_glass);
     }
 
     chrome_alpha : f32 = 1.0;
@@ -4431,8 +4467,8 @@ build_menu :: (
 
     sfx_on := if session != null then session.save.sfx_on else true;
     music_on := if session != null then session.save.music_on else true;
-    sfx_vol := if session != null then session.save.sfx_volume else 1.0;
-    music_vol := if session != null then session.save.music_volume else 1.0;
+
+    globes_behind := globes_ptr != null and globes_ptr.behind_glass_t > 0.5;
 
     zstack(ALIGN_TOP_LEADING) {
         at(WorldMapCanvas{
@@ -4453,18 +4489,6 @@ build_menu :: (
             zoom_level = zoom_level,
         }, frame);
 
-        at(GlobeOverlayView{
-            globes = globes_ptr,
-            bounds = frame,
-            sfx_on = sfx_on,
-            music_on = music_on,
-            sfx_vol = sfx_vol,
-            music_vol = music_vol,
-            clock = clock,
-            opacity = chrome_alpha,
-            reduce_motion = reduce_motion,
-        }, frame);
-
         if guide_map_active {
             at(MapGuideOverlay{
                 guide = guide,
@@ -4476,7 +4500,28 @@ build_menu :: (
             }, frame);
         }
 
-        if hinge_active {
+        if !globes_behind and hinge_active {
+            at(MapFoldLightOverlay{
+                bounds = frame,
+                fold = fold,
+                hinge = hinge,
+                g_along = g_along,
+                g_across = g_across,
+                reduce_motion = reduce_motion,
+            }, frame);
+        }
+
+        at(GlobeOverlayView{
+            globes = globes_ptr,
+            bounds = frame,
+            sfx_on = sfx_on,
+            music_on = music_on,
+            clock = clock,
+            opacity = chrome_alpha,
+            reduce_motion = reduce_motion,
+        }, frame);
+
+        if globes_behind and hinge_active {
             at(MapFoldLightOverlay{
                 bounds = frame,
                 fold = fold,

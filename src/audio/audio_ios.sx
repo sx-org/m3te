@@ -1,0 +1,266 @@
+// Low-latency CoreAudio RemoteIO output unit backend for iOS over the shared mixer.
+//
+// Runs a single stereo Int16 output callback at the hardware sample rate (~5.3 ms IO buffer),
+// keeping the real-time thread completely lock-free, allocation-free, and ObjC-free.
+
+@import "modules/std.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/math.sx";
+@import "modules/ffi/objc.sx";
+@import "audio_mixer.sx";
+
+@framework "AVFAudio";
+@framework "AudioToolbox";
+
+private AVAudioSessionCategoryAmbient : *NSString @extern();
+
+private IosAudioSession :: @ObjcClass("AVAudioSession", extends = NSObject) @extern() {
+    sharedInstance                     :: () -> *IosAudioSession;
+    setCategory_error                  :: (self: *Self, category: *NSString, outError: ?*void) -> BOOL;
+    setPreferredSampleRate_error       :: (self: *Self, sampleRate: f64, outError: ?*void) -> BOOL;
+    setPreferredIOBufferDuration_error :: (self: *Self, duration: f64, outError: ?*void) -> BOOL;
+    setActive_error                    :: (self: *Self, active: BOOL, outError: ?*void) -> BOOL;
+    sampleRate                         :: (self: *Self) -> f64;
+}
+
+private IosAudioComponentDesc :: struct {
+    component_type:          u32;
+    component_sub_type:      u32;
+    component_manufacturer:  u32;
+    component_flags:         u32;
+    component_flags_mask:    u32;
+}
+
+private IosASBD :: struct {
+    sample_rate:        f64;
+    format_id:          u32;
+    format_flags:       u32;
+    bytes_per_packet:   u32;
+    frames_per_packet:  u32;
+    bytes_per_frame:    u32;
+    channels_per_frame: u32;
+    bits_per_channel:   u32;
+    reserved:           u32;
+}
+
+private IosAudioBuffer :: struct {
+    channels:  u32;
+    byte_size: u32;
+    data:      ?*void;
+}
+
+private IosAudioBufferList :: struct {
+    count:   u32;
+    buffers: [1]IosAudioBuffer;
+}
+
+private IosAURenderCb :: (
+    ref_con: ?*void,
+    action_flags: *u32,
+    time_stamp: *void,
+    bus: u32,
+    num_frames: u32,
+    data: *IosAudioBufferList,
+) -> i32 @abi(.c);
+
+private IosAURenderCbStruct :: struct {
+    proc:    IosAURenderCb;
+    ref_con: ?*void;
+}
+
+private AudioComponentFindNext        :: (after: ?*void, desc: *IosAudioComponentDesc) -> ?*void @extern();
+private AudioComponentInstanceNew     :: (component: *void, out_unit: *?*void) -> i32 @extern();
+private AudioComponentInstanceDispose :: (unit: *void) -> i32 @extern();
+private AudioUnitSetProperty          :: (unit: *void, id: u32, unit_scope: u32, element: u32, data: *void, size: u32) -> i32 @extern();
+private AudioUnitInitialize           :: (unit: *void) -> i32 @extern();
+private AudioUnitUninitialize         :: (unit: *void) -> i32 @extern();
+private AudioOutputUnitStart          :: (unit: *void) -> i32 @extern();
+private AudioOutputUnitStop           :: (unit: *void) -> i32 @extern();
+
+private AU_TYPE_OUTPUT            :u32: 0x61756F75; // 'auou'
+private AU_SUBTYPE_REMOTE_IO      :u32: 0x72696F63; // 'rioc'
+private AU_MANUFACTURER_APPLE     :u32: 0x6170706C; // 'appl'
+private AU_FMT_LPCM               :u32: 0x6C70636D; // 'lpcm'
+private AU_FLAG_SIGNED_PACKED     :u32: 0x0C;
+private AU_PROP_STREAM_FORMAT     :u32: 8;
+private AU_PROP_MAX_FRAMES_SLICE  :u32: 14;
+private AU_PROP_RENDER_CALLBACK   :u32: 23;
+private AU_SCOPE_GLOBAL           :u32: 0;
+private AU_SCOPE_INPUT            :u32: 1;
+
+private IOS_PREFERRED_RATE        :f64: 48000.0;
+private IOS_PREFERRED_IO_DUR_S    :f64: 0.0058;
+private IOS_CHANNELS              :: 2;
+private IOS_MAX_FRAMES_SLICE      :u32: 4096;
+
+private g_ios_au_unit    : ?*void = null;
+private g_ios_au_rate    : i32 = 48000;
+private g_ios_au_running : bool = false;
+private g_ios_au_muted   : atomic.Atomic(i64) = .{ value = 0 };
+
+private ios_au_render_cb :: (
+    ref_con: ?*void,
+    action_flags: *u32,
+    time_stamp: *void,
+    bus: u32,
+    num_frames: u32,
+    data: *IosAudioBufferList,
+) -> i32 @abi(.c) {
+    _ = ref_con;
+    _ = action_flags;
+    _ = time_stamp;
+    _ = bus;
+    if data == null or data.count == 0 or num_frames == 0 return 0;
+    buf := data.buffers[0];
+    raw := buf.data ?? return 0;
+    frames := num_frames as i64;
+    ch := math.max(buf.channels as i64, 1 as i64);
+    cap_samples := (buf.byte_size as i64) / 2;
+    need := frames * ch;
+    if need > cap_samples {
+        frames = cap_samples / ch;
+        need = frames * ch;
+    }
+    if frames <= 0 return 0;
+    out : []i16 = .{ ptr = raw as [*]i16, len = need };
+    if g_ios_au_muted.load(.acquire) != 0 {
+        mem.zero(out);
+        return 0;
+    }
+    mix_into(out, frames, ch);
+    0
+}
+
+private ios_audio_session_activate :: () -> i32 {
+    pool := objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    sess := IosAudioSession.sharedInstance();
+    _ = sess.setCategory_error(AVAudioSessionCategoryAmbient, null);
+    _ = sess.setPreferredSampleRate_error(IOS_PREFERRED_RATE, null);
+    _ = sess.setPreferredIOBufferDuration_error(IOS_PREFERRED_IO_DUR_S, null);
+    _ = sess.setActive_error(1, null);
+    sr := sess.sampleRate();
+    if sr >= 8000.0 and sr <= 192000.0 then math.round(sr) as i32 else 48000
+}
+
+private ios_au_close_unit :: () {
+    g_ios_au_muted.store(1, .release);
+    if u := g_ios_au_unit {
+        _ = AudioOutputUnitStop(u);
+        _ = AudioUnitUninitialize(u);
+        _ = AudioComponentInstanceDispose(u);
+        g_ios_au_unit = null;
+    }
+    g_ios_au_running = false;
+}
+
+private ios_au_open_unit :: (rate: i32) -> bool {
+    ios_au_close_unit();
+    desc := IosAudioComponentDesc{
+        component_type         = AU_TYPE_OUTPUT,
+        component_sub_type     = AU_SUBTYPE_REMOTE_IO,
+        component_manufacturer = AU_MANUFACTURER_APPLE,
+        component_flags        = 0,
+        component_flags_mask   = 0,
+    };
+    comp := AudioComponentFindNext(null, *desc) ?? {
+        mx_log("[sx] audio: RemoteIO component not found");
+        return false;
+    };
+    unit_opt : ?*void = null;
+    if AudioComponentInstanceNew(comp, *unit_opt) != 0 {
+        mx_log("[sx] audio: AudioComponentInstanceNew failed");
+        return false;
+    }
+    unit := unit_opt ?? return false;
+
+    bytes_per_frame : u32 = (IOS_CHANNELS * 2) as u32;
+    fmt := IosASBD{
+        sample_rate        = rate as f64,
+        format_id          = AU_FMT_LPCM,
+        format_flags       = AU_FLAG_SIGNED_PACKED,
+        bytes_per_packet   = bytes_per_frame,
+        frames_per_packet  = 1,
+        bytes_per_frame    = bytes_per_frame,
+        channels_per_frame = IOS_CHANNELS as u32,
+        bits_per_channel   = 16,
+        reserved           = 0,
+    };
+    if AudioUnitSetProperty(unit, AU_PROP_STREAM_FORMAT, AU_SCOPE_INPUT, 0, *fmt, @sizeOf(IosASBD) as u32) != 0 {
+        _ = AudioComponentInstanceDispose(unit);
+        mx_log("[sx] audio: RemoteIO set stream format failed");
+        return false;
+    }
+
+    max_frames := IOS_MAX_FRAMES_SLICE;
+    _ = AudioUnitSetProperty(unit, AU_PROP_MAX_FRAMES_SLICE, AU_SCOPE_GLOBAL, 0, *max_frames, 4);
+
+    cb := IosAURenderCbStruct{ proc = ios_au_render_cb, ref_con = null };
+    if AudioUnitSetProperty(unit, AU_PROP_RENDER_CALLBACK, AU_SCOPE_INPUT, 0, *cb, @sizeOf(IosAURenderCbStruct) as u32) != 0 {
+        _ = AudioComponentInstanceDispose(unit);
+        mx_log("[sx] audio: RemoteIO set render callback failed");
+        return false;
+    }
+
+    if AudioUnitInitialize(unit) != 0 {
+        _ = AudioComponentInstanceDispose(unit);
+        mx_log("[sx] audio: RemoteIO initialize failed");
+        return false;
+    }
+
+    mixer_set_output_rate(rate);
+    g_ios_au_rate = rate;
+    g_ios_au_muted.store(0, .release);
+    if AudioOutputUnitStart(unit) != 0 {
+        _ = AudioUnitUninitialize(unit);
+        _ = AudioComponentInstanceDispose(unit);
+        mx_log("[sx] audio: RemoteIO start failed");
+        return false;
+    }
+
+    g_ios_au_unit = unit;
+    g_ios_au_running = true;
+    mx_log("[sx] audio: RemoteIO started");
+    true
+}
+
+ios_audio_init :: () -> bool {
+    ios_audio_shutdown();
+    if !mixer_load_bank() return false;
+    rate := ios_audio_session_activate();
+    if !ios_au_open_unit(rate) {
+        mixer_unload_bank();
+        return false;
+    }
+    true
+}
+
+ios_audio_shutdown :: () {
+    ios_au_close_unit();
+    mixer_unload_bank();
+}
+
+ios_audio_pause :: () {
+    g_ios_au_muted.store(1, .release);
+    if u := g_ios_au_unit {
+        _ = AudioOutputUnitStop(u);
+    }
+    g_ios_au_running = false;
+}
+
+ios_audio_resume :: () {
+    rate := ios_audio_session_activate();
+    if g_ios_au_unit == null or rate != g_ios_au_rate {
+        _ = ios_au_open_unit(rate);
+        return;
+    }
+    if u := g_ios_au_unit {
+        mixer_set_output_rate(rate);
+        g_ios_au_muted.store(0, .release);
+        if AudioOutputUnitStart(u) != 0 {
+            _ = ios_au_open_unit(rate);
+            return;
+        }
+        g_ios_au_running = true;
+    }
+}

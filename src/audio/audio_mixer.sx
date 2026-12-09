@@ -163,6 +163,16 @@ AUDIO_CUES : [AUDIO_CUE_COUNT]AudioCueMeta : .[
     .{ asset_path = "assets/audio/seal_ignite.wav" },
 ];
 
+PcmBus :: enum {
+    melodic;
+    shrine;
+    foley;
+}
+
+impl Default for PcmBus {
+    default :: (self: *PcmBus) { self.* = .melodic; }
+}
+
 cue_max_voices :: (cue: AudioCue) -> i64 => match cue {
     case .cadence_v:       1;
     case .cadence_i:       1;
@@ -184,6 +194,11 @@ cue_max_voices :: (cue: AudioCue) -> i64 => match cue {
     case .ladder11:        2;
     case .ladder12:        2;
     case .disco:           2;
+    case .globe_edge:      2;
+    case .med_pluck:       2;
+    case .ui_tap:          2;
+    case .select:          2;
+    case .tac_tension:     1;
     case .bomb:            3;
     case .rocket:          3;
     case .seeker:          3;
@@ -212,11 +227,14 @@ cue_max_voices :: (cue: AudioCue) -> i64 => match cue {
     else:                  4;
 };
 
-inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
+inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @host.os == .wasm {
     @import "modules/std/atomic.sx";
     @import "modules/std/endian.sx";
     @import "modules/std/math.sx";
     @import "qoa.sx";
+    inline if @host.os == .ios {
+        @import "modules/ffi/objc.sx";
+    }
     inline if @host.os == .android {
         private ANDROID_LOG_INFO :: 4;
         private __android_log_write :: (prio: i32, tag: [*:0]u8, text: [*:0]u8) -> i32 @extern();
@@ -224,6 +242,11 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
 
     mx_log :: (msg: string) {
         inline match @host.os {
+            case .ios: {
+                pool := objc_autoreleasePoolPush();
+                defer objc_autoreleasePoolPop(pool);
+                NSLog(nsstring(msg));
+            }
             case .android: {
                 z := context.allocator.cloneZ(msg);
                 defer context.allocator.free(z);
@@ -254,6 +277,8 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         step_q16:     u64 = 65536;
         delay_frames: i64;
         start_frame:  i64;
+        atk_rem:      i64;
+        atk_total:    i64;
         gain:         f32 = 1.0;
         gain_l:       f32 = 1.0;
         gain_r:       f32 = 1.0;
@@ -294,17 +319,37 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
     private PCM_SLOT_PLAYING :: 2;
 
     private PcmSlot :: struct {
-        buf:   []i16 = .[];
-        len:   i64;
-        state: atomic.Atomic(i64) = .{ value = PCM_SLOT_FREE };
+        buf:       []i16 = .[];
+        len:       i64;
+        gain_l:    f32 = 1.0;
+        gain_r:    f32 = 1.0;
+        bus:       PcmBus = .melodic;
+        bus_epoch: i64 = 0;
+        delay_ms:  f32 = 0.0;
+        state:     atomic.Atomic(i64) = .{ value = PCM_SLOT_FREE };
     }
 
     private PcmVoice :: struct {
-        active:    bool;
-        slot:      i64;
-        pos_q16:   u64;
-        start_seq: i64;
+        active:       bool;
+        slot:         i64;
+        pos_q16:      u64;
+        start_seq:    i64;
+        atk_rem:      i64;
+        atk_total:    i64;
+        delay_frames: i64;
     }
+
+    private TACTILE_DENSITY_LUT : [32]f32 : .[
+        1.0000000, 1.0000000, 1.0000000, 0.8944272, 0.8164966, 0.7559289, 0.7071068, 0.6666667,
+        0.6324555, 0.6030227, 0.5773503, 0.5547002, 0.5345225, 0.5163978, 0.5000000, 0.4850713,
+        0.4714045, 0.4588315, 0.4472136, 0.4364358, 0.4264014, 0.4170288, 0.4082483, 0.4000000,
+        0.3922323, 0.3849002, 0.3779645, 0.3713907, 0.3651484, 0.3592106, 0.3535534, 0.3481553,
+    ];
+
+    private MEL_DENSITY_LUT : [16]f32 : .[
+        1.0000000, 1.0000000, 1.0000000, 0.8770580, 0.7905694, 0.7254763, 0.6741999, 0.6324555,
+        0.5976143, 0.5679618, 0.5423261, 0.5198752, 0.5000000, 0.4822428, 0.4662524, 0.4517540,
+    ];
 
     private PcmFadeVoice :: struct {
         active:     bool;
@@ -322,12 +367,14 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
     ];
 
     private MAX_VOICES            :: 24;
-    private FADE_VOICES           :: 8;
+    private FADE_VOICES           :: 12;
     private CUE_RING              :: 128;
     private PCM_POOL_SLOTS        :: 28;
-    private PCM_FADE_VOICES       :: 8;
+    private PCM_FADE_VOICES       :: 12;
     private PCM_RING_CAP          :: 32;
     private PCM_SLOT_CAP          :: 132300;
+    private PCM_SHRINE_MAX_VOICES :: 6;
+    private PCM_FOLEY_MAX_VOICES  :: 3;
     private BREATH_CHUNK_CAP      :: 256;
     // Power-of-two capacity; sliding-window deque holds la + 1 entries (la <= 254).
     private LIMITER_MAX_LOOKAHEAD :: 256;
@@ -342,6 +389,8 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
     private MAX_ONSET_DELAY_MS    :i64: 110;
     private VOICE_FADE_MS         :i64: 5;
     private PCM_FADE_MS           :i64: 4;
+    private SHRINE_STEAL_FADE_MS  :i64: 18;
+    private FOLEY_STEAL_FADE_MS   :i64: 10;
     private LIMITER_LOOKAHEAD_MS  :i64: 2;
 
     private g_clips                : [AUDIO_CUE_COUNT]AudioClip;
@@ -352,6 +401,11 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
     private g_mixer_sfx_was_on     : bool = true;
     private g_cue_last_start_frame : [AUDIO_CUE_COUNT]?i64;
     private g_density_gain         : f32 = 1.0;
+    private g_pcm_density_gain     : f32 = 1.0;
+    private g_auto_duck_gain       : f32 = 1.0;
+    private g_tactile_yield        : f32 = 1.0;
+    private g_mus_lp_y             : f32 = 0.0;
+    private g_cord_lp_y            : f32 = 0.0;
 
     private g_lim_buf_l            : [LIMITER_MAX_LOOKAHEAD]f32;
     private g_lim_buf_r            : [LIMITER_MAX_LOOKAHEAD]f32;
@@ -361,6 +415,12 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
     private g_lim_rate_ready       : bool = false;
     private g_lim_silent_frames    : i64 = LIMITER_MAX_LOOKAHEAD;
     private g_density_alpha        : f32 = 0.0;
+    private g_duck_atk_alpha       : f32 = 0.0;
+    private g_duck_rel_alpha       : f32 = 0.0;
+    private g_yield_atk_alpha      : f32 = 0.0;
+    private g_yield_rel_alpha      : f32 = 0.0;
+    private g_mus_hp_alpha         : f32 = 0.0;
+    private g_cord_hp_alpha        : f32 = 0.0;
     private g_lim_atk_alpha        : f32 = 0.0;
     private g_lim_rel_alpha        : f32 = 0.0;
     private g_cord_coeffs          : CordStretchCoeffs = .{};
@@ -380,9 +440,14 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
     private g_pcm_fade_voices : [PCM_FADE_VOICES]PcmFadeVoice;
     private g_pcm_seq         : i64 = 0;
     private g_pcm_q           : [PCM_RING_CAP]i64;
-    private g_pcm_head   : atomic.Atomic(i64) = .{ value = 0 };
-    private g_pcm_tail   : atomic.Atomic(i64) = .{ value = 0 };
-    private g_stop_pcm   : atomic.Atomic(i64) = .{ value = 0 };
+    private g_pcm_head        : atomic.Atomic(i64) = .{ value = 0 };
+    private g_pcm_tail        : atomic.Atomic(i64) = .{ value = 0 };
+    private g_stop_pcm        : atomic.Atomic(i64) = .{ value = 0 };
+    private g_pcm_bus_epoch   : [3]atomic.Atomic(i64) = .[
+        .{ value = 0 },
+        .{ value = 0 },
+        .{ value = 0 },
+    ];
 
     private g_breath_theta_q16 : atomic.Atomic(i64) = .{ value = 0 };
     private g_breath_omega_q16 : atomic.Atomic(i64) = .{ value = 0 };
@@ -392,6 +457,8 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
     private g_cord_tension_q16 : atomic.Atomic(i64) = .{ value = 0 };
     private g_cord_vel_q16     : atomic.Atomic(i64) = .{ value = 0 };
     private g_cord_gain_q16    : atomic.Atomic(i64) = .{ value = 65536 };
+    private g_cord_pan_q16     : atomic.Atomic(i64) = .{ value = 0 };
+    private g_cord_pan_cur     : f32 = 0.0;
     private g_cord_voice       : CordStretchSynth = .{};
 
     private g_sfx_vol_q16      : atomic.Atomic(i64) = .{ value = 65536 };
@@ -425,10 +492,18 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         g_lim_silent_frames = g_lim_delay;
         rf := math.max(rate, 1) as f64;
         g_density_alpha = (1.0 - math.exp(-1.0 / (0.010 * rf))) as f32;
+        g_duck_atk_alpha = (1.0 - math.exp(-1.0 / (0.025 * rf))) as f32;
+        g_duck_rel_alpha = (1.0 - math.exp(-1.0 / (0.380 * rf))) as f32;
+        g_yield_atk_alpha = (1.0 - math.exp(-1.0 / (0.020 * rf))) as f32;
+        g_yield_rel_alpha = (1.0 - math.exp(-1.0 / (0.180 * rf))) as f32;
+        g_mus_hp_alpha = (1.0 - math.exp(-math.TAU * 175.0 / rf)) as f32;
+        g_cord_hp_alpha = (1.0 - math.exp(-math.TAU * 135.0 / rf)) as f32;
         g_lim_atk_alpha = (1.0 - math.exp(-1.0 / (0.0004 * rf))) as f32;
-        g_lim_rel_alpha = (1.0 - math.exp(-1.0 / (0.080 * rf))) as f32;
+        g_lim_rel_alpha = (1.0 - math.exp(-1.0 / (0.095 * rf))) as f32;
         g_cord_coeffs = cord_stretch_coeffs(rate);
         g_lim_gain = 1.0;
+        g_mus_lp_y = 0.0;
+        g_cord_lp_y = 0.0;
         g_lim_dq_head = 0;
         g_lim_dq_tail = 0;
         g_lim_seq = 0;
@@ -495,6 +570,11 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
     };
 
     private cue_min_gap_frames :: (cue: AudioCue, out_rate: i64) -> i64 => match cue {
+        case .globe_edge:     (out_rate * 65) / 1000;
+        case .med_pluck:      (out_rate * 42) / 1000;
+        case .globe_clink:    (out_rate * 38) / 1000;
+        case .ui_tap:         (out_rate * 30) / 1000;
+        case .select:         (out_rate * 30) / 1000;
         case .bomb:           (out_rate * 381) / 10000;
         case .rocket:         (out_rate * 381) / 10000;
         case .seeker:         (out_rate * 381) / 10000;
@@ -615,6 +695,11 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         g_mixer_sfx_was_on = true;
         clear_onset_history();
         g_density_gain = 1.0;
+        g_pcm_density_gain = 1.0;
+        g_auto_duck_gain = 1.0;
+        g_tactile_yield = 1.0;
+        g_mus_lp_y = 0.0;
+        g_cord_lp_y = 0.0;
         g_output_rate.store(MIXER_BASE_RATE, .relaxed);
         reset_limiter_for_rate(MIXER_BASE_RATE);
         g_cue_head.store(0, .relaxed);
@@ -622,6 +707,7 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         g_pcm_head.store(0, .relaxed);
         g_pcm_tail.store(0, .relaxed);
         g_stop_pcm.store(0, .relaxed);
+        for *ep in g_pcm_bus_epoch { ep.store(0, .relaxed); }
         g_clear_voices.store(0, .relaxed);
         g_music_duck_q16.store(65536, .relaxed);
         g_sfx_vol_q16.store(65536, .relaxed);
@@ -630,6 +716,8 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         g_cord_tension_q16.store(0, .relaxed);
         g_cord_vel_q16.store(0, .relaxed);
         g_cord_gain_q16.store(65536, .relaxed);
+        g_cord_pan_q16.store(0, .relaxed);
+        g_cord_pan_cur = 0.0;
         g_cord_voice = CordStretchSynth{};
         g_breath_theta_q16.store(0, .relaxed);
         g_breath_omega_q16.store(0, .relaxed);
@@ -640,6 +728,8 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
                 s.buf = .[];
             }
             s.len = 0;
+            s.bus_epoch = 0;
+            s.delay_ms = 0.0;
             s.state.store(PCM_SLOT_FREE, .relaxed);
         }
         for *c in g_clips {
@@ -682,6 +772,8 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
                 s.buf = buf;
             }
             s.len = 0;
+            s.bus_epoch = 0;
+            s.delay_ms = 0.0;
             s.state.store(PCM_SLOT_FREE, .relaxed);
         }
         mx_log("[sx] audio: bank loaded");
@@ -763,13 +855,15 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         if raw == (MusicTrack.upbeat as i64) then .upbeat else .atmosphere
     }
 
-    mixer_set_cord_stretch :: (tension: f32, pull_vel: f32, gain_scale: f32 = 1.0) {
+    mixer_set_cord_stretch :: (tension: f32, pull_vel: f32, gain_scale: f32 = 1.0, pan: f32 = 0.0) {
         t := mixer_finite_clamp(tension, 0.0 as f32, 1.0 as f32, 0.0 as f32);
         v := mixer_finite_clamp(math.abs(pull_vel), 0.0 as f32, 1.0 as f32, 0.0 as f32);
         g := mixer_finite_clamp(gain_scale, 0.0 as f32, 1.0 as f32, 0.0 as f32);
+        p := mixer_finite_clamp(pan, -1.0 as f32, 1.0 as f32, 0.0 as f32);
         g_cord_tension_q16.store(math.round((t as f64) * 65536.0) as i64, .release);
         g_cord_vel_q16.store(math.round((v as f64) * 65536.0) as i64, .release);
         g_cord_gain_q16.store(math.round((g as f64) * 65536.0) as i64, .release);
+        g_cord_pan_q16.store(math.round((p as f64) * 65536.0) as i64, .release);
     }
 
     mixer_set_page_breath :: (theta: f32, omega_abs: f32) {
@@ -781,8 +875,8 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         g_breath_omega_q16.store(w_q, .release);
     }
 
-    // Lock-free SPSC submission of synthesized mono float PCM at MIXER_BASE_RATE into the 12-voice pool.
-    mixer_play_pcm :: (samples: []f32) -> bool {
+    // Lock-free SPSC submission of synthesized mono float PCM at MIXER_BASE_RATE with pan, bus, and onset delay.
+    mixer_play_pcm_ex :: (samples: []f32, gain: f32 = 1.0, pan: f32 = 0.0, bus: PcmBus = .melodic, delay_ms: f32 = 0.0) -> bool {
         if g_sfx_on.load(.acquire) == 0 or samples.len <= 0 return false;
         free_slot : ?i64 = null;
         for i in 0..PCM_POOL_SLOTS {
@@ -802,14 +896,27 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
             scaled := math.clamp(s * FULL_SCALE, i16.min as f32, i16.max as f32);
             g_pcm_pool[slot_idx].buf[i] = scaled as i16;
         }
+        g_cl := mixer_finite_clamp(gain, 0.0 as f32, 2.0 as f32, 1.0 as f32);
+        pg := synth_pan_gains(mixer_finite_clamp(pan, -1.0 as f32, 1.0 as f32, 0.0 as f32));
         g_pcm_pool[slot_idx].len = n;
+        g_pcm_pool[slot_idx].gain_l = g_cl * pg.left;
+        g_pcm_pool[slot_idx].gain_r = g_cl * pg.right;
+        g_pcm_pool[slot_idx].bus = bus;
+        g_pcm_pool[slot_idx].bus_epoch = g_pcm_bus_epoch[bus as i64].load(.relaxed);
+        g_pcm_pool[slot_idx].delay_ms = mixer_finite_clamp(delay_ms, 0.0 as f32, 10000.0 as f32, 0.0 as f32);
         g_pcm_pool[slot_idx].state.store(PCM_SLOT_QUEUED, .release);
         g_pcm_q[head] = slot_idx;
         g_pcm_head.store(next, .release);
         true
     }
 
+    mixer_play_pcm :: (samples: []f32) -> bool => mixer_play_pcm_ex(samples, 1.0, 0.0, .melodic, 0.0);
+
     mixer_stop_pcm :: () => g_stop_pcm.store(1, .release);
+
+    mixer_stop_pcm_bus :: (bus: PcmBus) {
+        _ = g_pcm_bus_epoch[bus as i64].fetchAdd(1, .acqRel);
+    }
 
     private retire_voice_to_fade :: (v: *Voice, fade_frames: i64) {
         if !v.active return;
@@ -981,6 +1088,7 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         g := mixer_finite_clamp(cmd.gain, 0.0 as f32, 4.0 as f32, 0.0 as f32) * taper;
         pg := synth_pan_gains(mixer_finite_clamp(cmd.pan, -1.0 as f32, 1.0 as f32, 0.0 as f32));
         v_step := calc_step_q16(g_clips[cmd.cue].rate, out_rate);
+        atk_n := math.max((out_rate * 1) / 1000, 16);
         g_voices[slot] = .{
             active       = true,
             clip         = cmd.cue,
@@ -988,6 +1096,8 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
             step_q16     = v_step,
             delay_frames = delay,
             start_frame  = target_frame,
+            atk_rem      = atk_n,
+            atk_total    = atk_n,
             gain         = SFX_GAIN * g,
             gain_l       = SFX_GAIN * g * pg.left,
             gain_r       = SFX_GAIN * g * pg.right,
@@ -1025,7 +1135,7 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         si := v.slot;
         plen := g_pcm_pool[si].len;
         idx := (v.pos_q16 >> 16) as i64;
-        if v.pos_q16 > 0 and idx < plen and fade_frames > 1 {
+        if v.delay_frames == 0 and v.pos_q16 > 0 and idx < plen and fade_frames > 1 {
             slot_opt : ?i64 = null;
             quiet_slot : i64 = 0;
             quiet_rem := g_pcm_fade_voices[0].fade_rem;
@@ -1050,27 +1160,77 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         } else {
             g_pcm_pool[si].state.store(PCM_SLOT_FREE, .release);
         }
+        v.delay_frames = 0;
         v.active = false;
     }
 
-    private activate_pcm_slot :: (slot_idx: i64, pcm_fade_frames: i64) {
+    private activate_pcm_slot :: (slot_idx: i64, pcm_fade_frames: i64, out_rate: i64) {
+        bus := g_pcm_pool[slot_idx].bus;
+        if bus == .shrine or bus == .foley {
+            bus_cap := if bus == .shrine then PCM_SHRINE_MAX_VOICES else PCM_FOLEY_MAX_VOICES;
+            bus_fade := math.max((out_rate * (if bus == .shrine then SHRINE_STEAL_FADE_MS else FOLEY_STEAL_FADE_MS)) / 1000, pcm_fade_frames);
+            bus_n : i64 = 0;
+            oldest_snd : ?i64 = null;
+            oldest_snd_seq : i64 = 0;
+            oldest_any : ?i64 = null;
+            oldest_any_seq : i64 = 0;
+            for v, i in g_pcm_voices, 0.. {
+                if !v.active or g_pcm_pool[v.slot].bus != bus continue;
+                bus_n += 1;
+                if oldest_any == null or v.start_seq < oldest_any_seq {
+                    oldest_any = i;
+                    oldest_any_seq = v.start_seq;
+                }
+                if v.delay_frames == 0 and (oldest_snd == null or v.start_seq < oldest_snd_seq) {
+                    oldest_snd = i;
+                    oldest_snd_seq = v.start_seq;
+                }
+            }
+            if bus_n >= bus_cap {
+                victim : ?i64 = if oldest_snd != null then oldest_snd else oldest_any;
+                if oi := victim {
+                    retire_pcm_voice_to_fade(*g_pcm_voices[oi], bus_fade);
+                }
+            }
+        }
+
         free_v : ?i64 = null;
-        oldest_v : i64 = 0;
-        oldest_seq := g_pcm_voices[0].start_seq;
+        oldest_snd : ?i64 = null;
+        oldest_snd_seq : i64 = 0;
+        oldest_any : i64 = 0;
+        oldest_any_seq := g_pcm_voices[0].start_seq;
         for v, i in g_pcm_voices, 0.. {
             if !v.active { free_v = i; break; }
-            if v.start_seq < oldest_seq {
-                oldest_seq = v.start_seq;
-                oldest_v = i;
+            if v.start_seq < oldest_any_seq {
+                oldest_any_seq = v.start_seq;
+                oldest_any = i;
+            }
+            if v.delay_frames == 0 and (oldest_snd == null or v.start_seq < oldest_snd_seq) {
+                oldest_snd = i;
+                oldest_snd_seq = v.start_seq;
             }
         }
         vi := free_v ?? {
-            retire_pcm_voice_to_fade(*g_pcm_voices[oldest_v], pcm_fade_frames);
-            oldest_v
+            steal_i := oldest_snd ?? oldest_any;
+            retire_pcm_voice_to_fade(*g_pcm_voices[steal_i], pcm_fade_frames);
+            steal_i
         };
         g_pcm_pool[slot_idx].state.store(PCM_SLOT_PLAYING, .release);
         g_pcm_seq += 1;
-        g_pcm_voices[vi] = .{ active = true, slot = slot_idx, pos_q16 = 0, start_seq = g_pcm_seq };
+        atk_n := math.max((out_rate * 15) / 10000, 16);
+        dms := mixer_finite_clamp(g_pcm_pool[slot_idx].delay_ms, 0.0 as f32, 10000.0 as f32, 0.0 as f32);
+        delay_frames := if dms > 0.0
+            then math.max(math.round((dms as f64) * (out_rate as f64) / 1000.0) as i64, 0)
+            else 0;
+        g_pcm_voices[vi] = .{
+            active       = true,
+            slot         = slot_idx,
+            pos_q16      = 0,
+            start_seq    = g_pcm_seq,
+            atk_rem      = atk_n,
+            atk_total    = atk_n,
+            delay_frames = delay_frames,
+        };
     }
 
     // Drains the SPSC cue ring and mixes BGM + active voices into `out`. Audio callback only.
@@ -1119,16 +1279,33 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
 
         pcm_head := g_pcm_head.load(.acquire);
         pcm_tail := g_pcm_tail.load(.relaxed);
+        bus_ep : [3]i64 = .[
+            g_pcm_bus_epoch[0].load(.acquire),
+            g_pcm_bus_epoch[1].load(.acquire),
+            g_pcm_bus_epoch[2].load(.acquire),
+        ];
         if clear_all or stop_pcm or !sfx_on {
             for *v in g_pcm_voices { retire_pcm_voice_to_fade(v, pcm_fade_frames); }
             while pcm_tail != pcm_head {
-                g_pcm_pool[g_pcm_q[pcm_tail]].state.store(PCM_SLOT_FREE, .release);
+                slot_i := g_pcm_q[pcm_tail];
+                g_pcm_pool[slot_i].state.store(PCM_SLOT_FREE, .release);
                 pcm_tail = (pcm_tail + 1) % PCM_RING_CAP;
             }
             g_pcm_tail.store(pcm_tail, .release);
         } else {
+            for *v in g_pcm_voices {
+                if !v.active continue;
+                if g_pcm_pool[v.slot].bus_epoch < bus_ep[g_pcm_pool[v.slot].bus as i64] {
+                    retire_pcm_voice_to_fade(v, pcm_fade_frames);
+                }
+            }
             while pcm_tail != pcm_head {
-                activate_pcm_slot(g_pcm_q[pcm_tail], pcm_fade_frames);
+                slot_i := g_pcm_q[pcm_tail];
+                if g_pcm_pool[slot_i].bus_epoch < bus_ep[g_pcm_pool[slot_i].bus as i64] {
+                    g_pcm_pool[slot_i].state.store(PCM_SLOT_FREE, .release);
+                } else {
+                    activate_pcm_slot(slot_i, pcm_fade_frames, out_rate);
+                }
                 pcm_tail = (pcm_tail + 1) % PCM_RING_CAP;
             }
             g_pcm_tail.store(pcm_tail, .release);
@@ -1184,6 +1361,8 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         cord_target_t := if sfx_on and !clear_all then (g_cord_tension_q16.load(.acquire) as f32) / 65536.0 else 0.0;
         cord_target_v := if sfx_on and !clear_all then (g_cord_vel_q16.load(.acquire) as f32) / 65536.0 else 0.0;
         cord_gain_sc  := if sfx_on and !clear_all then (g_cord_gain_q16.load(.acquire) as f32) / 65536.0 else 0.0;
+        cord_target_pan := (g_cord_pan_q16.load(.acquire) as f32) / 65536.0;
+        cord_pan      := g_cord_pan_cur;
         cord_state    := g_cord_voice;
         cord_active   := (cord_target_t > 0.005 and cord_gain_sc > 0.0001) or cord_state.cur_gain > 0.00002;
         cord_coeffs   := g_cord_coeffs;
@@ -1195,10 +1374,21 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         breath_len : i64 = 0;
 
         density_alpha := g_density_alpha;
+        duck_atk_alpha := g_duck_atk_alpha;
+        duck_rel_alpha := g_duck_rel_alpha;
+        yield_atk_alpha := g_yield_atk_alpha;
+        yield_rel_alpha := g_yield_rel_alpha;
+        mus_hp_alpha := g_mus_hp_alpha;
+        cord_hp_alpha := g_cord_hp_alpha;
         lim_atk_alpha := g_lim_atk_alpha;
         lim_rel_alpha := g_lim_rel_alpha;
 
         density_gain := g_density_gain;
+        pcm_density_gain := g_pcm_density_gain;
+        auto_duck_gain := g_auto_duck_gain;
+        tactile_yield := g_tactile_yield;
+        mus_lp_y := g_mus_lp_y;
+        cord_lp_y := g_cord_lp_y;
         la := g_lim_delay;
         lim_pos := g_lim_pos;
         lim_gain := g_lim_gain;
@@ -1243,10 +1433,17 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
             g_mix_frame += frames;
             g_sfx_vol_cur = target_sfx_vol;
             g_density_gain = 1.0;
+            g_pcm_density_gain = 1.0;
+            g_auto_duck_gain = 1.0;
+            g_tactile_yield = 1.0;
+            g_mus_lp_y = 0.0;
+            g_cord_lp_y = 0.0;
+            g_cord_pan_cur = cord_target_pan;
             g_lim_gain = 1.0;
             return;
         }
 
+        cord_cpg := synth_pan_gains(cord_pan);
         for i in 0..frames {
             mus : f32 = 0.0;
             if music_active {
@@ -1274,50 +1471,85 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
                         interp := s0 + (((s1 - s0) * frac) >> 16);
                         mus_mix += (interp as f32) * track_w[t];
                         ph += music_steps[t];
-                        if ph >= music_limits[t] { ph -= music_limits[t]; }
+                        while ph >= music_limits[t] { ph -= music_limits[t]; }
                         music_phases[t] = ph;
                     }
                 }
                 mus = mus_mix * music_gain;
             }
 
-            hinge_mono : f32 = 0.0;
+            mel_l : f32 = 0.0;
+            mel_r : f32 = 0.0;
+            foley_l : f32 = 0.0;
+            foley_r : f32 = 0.0;
+            n_mel : i64 = 0;
+            n_shrine : i64 = 0;
+            n_foley : i64 = 0;
             for ai in 0..act_pcm_n {
                 pv : *PcmVoice = *g_pcm_voices[act_pcm[ai]];
                 if !pv.active continue;
+                if pv.delay_frames > 0 {
+                    pv.delay_frames -= 1;
+                    continue;
+                }
                 si := pv.slot;
-                plen := g_pcm_pool[si].len;
+                sl : *PcmSlot = *g_pcm_pool[si];
+                plen := sl.len;
                 pidx := (pv.pos_q16 >> 16) as i64;
                 if pidx < plen {
-                    hinge_mono += sample_pcm(g_pcm_pool[si].buf[0..plen], pv.pos_q16, pcm_native);
+                    sm := sample_pcm(sl.buf[0..plen], pv.pos_q16, pcm_native);
+                    if pv.atk_rem > 0 {
+                        pv.atk_rem -= 1;
+                        u := 1.0 - (pv.atk_rem as f32) / (pv.atk_total as f32);
+                        sm *= u * u * (3.0 - 2.0 * u);
+                    }
+                    if sl.bus == .foley {
+                        foley_l += sm * sl.gain_l;
+                        foley_r += sm * sl.gain_r;
+                        n_foley += 1;
+                    } else {
+                        mel_l += sm * sl.gain_l;
+                        mel_r += sm * sl.gain_r;
+                        n_mel += 1;
+                        if sl.bus == .shrine { n_shrine += 1; }
+                    }
                     pv.pos_q16 += pcm_step_q16;
                     if (pv.pos_q16 >> 16) as i64 >= plen {
                         pv.active = false;
-                        g_pcm_pool[si].state.store(PCM_SLOT_FREE, .release);
+                        sl.state.store(PCM_SLOT_FREE, .release);
                     }
                 } else {
                     pv.active = false;
-                    g_pcm_pool[si].state.store(PCM_SLOT_FREE, .release);
+                    sl.state.store(PCM_SLOT_FREE, .release);
                 }
             }
             for ai in 0..act_pcm_fade_n {
                 pfv : *PcmFadeVoice = *g_pcm_fade_voices[act_pcm_fade[ai]];
                 if !pfv.active continue;
                 si := pfv.slot;
-                plen := g_pcm_pool[si].len;
+                sl : *PcmSlot = *g_pcm_pool[si];
+                plen := sl.len;
                 pidx := (pfv.pos_q16 >> 16) as i64;
                 if pidx >= plen or pfv.fade_rem <= 1 {
                     pfv.active = false;
-                    g_pcm_pool[si].state.store(PCM_SLOT_FREE, .release);
+                    sl.state.store(PCM_SLOT_FREE, .release);
                     continue;
                 }
                 pfv.fade_rem -= 1;
-                env := (pfv.fade_rem as f32) / (pfv.fade_total as f32);
-                hinge_mono += sample_pcm(g_pcm_pool[si].buf[0..plen], pfv.pos_q16, pcm_native) * env;
+                u := (pfv.fade_rem as f32) / (pfv.fade_total as f32);
+                env := u * u * (3.0 - 2.0 * u);
+                sm := sample_pcm(sl.buf[0..plen], pfv.pos_q16, pcm_native) * env;
+                if sl.bus == .foley {
+                    foley_l += sm * sl.gain_l;
+                    foley_r += sm * sl.gain_r;
+                } else {
+                    mel_l += sm * sl.gain_l;
+                    mel_r += sm * sl.gain_r;
+                }
                 pfv.pos_q16 += pcm_step_q16;
                 if (pfv.pos_q16 >> 16) as i64 >= plen or pfv.fade_rem <= 1 {
                     pfv.active = false;
-                    g_pcm_pool[si].state.store(PCM_SLOT_FREE, .release);
+                    sl.state.store(PCM_SLOT_FREE, .release);
                 }
             }
             if breath_active {
@@ -1333,7 +1565,9 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
                     breath_pos = 0;
                 }
                 if breath_pos < breath_len {
-                    hinge_mono += g_breath_scratch[breath_pos] * FULL_SCALE;
+                    bm := g_breath_scratch[breath_pos] * FULL_SCALE;
+                    foley_l += bm;
+                    foley_r += bm;
                     breath_pos += 1;
                 }
             }
@@ -1352,6 +1586,11 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
                 idx := (v.pos_q16 >> 16) as i64;
                 if idx < pcm.len {
                     s := sample_pcm(pcm, v.pos_q16, v.step_q16 == 65536, v.loop);
+                    if v.atk_rem > 0 {
+                        v.atk_rem -= 1;
+                        u := 1.0 - (v.atk_rem as f32) / (v.atk_total as f32);
+                        s *= u * u * (3.0 - 2.0 * u);
+                    }
                     if ch == 1 {
                         sfx_l += s * v.gain;
                     } else {
@@ -1383,7 +1622,8 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
                     continue;
                 }
                 fv.fade_rem -= 1;
-                env := (fv.fade_rem as f32) / (fv.fade_total as f32);
+                u := (fv.fade_rem as f32) / (fv.fade_total as f32);
+                env := u * u * (3.0 - 2.0 * u);
                 s := sample_pcm(pcm, fv.pos_q16, fv.step_q16 == 65536, fv.loop) * env;
                 if ch == 1 {
                     sfx_l += s * fv.gain;
@@ -1405,10 +1645,38 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
                 }
             }
 
-            target_density : f32 = if n_sfx > 2
-                then 1.0 / math.sqrt(1.0 + 0.25 * ((n_sfx - 2) as f32))
-                else 1.0;
+            n_tactile := n_sfx + n_foley + (if cord_active then 1 else 0);
+            target_density : f32 = TACTILE_DENSITY_LUT[math.clamp(n_tactile, 0 as i64, 31 as i64)];
             density_gain += (target_density - density_gain) * density_alpha;
+
+            target_pcm_density : f32 = MEL_DENSITY_LUT[math.clamp(n_mel, 0 as i64, 15 as i64)];
+            pcm_density_gain += (target_pcm_density - pcm_density_gain) * density_alpha;
+
+            // Automatic musical sidechain ducking + low-mid carve on Music Bed so melodies & foley sit in clarity.
+            target_auto_duck : f32 = 1.0;
+            if n_mel >= 3 {
+                target_auto_duck = 0.58;
+            } else if n_mel >= 1 {
+                target_auto_duck = if n_shrine > 0 then 0.66 else 0.74;
+            } else if cord_active or n_tactile >= 3 {
+                target_auto_duck = 0.80;
+            }
+            duck_a := if target_auto_duck < auto_duck_gain then duck_atk_alpha else duck_rel_alpha;
+            auto_duck_gain += (target_auto_duck - auto_duck_gain) * duck_a;
+
+            target_yield : f32 = if n_shrine > 0 then 0.80 else 1.0;
+            yield_a := if target_yield < tactile_yield then yield_atk_alpha else yield_rel_alpha;
+            tactile_yield += (target_yield - tactile_yield) * yield_a;
+
+            mus_out : f32 = 0.0;
+            if music_active {
+                mus_ducked := mus * auto_duck_gain;
+                mus_lp_y += (mus_ducked - mus_lp_y) * mus_hp_alpha;
+                carve := math.clamp((1.0 - auto_duck_gain) / 0.42, 0.0 as f32, 1.0 as f32);
+                mus_out = mus_ducked - 0.42 * carve * mus_lp_y;
+            } else {
+                mus_lp_y = 0.0;
+            }
 
             if sfx_vol < target_sfx_vol {
                 sfx_vol = math.min(sfx_vol + sfx_vol_step, target_sfx_vol);
@@ -1416,13 +1684,27 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
                 sfx_vol = math.max(sfx_vol - sfx_vol_step, target_sfx_vol);
             }
 
-            cord_mono : f32 = 0.0;
+            cord_l : f32 = 0.0;
+            cord_r : f32 = 0.0;
             if cord_active {
-                cord_mono = synth_cord_stretch_sample(*cord_state, cord_target_t, cord_target_v, cord_gain_sc, cord_coeffs) * FULL_SCALE;
+                cord_raw := synth_cord_stretch_sample(*cord_state, cord_target_t, cord_target_v, cord_gain_sc, cord_coeffs) * FULL_SCALE;
+                cord_lp_y += (cord_raw - cord_lp_y) * cord_hp_alpha;
+                cord_clean := cord_raw - cord_lp_y;
+                cord_pan += (cord_target_pan - cord_pan) * density_alpha;
+                if (i & 31) == 0 {
+                    cord_cpg = synth_pan_gains(cord_pan);
+                }
+                cord_l = cord_clean * cord_cpg.left;
+                cord_r = cord_clean * cord_cpg.right;
+            } else {
+                cord_lp_y = 0.0;
+                cord_pan = cord_target_pan;
             }
 
-            bus_l := mus + (hinge_mono + sfx_l * density_gain + cord_mono) * sfx_vol;
-            bus_r := if ch == 1 then bus_l else mus + (hinge_mono + sfx_r * density_gain + cord_mono) * sfx_vol;
+            bus_l := mus_out + (mel_l * pcm_density_gain + (foley_l + sfx_l * density_gain + cord_l) * tactile_yield) * sfx_vol;
+            bus_r := if ch == 1
+                then bus_l
+                else mus_out + (mel_r * pcm_density_gain + (foley_r + sfx_r * density_gain + cord_r) * tactile_yield) * sfx_vol;
 
             in_peak := math.max(math.abs(bus_l), math.abs(bus_r));
             if in_peak <= 1e-6 {
@@ -1487,7 +1769,13 @@ inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
         g_music_gain = music_gain;
         g_sfx_vol_cur = sfx_vol;
         g_cord_voice = cord_state;
+        g_cord_pan_cur = cord_pan;
         g_density_gain = density_gain;
+        g_pcm_density_gain = pcm_density_gain;
+        g_auto_duck_gain = auto_duck_gain;
+        g_tactile_yield = tactile_yield;
+        g_mus_lp_y = mus_lp_y;
+        g_cord_lp_y = cord_lp_y;
         g_lim_pos = lim_pos;
         g_lim_gain = lim_gain;
         g_lim_dq_head = dq_head;

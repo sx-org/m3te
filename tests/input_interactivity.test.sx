@@ -1,0 +1,292 @@
+// Regression suite guaranteeing zero swallowed touches on cold launch, during transitions, and across mid-flight reversals.
+
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/test.sx";
+@import "modules/ui/types.sx";
+@import "src/save/save.sx";
+@import "src/game/levels.sx";
+@import "src/game/session.sx";
+@import "src/game/globes.sx";
+@import "src/game/medallions.sx";
+@import "src/game/map_perspective.sx";
+@import "src/game/map_zoom.sx";
+@import "src/game/swipe_back.sx";
+@import "src/game/app_input.sx";
+@import "src/game/layout_tier.sx";
+@import "src/views/menu.sx";
+
+ii :: scope {
+    VP_PHONE :: Frame.make(0.0, 0.0, 402.0, 874.0);
+    VP_PAD   :: Frame.make(0.0, 0.0, 1024.0, 768.0);
+    SAFE_IOS :: EdgeInsets{ top = 59.0, bottom = 34.0 };
+    MS_NS    :u64: 1_000_000;
+
+    make_fresh_session :: () -> Session {
+        sess := Session{};
+        sess.start(save_defaults());
+        sess
+    }
+
+    make_unlocked_session :: (completed: i64) -> Session {
+        d := save_defaults();
+        for k in 0..completed {
+            lv := level(k + 1);
+            save_record_level(*d, k + 1, lv.t2 + 100, 2);
+        }
+        sess := Session{};
+        sess.start(d);
+        sess
+    }
+}
+
+@test("cold launch with null applied_seq never swallows touches and launches level I") {
+    sess := ii.make_fresh_session();
+    applied_seq : ?i64 = null;
+    prev_in_menu := sess.in_menu;
+
+    // Cold launch starts on the World Map with level_seq == 0 and applied_seq == null.
+    try test.expect(sess.in_menu);
+    try test.expectEqual(sess.level_seq, 0);
+    try test.expect(!app_needs_level_start(sess.in_menu, applied_seq, sess.level_seq));
+    try test.expect(!app_needs_menu_transition(sess.in_menu, prev_in_menu));
+    try test.expectEqual(app_route_pointer_event(sess.in_menu, false), .menu);
+    try test.expect(app_menu_interactive(sess.in_menu));
+    try test.expect(!app_board_interactive(sess.in_menu));
+
+    ms := MapState{};
+    ms.focus_level(1, ii.VP_PHONE, false, ii.SAFE_IOS, .{}, *sess);
+    spec := ms.resolve_layout(ii.VP_PHONE, ii.SAFE_IOS, .{}, false);
+    m := map_metrics_for_spec(spec, ii.VP_PHONE);
+    ms.globes.reset(ii.VP_PHONE);
+    ms.globes.configure_map_hud(spec.globe_right_x, spec.globe_diam, spec.globe_k, ii.VP_PHONE);
+
+    // Cold-launch background drag scrolls the map.
+    scroll0 := ms.scroll_y;
+    ms.on_pointer_down(1, 320.0, 40.0);
+    ms.on_pointer_move(1, 460.0, 1.0 / 60.0, 40.0);
+    _ = ms.on_pointer_up(1);
+    try test.expect(ms.scroll_y < scroll0 - 40.0);
+
+    // Cold-launch globe tap toggles SFX.
+    sfx_pos := ms.globes.globes[GLOBE_SFX].pos;
+    try test.expect(ms.globes.on_pointer_down(2, sfx_pos, 1.0, ii.VP_PHONE));
+    grev := ms.globes.on_pointer_up(2, sfx_pos, 1.08, false);
+    try test.expectEqual(grev, GlobeReleaseEvent.toggle(GLOBE_SFX));
+
+    // Re-focus Level I and tap it (>= MED_LAUNCH_MIN_HOLD_S) to launch.
+    ms.focus_level(1, ii.VP_PHONE, false, ii.SAFE_IOS, .{}, *sess);
+    anchors : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    map_node_anchors_for_spec(spec, ii.VP_PHONE, *anchors, *radii, *sess);
+    p1 := Point{ x = anchors[0].x, y = anchors[0].y - ms.scroll_y };
+    try test.expect(app_map_point_in_medallion_plate(p1, ii.VP_PHONE, spec.plate_rect));
+
+    down_out := ms.medallions.on_pointer_down(
+        3, p1, ms.scroll_y, ms.scroll_vel, anchors[..], radii[..], sess.unlocked(), spec.scale_s);
+    try test.expectEqual(down_out, MedDownOutcome.claimed_press(1));
+    for step_i in 0..15 { _ = ms.medallions.step_fixed(spec.scale_s); }
+    up_out := ms.medallions.on_pointer_up(3, sess.unlocked(), spec.scale_s);
+    try test.expectEqual(up_out, MedUpOutcome.launch(1));
+
+    try test.expect(sess.play_level(1));
+    try test.expect(!sess.in_menu);
+    try test.expect(app_needs_level_start(sess.in_menu, applied_seq, sess.level_seq));
+    try test.expect(app_needs_menu_transition(sess.in_menu, prev_in_menu));
+}
+
+@test("board remains interactive for taps, back chip, and swipe-back throughout to_game zoom") {
+    sess := ii.make_fresh_session();
+    _ = sess.play_level(1);
+
+    try test.expect(!sess.in_menu);
+    try test.expectEqual(app_route_pointer_event(sess.in_menu, false), .board);
+    try test.expect(app_board_interactive(sess.in_menu));
+    try test.expect(!app_menu_interactive(sess.in_menu));
+    try test.expect(app_swipe_back_enabled(sess.in_menu, true, false, false, false));
+
+    // Endgame combo still allows swipe-back; hinge guard still blocks; active end breath still blocks.
+    try test.expect(app_swipe_back_enabled(false, false, true, false, false));
+    try test.expect(!app_swipe_back_enabled(false, false, false, false, false));
+    try test.expect(!app_swipe_back_enabled(false, true, false, true, false));
+    try test.expect(!app_swipe_back_enabled(false, true, false, false, true));
+
+    // Only an active left-edge scrub swallows its pointer.
+    try test.expectEqual(app_route_pointer_event(false, true), .swipe_back);
+    try test.expectEqual(app_route_pointer_event(true, true), .swipe_back);
+
+    // Mid-to_game swipe-back arms and steals immediately.
+    grid := Frame.make(24.0, 200.0, 354.0, 354.0);
+    sb := SwipeBack{};
+    _ = sb.on_pointer_down(1, Point{ x = 10.0, y = 300.0 }, 0, 0.0, 402.0, grid, false);
+    try test.expectEqual(sb.phase, .armed);
+    st := sb.on_pointer_move(1, Point{ x = 28.0, y = 302.0 }, 16 * ii.MS_NS, 402.0);
+    try test.expect(st.stole);
+    try test.expectEqual(sb.phase, .tracking);
+}
+
+@test("mid-to_menu zoom unprojects screen touches onto zooming medallions and accepts full plate height") {
+    sess := ii.make_unlocked_session(3);
+    ms := MapState{};
+    ms.focus_level(2, ii.VP_PHONE, false, ii.SAFE_IOS, .{}, *sess);
+    ms.persp.landscape_sp.snap(0.0);
+    ms.persp.sensor_gz = 0.72; // Active portrait forward tilt.
+    ms.persp.initialized = true;
+
+    spec := ms.resolve_layout(ii.VP_PHONE, ii.SAFE_IOS, .{}, false);
+    m := map_metrics_for_spec(spec, ii.VP_PHONE);
+    a_rect := map_pano_rect(m.pano_x, m.pano_w, m.art_h, m.top_pad, ii.VP_PHONE.origin.y, ms.scroll_y);
+    plate_f := Frame.make(
+        ii.VP_PHONE.origin.x + spec.plate_rect.origin.x,
+        ii.VP_PHONE.origin.y,
+        spec.plate_rect.size.width,
+        ii.VP_PHONE.size.height,
+    );
+    b_rect := board_pano_rect(
+        ii.VP_PHONE,
+        Point{ x = ii.VP_PHONE.midX(), y = ii.VP_PHONE.midY() },
+        2, m.pano_w, m.art_h);
+
+    // Evaluate mid-to_menu zoom at t = 0.35 (map visibly zoomed and shifting back toward resting rect).
+    zf := eval_zoom_to_menu(0.35, a_rect, b_rect, plate_f, ii.VP_PHONE, 2, m.scale_s, false, .timed);
+    try test.expect(zf.unified_bg and zf.build_map);
+    try test.expect(zf.zoom_e > 0.2 and zf.zoom_e < 0.9);
+
+    anchors : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    map_node_anchors_for_spec(spec, ii.VP_PHONE, *anchors, *radii, *sess);
+
+    // Compute exact screen position drawn by WorldMapCanvas for Level 2 at t = 0.35.
+    z_scale := zf.rect.size.width / m.pano_w;
+    zm := m;
+    zm.pano_x = zf.rect.origin.x;
+    zm.pano_w = zf.rect.size.width;
+    zm.art_h = zf.rect.size.height;
+    zm.path_cx = zf.rect.origin.x + zf.rect.size.width * 0.5;
+    zm.col_w = zf.rect.size.width / MAP_PANO_MULT;
+    zm.col_x = zm.path_cx - zm.col_w * 0.5;
+    zm.top_pad = m.top_pad * z_scale;
+    zm.scale_s = m.scale_s * z_scale;
+    eff_scroll_y := ii.VP_PHONE.origin.y + zm.top_pad - zf.rect.origin.y;
+    z_anchors : [LEVEL_COUNT]Point;
+    z_radii : [LEVEL_COUNT]f32;
+    map_node_anchors_for_metrics(zm, ii.VP_PHONE, *z_anchors, *z_radii, *sess);
+    drawn_flat := Point{ x = z_anchors[1].x, y = z_anchors[1].y - eff_scroll_y };
+    zcam := ms.persp.camera(
+        plate_f.origin.x, plate_f.size.width, ii.VP_PHONE.size.height, ii.VP_PHONE.origin.y,
+        zf.rect.origin.x, zf.rect.size.width, math.clamp(1.0 - zf.zoom_e, 0.0, 1.0), m.path_cx);
+    drawn_screen := if zcam.active then zcam.project(drawn_flat, 0.0).pos else drawn_flat;
+
+    // Unproject drawn_screen through app_map_unproject_screen_point and verify exact hit on Level 2.
+    unproj := app_map_unproject_screen_point(
+        drawn_screen, *ms.persp, ii.VP_PHONE,
+        m.plate_x, m.plate_w, m.pano_x, m.pano_w, m.art_h, m.top_pad, m.path_cx,
+        ms.scroll_y, zf);
+    want_flat := Point{ x = anchors[1].x, y = anchors[1].y - ms.scroll_y };
+    try test.expect(unproj.distance(want_flat) < 0.5);
+
+    down := ms.medallions.on_pointer_down(
+        7, unproj, ms.scroll_y, 0.0, anchors[..], radii[..], sess.unlocked(), spec.scale_s);
+    try test.expectEqual(down, MedDownOutcome.claimed_press(2));
+    for step_i in 0..15 { _ = ms.medallions.step_fixed(spec.scale_s); }
+    try test.expectEqual(ms.medallions.on_pointer_up(7, sess.unlocked(), spec.scale_s), MedUpOutcome.launch(2));
+
+    // Full plate height accepts touches above safe.top + 48 and below maxY - safe.bottom, while respecting horizontal plate bounds.
+    try test.expect(app_map_point_in_medallion_plate(Point{ x = 200.0, y = 20.0 }, ii.VP_PHONE, spec.plate_rect));
+    try test.expect(app_map_point_in_medallion_plate(Point{ x = 200.0, y = 865.0 }, ii.VP_PHONE, spec.plate_rect));
+
+    pad_spec := solve_map_layout(ii.VP_PAD.size.width, ii.VP_PAD.size.height, EdgeInsets.zero(), .{});
+    if pad_spec.plate_rect.origin.x > 10.0 {
+        try test.expect(!app_map_point_in_medallion_plate(Point{ x = 2.0, y = 384.0 }, ii.VP_PAD, pad_spec.plate_rect));
+        try test.expect(app_map_point_in_medallion_plate(Point{ x = ii.VP_PAD.midX(), y = 10.0 }, ii.VP_PAD, pad_spec.plate_rect));
+    }
+}
+
+@test("zoom reversal preserves camera elevation across timed, scrub, and reduce-motion interruptions") {
+    sb := SwipeBack{};
+    clock : f32 = 10.0;
+
+    // Reverse to_game -> to_menu mid-flight on same level.
+    t_probes : [3]f32 = .[ 0.25, 0.50, 0.75 ];
+    for pt in t_probes {
+        prev_e := app_zoom_visual_e(.to_game, .timed, pt, false);
+        new_t0 := app_zoom_reverse_t0(.to_menu, ZOOM_OUT_DUR, clock, .to_game, .timed, pt, true, false);
+        new_t := app_zoom_progress(.to_menu, new_t0, ZOOM_OUT_DUR, clock, *sb);
+        new_e := app_zoom_visual_e(.to_menu, .timed, new_t, false);
+        try test.expectApproxEqual(new_e, prev_e, 1e-3 as f32);
+    }
+
+    // Reverse to_menu (timed & scrub) -> to_game mid-flight on same level.
+    for pt in t_probes {
+        prev_e_t := app_zoom_visual_e(.to_menu, .timed, pt, false);
+        t0_t := app_zoom_reverse_t0(.to_game, ZOOM_IN_DUR, clock, .to_menu, .timed, pt, true, false);
+        nt_t := app_zoom_progress(.to_game, t0_t, ZOOM_IN_DUR, clock, *sb);
+        try test.expectApproxEqual(app_zoom_visual_e(.to_game, .timed, nt_t, false), prev_e_t, 1e-3 as f32);
+
+        prev_e_s := app_zoom_visual_e(.to_menu, .scrub, pt, false);
+        t0_s := app_zoom_reverse_t0(.to_game, ZOOM_IN_DUR, clock, .to_menu, .scrub, pt, true, false);
+        nt_s := app_zoom_progress(.to_game, t0_s, ZOOM_IN_DUR, clock, *sb);
+        try test.expectApproxEqual(app_zoom_visual_e(.to_game, .timed, nt_s, false), prev_e_s, 1e-3 as f32);
+    }
+
+    // Back button taking over a cancelled swipe-back scrub continues outward smoothly.
+    prev_sc_e := app_zoom_visual_e(.to_menu, .scrub, 0.30, false);
+    t0_take := app_zoom_reverse_t0(.to_menu, ZOOM_OUT_DUR, clock, .to_menu, .scrub, 0.30, true, false);
+    nt_take := app_zoom_progress(.to_menu, t0_take, ZOOM_OUT_DUR, clock, *sb);
+    try test.expectApproxEqual(app_zoom_visual_e(.to_menu, .timed, nt_take, false), prev_sc_e, 1e-3 as f32);
+
+    // Reduce motion reversal matches alpha continuously.
+    prev_rm := app_zoom_visual_e(.to_game, .timed, 0.35, true);
+    t0_rm := app_zoom_reverse_t0(.to_menu, ZOOM_REDUCE_DUR, clock, .to_game, .timed, 0.35, true, true);
+    nt_rm := app_zoom_progress(.to_menu, t0_rm, ZOOM_REDUCE_DUR, clock, *sb);
+    try test.expectApproxEqual(app_zoom_visual_e(.to_menu, .timed, nt_rm, true), prev_rm, 1e-3 as f32);
+
+    // Different level starts fresh from clock (t = 0).
+    t0_diff := app_zoom_reverse_t0(.to_game, ZOOM_IN_DUR, clock, .to_menu, .timed, 0.40, false, false);
+    try test.expectApproxEqual(t0_diff, clock, 1e-5 as f32);
+}
+
+@test("same-frame state sync and full launch-play-return-relaunch round trip keep routing consistent") {
+    sess := ii.make_unlocked_session(2);
+    applied_seq : ?i64 = null;
+    prev_in_menu := sess.in_menu;
+    trans_dir : ZoomDir = .idle;
+    back := SwipeBack{};
+
+    // Cold launch -> tap Level I -> immediate sync before next same-frame event.
+    try test.expectEqual(app_route_pointer_event(sess.in_menu, false), .menu);
+    try test.expect(sess.play_level(1));
+    if app_needs_level_start(sess.in_menu, applied_seq, sess.level_seq) {
+        applied_seq = sess.level_seq;
+    }
+    if app_needs_menu_transition(sess.in_menu, prev_in_menu) {
+        trans_dir = .to_game;
+        prev_in_menu = sess.in_menu;
+    }
+    try test.expectEqual(applied_seq, 1);
+    try test.expect(!prev_in_menu);
+    try test.expectEqual(trans_dir, .to_game);
+    try test.expectEqual(app_route_pointer_event(sess.in_menu, false), .board);
+
+    // Mid-to_game return to menu via Back chip -> immediate sync -> next event routes to menu.
+    sess.to_menu();
+    try test.expect(!app_needs_level_start(sess.in_menu, applied_seq, sess.level_seq));
+    try test.expect(app_needs_menu_transition(sess.in_menu, prev_in_menu));
+    trans_dir = .to_menu;
+    prev_in_menu = sess.in_menu;
+    try test.expectEqual(app_route_pointer_event(sess.in_menu, false), .menu);
+
+    // Mid-to_menu settle_commit interrupted by Level II tap -> resets SwipeBack and starts Level II.
+    back.phase = .settle_commit;
+    back.p = 0.55;
+    try test.expect(sess.play_level(2));
+    try test.expect(app_needs_level_start(sess.in_menu, applied_seq, sess.level_seq));
+    applied_seq = sess.level_seq;
+    back.reset();
+    trans_dir = .to_game;
+    prev_in_menu = sess.in_menu;
+    try test.expectEqual(back.phase, .idle);
+    try test.expectEqual(applied_seq, 2);
+    try test.expectEqual(sess.level, 2);
+    try test.expectEqual(app_route_pointer_event(sess.in_menu, false), .board);
+}

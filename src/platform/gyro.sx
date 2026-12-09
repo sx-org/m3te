@@ -7,9 +7,11 @@
 @import "modules/std/atomic.sx";
 @import "modules/std/math.sx";
 @import "modules/ui/types.sx";
+@import "src/game/layout_tier.sx";
 
 MOTION_ACCEL_CLAMP :f32: 3.0;
 ANDROID_STD_GRAVITY :f32: 9.80665;
+private GYRO_PI :f32: math.PI as f32;
 
 // Named by where hardware top (+Y) sits on screen: UIInterfaceOrientation 3 is LandscapeRight, 4 is LandscapeLeft.
 ScreenOrient :: enum {
@@ -104,6 +106,51 @@ gyro_orient_from_android_rotation :: (rot: i32) -> ScreenOrient => match rot {
     case 3: .landscape_top_right;
     else:   .portrait;
 };
+
+// Compensates single-half hardware IMU vectors when a foldable is partially open at angle `theta`.
+// Book mode (vertical spine): rotates around +Y by half-angle beta = (pi - theta)/2 into the symmetric viewer plane.
+// Tabletop mode (horizontal spine): rotates around +X by (pi - theta) so top-panel gravity hangs down the upright screen.
+gyro_compensate_hinge :: (
+    sample: MotionSample,
+    fold: FoldInfo,
+    theta: f32,
+    hinge_active: bool,
+    imu_in_right_or_bottom_half: bool = true,
+) -> MotionSample {
+    if !sample.active or !hinge_active or fold.is_cover or fold.orientation == .none return sample;
+    if !math.isFinite(theta) return sample;
+    th := math.clamp(theta, 0.0 as f32, GYRO_PI);
+    delta := GYRO_PI - th;
+    if delta < 0.015 return sample;
+
+    out := sample;
+    match fold.orientation {
+        case .vertical: {
+            beta := 0.5 * delta * (if imu_in_right_or_bottom_half then 1.0 as f32 else -1.0 as f32);
+            c := math.cos(beta);
+            s := math.sin(beta);
+            out.g2.x = sample.g2.x * c + sample.gz * s;
+            out.gz = -sample.g2.x * s + sample.gz * c;
+            out.a_true.x = sample.a_true.x * c + sample.a_true_z * s;
+            out.a_true_z = -sample.a_true.x * s + sample.a_true_z * c;
+            out.omega_x = sample.omega_x * c + sample.omega_z * s;
+            out.omega_z = -sample.omega_x * s + sample.omega_z * c;
+        }
+        case .horizontal: {
+            if !imu_in_right_or_bottom_half return sample;
+            c := math.cos(delta);
+            s := math.sin(delta);
+            out.g2.y = sample.g2.y * c + sample.gz * s;
+            out.gz = -sample.g2.y * s + sample.gz * c;
+            out.a_true.y = sample.a_true.y * c + sample.a_true_z * s;
+            out.a_true_z = -sample.a_true.y * s + sample.a_true_z * c;
+            out.omega_y = sample.omega_y * c + sample.omega_z * s;
+            out.omega_z = -sample.omega_y * s + sample.omega_z * c;
+        }
+        case .none: {}
+    }
+    out
+}
 
 private g_script       : MotionScript = .none;
 private g_script_clock : f32 = 0.0;
@@ -221,8 +268,17 @@ inline if @host.os == .ios and !@host.isSimulator {
         deviceMotion                  :: (self: *Self) -> ?*CMDeviceMotion;
     }
 
+    private CMMotionManagerBodyExt :: @ObjcProtocol("M3teCMMotionManagerBodyExt") @extern() {
+        setDeviceMotionBody :: (self: *Self, body: ?*void);
+    }
+
+    private WindowSceneGeom :: @ObjcProtocol("M3teWindowSceneGeom") @extern() {
+        interfaceOrientation :: (self: *Self) -> i64;
+    }
+
     private WindowSceneOrient :: @ObjcProtocol("WindowSceneOrient") @extern() {
         interfaceOrientation :: (self: *Self) -> i64;
+        effectiveGeometry    :: (self: *Self) -> ?*WindowSceneGeom;
     }
 
     private orient_from_raw :: (raw: i64) -> ?ScreenOrient {
@@ -235,12 +291,37 @@ inline if @host.os == .ios and !@host.isSimulator {
         }
     }
 
-    private g_motion_mgr     : ?*CMMotionManager = null;
-    private g_motion_running : bool = false;
-    private g_foreground     : bool = true;
-    private g_map_visible    : bool = false;
-    private g_orient         : ScreenOrient = .portrait;
-    private g_latest_sample  : MotionSample = .{};
+    private g_motion_mgr            : ?*CMMotionManager = null;
+    private g_motion_running        : bool = false;
+    private g_foreground            : bool = true;
+    private g_map_visible           : bool = false;
+    private g_orient                : ScreenOrient = .portrait;
+    private g_latest_sample         : MotionSample = .{};
+    private g_ios_motion_view         : ?*void = null;
+    private g_ios_motion_body_applied : bool = false;
+    private g_ios_using_motion_body   : bool = false;
+    private g_ios_sel_set_body      : ?*void = null;
+    private g_ios_sel_eff_geom      : ?*void = null;
+    private g_ios_raw_gx            : f32 = 0.0;
+    private g_ios_raw_gy            : f32 = -1.0;
+    private g_ios_raw_gz            : f32 = 0.0;
+
+    private ios_apply_motion_body :: (mgr: *CMMotionManager, view: ?*void) {
+        g_ios_motion_body_applied = true;
+        if g_ios_sel_set_body == null {
+            g_ios_sel_set_body = sel_registerName("setDeviceMotionBody:".ptr);
+        }
+        sel_b := g_ios_sel_set_body ?? {
+            g_ios_using_motion_body = false;
+            return;
+        };
+        if (mgr as *NSObject).respondsToSelector(sel_b) != 0 {
+            ((mgr as *void) as *CMMotionManagerBodyExt).setDeviceMotionBody(view);
+            g_ios_using_motion_body = view != null;
+        } else {
+            g_ios_using_motion_body = false;
+        }
+    }
 
     private gyro_sync_running :: () {
         mgr := g_motion_mgr ?? return;
@@ -301,6 +382,7 @@ inline if @host.os == .android {
     private g_and_map_vis    : bool = false;
     private g_and_fg         : atomic.Atomic(i64) = .{ value = 1 };
     private g_and_rot        : atomic.Atomic(i64) = .{ value = 0 };
+    private g_and_rot_dirty  : atomic.Atomic(i64) = .{ value = 0 };
     private g_and_grav_x     : f32 = 0.0;
     private g_and_grav_y     : f32 = ANDROID_STD_GRAVITY;
     private g_and_grav_z     : f32 = 0.0;
@@ -390,10 +472,57 @@ inline if @host.os == .android {
 
 gyro_set_android_rotation :: (rot: i32) {
     inline if @host.os == .android {
-        g_and_rot.store(rot as i64, .release);
+        prev := g_and_rot.swap(rot as i64, .acqRel);
+        if prev != (rot as i64) {
+            g_and_rot_dirty.store(1, .release);
+        }
     } else {
         _ = rot;
     }
+}
+
+gyro_ios_attach_view :: (view: ?*void) {
+    inline if @host.os == .ios and !@host.isSimulator {
+        if g_ios_motion_view == view and g_ios_motion_body_applied return;
+        g_ios_motion_view = view;
+        g_ios_motion_body_applied = false;
+        if mgr := g_motion_mgr {
+            ios_apply_motion_body(mgr, view);
+        }
+    } else {
+        _ = view;
+    }
+}
+
+gyro_current_orient :: () -> ScreenOrient {
+    inline if @host.os == .ios and !@host.isSimulator {
+        return g_orient;
+    }
+    inline if @host.os == .android {
+        return gyro_orient_from_android_rotation(g_and_rot.load(.acquire) as i32);
+    }
+    .portrait
+}
+
+gyro_ios_using_motion_body :: () -> bool {
+    inline if @host.os == .ios and !@host.isSimulator {
+        return g_ios_using_motion_body;
+    }
+    false
+}
+
+gyro_ios_raw_gravity :: (out_x: *f32, out_y: *f32, out_z: *f32) -> bool {
+    inline if @host.os == .ios and !@host.isSimulator {
+        if !g_motion_running return false;
+        out_x.* = g_ios_raw_gx;
+        out_y.* = g_ios_raw_gy;
+        out_z.* = g_ios_raw_gz;
+        return true;
+    }
+    _ = out_x;
+    _ = out_y;
+    _ = out_z;
+    false
 }
 
 gyro_init :: () {
@@ -401,6 +530,9 @@ gyro_init :: () {
         if g_motion_mgr != null return;
         mgr := CMMotionManager.alloc().init();
         g_motion_mgr = mgr;
+        if g_ios_motion_view != null {
+            ios_apply_motion_body(mgr, g_ios_motion_view);
+        }
         if mgr.isDeviceMotionAvailable() != 0 {
             mgr.setDeviceMotionUpdateInterval(1.0 / 120.0);
         }
@@ -433,9 +565,15 @@ gyro_shutdown :: () {
                 mgr.stopDeviceMotionUpdates();
                 g_motion_running = false;
             }
+            if g_ios_using_motion_body {
+                ios_apply_motion_body(mgr, null);
+            }
             (mgr as *NSObject).release();
             g_motion_mgr = null;
         }
+        g_ios_motion_view = null;
+        g_ios_motion_body_applied = false;
+        g_ios_using_motion_body = false;
         g_latest_sample = .{};
     }
     inline if @host.os == .android {
@@ -511,25 +649,47 @@ gyro_tick :: (dt: f32) {
             return;
         };
 
-        if gUikitPlat != null {
-            if win := gUikitPlat.window {
-                scene := win.windowScene();
-                if scene != null {
-                    if o := orient_from_raw(((scene as *void) as *WindowSceneOrient).interfaceOrientation()) {
-                        g_orient = o;
+        eff_orient : ScreenOrient = .portrait;
+        if !g_ios_using_motion_body {
+            if gUikitPlat != null {
+                if win := gUikitPlat.window {
+                    scene := win.windowScene();
+                    if scene != null {
+                        if g_ios_sel_eff_geom == null {
+                            g_ios_sel_eff_geom = sel_registerName("effectiveGeometry".ptr);
+                        }
+                        raw_o : i64 = 0;
+                        so := (scene as *void) as *WindowSceneOrient;
+                        if sel_eg := g_ios_sel_eff_geom {
+                            if (scene as *NSObject).respondsToSelector(sel_eg) != 0 {
+                                if eg := so.effectiveGeometry() {
+                                    raw_o = eg.interfaceOrientation();
+                                }
+                            }
+                        }
+                        if raw_o == 0 {
+                            raw_o = so.interfaceOrientation();
+                        }
+                        if o := orient_from_raw(raw_o) {
+                            g_orient = o;
+                        }
                     }
                 }
             }
+            eff_orient = g_orient;
         }
 
         g := motion.gravity();
         u := motion.userAcceleration();
         r := motion.rotationRate();
+        g_ios_raw_gx = g.x as f32;
+        g_ios_raw_gy = g.y as f32;
+        g_ios_raw_gz = g.z as f32;
         g_latest_sample = gyro_map_motion(
             g.x as f32, g.y as f32,
             u.x as f32, u.y as f32,
             r.x as f32, r.y as f32, r.z as f32,
-            g_orient,
+            eff_orient,
             g.z as f32, u.z as f32);
     }
     inline if @host.os == .android {
@@ -538,6 +698,9 @@ gyro_tick :: (dt: f32) {
         android_gyro_sync();
         if !g_and_running return;
         q := g_and_queue ?? return;
+        if g_and_rot_dirty.swap(0, .acqRel) != 0 {
+            g_and_accel_prev_ns = null;
+        }
         evs : [32]ASensorEvent = ---;
         // ASensorEventQueue uses a SOCK_SEQPACKET socket, so each getEvents call returns one packet.
         // Drain until EAGAIN (<= 0) so the socket and SensorService cache never build a multi-second backlog.
@@ -607,6 +770,8 @@ gyro_sample :: (reduce_motion: bool = false) -> MotionSample {
         if g_motion_running return g_latest_sample;
     }
     inline if @host.os == .android {
+        and_gyro_lock();
+        defer and_gyro_unlock();
         if g_and_running and g_and_has_grav return g_and_latest;
     }
     .{}

@@ -747,6 +747,38 @@ def prepare_play(
     return execute
 
 
+def resolve_sx() -> str:
+    raw = os.environ.get('SX') or 'sx'
+    if '/' in raw:
+        path = Path(raw).expanduser().resolve()
+        if not path.is_file() or not os.access(path, os.X_OK):
+            stop(f'sx binary not found or not executable: {path}')
+        return str(path)
+    found = shutil.which(raw)
+    if found is None:
+        stop(f'{raw} is not on PATH. Set SX=/path/to/sx.')
+    return found
+
+
+def run_release_gates(stores: list[str]) -> None:
+    sx = resolve_sx()
+    step('Release gate: unit and interactivity tests')
+    test_cmd = [sx, 'test', '--opt', 'default', '--no-cache', 'tests/']
+    status = subprocess.run(test_cmd, cwd=ROOT).returncode
+    if status != 0:
+        stop(f'Release blocked: sx test failed with exit code {status}.')
+
+    if 'app-store' in stores:
+        require_tools('xcrun', 'xcodebuild')
+        step('Release gate: live iOS Simulator touch smoke test')
+        smoke_env = os.environ.copy()
+        smoke_env['SX'] = sx
+        smoke_cmd = ['bash', str(SCRIPT_DIR / 'smoke_touch_ios_sim.sh')]
+        status = subprocess.run(smoke_cmd, cwd=ROOT, env=smoke_env).returncode
+        if status != 0:
+            stop(f'Release blocked: live iOS Simulator touch smoke test failed with exit code {status}.')
+
+
 def main() -> None:
     stores, options, flags = parse_args(sys.argv[1:])
     notes = read_release_notes(require_play_limit='play' in stores)
@@ -775,6 +807,8 @@ def main() -> None:
         actions.append(prepare_app_store(version, build, options, flags, notes, connect=connect, app_id=app_id))
     if 'play' in stores:
         actions.append(prepare_play(version, build, options, flags, notes))
+
+    run_release_gates(stores)
 
     for action in actions:
         action()

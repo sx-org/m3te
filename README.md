@@ -87,10 +87,12 @@ Open `http://localhost:8000` in a browser. Browser autoplay pauses audio until t
 `main.sx` initializes `UiRoot` and `UIRenderer` and routes pointer, scroll, and lifecycle events into the fluent view tree.
 
 - **Fluent view layer** (`modules/ui/fluent`): Screens, crests, medallions, buttons, and overlays build as `View` trees.
-- **Diegetic storybook chrome** (`src/views/candy.sx`): This module renders jewel medallions, gold bezels, parchment crests, Fraunces typography with gradient paints and contours, and elastic press springs.
-- **World map** (`src/views/menu.sx`): This screen renders the scrolling 5-biome map, biome-moored level medallions (`src/game/medallions.sx`), unlock animations, and level preview crests. It also renders top-edge 2D elastic-cord ornament globes (`src/game/globes.sx`) and wordless guide overlays (`src/game/guide.sx`).
+- **Diegetic storybook chrome** (`src/views/candy.sx`): This module renders jewel medallions, gold bezels, parchment crests, responsive custom `M3teCrystal` em-pt typography (`Face.sizeForEm` with 3-layer lit/shaded lapidary crystal display bevels and emerald-cut HUD labels), gradient paints, contours, and elastic press springs.
+- **Responsive layout and fold bridge** (`src/game/layout_tier.sx`, `src/platform/hinge.sx`): The tier solver adapts typography, spacing, and layouts across iPhone, iPad, Split View, and iPhone Duo cover and inner screens. On iOS 27.1+, `hinge.sx` reads live `UIHingeInteraction` angle and `UIView` reserved division and occlusion regions, and supports scripted captures (`M3TE_HINGE`, `M3TE_DISPLAY`).
+- **World map** (`src/views/menu.sx`): This screen renders the scrolling 5-biome map in Scroll and tablet two-page Spread layouts with radial vellum margins, elastic map-end bounce, biome-moored level medallions (`src/game/medallions.sx`), unlock animations, and floating or docked level preview crests. It also renders top-edge 2D elastic-cord ornament globes (`src/game/globes.sx`) and wordless guide overlays (`src/game/guide.sx`).
 - **CoreMotion** (`src/platform/gyro.sx`): This module samples CoreMotion gravity, linear acceleration, and gyroscope rates (`MotionSample`) on iOS to drive the ornament globes. It also runs scripted motion (`M3TE_MOTION`) for deterministic captures.
-- **Board view** (`src/views/board_view.sx`): This screen renders the twilight velvet board, astrolabe special halos, icon-first crests, and vector crystal FX (`BoardGridView`). It adds tactical swap charge, pip, and counter feedback, score popups (`BoardPopupOverlay`), wordless guidance (`BoardGuideOverlay`), and the hardware-skinned 3D Glass Swift (`SwiftOverlayLayer`). Portrait mode draws a plucked golden score arch above the board. Landscape mode draws a vertical score thread.
+- **Board view** (`src/views/board_view.sx`): This screen renders the twilight velvet board, astrolabe special halos, icon-first crests, and vector crystal FX (`BoardGridView`). It adapts across Stack, Rail (vertical star-gauge arc), and folded Open Box (`4x8`) and Split Stack (`8x4`) trays joined by a 7-knuckle gold hinge seam. It adds tactical swap charge, pip, and counter feedback, score popups (`BoardPopupOverlay`), wordless guidance (`BoardGuideOverlay`), and the hardware-skinned 3D Glass Swift (`SwiftOverlayLayer`).
+- **Hinge audio and haptics** (`src/audio/hinge_audio.sx`): On foldable devices, hinge motion drives a playable G-major music-box comb, filtered page breath, 3 dB music ducking, and CoreHaptics detent and landmark cues.
 - **App compositor** (`src/views/app_view.sx`): `AppSlide` animates the horizontal slide between `menu.sx` and `board_view.sx` with per-page clipping.
 
 ---
@@ -101,13 +103,14 @@ Open `http://localhost:8000` in a browser. Browser autoplay pauses audio until t
 |------|------|
 | `main.sx` | Entry point, frame loop, GPU init, `UiRoot` and `UIRenderer` runtime, `M3TE_*` capture hooks |
 | `build.sx` | Per-target build, framework, link flag, and asset bundle configuration |
-| `src/game/` | Headless game model: board, combo pieces, 15 levels, bot calibrator, layout, animation, vector FX, 3D Glass Swift (`swift3d.sx`), wordless guide (`guide.sx`), ornament globes (`globes.sx`), biome medallions (`medallions.sx`), session, and swipe |
+| `src/game/` | Headless game model: board, combo pieces, 15 levels, bot calibrator, responsive layout tiers (`layout_tier.sx`), board layout, animation, vector FX, 3D Glass Swift (`swift3d.sx`), wordless guide (`guide.sx`), ornament globes (`globes.sx`), biome medallions (`medallions.sx`), session, and swipe |
 | `src/platform/gyro.sx` | iOS CoreMotion gravity, linear acceleration, and gyroscope sampler (`MotionSample`) plus scripted motion (`M3TE_MOTION`) for the ornament globes |
-| `src/views/candy.sx` | Diegetic storybook chrome, Fraunces typography, jewel medallions, parchment crests, and elastic press springs |
-| `src/views/menu.sx` | Scrolling 5-biome world map, biome-moored level medallions, level preview crests, top-edge 2D elastic-cord ornament globes, and wordless guide overlays |
-| `src/views/board_view.sx` | Twilight velvet board, astrolabe special halos, plucked score arch, tactical swap charge/pip/counter feedback, icon-first crests, vector FX, popups, `BoardGuideOverlay`, and 3D Swift overlay |
+| `src/platform/hinge.sx` | Live iOS `UIHingeInteraction` and `UIView` reserved-region bridge, fold light and spine glow helpers, and scripted fold playback (`M3TE_HINGE`, `M3TE_DISPLAY`) |
+| `src/views/candy.sx` | Diegetic storybook chrome, crystal-faceted em-pt typography, jewel medallions, parchment crests, and elastic press springs |
+| `src/views/menu.sx` | Scrolling 5-biome world map (Scroll and two-page Spread), vellum margins, elastic map-end bounce, biome-moored level medallions, level preview crests, top-edge 2D elastic-cord ornament globes, and wordless guide overlays |
+| `src/views/board_view.sx` | Twilight velvet board (Stack, Rail, Open Box, and Split Stack trays), astrolabe special halos, plucked score arch and vertical gauge, tactical swap feedback, icon-first crests, vector FX, popups, `BoardGuideOverlay`, and 3D Swift overlay |
 | `src/views/app_view.sx` | Horizontal page slide compositor (`AppSlide`) between map and board |
-| `src/audio/` | Pure-`sx` QOA decoder (`qoa.sx`), 33 warm G-major SFX clips, procedural globe-clink synthesis (`src/audio/synth.sx`), shared mixer, iOS AVFoundation / Android AAudio / SDL3 backends, and iOS haptics (`haptics.sx`) |
+| `src/audio/` | Pure-`sx` QOA decoder (`qoa.sx`), 33 warm G-major SFX clips, procedural globe-clink and hinge music-box synthesis (`src/audio/synth.sx`, `src/audio/hinge_audio.sx`), shared mixer, iOS AVFoundation / Android AAudio / SDL3 backends, and iOS haptics (`haptics.sx`) |
 | `src/save/` | Atomic v2 local persistence (`stars[15]`, `level_best[15]`, `sfx_on`, `music_on`, `seen_tips`) for files and web `localStorage` (`save_wasm.c`) |
 | `tests/` | Native `sx test` suite (`tests/*.test.sx` and `tests/helpers.sx`) |
 | `scripts/` | Physical device install and App Store / Google Play release scripts (`install_iphone.sh`, `build_ipa.sh`, `build_aab.sh`, `version.py`, `release.py`) |
@@ -135,6 +138,12 @@ On `simctl launch`, prefix each variable with `SIMCTL_CHILD_` and pass `--termin
 | `M3TE_T=<ms>` | Pin scene capture time at `<ms>` milliseconds (also sets `M3TE_ANIM_TIME` in seconds when unset) |
 | `M3TE_TIPS=<mask>` | Override the `seen_tips` guidance bitmask (decimal or hex, e.g. `0` or `0x07FF`) |
 | `M3TE_MOTION=<script>` | Run a scripted motion profile (`tilt20`, `tilt_left20`, `jerk_right`, `roll_right`, `flat`) for the ornament globes |
+| `M3TE_HINGE=<script>` | Run a scripted hinge pose or sweep (`closed`, `peeking`, `half_open`, `book_120`, `flat_open`, `opening`, `closing`, or keyframe list) |
+| `M3TE_HINGE_T=<sec>` | Pin a scripted hinge sweep at `<sec>` seconds for deterministic captures |
+| `M3TE_HINGE_LOG=<path>` | Write timestamped hinge audio and haptic events to `<path>` |
+| `M3TE_DISPLAY=<preset>` | Override viewport dimensions (`<W>x<H>`, `duo_cover`, `duo_inner_portrait`, or `duo_inner_landscape`) for layout captures |
+| `M3TE_REDUCE_MOTION=1` | Force reduced-motion physics (critically damped bounce and muted hinge chimes) |
+| `M3TE_PRINT_DUO_METRICS=1` | Print live viewport, safe-area, reserved-region, and hinge telemetry once per form change |
 | `M3TE_BENCH=<mode>` | Run a 600-frame frame-time benchmark (`map_active`, `board_tip`, `board_plain`) and print `[BENCH]` stats |
 | `M3TE_TRANS=t` | Pin the menu-to-board slide transition at progress `t` (`0.0..1.0`) |
 | `M3TE_SELECT=i` | Select cell index `i` (`row * 8 + col`) at `since = clock` |
@@ -176,7 +185,7 @@ xcrun simctl spawn "$udid" log show --last 30s \
 - **Art**: Original hand-painted crystal sprites (`assets/gems/gems.png`, `assets/gems/specials.png`) and UI chrome atlas (`assets/ui/chrome.png`). Match shards, glints, blast rings, and filaments render procedurally as vector paths. Original map and icon art live in `assets/map/world_map.jpg` (5-biome map), `assets/map/world_map_blur.jpg` (board backdrop), and `icons/AppIcon.png`.
 - **SFX**: 33 warm G-major clips live in `assets/audio/` (44100 Hz, mono, signed 16-bit PCM WAV). `src/audio/synth.sx` adds procedural globe-clink synthesis. See `assets/audio/LICENSE.txt` for the full cue list and ownership. Measure clip pitch with `python3 tools/measure_pitch.py <file.wav>`.
 - **Music**: `src/audio/qoa.sx` decodes the 32 kHz mono `assets/audio/pastel-puzzle-time.qoa` loop in pure `sx`. Toggle music and SFX with the ornament globes on the world map.
-- **Font**: Fraunces static cuts (`assets/fonts/Fraunces_9pt_Soft-SemiBold.ttf` and `assets/fonts/Fraunces_72pt_Soft-Bold.ttf`) use the SIL OFL 1.1 license (`assets/fonts/OFL.txt`).
+- **Fonts**: Custom `M3teCrystal` TrueType family (`assets/fonts/M3teCrystal-Display.ttf`, `M3teCrystal-FacetLight.ttf`, `M3teCrystal-FacetDark.ttf`, and `M3teCrystal-HUD.ttf`) generated by `tools/m3te_crystal/`.
 
 ---
 

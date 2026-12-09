@@ -5,8 +5,7 @@
 @import "src/game/board.sx";
 @import "src/game/bot.sx";
 
-GAMES_PER_LEVEL :: 3000;
-CAL_SEED_SALT   :: 0x6D337465;
+CALIBRATE_SEEDS :: 32;
 
 private sort_i64_range :: (a: []i64, lo: i64, hi: i64) {
     if lo >= hi return;
@@ -32,130 +31,79 @@ private sort_i64 :: (a: []i64) {
     if a.len > 1 { sort_i64_range(a, 0, a.len - 1); }
 }
 
-private permille_val :: (sorted: []i64, pm: i64) -> i64 {
-    idx := (sorted.len * pm) / 1000;
+private pct_val :: (sorted: []i64, p: i64) -> i64 {
+    if sorted.len == 0 return 0;
+    idx := (sorted.len * p) / 100;
     if idx >= sorted.len { idx = sorted.len - 1; }
     sorted[idx]
 }
 
-private pct_val :: (sorted: []i64, p: i64) -> i64 => permille_val(sorted, p * 10);
-
-private flat_floor_pct :: (lvl_id: i64) -> i64 {
-    if lvl_id <= 5 return 40;
-    if lvl_id <= 10 return 50;
-    55
+private run_trap_audit :: () -> i64 {
+    print("\nForesight audit across {} trap levels ({} seeds, cap {} moves)...\n",
+        TRAP_LEVELS.len, AUDIT_SEEDS, AUDIT_MOVE_CAP);
+    fails : i64 = 0;
+    for lv_id in TRAP_LEVELS {
+        st := run_foresight_audit_level(lv_id);
+        delta_x100 := st.expert_mean_x100 - st.foresight_mean_x100;
+        ok := st.all_cleared and st.payoffs > 0 and delta_x100 >= 400;
+        if !ok { fails += 1; }
+        print("  T{}: expert={:.2f} mv  foresight={:.2f} mv  saved={:.2f} mv  payoffs={}  cleared={}  [{}]\n",
+            st.level_id,
+            (st.expert_mean_x100 as f64) / 100.0,
+            (st.foresight_mean_x100 as f64) / 100.0,
+            (delta_x100 as f64) / 100.0,
+            st.payoffs,
+            st.all_cleared,
+            if ok then "OK" else "FAIL");
+    }
+    fails
 }
-
-private casual_q_pct :: (lvl_id: i64) -> i64 {
-    if lvl_id <= 3 return 5;
-    if lvl_id <= 5 return 11;
-    if lvl_id <= 10 return 19;
-    26
-}
-
-private casual_band_lo :: (lvl_id: i64) -> i64 {
-    if lvl_id <= 3 return 93;
-    if lvl_id <= 5 return 86;
-    if lvl_id <= 10 return 78;
-    70
-}
-
-private casual_band_hi :: (lvl_id: i64) -> i64 {
-    if lvl_id <= 3 return 98;
-    if lvl_id <= 5 return 92;
-    if lvl_id <= 10 return 85;
-    78
-}
-
-private expert_t3_permille :: (lvl_id: i64) -> i64 {
-    if lvl_id <= 5 return 655;
-    if lvl_id <= 10 return 750;
-    795
-}
-
-private ceil50 :: (x: i64) -> i64 => math.max(((x + 49) / 50) * 50, 50);
 
 private run_discovery :: () -> i32 {
-    print("Calibrating {} levels in raw unscaled points ({} games/level; seed = 0x6D337465 ^ level)...\n",
-        LEVEL_COUNT, GAMES_PER_LEVEL);
+    print("Calibrating {} levels ({} seeds/level; P50->t2, P80->t3)...\n",
+        LEVEL_COUNT, CALIBRATE_SEEDS);
 
-    cf_scores : [GAMES_PER_LEVEL]i64;
-    c_scores  : [GAMES_PER_LEVEL]i64;
-    e_scores  : [GAMES_PER_LEVEL]i64;
-
-    prev_shown_t1 : ?i64 = null;
+    e_scores := List(i64){};
+    defer e_scores.deinit();
 
     for lvl_id in 1..=LEVEL_COUNT {
         lv := level(lvl_id);
         base_seed := CAL_SEED_SALT ^ lvl_id;
+        e_scores.clear();
+        c_wins : i64 = 0;
+        e_wins : i64 = 0;
+        e_moves_sum : i64 = 0;
 
-        for g in 0..GAMES_PER_LEVEL {
+        for g in 0..CALIBRATE_SEEDS {
             sim := lv;
-            sim.score_scale_x20 = SCORE_SCALE_UNIT;
             sim.seed = base_seed + g * 997;
 
-            rcf := bot_play_level(sim, .casual, base_seed + 100003 + g * 43, true, true);
-            cf_scores[g] = rcf.score;
+            rc := bot_play_level(sim, .casual, base_seed + 100003 + g * 43, false);
+            if rc.won { c_wins += 1; }
 
-            rc := bot_play_level(sim, .casual, base_seed + 100003 + g * 43, false, true);
-            c_scores[g] = rc.score;
-
-            re := bot_play_level(sim, .expert, base_seed + 200003 + g * 47, false, true);
-            e_scores[g] = re.score;
+            re := bot_play_level(sim, .expert, base_seed + 200003 + g * 47, false);
+            if re.won { e_wins += 1; }
+            if mc := re.moves_to_clear { e_moves_sum += mc; }
+            e_scores.append(re.score);
         }
 
-        sort_i64(cf_scores[0..GAMES_PER_LEVEL]);
-        sort_i64(c_scores[0..GAMES_PER_LEVEL]);
-        sort_i64(e_scores[0..GAMES_PER_LEVEL]);
+        sort_i64(e_scores.items);
+        p50 := pct_val(e_scores.items, 50);
+        p80 := pct_val(e_scores.items, 80);
+        rec_t2 := round50(p50);
+        rec_t3 := math.max(rec_t2 + 50, round50(p80));
+        rec_mb := compute_move_bonus(rec_t2, lv.moves);
 
-        fp := flat_floor_pct(lvl_id);
-        q := casual_q_pct(lvl_id);
-        ep := expert_t3_permille(lvl_id);
+        c_pct := (c_wins as f64) * 100.0 / (CALIBRATE_SEEDS as f64);
+        e_pct := (e_wins as f64) * 100.0 / (CALIBRATE_SEEDS as f64);
+        mean_mv := if e_wins > 0 then (e_moves_sum as f64) / (e_wins as f64) else 0.0;
 
-        raw_cf_floor := pct_val(cf_scores[0..GAMES_PER_LEVEL], fp);
-        raw_cf_p99 := pct_val(cf_scores[0..GAMES_PER_LEVEL], 99);
-        raw_c_pq := pct_val(c_scores[0..GAMES_PER_LEVEL], q);
-        raw_t1 := math.max(round50(raw_cf_floor), round50(raw_c_pq));
-
-        raw_t3 := round50(permille_val(e_scores[0..GAMES_PER_LEVEL], ep));
-        min_t3_ratio := ceil50((22 * raw_t1 + 9) / 10);
-        if raw_t3 < min_t3_ratio { raw_t3 = min_t3_ratio; }
-        min_t3_p99 := ceil50(raw_cf_p99);
-        if raw_t3 < min_t3_p99 { raw_t3 = min_t3_p99; }
-
-        raw_t2 := round50((math.sqrt((raw_t1 as f64) * (raw_t3 as f64)) + 0.5) as i64);
-
-        sc_x20 : i64 = SCORE_SCALE_UNIT;
-        if prev := prev_shown_t1 {
-            while 100 * scale_round50(raw_t1, sc_x20) < 104 * prev {
-                sc_x20 += 1;
-            }
-        }
-        shown_t1 := scale_round50(raw_t1, sc_x20);
-        shown_t2 := scale_round50(raw_t2, sc_x20);
-        shown_t3 := scale_round50(raw_t3, sc_x20);
-        mb := compute_move_bonus(shown_t1);
-        prev_shown_t1 = shown_t1;
-
-        raw_c1 : i64 = 0;
-        raw_c3 : i64 = 0;
-        raw_e3 : i64 = 0;
-        for g in 0..GAMES_PER_LEVEL {
-            if c_scores[g] >= raw_t1 { raw_c1 += 1; }
-            if c_scores[g] >= raw_t3 { raw_c3 += 1; }
-            if e_scores[g] >= raw_t3 { raw_e3 += 1; }
-        }
-        raw_c1_pct := (raw_c1 as f64) * 100.0 / (GAMES_PER_LEVEL as f64);
-        raw_c3_pct := (raw_c3 as f64) * 100.0 / (GAMES_PER_LEVEL as f64);
-        raw_e3_pct := (raw_e3 as f64) * 100.0 / (GAMES_PER_LEVEL as f64);
-
-        print("L{}: cfP{}={} cP{}={} -> raw={}/{}/{} (cf99={}) | sc_x20={} ({:.2f}x) -> shown={}/{}/{} mb={} | raw cas1*={:.1f}% cas3*={:.1f}% exp3*={:.1f}%\n",
-            lvl_id, fp, raw_cf_floor, q, raw_c_pq,
-            raw_t1, raw_t2, raw_t3, raw_cf_p99,
-            sc_x20, score_scale_f32(sc_x20) as f64,
-            shown_t1, shown_t2, shown_t3, mb,
-            raw_c1_pct, raw_c3_pct, raw_e3_pct);
+        print("L{}: mv={} sc={:.2f}x | P50={} P80={} -> t2={} t3={} mb={} | cas={:.1f}% exp={:.1f}% (clear={:.1f} mv)\n",
+            lvl_id, lv.moves, score_scale_f32(lv.score_scale_x20) as f64,
+            p50, p80, rec_t2, rec_t3, rec_mb, c_pct, e_pct, mean_mv);
     }
+
+    _ = run_trap_audit();
     0
 }
 
@@ -165,100 +113,76 @@ main :: () -> i32 {
         if cal == "1" return run_discovery();
     }
 
-    print("Verifying {} levels ({} games/level x casual, casual_flat, expert; seed = 0x6D337465 ^ level)...\n",
-        LEVEL_COUNT, GAMES_PER_LEVEL);
+    print("Verifying {} levels ({} seeds/level x casual, expert)...\n",
+        LEVEL_COUNT, CALIBRATE_SEEDS);
 
-    cf_scores : [GAMES_PER_LEVEL]i64;
+    e_scores := List(i64){};
+    defer e_scores.deinit();
     fails : i64 = 0;
-    prev_t1 : ?i64 = null;
 
     for lvl_id in 1..=LEVEL_COUNT {
         lv := level(lvl_id);
         base_seed := CAL_SEED_SALT ^ lvl_id;
+        e_scores.clear();
 
-        c1 : i64 = 0;
-        c2 : i64 = 0;
-        c3 : i64 = 0;
-        e1 : i64 = 0;
-        e3 : i64 = 0;
-        ex_l3 : i64 = 0;
-        ex_tot : i64 = 0;
-        ex_mv : i64 = 0;
+        c_wins : i64 = 0;
+        e_wins : i64 = 0;
+        e_2star_wins : i64 = 0;
+        e_3star_wins : i64 = 0;
 
-        for g in 0..GAMES_PER_LEVEL {
+        for g in 0..CALIBRATE_SEEDS {
             sim := lv;
             sim.seed = base_seed + g * 997;
 
-            rcf := bot_play_level(sim, .casual, base_seed + 100003 + g * 43, true, true);
-            cf_scores[g] = rcf.score;
-
             rc := bot_play_level(sim, .casual, base_seed + 100003 + g * 43, false);
-            if rc.won { c1 += 1; }
-            if rc.stars >= 2 { c2 += 1; }
-            if rc.stars >= 3 { c3 += 1; }
+            if rc.won { c_wins += 1; }
 
             re := bot_play_level(sim, .expert, base_seed + 200003 + g * 47, false);
-            if re.won { e1 += 1; }
-            if re.stars >= 3 { e3 += 1; }
-            ex_l3 += re.link3_plus_score;
-            ex_tot += re.score;
-            ex_mv += re.move_score;
+            if re.won {
+                e_wins += 1;
+                if re.stars >= 2 { e_2star_wins += 1; }
+                if re.stars >= 3 { e_3star_wins += 1; }
+            }
+            e_scores.append(re.score);
         }
 
-        sort_i64(cf_scores[0..GAMES_PER_LEVEL]);
-        fp := flat_floor_pct(lvl_id);
-        cf_floor := pct_val(cf_scores[0..GAMES_PER_LEVEL], fp);
-        cf_p99 := pct_val(cf_scores[0..GAMES_PER_LEVEL], 99);
+        sort_i64(e_scores.items);
+        p50 := round50(pct_val(e_scores.items, 50));
+        p80 := round50(pct_val(e_scores.items, 80));
 
-        c1_lo := casual_band_lo(lvl_id);
-        c1_hi := casual_band_hi(lvl_id);
+        c_pct := (c_wins as f64) * 100.0 / (CALIBRATE_SEEDS as f64);
+        e_pct := (e_wins as f64) * 100.0 / (CALIBRATE_SEEDS as f64);
+        e2_share := if e_wins > 0 then (e_2star_wins as f64) * 100.0 / (e_wins as f64) else 0.0;
+        e3_pct := (e_3star_wins as f64) * 100.0 / (CALIBRATE_SEEDS as f64);
 
-        c1_pct := (c1 as f64) * 100.0 / (GAMES_PER_LEVEL as f64);
-        c2_pct := (c2 as f64) * 100.0 / (GAMES_PER_LEVEL as f64);
-        c3_pct := (c3 as f64) * 100.0 / (GAMES_PER_LEVEL as f64);
-        e1_pct := (e1 as f64) * 100.0 / (GAMES_PER_LEVEL as f64);
-        e3_pct := (e3 as f64) * 100.0 / (GAMES_PER_LEVEL as f64);
-        l3_pct := if ex_tot > 0 then (ex_l3 as f64) * 100.0 / (ex_tot as f64) else 0.0;
-        l3_mv_pct := if ex_mv > 0 then (ex_l3 as f64) * 100.0 / (ex_mv as f64) else 0.0;
-
-        want_mb := compute_move_bonus(lv.t1);
-        ok_c1   := c1_lo * GAMES_PER_LEVEL <= c1 * 100 <= c1_hi * GAMES_PER_LEVEL;
-        ok_c3   := c3 * 100 <= 8 * GAMES_PER_LEVEL;
-        ok_e3   := 20 * GAMES_PER_LEVEL <= e3 * 100 <= 35 * GAMES_PER_LEVEL;
-        ok_l3   := ex_tot > 0 and ex_l3 * 100 >= 35 * ex_tot;
-        ok_t    := 0 < lv.t1 < lv.t2 < lv.t3 and (lv.t1 % 50) == 0 and (lv.t2 % 50) == 0 and (lv.t3 % 50) == 0;
-        ok_g1   := 10 * lv.t3 >= 22 * lv.t1;
-        ok_g2   := lv.t3 >= cf_p99;
-        ok_fl   := lv.t1 >= round50(cf_floor);
-        ok_mb   := lv.move_bonus == want_mb;
-        ok_sc   := if lvl_id == 1 then lv.score_scale_x20 == SCORE_SCALE_UNIT else lv.score_scale_x20 >= SCORE_SCALE_UNIT;
-        ok_mono := true;
-        t1_step : f64 = 1.0;
-        if prev := prev_t1 {
-            ok_mono = 100 * lv.t1 >= 104 * prev;
-            t1_step = (lv.t1 as f64) / (prev as f64);
-        }
-        prev_t1 = lv.t1;
-
-        ok_all := ok_c1 and ok_c3 and ok_e3 and ok_l3 and ok_t and ok_g1 and ok_g2 and ok_fl and ok_mb and ok_sc and ok_mono;
+        want_mb := compute_move_bonus(lv.t2, lv.moves);
+        ok_cas := 35 * CALIBRATE_SEEDS <= c_wins * 100 <= 55 * CALIBRATE_SEEDS;
+        ok_exp := 70 * CALIBRATE_SEEDS <= e_wins * 100 <= 85 * CALIBRATE_SEEDS;
+        ok_e2  := e_wins > 0 and e_2star_wins * 100 >= 50 * e_wins;
+        ok_t   := 0 < lv.t2 < lv.t3 and (lv.t2 % 50) == 0 and (lv.t3 % 50) == 0
+            and lv.t2 == p50 and lv.t3 == p80;
+        ok_mb  := lv.move_bonus == want_mb;
+        ok_all := ok_cas and ok_exp and ok_e2 and ok_t and ok_mb;
         if !ok_all { fails += 1; }
 
-        print("L{}: c={} mv={} sc={:.2f}x ({}) {} | t={}/{}/{} ({:.3f}x) mb={} (cfP{}={} cf99={}) | cas1*={:.1f}% [{}-{}] cas2*={:.1f}% cas3*={:.1f}% | exp1*={:.1f}% exp3*={:.1f}% l3+={:.1f}% (mv={:.1f}%) | {}\n",
-            lvl_id, lv.colors, lv.moves, score_scale_f32(lv.score_scale_x20) as f64, lv.score_scale_x20, shape_name(lv.shape),
-            lv.t1, lv.t2, lv.t3, t1_step, lv.move_bonus, fp, cf_floor, cf_p99,
-            c1_pct, c1_lo, c1_hi, c2_pct, c3_pct,
-            e1_pct, e3_pct, l3_pct, l3_mv_pct,
+        print("L{}: mv={} {} | t={}/{} (P50={} P80={}) mb={} | cas={:.1f}% [35-55] exp={:.1f}% [70-85] exp2*={:.1f}% exp3*={:.1f}% | {}\n",
+            lvl_id, lv.moves, shape_name(lv.shape),
+            lv.t2, lv.t3, p50, p80, lv.move_bonus,
+            c_pct, e_pct, e2_share, e3_pct,
             if ok_all then "OK" else "FAIL");
         if !ok_all {
-            print("   FAIL flags: c1={} c3={} e3={} l3={} t={} g1={} g2={} fl={} mb={} sc={} mono={}\n",
-                ok_c1, ok_c3, ok_e3, ok_l3, ok_t, ok_g1, ok_g2, ok_fl, ok_mb, ok_sc, ok_mono);
+            print("   FAIL flags: cas={} exp={} e2={} t={} mb={}\n",
+                ok_cas, ok_exp, ok_e2, ok_t, ok_mb);
         }
     }
 
+    trap_fails := run_trap_audit();
+    fails += trap_fails;
+
     if fails == 0 {
-        print("ALL {} LEVELS VERIFIED OK!\n", LEVEL_COUNT);
+        print("\nALL {} LEVELS AND {} TRAPS VERIFIED OK!\n", LEVEL_COUNT, TRAP_LEVELS.len);
         return 0;
     }
-    print("{} levels need adjustment.\n", fails);
+    print("\n{} checks need adjustment.\n", fails);
     1
 }

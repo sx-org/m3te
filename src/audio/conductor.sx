@@ -1,0 +1,549 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "scale.sx";
+@import "audio_mixer.sx";
+@import "audio.sx";
+@import "src/game/board.sx";
+@import "src/game/twist.sx";
+
+ConductorVoice :: enum {
+    ladder;
+    biome;
+    ricochet;
+    hero;
+}
+
+impl Default for ConductorVoice {
+    default :: (self: *ConductorVoice) { self.* = .biome; }
+}
+
+NoteReq :: struct {
+    cue:   AudioCue = .swap;
+    note:  Note = .g4;
+    voice: ConductorVoice = .biome;
+    gain:  f32 = 1.0;
+    pan:   f32 = 0.0;
+    due:   f32 = 0.0;
+}
+
+GROOVE_SLOT_S         :f32: 0.070;
+DEDUP_WINDOW_S        :f32: 0.120;
+STORM_ENTER_REQS      :: 6;
+DUCK_HERO_DB          :f32: 2.5;
+DUCK_STORM_DB         :f32: 3.0;
+CONDUCTOR_PENDING_CAP :: 48;
+
+private STORM_WINDOW_S       :f32: 0.280;
+private STORM_HOLD_S         :f32: 0.500;
+private STORM_RING_CAP       :: 16;
+private DUCK_ATTACK_TAU_S    :f32: 0.080;
+private DUCK_RELEASE_TAU_S   :f32: 0.400;
+private RICOCHET_VOICE_DUR_S :f32: 0.260;
+private TIME_EPS             :f32: 0.00001;
+
+private voice_rank :: (v: ConductorVoice) -> i64 => match v {
+    case .hero:     3;
+    case .ladder:   2;
+    case .ricochet: 1;
+    case .biome:    0;
+};
+
+private conductor_play_at :: (cue: AudioCue, gain: f32, pan: f32, delay_ms: f32) {
+    if g_audio != null {
+        audio_play_cue_at(cue, gain, pan, delay_ms);
+    } else {
+        inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
+            mixer_play_cue_at(cue, gain, pan, delay_ms);
+        } else {
+            _ = cue;
+            _ = gain;
+            _ = pan;
+            _ = delay_ms;
+        }
+    }
+}
+
+private conductor_stop_faded :: (cue: AudioCue, fade_ms: f32) {
+    if g_audio != null {
+        audio_stop_cue_faded(cue, fade_ms);
+    } else {
+        inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
+            mixer_stop_cue_faded(cue, fade_ms);
+        } else {
+            _ = cue;
+            _ = fade_ms;
+        }
+    }
+}
+
+private conductor_set_loop :: (cue: AudioCue, on: bool) {
+    if g_audio != null {
+        audio_set_cue_loop(cue, on);
+    } else {
+        inline if @host.os == .android or @host.os == .macos or @host.os == .wasm {
+            mixer_set_cue_loop(cue, on);
+        } else {
+            _ = cue;
+            _ = on;
+        }
+    }
+}
+
+Conductor :: struct {
+    pending:             List(NoteReq);
+    clock:               f32 = 0.0;
+    slot_origin:         f32 = 0.0;
+    last_pc:             [12]?f32;
+    storm:               bool = false;
+    duck_board:          f32 = 1.0;
+    duck_hinge:          f32 = 1.0;
+    hum_on:              bool = false;
+    turn_max_link:       i64 = 0;
+    has_slot_origin:     bool = false;
+    last_pc_voice:       [12]ConductorVoice;
+    storm_times:         [STORM_RING_CAP]?f32;
+    storm_head:          i64 = 0;
+    storm_hold_rem:      f32 = 0.0;
+    hero_duck_rem:       f32 = 0.0;
+    ricochet_until:      [2]?f32;
+    foresight_paid_turn: bool = false;
+    bloom_played_turn:   bool = false;
+    pair_combo_turn:     bool = false;
+    pending_finale_arp:  bool = false;
+
+    init :: (self: *Conductor) {
+        self.pending.deinit();
+        self.* = .{};
+        self.pending = List(NoteReq).withCapacity(CONDUCTOR_PENDING_CAP);
+    }
+
+    deinit :: (self: *Conductor) {
+        self.pending.deinit();
+        self.* = .{};
+    }
+
+    begin_turn :: (self: *Conductor) {
+        self.pending.clear();
+        self.slot_origin = 0.0;
+        self.has_slot_origin = false;
+        self.turn_max_link = 0;
+        self.storm = false;
+        self.storm_hold_rem = 0.0;
+        for *t in self.storm_times { t.* = null; }
+        self.storm_head = 0;
+        self.foresight_paid_turn = false;
+        self.bloom_played_turn = false;
+        self.pair_combo_turn = false;
+        self.pending_finale_arp = false;
+    }
+
+    notify_pair_combo :: (self: *Conductor) {
+        self.pair_combo_turn = true;
+    }
+
+    notify_disco :: (self: *Conductor) {
+        self.storm = true;
+        self.storm_hold_rem = math.max(self.storm_hold_rem, 0.700 as f32);
+    }
+
+    request :: (self: *Conductor, req: NoteReq) {
+        raw_due := self.clock + math.max(req.due, 0.0 as f32);
+
+        self.storm_times[self.storm_head] = raw_due;
+        self.storm_head = (self.storm_head + 1) % STORM_RING_CAP;
+        recent : i64 = 0;
+        for ts_opt in self.storm_times {
+            if ts := ts_opt {
+                if math.abs(raw_due - ts) <= STORM_WINDOW_S + TIME_EPS {
+                    recent += 1;
+                }
+            }
+        }
+        if recent >= STORM_ENTER_REQS or req.cue == .disco {
+            self.storm = true;
+            self.storm_hold_rem = math.max(self.storm_hold_rem, STORM_HOLD_S);
+        }
+
+        if !self.has_slot_origin {
+            self.slot_origin = raw_due;
+            self.has_slot_origin = true;
+        }
+        rel := raw_due - self.slot_origin;
+        slot_k := math.round((rel as f64) / (GROOVE_SLOT_S as f64)) as i64;
+        snapped := self.slot_origin + ((slot_k as f32) * GROOVE_SLOT_S);
+
+        item := req;
+        item.due = snapped;
+
+        if self.pending.len >= CONDUCTOR_PENDING_CAP {
+            req_rank := voice_rank(item.voice);
+            evict : ?i64 = null;
+            evict_rank : i64 = 4;
+            for i in 0..self.pending.len {
+                r := voice_rank(self.pending.items[i].voice);
+                can_evict := if item.voice == .hero then r < 3 else r < req_rank;
+                if can_evict and r < evict_rank {
+                    evict = i;
+                    evict_rank = r;
+                }
+            }
+            if idx := evict {
+                self.pending.items[idx] = item;
+            }
+            return;
+        }
+        self.pending.append(item);
+    }
+
+    link :: (self: *Conductor, link: i64, link_offset: i64, pan: f32, due: f32) {
+        if link > self.turn_max_link { self.turn_max_link = link; }
+        if link < 2 {
+            self.request(.{
+                cue   = .match,
+                note  = .g3,
+                voice = .biome,
+                gain  = 1.0,
+                pan   = pan,
+                due   = due,
+            });
+            return;
+        }
+        step := math.clamp(link - 1 + link_offset, 1, 12);
+        cue := ((AudioCue.ladder1 as i64) + (step - 1)) as AudioCue;
+        self.request(.{
+            cue   = cue,
+            note  = LADDER[step - 1],
+            voice = .ladder,
+            gain  = 1.0,
+            pan   = pan,
+            due   = due,
+        });
+    }
+
+    ricochet :: (self: *Conductor, bounce: i64, col: i64, due: f32) {
+        idx := math.clamp(bounce, 1, 5) - 1;
+        cue := ((AudioCue.ricochet1 as i64) + idx) as AudioCue;
+        pan := math.clamp((((col as f32) - 3.5) / 3.5) * 0.60, -0.60 as f32, 0.60 as f32);
+        self.request(.{
+            cue   = cue,
+            note  = RICOCHET[idx],
+            voice = .ricochet,
+            gain  = 1.0,
+            pan   = pan,
+            due   = due,
+        });
+    }
+
+    twist :: (self: *Conductor, ev: TwistEvent, due: f32) {
+        col := ev.cell % BOARD_COLS;
+        pan := math.clamp((((col as f32) - 3.5) / 3.5) * 0.45, -0.45 as f32, 0.45 as f32);
+        match ev.kind {
+            case .dew_clear: {
+                if ev.value == 0 {
+                    self.request(.{ cue = .dew_drop, note = .d6, voice = .biome, gain = 1.0, pan = pan, due = due });
+                } else {
+                    self.request(.{ cue = .dew_tick, note = .b5, voice = .biome, gain = 1.0, pan = pan, due = due });
+                }
+            }
+            case .clover_bloom: {
+                self.request(.{ cue = .clover_pluck, note = .e4, voice = .biome, gain = 1.0, pan = pan, due = due });
+                if ev.value >= 6 {
+                    self.request(.{ cue = .clover_breath, note = .g4, voice = .biome, gain = 1.0, pan = pan, due = due });
+                }
+            }
+            case .mirror_hit: {
+                self.ricochet(math.max(ev.bounce as i64, 1), col, due);
+            }
+            case .mirror_lit: {
+                self.request(.{ cue = .quartz_light, note = .d5, voice = .biome, gain = 1.0, pan = pan, due = due });
+            }
+            case .geode_crack: {
+                step := math.clamp(ev.value as i64, 1, 3);
+                cue := ((AudioCue.geode_crack1 as i64) + (step - 1)) as AudioCue;
+                note : Note = match step {
+                    case 1: .g3;
+                    case 2: .b3;
+                    else:   .d4;
+                };
+                self.request(.{ cue = cue, note = note, voice = .biome, gain = 1.0, pan = pan, due = due });
+            }
+            case .geode_erupt: {
+                self.request(.{ cue = .geode_erupt, note = .g3, voice = .biome, gain = 1.0, pan = pan, due = due });
+            }
+            case .socket_tick: {}
+            case .socket_lit: {
+                nidx := (ev.value as i64) % 5;
+                cue := ((AudioCue.socket_g3 as i64) + nidx) as AudioCue;
+                self.request(.{ cue = cue, note = SUMMIT_NOTES[nidx], voice = .biome, gain = 1.0, pan = pan, due = due });
+            }
+            case .line_weld: {
+                self.request(.{ cue = .starline_weld, note = .g4, voice = .biome, gain = 1.0, pan = pan, due = due });
+            }
+            case .objective_done: {
+                if ev.value == 15 {
+                    self.pending_finale_arp = true;
+                    self.request(.{ cue = .summit_chord, note = .d6, voice = .hero, gain = 1.0, pan = 0.0, due = due });
+                } else {
+                    self.request(.{ cue = .seal_ignite, note = .g4, voice = .hero, gain = 1.0, pan = 0.0, due = due });
+                }
+            }
+        }
+    }
+
+    foresight_armed :: (self: *Conductor) {
+        self.hum_on = true;
+        conductor_set_loop(.foresight_hum, true);
+        conductor_play_at(.foresight_hum, 0.35, 0.0, 0.0);
+    }
+
+    foresight_paid :: (self: *Conductor) {
+        self.foresight_paid_turn = true;
+        if self.hum_on {
+            self.hum_on = false;
+            conductor_set_loop(.foresight_hum, false);
+            conductor_stop_faded(.foresight_hum, 40.0);
+        }
+        if !self.bloom_played_turn {
+            self.bloom_played_turn = true;
+            conductor_play_at(.foresight_bloom, 1.0, 0.0, 0.0);
+            pc := note_pitch_class(.g4) as i64;
+            self.last_pc[pc] = self.clock;
+            self.last_pc_voice[pc] = .hero;
+            self.hero_duck_rem = math.max(self.hero_duck_rem, 0.75 as f32);
+        }
+    }
+
+    foresight_expired :: (self: *Conductor) {
+        if self.hum_on {
+            self.hum_on = false;
+            conductor_set_loop(.foresight_hum, false);
+            conductor_stop_faded(.foresight_hum, 600.0);
+        }
+    }
+
+    end_turn :: (self: *Conductor, awarded: i64) {
+        _ = awarded;
+        if self.foresight_paid_turn {
+            if !self.bloom_played_turn {
+                self.bloom_played_turn = true;
+                conductor_play_at(.foresight_bloom, 1.0, 0.0, 0.0);
+                pc := note_pitch_class(.g4) as i64;
+                self.last_pc[pc] = self.clock;
+                self.last_pc_voice[pc] = .hero;
+                self.hero_duck_rem = math.max(self.hero_duck_rem, 0.75 as f32);
+            }
+        } else if self.turn_max_link >= 4 or self.pair_combo_turn {
+            conductor_play_at(.cadence_v, 1.0, 0.0, 0.0);
+            conductor_play_at(.cadence_i, 1.0, 0.0, 280.0);
+            pc_d := note_pitch_class(.d4) as i64;
+            self.last_pc[pc_d] = self.clock;
+            self.last_pc_voice[pc_d] = .hero;
+            self.hero_duck_rem = math.max(self.hero_duck_rem, 1.05 as f32);
+        }
+        self.turn_max_link = 0;
+        self.pair_combo_turn = false;
+        self.foresight_paid_turn = false;
+        self.bloom_played_turn = false;
+    }
+
+    set_hinge_duck :: (self: *Conductor, linear: f32) {
+        self.duck_hinge = math.clamp(linear, 0.0 as f32, 1.0 as f32);
+    }
+
+    tick :: (self: *Conductor, real_dt: f32, board_dt: f32) {
+        prev_clock := self.clock;
+        self.clock += math.max(board_dt, 0.0 as f32);
+
+        while true {
+            earliest : ?f32 = null;
+            for i in 0..self.pending.len {
+                d := self.pending.items[i].due;
+                if d <= self.clock + TIME_EPS {
+                    if cur := earliest {
+                        if d < cur { earliest = d; }
+                    } else {
+                        earliest = d;
+                    }
+                }
+            }
+            slot_due := earliest ?? break;
+
+            batch : [CONDUCTOR_PENDING_CAP]NoteReq;
+            batch_n : i64 = 0;
+            i : i64 = 0;
+            while i < self.pending.len {
+                if math.abs(self.pending.items[i].due - slot_due) <= 0.001 {
+                    if batch_n < CONDUCTOR_PENDING_CAP {
+                        batch[batch_n] = self.pending.items[i];
+                        batch_n += 1;
+                    }
+                    self.pending.swapRemove(i);
+                } else {
+                    i += 1;
+                }
+            }
+
+            fire_time := if slot_due < prev_clock - TIME_EPS then self.clock else slot_due;
+            conductor_dispatch_slot(self, batch[0..batch_n], fire_time);
+        }
+
+        dt_real := math.max(real_dt, 0.0 as f32);
+        if self.hero_duck_rem > 0.0 {
+            self.hero_duck_rem = math.max(0.0 as f32, self.hero_duck_rem - dt_real);
+        }
+        if self.storm_hold_rem > 0.0 {
+            self.storm_hold_rem = math.max(0.0 as f32, self.storm_hold_rem - dt_real);
+            if self.storm_hold_rem <= 0.0 {
+                self.storm = false;
+            }
+        }
+
+        target_duck : f32 = 1.0;
+        if self.storm {
+            target_duck = math.pow(10.0 as f32, -DUCK_STORM_DB / 20.0);
+        } else if self.hero_duck_rem > 0.0 {
+            target_duck = math.pow(10.0 as f32, -DUCK_HERO_DB / 20.0);
+        }
+        if dt_real > 0.0 {
+            tau := if target_duck < self.duck_board then DUCK_ATTACK_TAU_S else DUCK_RELEASE_TAU_S;
+            self.duck_board += (target_duck - self.duck_board) * (1.0 - math.exp(-dt_real / tau));
+            if target_duck == 1.0 and (1.0 - self.duck_board) < 1e-5 { self.duck_board = 1.0; }
+        }
+
+        audio_set_music_duck(math.min(self.duck_board, self.duck_hinge));
+    }
+}
+
+private conductor_dispatch_slot :: (self: *Conductor, batch: []NoteReq, fire_time: f32) {
+    if batch.len <= 0 return;
+
+    skip : [CONDUCTOR_PENDING_CAP]bool;
+
+    // Ladder consolidation: keep only the highest ladder step in this slot.
+    best_ladder : ?i64 = null;
+    for r, i in batch, 0.. {
+        if r.voice != .ladder continue;
+        if prev := best_ladder {
+            p := batch[prev];
+            if (r.cue as i64) > (p.cue as i64) or ((r.cue as i64) == (p.cue as i64) and r.gain > p.gain) {
+                skip[prev] = true;
+                best_ladder = i;
+            } else {
+                skip[i] = true;
+            }
+        } else {
+            best_ladder = i;
+        }
+    }
+
+    // Clover consolidation: at most one clover_pluck and one clover_breath per slot;
+    // 6+ blooms in a slot add clover_breath if not already present.
+    clover_plucks : i64 = 0;
+    first_clover_pan : f32 = 0.0;
+    has_clover_breath := false;
+    for r, i in batch, 0.. {
+        if skip[i] continue;
+        if r.cue == .clover_pluck {
+            if clover_plucks == 0 {
+                first_clover_pan = r.pan;
+            } else {
+                skip[i] = true;
+            }
+            clover_plucks += 1;
+        } else if r.cue == .clover_breath {
+            if has_clover_breath {
+                skip[i] = true;
+            } else {
+                has_clover_breath = true;
+            }
+        }
+    }
+
+    extra_breath : ?NoteReq = if clover_plucks >= 6 and !has_clover_breath
+        then NoteReq{ cue = .clover_breath, note = .g4, voice = .biome, gain = 1.0, pan = first_clover_pan, due = fire_time }
+        else null;
+
+    biome_dispatched : i64 = 0;
+    rank : i64 = 3;
+    while rank >= 0 {
+        for r, i in batch, 0.. {
+            if skip[i] continue;
+            if voice_rank(r.voice) != rank continue;
+            if conductor_try_emit(self, r, rank, fire_time, *biome_dispatched) {
+                if r.cue == .summit_chord and self.pending_finale_arp {
+                    self.pending_finale_arp = false;
+                    conductor_play_at(.finale_arp, 1.0, 0.0, 600.0);
+                    self.hero_duck_rem = math.max(self.hero_duck_rem, 1.80 as f32);
+                }
+            }
+        }
+        if rank == 0 {
+            if eb := extra_breath {
+                _ = conductor_try_emit(self, eb, 0, fire_time, *biome_dispatched);
+            }
+        }
+        rank -= 1;
+    }
+}
+
+private conductor_try_emit :: (
+    self: *Conductor,
+    r: NoteReq,
+    rank: i64,
+    fire_time: f32,
+    biome_dispatched: *i64,
+) -> bool {
+    if self.storm {
+        if r.voice == .biome and biome_dispatched.* >= 1 return false;
+        if r.voice == .ricochet {
+            active_rico : i64 = 0;
+            for *u in self.ricochet_until {
+                if t := u.* {
+                    if t <= fire_time + TIME_EPS {
+                        u.* = null;
+                    } else {
+                        active_rico += 1;
+                    }
+                }
+            }
+            if active_rico >= 2 return false;
+        }
+    }
+
+    pc := note_pitch_class(r.note) as i64;
+    if r.voice != .hero {
+        if prev_t := self.last_pc[pc] {
+            dt := fire_time - prev_t;
+            if dt >= -TIME_EPS and dt < DEDUP_WINDOW_S - TIME_EPS and voice_rank(self.last_pc_voice[pc]) >= rank {
+                return false;
+            }
+        }
+    }
+
+    conductor_play_at(r.cue, r.gain, r.pan, 0.0);
+    self.last_pc[pc] = fire_time;
+    self.last_pc_voice[pc] = r.voice;
+
+    if r.voice == .hero {
+        dur : f32 = if r.cue == .summit_chord then 1.80 else 0.70;
+        self.hero_duck_rem = math.max(self.hero_duck_rem, dur);
+    } else if r.voice == .biome {
+        biome_dispatched.* += 1;
+    } else if r.voice == .ricochet {
+        slot_opt : ?i64 = null;
+        for i in 0..2 {
+            if u := self.ricochet_until[i] {
+                if u <= fire_time + TIME_EPS { slot_opt = i; break; }
+            } else {
+                slot_opt = i;
+                break;
+            }
+        }
+        if si := slot_opt {
+            self.ricochet_until[si] = fire_time + RICOCHET_VOICE_DUR_S;
+        }
+    }
+    true
+}
+
+g_conductor : *Conductor = null;

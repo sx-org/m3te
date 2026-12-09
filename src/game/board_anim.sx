@@ -2,6 +2,8 @@
 @import "modules/std/math.sx";
 @import "modules/ui/types.sx";
 @import "board.sx";
+@import "twist.sx";
+@import "foresight.sx";
 
 SWAP_ANIM_DUR          :f32: 0.16;
 PAIR_FOREPLAY_DUR      :f32: 0.32;
@@ -12,7 +14,6 @@ CLEAR_ANIM_DUR         :f32: 0.14;
 
 TAC_COMMIT_ARC_DUR     :f32: 0.240;
 TAC_COMMIT_TOTAL_DUR   :f32: 0.300;
-TAC_PIP2_AT            :f32: 0.110;
 TAC_SEAT_AT            :f32: 0.240;
 TAC_DIGIT_ROLL_DUR     :f32: 0.100;
 TAC_SEAL_RING_DUR      :f32: 0.220;
@@ -58,12 +59,13 @@ HITSTOP_BOMB_DUR       :f32: 0.024;
 HITSTOP_SWIFT_DUR      :f32: 0.030;
 HITSTOP_PAIR_DUR       :f32: 0.040;
 HITSTOP_MEGA_BOMB_DUR  :f32: 0.060;
+HITSTOP_FORESIGHT_DUR  :f32: 0.060;
 
 RUMBLE_STARLANCE       :f32: 1.2;
 RUMBLE_NIGHTBLOOM      :f32: 2.0;
 RUMBLE_PAIR            :f32: 2.5;
 RUMBLE_MEGA            :f32: 3.5;
-RUMBLE_FREQ_HZ         :f32: 30.0;
+RUMBLE_FREQ_HZ         :f32: 18.5;
 RUMBLE_DECAY_S         :f32: 0.080;
 RUMBLE_MAX_DUR         :f32: 0.45;
 
@@ -184,14 +186,15 @@ TacticalPhase :: enum {
 }
 
 TacticalEvents :: struct {
-    entered_tension: bool = false;
-    left_tension: bool = false;
-    crossed_q33: bool = false;
-    crossed_q66: bool = false;
-    became_charged: bool = false;
-    refused_pulse: bool = false;
+    entered_tension:       bool = false;
+    left_tension:          bool = false;
+    crossed_q33:           bool = false;
+    crossed_q66:           bool = false;
+    became_charged:        bool = false;
+    ghost_ready:           bool = false;
+    refused_pulse:         bool = false;
     cancelled_tap_preview: bool = false;
-    commit_swap: ?Swap = null;
+    commit_swap:           ?Swap = null;
 }
 
 TacticalReleaseKind :: enum {
@@ -227,6 +230,8 @@ TacticalGesture :: struct {
     had_tension: bool = false;
     q33_fired: bool = false;
     q66_fired: bool = false;
+    carry: ?Gem = null;
+    ghost: ?ForesightGhost = null;
 
     reset :: (self: *TacticalGesture) {
         self.* = .{};
@@ -243,12 +248,16 @@ TacticalGesture :: struct {
     flash_alpha :: (self: *TacticalGesture) -> f32 =>
         if self.flash_t > 0.0 then math.clamp(self.flash_t / TAC_FLASH_DUR, 0.0, 1.0) else 0.0;
 
-    preview_gem_scale :: (self: *TacticalGesture) -> f32 =>
-        if self.phase == .tap_preview then TAC_TAP_PREVIEW_SCALE else 1.0;
+    preview_gem_scale :: (self: *TacticalGesture) -> f32 {
+        if self.phase != .tap_preview return 1.0;
+        elapsed := math.max(0.0 as f32, TAC_TAP_PREVIEW_DUR - self.tap_preview_rem);
+        u := ease_out_cubic(math.clamp(elapsed / 0.06, 0.0 as f32, 1.0 as f32));
+        math.lerp(1.0 as f32, TAC_TAP_PREVIEW_SCALE, u)
+    }
 
     thread_alpha :: (self: *TacticalGesture) -> f32 =>
         if self.q > 0.0 or self.is_in_tension_or_charged()
-            then 0.4 + 0.5 * math.clamp(self.q, 0.0, 1.0)
+            then 0.9 * math.clamp(self.q, 0.0, 1.0)
             else 0.0;
 
     veil_alpha :: (self: *TacticalGesture) -> f32 =>
@@ -273,10 +282,13 @@ TacticalGesture :: struct {
         board: *Board,
         allow_tactical: bool = true,
     ) -> bool {
-        if !swap_is_tactical_candidate(board, origin_cell, neighbor_cell, allow_tactical) {
+        if !swap_is_tactical_pair(board, origin_cell, neighbor_cell, allow_tactical) {
             self.reset();
             return false;
         }
+        ga := board.at(origin_cell.col, origin_cell.row);
+        gb := board.at(neighbor_cell.col, neighbor_cell.row);
+        carried : ?Gem = if gem_is_special(ga) then ga else if gem_is_special(gb) then gb else null;
         self.* = TacticalGesture{
             phase = .follow,
             active = true,
@@ -285,6 +297,7 @@ TacticalGesture :: struct {
             neighbor = neighbor_cell,
             axis_dx = axis_dx,
             axis_dy = axis_dy,
+            carry = carried,
         };
         true
     }
@@ -301,11 +314,11 @@ TacticalGesture :: struct {
         match self.phase {
             case .follow: {
                 if self.d_cells >= TAC_TENSION_ENTER {
-                    if swap_kind(board, self.origin, self.neighbor, allow_tactical) == .tactical {
+                    if swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
                         self.phase = .tension;
                         self.had_tension = true;
                         ev.entered_tension = true;
-                    } else if swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
+                    } else if swap_is_tactical_pair(board, self.origin, self.neighbor, allow_tactical) {
                         self.phase = .refused;
                         self.had_tension = true;
                         if !self.refused_pulsed {
@@ -317,16 +330,17 @@ TacticalGesture :: struct {
             }
             case .tension: {
                 if self.d_cells < TAC_TENSION_EXIT
-                or swap_kind(board, self.origin, self.neighbor, allow_tactical) != .tactical {
+                or !swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
                     self.phase = .follow;
                     ev.left_tension = true;
                 }
             }
             case .charged: {
                 if self.d_cells < TAC_TENSION_EXIT
-                or swap_kind(board, self.origin, self.neighbor, allow_tactical) != .tactical {
+                or !swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
                     self.phase = .follow;
                     self.flash_t = 0.0;
+                    self.ghost = null;
                     ev.left_tension = true;
                 }
             }
@@ -347,11 +361,11 @@ TacticalGesture :: struct {
         match self.phase {
             case .follow: {
                 if self.d_cells >= TAC_TENSION_ENTER {
-                    if swap_kind(board, self.origin, self.neighbor, allow_tactical) == .tactical {
+                    if swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
                         self.phase = .tension;
                         self.had_tension = true;
                         ev.entered_tension = true;
-                    } else if swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
+                    } else if swap_is_tactical_pair(board, self.origin, self.neighbor, allow_tactical) {
                         self.phase = .refused;
                         self.had_tension = true;
                         if !self.refused_pulsed {
@@ -376,7 +390,7 @@ TacticalGesture :: struct {
         match self.phase {
             case .tension: {
                 if self.d_cells < TAC_TENSION_EXIT
-                or swap_kind(board, self.origin, self.neighbor, allow_tactical) != .tactical {
+                or !swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
                     self.phase = .follow;
                     ev.left_tension = true;
                     self.q = math.max(0.0, self.q - (dt / TAC_CHARGE_DUR) * TAC_DRAIN_MULT);
@@ -396,15 +410,18 @@ TacticalGesture :: struct {
                         self.q = 1.0;
                         self.phase = .charged;
                         self.flash_t = TAC_FLASH_DUR;
+                        self.ghost = foresight_preview(board, Swap{ a = self.origin, b = self.neighbor });
                         ev.became_charged = true;
+                        ev.ghost_ready = self.ghost != null;
                     }
                 }
             }
             case .charged: {
                 if self.d_cells < TAC_TENSION_EXIT
-                or swap_kind(board, self.origin, self.neighbor, allow_tactical) != .tactical {
+                or !swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
                     self.phase = .follow;
                     self.flash_t = 0.0;
+                    self.ghost = null;
                     ev.left_tension = true;
                 } else if self.flash_t > 0.0 {
                     self.flash_t = math.max(0.0, self.flash_t - dt);
@@ -438,7 +455,7 @@ TacticalGesture :: struct {
         sw := Swap{ a = self.origin, b = self.neighbor };
         can_commit := self.phase == .charged
             and self.d_cells >= TAC_TENSION_EXIT
-            and swap_kind(board, self.origin, self.neighbor, allow_tactical) == .tactical;
+            and swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical);
         self.reset();
         if can_commit return TacticalReleaseResult{ kind = .commit, swap = sw };
         TacticalReleaseResult{ kind = .reject, swap = sw }
@@ -456,9 +473,9 @@ TacticalGesture :: struct {
             same_pair := (a == self.origin and b == self.neighbor)
                 or (a == self.neighbor and b == self.origin);
             if same_pair {
-                if swap_kind(board, self.origin, self.neighbor, allow_tactical) == .tactical {
+                if swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
                     ev.commit_swap = Swap{ a = self.origin, b = self.neighbor };
-                } else if swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
+                } else if swap_is_tactical_pair(board, self.origin, self.neighbor, allow_tactical) {
                     ev.refused_pulse = true;
                 } else {
                     ev.cancelled_tap_preview = true;
@@ -470,8 +487,11 @@ TacticalGesture :: struct {
             self.reset();
         }
 
-        sk := swap_kind(board, a, b, allow_tactical);
-        if sk == .tactical {
+        if swap_is_tactical_candidate(board, a, b, allow_tactical) {
+            ga := board.at(a.col, a.row);
+            gb := board.at(b.col, b.row);
+            carried : ?Gem = if gem_is_special(ga) then ga else if gem_is_special(gb) then gb else null;
+            gh := foresight_preview(board, Swap{ a = a, b = b });
             self.* = TacticalGesture{
                 phase = .tap_preview,
                 active = true,
@@ -485,11 +505,14 @@ TacticalGesture :: struct {
                 tap_preview_rem = TAC_TAP_PREVIEW_DUR,
                 q33_fired = true,
                 q66_fired = true,
+                carry = carried,
+                ghost = gh,
             };
             ev.became_charged = true;
+            ev.ghost_ready = gh != null;
             return ev;
         }
-        if swap_is_tactical_candidate(board, a, b, allow_tactical) {
+        if swap_is_tactical_pair(board, a, b, allow_tactical) {
             ev.refused_pulse = true;
         }
         ev
@@ -505,9 +528,9 @@ TacticalGesture :: struct {
         if self.phase != .tap_preview return ev;
         if c := cell {
             if c == self.origin or c == self.neighbor {
-                if swap_kind(board, self.origin, self.neighbor, allow_tactical) == .tactical {
+                if swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
                     ev.commit_swap = Swap{ a = self.origin, b = self.neighbor };
-                } else if swap_is_tactical_candidate(board, self.origin, self.neighbor, allow_tactical) {
+                } else if swap_is_tactical_pair(board, self.origin, self.neighbor, allow_tactical) {
                     ev.refused_pulse = true;
                 } else {
                     ev.cancelled_tap_preview = true;
@@ -625,6 +648,114 @@ clear_rank :: (span: ClearDiag, col: i64, row: i64) -> f32 {
     (((col + row) - span.lo) as f32) / ((span.hi - span.lo) as f32)
 }
 
+BEAM_IMPACT_BASE_S     :f32: 0.050;
+BEAM_IMPACT_STEP_S     :f32: 0.018;
+TWIST_DEW_FADE_DUR     :f32: 0.085;
+TWIST_CLOVER_BLOOM_DUR :f32: 0.095;
+
+BeamCellHit :: struct {
+    dist:     f32;
+    dir_x:    f32;
+    dir_y:    f32;
+    beam_idx: i64;
+}
+
+beam_impact_delay :: (dist: f32) -> f32 =>
+    BEAM_IMPACT_BASE_S + math.max(0.0, dist) * BEAM_IMPACT_STEP_S;
+
+beam_polyline_hit :: (ev: *SpecialEvent, cell_idx: i64) -> ?BeamCellHit {
+    if ev.beam_count == 0 or cell_idx < 0 or cell_idx >= BOARD_CELLS return null;
+    tc := cell_idx % BOARD_COLS;
+    tr := cell_idx / BOARD_COLS;
+    best : ?BeamCellHit = null;
+
+    cnt := math.min(ev.beam_count as i64, SPECIAL_EVENT_MAX_BEAMS);
+    for bi in 0..cnt {
+        poly : *BeamPolyline = *ev.beams[bi];
+        n := math.min(poly.len as i64, BEAM_MAX_PTS);
+        if n < 2 continue;
+
+        cum : f32 = 0.0;
+        for s in 0..(n - 1) {
+            a := poly.pts[s] as i64;
+            b := poly.pts[s + 1] as i64;
+            ac := a % BOARD_COLS;
+            ar := a / BOARD_COLS;
+            bc := b % BOARD_COLS;
+            br := b / BOARD_COLS;
+            seg_len := (math.abs(bc - ac) + math.abs(br - ar)) as f32;
+
+            hit_d : ?f32 = null;
+            dx : f32 = 0.0;
+            dy : f32 = 0.0;
+            if ar == br and tr == ar and math.min(ac, bc) <= tc <= math.max(ac, bc) {
+                hit_d = cum + (math.abs(tc - ac) as f32);
+                dx = if bc >= ac then 1.0 else -1.0;
+            } else if ac == bc and tc == ac and math.min(ar, br) <= tr <= math.max(ar, br) {
+                hit_d = cum + (math.abs(tr - ar) as f32);
+                dy = if br >= ar then 1.0 else -1.0;
+            }
+
+            if d := hit_d {
+                cand := BeamCellHit{ dist = d, dir_x = dx, dir_y = dy, beam_idx = bi };
+                if cur := best {
+                    if d < cur.dist { best = cand; }
+                } else {
+                    best = cand;
+                }
+            }
+            cum += seg_len;
+        }
+    }
+    best
+}
+
+beam_polyline_bounce_hit :: (ev: *SpecialEvent, cell_idx: i64, bounce: i64) -> ?BeamCellHit {
+    if ev.beam_count == 0 or bounce <= 0 or cell_idx < 0 or cell_idx >= BOARD_CELLS return null;
+    best : ?BeamCellHit = null;
+
+    cnt := math.min(ev.beam_count as i64, SPECIAL_EVENT_MAX_BEAMS);
+    for bi in 0..cnt {
+        poly : *BeamPolyline = *ev.beams[bi];
+        n := math.min(poly.len as i64, BEAM_MAX_PTS);
+        if bounce >= n continue;
+        if (poly.pts[bounce] as i64) != cell_idx continue;
+
+        cum : f32 = 0.0;
+        dx : f32 = 0.0;
+        dy : f32 = 0.0;
+        for s in 0..bounce {
+            a := poly.pts[s] as i64;
+            b := poly.pts[s + 1] as i64;
+            ac := a % BOARD_COLS;
+            ar := a / BOARD_COLS;
+            bc := b % BOARD_COLS;
+            br := b / BOARD_COLS;
+            cum += (math.abs(bc - ac) + math.abs(br - ar)) as f32;
+            if s == bounce - 1 {
+                dx = if bc > ac then 1.0 else if bc < ac then -1.0 else 0.0;
+                dy = if br > ar then 1.0 else if br < ar then -1.0 else 0.0;
+            }
+        }
+        cand := BeamCellHit{ dist = cum, dir_x = dx, dir_y = dy, beam_idx = bi };
+        if cur := best {
+            if cum < cur.dist { best = cand; }
+        } else {
+            best = cand;
+        }
+    }
+    best
+}
+
+cell_clear_stagger_with_span :: (span: ?ClearDiag, cell: i64) -> f32 {
+    if cell < 0 or cell >= BOARD_CELLS return 0.0;
+    sd := span ?? return 0.0;
+    CLEAR_STAGGER_MAX * clear_rank(sd, cell % BOARD_COLS, cell / BOARD_COLS) * 0.06
+}
+
+cell_clear_stagger :: (rd: *AnimRound, cell: i64) -> f32 =>
+    cell_clear_stagger_with_span(clear_diag_span(*rd.cleared), cell);
+
 wave_start_offset :: (wave: i64, is_finale_convert: bool) -> f32 {
     if wave <= 0 return 0.0;
     if is_finale_convert {
@@ -655,6 +786,7 @@ wave_duration :: (wave: i64, kind: SpecialEventKind) -> f32 {
 
 // Guided Bomb emits wave-0 seeker_flight + wave-1 bomb inside the same link (no wave-1 LinkScore).
 private round_has_guided_bomb :: (rd: *AnimRound) -> bool {
+    if rd.is_finale return false;
     for *ls in rd.link_scores {
         if ls.wave == 1 return false;
     }
@@ -681,6 +813,11 @@ seeker_swarm_index :: (rd: *AnimRound, ev_idx: i64) -> i64 {
     k
 }
 
+private event_duration_with_guided :: (has_guided_bomb: bool, ev: *SpecialEvent) -> f32 {
+    if ev.kind == .seeker_flight and ev.wave == 0 and has_guided_bomb return EVENT_DUR_GUIDED_BOMB;
+    wave_duration(ev.wave, ev.kind)
+}
+
 event_duration :: (rd: *AnimRound, ev: *SpecialEvent) -> f32 {
     if ev.kind == .seeker_flight and ev.wave == 0 and round_has_guided_bomb(rd) return EVENT_DUR_GUIDED_BOMB;
     wave_duration(ev.wave, ev.kind)
@@ -698,34 +835,74 @@ private event_causal_parent :: (rd: *AnimRound, ev_idx: i64) -> ?i64 {
     null
 }
 
+private compute_round_event_times :: (
+    rd: *AnimRound,
+    has_guided: bool,
+    limit: i64,
+    out_starts: []f32,
+    out_durs: []f32,
+) {
+    n := math.min(limit, math.min(rd.events.len, math.min(out_starts.len, out_durs.len)));
+    seeker_slot_end : [8]f32;
+    for i in 0..n {
+        ev : *SpecialEvent = *rd.events.items[i];
+        dur := event_duration_with_guided(has_guided, ev);
+        swarm_stagger := (seeker_swarm_index(rd, i) as f32) * TRIPLE_SEEKER_STAGGER;
+        causal_i : f32 = swarm_stagger;
+        if p := event_causal_parent(rd, i) {
+            p_ev : *SpecialEvent = *rd.events.items[p];
+            step : f32 = if p_ev.kind == .seeker_flight and p_ev.target == ev.origin
+                then 0.92 * out_durs[p]
+                else if p_ev.kind == .disco_beams
+                    then 0.44 + (wave_start_offset(ev.wave, false) - wave_start_offset(p_ev.wave + 1, false))
+                else if p_ev.kind == .mega_bomb then 0.26
+                else if p_ev.kind == .bomb then 0.18
+                else if ev.wave <= WAVE_ACCEL_THRESHOLD then WAVE_STEP_BASE else WAVE_STEP_FAST;
+            causal_i += step + out_starts[p];
+        } else {
+            causal_i += wave_start_offset(ev.wave, false);
+        }
+
+        t0 : f32 = if ev.kind == .finale_convert
+            then wave_start_offset(ev.wave, true)
+            else math.max(wave_start_offset(ev.wave, false) + swarm_stagger, causal_i);
+
+        // Cap concurrent active seeker flights to the 8 GPU swift slots so birds never vanish or pop mid-air.
+        if ev.kind == .seeker_flight and ev.target != null {
+            best_slot : i64 = 0;
+            for sl in 1..8 {
+                if seeker_slot_end[sl] < seeker_slot_end[best_slot] {
+                    best_slot = sl;
+                }
+            }
+            if seeker_slot_end[best_slot] > t0 {
+                t0 = seeker_slot_end[best_slot] + 0.01;
+            }
+            seeker_slot_end[best_slot] = t0 + dur;
+        }
+        out_starts[i] = t0;
+        out_durs[i] = dur;
+    }
+}
+
 event_start_time :: (rd: *AnimRound, ev_idx: i64) -> f32 {
+    if ev_idx < 0 or ev_idx >= rd.events.len return 0.0;
     ev : *SpecialEvent = *rd.events.items[ev_idx];
     if ev.kind == .finale_convert return wave_start_offset(ev.wave, true);
-    base := wave_start_offset(ev.wave, false) + (seeker_swarm_index(rd, ev_idx) as f32) * TRIPLE_SEEKER_STAGGER;
-    causal : f32 = 0.0;
-    cur := ev_idx;
-    while true {
-        c_ev : *SpecialEvent = *rd.events.items[cur];
-        causal += (seeker_swarm_index(rd, cur) as f32) * TRIPLE_SEEKER_STAGGER;
-        p := event_causal_parent(rd, cur) ?? {
-            causal += wave_start_offset(c_ev.wave, false);
-            break;
-        };
-        p_ev : *SpecialEvent = *rd.events.items[p];
-        if p_ev.kind == .seeker_flight and p_ev.target == c_ev.origin {
-            causal += 0.92 * event_duration(rd, p_ev);
-        } else if p_ev.kind == .disco_beams {
-            causal += 0.44 + (wave_start_offset(c_ev.wave, false) - wave_start_offset(p_ev.wave + 1, false));
-        } else if p_ev.kind == .mega_bomb {
-            causal += 0.26;
-        } else if p_ev.kind == .bomb {
-            causal += 0.18;
-        } else {
-            causal += if c_ev.wave <= WAVE_ACCEL_THRESHOLD then WAVE_STEP_BASE else WAVE_STEP_FAST;
-        }
-        cur = p;
+    n := ev_idx + 1;
+    has_guided := round_has_guided_bomb(rd);
+    if n <= 64 {
+        starts : [64]f32;
+        durs : [64]f32;
+        compute_round_event_times(rd, has_guided, n, starts[0..n], durs[0..n]);
+        return starts[ev_idx];
     }
-    math.max(base, causal)
+    starts := context.allocator.alloc(f32, n);
+    defer context.allocator.free(starts);
+    durs := context.allocator.alloc(f32, n);
+    defer context.allocator.free(durs);
+    compute_round_event_times(rd, has_guided, n, starts, durs);
+    starts[ev_idx]
 }
 
 round_wave_start_time :: (rd: *AnimRound, wave: i64) -> f32 {
@@ -776,11 +953,515 @@ disco_shatter_step :: (nt: i64) -> f32 =>
 
 round_clear_dur :: (rd: *AnimRound) -> f32 {
     dur := CLEAR_ANIM_DUR;
-    for *ev, i in rd.events, 0.. {
-        end := event_start_time(rd, i) + event_duration(rd, ev);
+    n := rd.events.len;
+    if n <= 0 return dur;
+    has_guided := round_has_guided_bomb(rd);
+    if n <= 64 {
+        starts : [64]f32;
+        durs : [64]f32;
+        compute_round_event_times(rd, has_guided, n, starts[0..n], durs[0..n]);
+        for i in 0..n {
+            end := starts[i] + durs[i];
+            if end > dur { dur = end; }
+        }
+        return dur;
+    }
+    starts := context.allocator.alloc(f32, n);
+    defer context.allocator.free(starts);
+    durs := context.allocator.alloc(f32, n);
+    defer context.allocator.free(durs);
+    compute_round_event_times(rd, has_guided, n, starts, durs);
+    for i in 0..n {
+        end := starts[i] + durs[i];
         if end > dur { dur = end; }
     }
     dur
+}
+
+DiscoEventTargets :: struct {
+    ev_idx: i64;
+    count: i64;
+    cells: [BOARD_CELLS]i64;
+}
+
+RoundTimeline :: struct {
+    start_time: f32 = 0.0;
+    clear_dur: f32 = CLEAR_ANIM_DUR;
+    fall_dur: f32 = 0.0;
+    has_guided_bomb: bool = false;
+    clear_span: ?ClearDiag = null;
+    event_start: List(f32);
+    event_dur: List(f32);
+    twist_event_time: List(f32);
+    cell_earliest_event: [BOARD_CELLS]?i64;
+    cell_later_origin: [BOARD_CELLS]?i64;
+    cell_finale_convert: [BOARD_CELLS]?i64;
+    disco_targets: List(DiscoEventTargets);
+
+    deinit :: (self: *RoundTimeline) {
+        self.event_start.deinit();
+        self.event_dur.deinit();
+        self.twist_event_time.deinit();
+        self.disco_targets.deinit();
+    }
+
+    find_disco_targets :: (self: *RoundTimeline, ev_idx: i64) -> ?*DiscoEventTargets {
+        for *dt in self.disco_targets {
+            if dt.ev_idx == ev_idx return dt;
+        }
+        null
+    }
+}
+
+build_round_timeline :: (rd: *AnimRound, start_time: f32) -> RoundTimeline {
+    has_guided := round_has_guided_bomb(rd);
+    tl := RoundTimeline{
+        start_time = start_time,
+        clear_dur = CLEAR_ANIM_DUR,
+        fall_dur = round_fall_dur(rd),
+        has_guided_bomb = has_guided,
+        clear_span = clear_diag_span(*rd.cleared),
+    };
+
+    cell_earliest_t : [BOARD_CELLS]f32;
+    cdur := CLEAR_ANIM_DUR;
+    n_ev := rd.events.len;
+    for _ in 0..n_ev {
+        tl.event_start.append(0.0);
+        tl.event_dur.append(0.0);
+    }
+    if n_ev > 0 {
+        compute_round_event_times(rd, has_guided, n_ev, tl.event_start.items[0..n_ev], tl.event_dur.items[0..n_ev]);
+    }
+
+    for *ev, i in rd.events, 0.. {
+        t0 := tl.event_start.items[i];
+        dur := tl.event_dur.items[i];
+        end := t0 + dur;
+        if end > cdur { cdur = end; }
+
+        if ev.kind == .finale_convert and tl.cell_finale_convert[ev.origin] == null {
+            tl.cell_finale_convert[ev.origin] = i;
+        }
+        if ev.wave > 0 and ev.kind != .finale_convert and tl.cell_later_origin[ev.origin] == null {
+            tl.cell_later_origin[ev.origin] = i;
+        }
+        for c in 0..BOARD_CELLS {
+            if !ev.hit_cells[c] continue;
+            if tl.cell_earliest_event[c] == null or t0 < cell_earliest_t[c] {
+                tl.cell_earliest_event[c] = i;
+                cell_earliest_t[c] = t0;
+            }
+        }
+        if ev.kind == .disco_beams {
+            dt := DiscoEventTargets{ ev_idx = i, count = 0 };
+            dt.count = disco_sorted_targets(ev, *dt.cells);
+            tl.disco_targets.append(dt);
+        }
+    }
+
+    // Keep chained and finale specials visible until their own trigger fires.
+    for c in 0..BOARD_CELLS {
+        if later_ei := tl.cell_later_origin[c] {
+            if gem_is_special(rd.before[c]) {
+                tl.cell_earliest_event[c] = later_ei;
+            }
+        }
+    }
+
+    tl.clear_dur = cdur;
+
+    // Precompute twist event relative times once at move commit.
+    if rd.twist_events.len > 0 {
+        max_non_done : ?f32 = null;
+        for *te in rd.twist_events {
+            if te.kind == .objective_done {
+                tl.twist_event_time.append(0.0);
+            } else {
+                t_rel := twist_event_rel_time_tl(rd, *tl, te);
+                tl.twist_event_time.append(t_rel);
+                max_non_done = if m := max_non_done { math.max(m, t_rel) } else { t_rel };
+            }
+        }
+        for *te, ti in rd.twist_events, 0.. {
+            if te.kind == .objective_done {
+                tl.twist_event_time.items[ti] = max_non_done ?? (timeline_wave_start_time(rd, *tl, te.wave) + BEAM_IMPACT_BASE_S);
+            }
+        }
+    }
+
+    tl
+}
+
+timeline_wave_start_time :: (rd: *AnimRound, tl: *RoundTimeline, wave: i64) -> f32 {
+    if wave <= 0 return 0.0;
+    best : ?f32 = null;
+    for *ev, i in rd.events, 0.. {
+        if ev.wave != wave continue;
+        t0 := tl.event_start.items[i];
+        if b := best {
+            if t0 < b { best = t0; }
+        } else {
+            best = t0;
+        }
+    }
+    best ?? wave_start_offset(wave, false)
+}
+
+private special_cell_impact_time :: (
+    rd: *AnimRound,
+    tl: ?*RoundTimeline,
+    ev_idx: i64,
+    cell: i64,
+    bounce: u8 = 0,
+) -> f32 {
+    ev : *SpecialEvent = *rd.events.items[ev_idx];
+    ev_t0 := if t := tl { t.event_start.items[ev_idx] } else { event_start_time(rd, ev_idx) };
+    ev_dur := if t := tl { t.event_dur.items[ev_idx] } else { event_duration(rd, ev) };
+    oc := ev.origin % BOARD_COLS;
+    orow := ev.origin / BOARD_COLS;
+    col := cell % BOARD_COLS;
+    row := cell / BOARD_COLS;
+
+    match ev.kind {
+        case .rocket_h: {
+            if bounce > 0 {
+                if bh := beam_polyline_bounce_hit(ev, cell, bounce as i64) {
+                    return ev_t0 + beam_impact_delay(bh.dist);
+                }
+            }
+            if hit := beam_polyline_hit(ev, cell) {
+                return ev_t0 + beam_impact_delay(hit.dist);
+            }
+            ev_t0 + beam_impact_delay(math.abs(col - oc) as f32)
+        }
+        case .rocket_v: {
+            if bounce > 0 {
+                if bh := beam_polyline_bounce_hit(ev, cell, bounce as i64) {
+                    return ev_t0 + beam_impact_delay(bh.dist);
+                }
+            }
+            if hit := beam_polyline_hit(ev, cell) {
+                return ev_t0 + beam_impact_delay(hit.dist);
+            }
+            ev_t0 + beam_impact_delay(math.abs(row - orow) as f32)
+        }
+        case .rocket_cross: {
+            if bounce > 0 {
+                if bh := beam_polyline_bounce_hit(ev, cell, bounce as i64) {
+                    return ev_t0 + beam_impact_delay(bh.dist);
+                }
+            }
+            if hit := beam_polyline_hit(ev, cell) {
+                return ev_t0 + beam_impact_delay(hit.dist);
+            }
+            ev_t0 + beam_impact_delay((math.abs(col - oc) + math.abs(row - orow)) as f32)
+        }
+        case .mega_cross: {
+            if bounce > 0 {
+                if bh := beam_polyline_bounce_hit(ev, cell, bounce as i64) {
+                    flank_d : f32 = if bh.beam_idx >= 4 then 0.045 else 0.0;
+                    return ev_t0 + flank_d + beam_impact_delay(bh.dist);
+                }
+            }
+            if hit := beam_polyline_hit(ev, cell) {
+                flank_d : f32 = if hit.beam_idx >= 4 then 0.045 else 0.0;
+                return ev_t0 + flank_d + beam_impact_delay(hit.dist);
+            }
+            dc := math.abs(col - oc);
+            dr := math.abs(row - orow);
+            horiz := dr <= 1 and (dc > 1 or dr <= dc);
+            flank := if horiz then dr == 1 else dc == 1;
+            dist := (if horiz then dc else dr) as f32;
+            flank_d : f32 = if flank then 0.045 else 0.0;
+            ev_t0 + flank_d + beam_impact_delay(dist)
+        }
+        case .bomb:           ev_t0 + 0.110;
+        case .mega_bomb:      ev_t0 + 0.180;
+        case .seeker_flight:  if ev.target == cell then ev_t0 + 0.92 * ev_dur else ev_t0 + 0.07 * ev_dur;
+        case .disco_beams:    ev_t0 + 0.420;
+        case .disco_wipe:     ev_t0 + 0.040;
+        case .finale_convert: ev_t0;
+    }
+}
+
+private thread_connects :: (tw: *TwistField, a: i64, b: i64) -> bool {
+    cnt := math.min(tw.thread_count, THREAD_MAX);
+    for k in 0..cnt {
+        th := tw.threads[k];
+        if (th.a == a and th.b == b) or (th.a == b and th.b == a) return true;
+    }
+    false
+}
+
+private twist_cell_event_rel_time :: (
+    rd: *AnimRound,
+    tl: ?*RoundTimeline,
+    cell: i64,
+    wave: i64,
+    kind: TwistEventKind,
+    bounce: u8,
+    depth: i64,
+) -> f32 {
+    if 0 <= cell < BOARD_CELLS {
+        if kind == .mirror_hit and bounce > 0 {
+            best_b : ?f32 = null;
+            for *ev, ei in rd.events, 0.. {
+                if ev.wave != wave or ev.kind == .finale_convert continue;
+                if beam_polyline_bounce_hit(ev, cell, bounce as i64) == null continue;
+                t := special_cell_impact_time(rd, tl, ei, cell, bounce);
+                best_b = if b := best_b { math.min(b, t) } else { t };
+            }
+            if t := best_b { return t; }
+        }
+
+        best : ?f32 = null;
+        for *ev, ei in rd.events, 0.. {
+            if ev.wave != wave or ev.kind == .finale_convert continue;
+            if !ev.hit_cells[cell] and ev.origin != cell and ev.target != cell continue;
+            t := special_cell_impact_time(rd, tl, ei, cell, bounce);
+            best = if b := best { math.min(b, t) } else { t };
+        }
+        if t := best { return t; }
+
+        if kind == .socket_tick or kind == .socket_lit {
+            best_th : ?f32 = null;
+            for *ev, ei in rd.events, 0.. {
+                if ev.wave != wave or ev.kind == .finale_convert continue;
+                if !thread_connects(*rd.twist_before, ev.origin, cell) continue;
+                t := special_cell_impact_time(rd, tl, ei, ev.origin, 0);
+                best_th = if b := best_th { math.min(b, t) } else { t };
+            }
+            if t := best_th { return t; }
+        }
+    }
+
+    if wave <= 0 {
+        span := if t := tl { t.clear_span } else { clear_diag_span(*rd.cleared) };
+        return cell_clear_stagger_with_span(span, cell) + BEAM_IMPACT_BASE_S;
+    }
+
+    if depth < 8 and 0 <= cell < BOARD_CELLS {
+        col := cell % BOARD_COLS;
+        row := cell / BOARD_COLS;
+        best_er : ?f32 = null;
+        for *pe in rd.twist_events {
+            if pe.kind != .geode_erupt or pe.wave != wave - 1 continue;
+            if pe.cell < 0 or pe.cell >= BOARD_CELLS continue;
+            pc := pe.cell % BOARD_COLS;
+            pr := pe.cell / BOARD_COLS;
+            if math.abs(pc - col) + math.abs(pr - row) != 1 continue;
+            t := twist_cell_event_rel_time(rd, tl, pe.cell, pe.wave, .geode_erupt, 0, depth + 1) + BEAM_IMPACT_BASE_S;
+            best_er = if b := best_er { math.min(b, t) } else { t };
+        }
+        if t := best_er { return t; }
+    }
+
+    wave_t0 := if t := tl { timeline_wave_start_time(rd, t, wave) } else { round_wave_start_time(rd, wave) };
+    wave_t0 + BEAM_IMPACT_BASE_S
+}
+
+twist_event_rel_time_tl :: (rd: *AnimRound, tl: ?*RoundTimeline, te: *TwistEvent) -> f32 {
+    if te.kind == .objective_done {
+        best : ?f32 = null;
+        for *other in rd.twist_events {
+            if other.kind == .objective_done continue;
+            t := twist_event_rel_time_tl(rd, tl, other);
+            best = if b := best { math.max(b, t) } else { t };
+        }
+        if t := best { return t; }
+        wave_t0 := if t := tl { timeline_wave_start_time(rd, t, te.wave) } else { round_wave_start_time(rd, te.wave) };
+        return wave_t0 + BEAM_IMPACT_BASE_S;
+    }
+    if te.kind == .line_weld {
+        best_lit : ?f32 = null;
+        for *other in rd.twist_events {
+            if other.kind != .socket_lit or other.wave != te.wave continue;
+            if other.cell == te.cell or other.cell == te.partner {
+                t := twist_cell_event_rel_time(rd, tl, other.cell, other.wave, .socket_lit, 0, 0);
+                best_lit = if b := best_lit { math.max(b, t) } else { t };
+            }
+        }
+        if t := best_lit { return t; }
+        ta := twist_cell_event_rel_time(rd, tl, te.cell, te.wave, .socket_lit, 0, 0);
+        if pb := te.partner {
+            tb := twist_cell_event_rel_time(rd, tl, pb, te.wave, .socket_lit, 0, 0);
+            return math.max(ta, tb);
+        }
+        return ta;
+    }
+    twist_cell_event_rel_time(rd, tl, te.cell, te.wave, te.kind, te.bounce, 0)
+}
+
+twist_event_rel_time :: (rd: *AnimRound, te: *TwistEvent) -> f32 =>
+    twist_event_rel_time_tl(rd, null, te);
+
+TwistEvalTransition :: struct {
+    dew_fade:     [BOARD_CELLS]f32;
+    clover_bloom: [BOARD_CELLS]f32;
+    has_active:   bool = false;
+}
+
+eval_twist_at_time :: (
+    rd: *AnimRound,
+    local_t: ?f32,
+    tl: ?*RoundTimeline = null,
+    out_trans: ?*TwistEvalTransition = null,
+) -> TwistField {
+    tw := rd.twist_before;
+    if tr := out_trans {
+        tr.* = .{};
+        for i in 0..BOARD_CELLS {
+            if tw.cells[i] == .clover { tr.clover_bloom[i] = 1.0; }
+        }
+    }
+    if tw.kind == null return tw;
+
+    has_pre_t := if t := tl { t.twist_event_time.len == rd.twist_events.len } else { false };
+    mirror_lit_scheduled : [BOARD_CELLS]bool;
+    for *te, ti in rd.twist_events, 0.. {
+        if te.kind == .mirror_lit and 0 <= te.cell < BOARD_CELLS {
+            mirror_lit_scheduled[te.cell] = true;
+        }
+        te_t := if has_pre_t {
+            (tl ?? return tw).twist_event_time.items[ti]
+        } else {
+            twist_event_rel_time_tl(rd, tl, te)
+        };
+        if lt := local_t {
+            if te_t > lt continue;
+        }
+        c := te.cell;
+        match te.kind {
+            case .dew_clear: {
+                if 0 <= c < BOARD_CELLS {
+                    tw.cells[c] = .none;
+                    if tr := out_trans {
+                        if lt := local_t {
+                            dt := lt - te_t;
+                            if dt < TWIST_DEW_FADE_DUR {
+                                tr.dew_fade[c] = math.clamp(1.0 - dt / TWIST_DEW_FADE_DUR, 0.0, 1.0);
+                                tr.has_active = true;
+                            }
+                        }
+                    }
+                }
+            }
+            case .clover_bloom: {
+                if 0 <= c < BOARD_CELLS {
+                    tw.cells[c] = .clover;
+                    if tr := out_trans {
+                        if lt := local_t {
+                            dt := lt - te_t;
+                            prog := math.clamp(dt / TWIST_CLOVER_BLOOM_DUR, 0.0, 1.0);
+                            tr.clover_bloom[c] = prog;
+                            if prog < 1.0 { tr.has_active = true; }
+                        } else {
+                            tr.clover_bloom[c] = 1.0;
+                        }
+                    }
+                }
+            }
+            case .mirror_hit: {}
+            case .mirror_lit: {
+                if 0 <= c < BOARD_CELLS {
+                    match tw.cells[c] {
+                        case .mirror: |m| {
+                            next := m;
+                            next.lit = true;
+                            tw.cells[c] = .mirror(next);
+                        }
+                        else: {}
+                    }
+                }
+            }
+            case .geode_crack: {
+                if 0 <= c < BOARD_CELLS {
+                    if te.value >= 3 {
+                        tw.cells[c] = .none;
+                    } else {
+                        target_hp : u8 = 3 - te.value;
+                        match tw.cells[c] {
+                            case .geode: |cur_hp| {
+                                next_hp := if target_hp < cur_hp then target_hp else cur_hp;
+                                tw.cells[c] = if next_hp == 0 then .none else .geode(next_hp);
+                            }
+                            else: {}
+                        }
+                    }
+                }
+            }
+            case .geode_erupt: {
+                if 0 <= c < BOARD_CELLS {
+                    tw.cells[c] = .none;
+                }
+            }
+            case .socket_tick: {
+                if 0 <= c < BOARD_CELLS {
+                    match tw.cells[c] {
+                        case .socket: |s| {
+                            next := s;
+                            if te.value > next.ticks { next.ticks = te.value; }
+                            tw.cells[c] = .socket(next);
+                        }
+                        else: {}
+                    }
+                }
+            }
+            case .socket_lit: {
+                if 0 <= c < BOARD_CELLS {
+                    match tw.cells[c] {
+                        case .socket: |s| {
+                            next := s;
+                            next.ticks = SOCKET_LIT_TICKS as u8;
+                            tw.cells[c] = .socket(next);
+                        }
+                        else: {}
+                    }
+                }
+            }
+            case .line_weld: {
+                if partner := te.partner {
+                    cnt := math.min(tw.thread_count, THREAD_MAX);
+                    for k in 0..cnt {
+                        th : *StarThread = *tw.threads[k];
+                        if (th.a == c and th.b == partner) or (th.a == partner and th.b == c) {
+                            th.welded = true;
+                        }
+                    }
+                }
+            }
+            case .objective_done: {}
+        }
+    }
+
+    if tw.kind == .amethyst_mirror {
+        for i in 0..BOARD_CELLS {
+            if !rd.cleared[i] or mirror_lit_scheduled[i] continue;
+            match tw.cells[i] {
+                case .mirror: |m| {
+                    if !m.lit and m.match_hits == 0 {
+                        hit_w : i64 = 0;
+                        if t := tl {
+                            if ei := t.cell_earliest_event[i] {
+                                hit_w = rd.events.items[ei].wave;
+                            }
+                        }
+                        hit_t := twist_cell_event_rel_time(rd, tl, i, hit_w, .mirror_lit, 0, 0);
+                        reached := if lt := local_t { hit_t <= lt } else { true };
+                        if reached {
+                            next := m;
+                            next.match_hits = 1;
+                            tw.cells[i] = .mirror(next);
+                        }
+                    }
+                }
+                else: {}
+            }
+        }
+    }
+
+    tw
 }
 
 round_fall_dur :: (rd: *AnimRound) -> f32 {
@@ -864,6 +1545,105 @@ HitStopState :: struct {
     }
 }
 
+// Twin events skip their own impact hit-stop because Foresight already paid HITSTOP_FORESIGHT_DUR.
+event_hitstop_dur :: (ev: *SpecialEvent) -> f32 {
+    if ev.twin return 0.0;
+    match ev.kind {
+        case .bomb:          HITSTOP_BOMB_DUR;
+        case .mega_bomb:     HITSTOP_MEGA_BOMB_DUR;
+        case .seeker_flight: if ev.target != null then HITSTOP_SWIFT_DUR else 0.0;
+        else:                0.0;
+    }
+}
+
+event_hitstop_origin :: (ev: *SpecialEvent) -> ?i64 => match ev.kind {
+    case .bomb:          ev.origin;
+    case .mega_bomb:     ev.origin;
+    case .seeker_flight: ev.target;
+    else:                null;
+};
+
+event_impact_offset_tl :: (rd: *AnimRound, tl: ?*RoundTimeline, ev_idx: i64) -> f32 {
+    ev : *SpecialEvent = *rd.events.items[ev_idx];
+    ev_t0 := if t := tl { t.event_start.items[ev_idx] } else { event_start_time(rd, ev_idx) };
+    ev_dur := if t := tl { t.event_dur.items[ev_idx] } else { event_duration(rd, ev) };
+    match ev.kind {
+        case .bomb:           ev_t0 + 0.110;
+        case .mega_bomb:      ev_t0 + 0.180;
+        case .rocket_h:       ev_t0 + 0.050;
+        case .rocket_v:       ev_t0 + 0.050;
+        case .rocket_cross:   ev_t0 + 0.050;
+        case .mega_cross:     ev_t0 + 0.050;
+        case .seeker_flight:  ev_t0 + 0.92 * ev_dur;
+        case .disco_beams:    ev_t0 + 0.420;
+        case .disco_wipe:     ev_t0 + 0.040;
+        case .finale_convert: ev_t0;
+    }
+}
+
+event_impact_offset :: (rd: *AnimRound, ev_idx: i64) -> f32 =>
+    event_impact_offset_tl(rd, null, ev_idx);
+
+AnimHitStopDriver :: struct {
+    foresight_fired: bool = false;
+    pair_fired:      bool = false;
+    round_idx:       ?i64 = null;
+    event_fired:     [64]bool;
+    total_granted:   f32 = 0.0;
+
+    reset :: (self: *AnimHitStopDriver) {
+        self.* = .{};
+    }
+
+    step :: (self: *AnimHitStopDriver, hs: *HitStopState, mv: *AnimMove, prev_e: f32, cur_e: f32) {
+        if !mv.legal return;
+        if !self.foresight_fired {
+            if fp := mv.foresight {
+                if cur_e >= mv.foresight_at {
+                    self.foresight_fired = true;
+                    before := hs.budget_used;
+                    hs.trigger(HITSTOP_FORESIGHT_DUR, fp.focal);
+                    self.total_granted += math.max(0.0, hs.budget_used - before);
+                }
+            }
+        }
+        if mv.pair_combo != null and mv.pair_combo != .bomb_bomb and mv.foresight == null
+        and !self.pair_fired and cur_e >= PAIR_FOREPLAY_DUR {
+            self.pair_fired = true;
+            before := hs.budget_used;
+            hs.trigger(HITSTOP_PAIR_DUR, Board.idx(mv.b.col, mv.b.row));
+            self.total_granted += math.max(0.0, hs.budget_used - before);
+        }
+        has_tl := mv.timelines.len == mv.rounds.len and mv.total_dur > 0.0;
+        for *rd, k in mv.rounds, 0.. {
+            tl_ptr : ?*RoundTimeline = if has_tl then *mv.timelines.items[k] else null;
+            t_round := if t := tl_ptr { t.start_time } else { round_start_time(mv, k) };
+            t_fall := t_round + (if t := tl_ptr { t.clear_dur } else { round_clear_dur(rd) });
+            if cur_e < t_round continue;
+            if self.round_idx != k and prev_e <= t_fall {
+                self.round_idx = k;
+                mem.fill(self.event_fired, false);
+            }
+            if self.round_idx == k {
+                clear_e := cur_e - t_round;
+                for *ev, ei in rd.events, 0.. {
+                    if ei >= 64 break;
+                    if self.event_fired[ei] continue;
+                    if clear_e >= event_impact_offset_tl(rd, tl_ptr, ei) {
+                        self.event_fired[ei] = true;
+                        dur := event_hitstop_dur(ev);
+                        if dur > 0.0 {
+                            before := hs.budget_used;
+                            hs.trigger(dur, event_hitstop_origin(ev));
+                            self.total_granted += math.max(0.0, hs.budget_used - before);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 RumbleState :: struct {
     amp: f32 = 0.0;
     dir_x: f32 = 1.0;
@@ -902,7 +1682,8 @@ RumbleState :: struct {
         Point{ x = s * self.dir_x, y = s * self.dir_y }
     }
 
-    offset :: (self: *RumbleState) -> Point => self.sample(self.age);
+    offset :: (self: *RumbleState, reduce_motion: bool = false) -> Point =>
+        if reduce_motion then Point.zero() else self.sample(self.age);
 }
 
 event_rumble_amp :: (kind: SpecialEventKind, pair: ?PairComboKind) -> f32 {
@@ -960,24 +1741,52 @@ seeker_curve_pos :: (origin: i64, target: i64, t: f32) -> Point {
 }
 
 AnimMove :: struct {
-    legal: bool;
-    tactical: bool = false;
-    action: MoveAction = .activate(0);
-    a: Cell;
-    b: Cell;
-    pre: [BOARD_CELLS]Gem;
-    rounds: List(AnimRound);
-    final: [BOARD_CELLS]Gem;
-    awarded: i64;
-    pair_combo: ?PairComboKind;
+    legal:            bool;
+    tactical:         bool = false;
+    action:           MoveAction = .activate(0);
+    a:                Cell;
+    b:                Cell;
+    pre:              [BOARD_CELLS]Gem;
+    score_before:     i64 = 0;
+    twist_before:     TwistField = .{};
+    rounds:           List(AnimRound);
+    timelines:        List(RoundTimeline);
+    total_dur:        f32 = 0.0;
+    final:            [BOARD_CELLS]Gem;
+    awarded:          i64;
+    pair_combo:       ?PairComboKind;
     finale_triggered: bool;
-    reshuffled: bool;
+    reshuffled:       bool;
+    carried:          ?Gem = null;
+    foresight:        ?ForesightPayoff = null;
+    foresight_at:     f32 = 0.0;
+
+    build_timelines :: (self: *AnimMove) {
+        for *tl in self.timelines {
+            tl.deinit();
+        }
+        self.timelines.len = 0;
+        t := move_swap_dur(self);
+        for *rd in self.rounds {
+            tl := build_round_timeline(rd, t);
+            t += tl.clear_dur + tl.fall_dur;
+            self.timelines.append(tl);
+        }
+        self.total_dur = t;
+        self.foresight_at = if self.foresight != null
+            then (if self.timelines.len > 0 then self.timelines.items[0].start_time else move_swap_dur(self))
+            else 0.0;
+    }
 
     deinit :: (self: *AnimMove) {
         for *rd in self.rounds {
             rd.deinit();
         }
         self.rounds.deinit();
+        for *tl in self.timelines {
+            tl.deinit();
+        }
+        self.timelines.deinit();
     }
 }
 
@@ -989,6 +1798,11 @@ move_swap_dur :: (mv: *AnimMove) -> f32 => match mv.action {
 };
 
 round_start_time :: (mv: *AnimMove, k: i64) -> f32 {
+    if mv.timelines.len == mv.rounds.len and mv.total_dur > 0.0 {
+        if k <= 0 return move_swap_dur(mv);
+        if k < mv.timelines.len return mv.timelines.items[k].start_time;
+        return mv.total_dur;
+    }
     t := move_swap_dur(mv);
     for *rd, j in mv.rounds, 0.. {
         if j >= k break;
@@ -999,7 +1813,9 @@ round_start_time :: (mv: *AnimMove, k: i64) -> f32 {
 
 move_cell_land_time :: (mv: *AnimMove, k: i64, cell: i64) -> f32 {
     rd : *AnimRound = *mv.rounds.items[k];
-    base := round_start_time(mv, k) + round_clear_dur(rd);
+    base := if mv.timelines.len == mv.rounds.len and mv.total_dur > 0.0
+        then mv.timelines.items[k].start_time + mv.timelines.items[k].clear_dur
+        else round_start_time(mv, k) + round_clear_dur(rd);
     if rd.after[cell] == .empty return base;
     row := cell / BOARD_COLS;
     base + cell_fall_land_offset(rd.src[cell], row)
@@ -1007,7 +1823,9 @@ move_cell_land_time :: (mv: *AnimMove, k: i64, cell: i64) -> f32 {
 
 move_round_land_time :: (mv: *AnimMove, k: i64, col: i64) -> f32 {
     rd : *AnimRound = *mv.rounds.items[k];
-    base := round_start_time(mv, k) + round_clear_dur(rd);
+    base := if mv.timelines.len == mv.rounds.len and mv.total_dur > 0.0
+        then mv.timelines.items[k].start_time + mv.timelines.items[k].clear_dur
+        else round_start_time(mv, k) + round_clear_dur(rd);
     max_t : f32 = 0.0;
     for row in 0..BOARD_ROWS {
         i := Board.idx(col, row);
@@ -1022,10 +1840,13 @@ move_rounds_started :: (mv: *AnimMove, elapsed: f32) -> i64 {
     if mv.rounds.len <= 0 return 0;
     e := elapsed - move_swap_dur(mv);
     if e < 0.0 return 0;
+    has_tl := mv.timelines.len == mv.rounds.len and mv.total_dur > 0.0;
     started : i64 = 0;
-    for *rd in mv.rounds {
+    for *rd, k in mv.rounds, 0.. {
         started += 1;
-        seg := round_clear_dur(rd) + round_fall_dur(rd);
+        seg := if has_tl
+            then mv.timelines.items[k].clear_dur + mv.timelines.items[k].fall_dur
+            else round_clear_dur(rd) + round_fall_dur(rd);
         if e < seg break;
         e -= seg;
     }
@@ -1044,6 +1865,8 @@ plan_and_commit_action :: (board: *Board, act: MoveAction) -> AnimMove {
     }
 
     pre := board.cells;
+    score_before := board.score;
+    twist_before := board.twist;
     rounds := List(AnimRound){};
     rep := commit_action_recorded(board, act, *rounds);
 
@@ -1055,6 +1878,8 @@ plan_and_commit_action :: (board: *Board, act: MoveAction) -> AnimMove {
             a = a,
             b = b,
             pre = pre,
+            score_before = score_before,
+            twist_before = twist_before,
             rounds = rounds,
             final = pre,
             awarded = 0,
@@ -1066,19 +1891,25 @@ plan_and_commit_action :: (board: *Board, act: MoveAction) -> AnimMove {
 
     // `final` ends on the last settled round before any post-move deadlock reshuffle.
     final_cells := if rounds.len > 0 then rounds.items[rounds.len - 1].after else board.cells;
-    AnimMove{
+    mv := AnimMove{
         legal = true,
         action = act,
         a = a,
         b = b,
         pre = pre,
+        score_before = score_before,
+        twist_before = twist_before,
         rounds = rounds,
         final = final_cells,
         awarded = rep.awarded,
         pair_combo = rep.pair_combo,
         finale_triggered = rep.finale_triggered,
         reshuffled = rep.reshuffled,
-    }
+        carried = rep.carried,
+        foresight = rep.foresight,
+    };
+    mv.build_timelines();
+    mv
 }
 
 plan_and_commit :: (board: *Board, a: Cell, b: Cell) -> AnimMove =>
@@ -1086,6 +1917,8 @@ plan_and_commit :: (board: *Board, a: Cell, b: Cell) -> AnimMove =>
 
 plan_and_commit_tactical :: (board: *Board, a: Cell, b: Cell, allow_tactical: bool = true) -> AnimMove {
     pre := board.cells;
+    score_before := board.score;
+    twist_before := board.twist;
     sw := Swap{ a = a, b = b };
     rounds := List(AnimRound){};
     rep := commit_tactical_swap(board, sw, allow_tactical);
@@ -1102,6 +1935,8 @@ plan_and_commit_tactical :: (board: *Board, a: Cell, b: Cell, allow_tactical: bo
             rounds = rounds,
             final = pre,
             awarded = 0,
+            score_before = score_before,
+            twist_before = twist_before,
             pair_combo = null,
             finale_triggered = false,
             reshuffled = reshuf,
@@ -1113,7 +1948,7 @@ plan_and_commit_tactical :: (board: *Board, a: Cell, b: Cell, allow_tactical: bo
     bi := Board.idx(b.col, b.row);
     mem.swap(*post_swap[ai], *post_swap[bi]);
 
-    AnimMove{
+    mv := AnimMove{
         legal = true,
         tactical = true,
         action = .swap(sw),
@@ -1123,10 +1958,15 @@ plan_and_commit_tactical :: (board: *Board, a: Cell, b: Cell, allow_tactical: bo
         rounds = rounds,
         final = post_swap,
         awarded = 0,
+        score_before = score_before,
+        twist_before = twist_before,
         pair_combo = null,
         finale_triggered = false,
         reshuffled = rep.reshuffled,
-    }
+        carried = rep.carried,
+    };
+    mv.build_timelines();
+    mv
 }
 
 AnimPhaseKind :: enum { swap; clear; fall; done; }
@@ -1143,26 +1983,37 @@ BoardAnim :: struct {
     elapsed: f32;
     move: AnimMove;
     cascade_fired: i64;
+    generation: u64 = 0;
 
     init :: (self: *BoardAnim) {
+        next_gen := self.generation + 1;
         self.move.deinit();
         self.* = .{};
+        self.generation = next_gen;
     }
 
     deinit :: (self: *BoardAnim) {
         self.move.deinit();
         self.active = false;
+        self.generation += 1;
     }
 
     begin :: (self: *BoardAnim, m: AnimMove) {
         self.move.deinit();
         self.move = m;
+        if self.move.timelines.len != self.move.rounds.len or self.move.total_dur <= 0.0 {
+            self.move.build_timelines();
+        }
         self.elapsed = 0.0;
         self.active = true;
         self.cascade_fired = 0;
+        self.generation += 1;
     }
 
-    total :: (self: *BoardAnim) -> f32 => round_start_time(*self.move, self.move.rounds.len);
+    total :: (self: *BoardAnim) -> f32 =>
+        if self.move.timelines.len == self.move.rounds.len and self.move.total_dur > 0.0
+            then self.move.total_dur
+            else round_start_time(*self.move, self.move.rounds.len);
 
     tick :: (self: *BoardAnim, dt: f32) {
         if !self.active return;
@@ -1178,15 +2029,47 @@ BoardAnim :: struct {
             return AnimPhase{ kind = .swap, round = 0, t = t, local_elapsed = e };
         }
         e -= sdur;
+        has_tl := self.move.timelines.len == self.move.rounds.len and self.move.total_dur > 0.0;
         for *rd, k in self.move.rounds, 0.. {
-            cdur := round_clear_dur(rd);
+            cdur := if has_tl then self.move.timelines.items[k].clear_dur else round_clear_dur(rd);
             if e < cdur return AnimPhase{ kind = .clear, round = k, t = e / cdur, local_elapsed = e };
             e -= cdur;
-            fdur := round_fall_dur(rd);
+            fdur := if has_tl then self.move.timelines.items[k].fall_dur else round_fall_dur(rd);
             if fdur > 0.0 and e < fdur return AnimPhase{ kind = .fall, round = k, t = e / fdur, local_elapsed = e };
             e -= fdur;
         }
         AnimPhase{ kind = .done, round = 0, t = 1.0, local_elapsed = 0.0 }
+    }
+}
+
+StoppedMoveState :: struct {
+    score: i64 = 0;
+    twist: TwistField = .{};
+    cancelled_rounds: i64 = 0;
+}
+
+// Computes exact score and twist state if the player stops an end-of-game combo cascade at `elapsed`.
+anim_move_stopped_state :: (mv: *AnimMove, elapsed: f32) -> StoppedMoveState {
+    started := move_rounds_started(mv, elapsed);
+    kept_score := mv.score_before;
+    kept_twist := mv.twist_before;
+    cancelled : i64 = 0;
+    has_tl := mv.timelines.len == mv.rounds.len and mv.total_dur > 0.0;
+
+    for *rd, k in mv.rounds, 0.. {
+        if rd.is_finale and k >= started {
+            cancelled += 1;
+            continue;
+        }
+        kept_score += rd.score;
+        tl_ptr : ?*RoundTimeline = if has_tl then *mv.timelines.items[k] else null;
+        kept_twist = eval_twist_at_time(rd, null, tl_ptr, null);
+    }
+
+    StoppedMoveState{
+        score = kept_score,
+        twist = kept_twist,
+        cancelled_rounds = cancelled,
     }
 }
 

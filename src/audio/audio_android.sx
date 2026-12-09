@@ -2,6 +2,7 @@
 
 @import "modules/std.sx";
 @import "modules/std/atomic.sx";
+@import "modules/std/c.sx";
 @import "modules/std/math.sx";
 @import "modules/std/thread.sx";
 @import "audio_mixer.sx";
@@ -11,7 +12,6 @@ private AAudioStreamBuilder_setDirection :: (b: *void, direction: i32) @extern()
 private AAudioStreamBuilder_setSharingMode :: (b: *void, mode: i32) @extern();
 private AAudioStreamBuilder_setPerformanceMode :: (b: *void, mode: i32) @extern();
 private AAudioStreamBuilder_setFormat :: (b: *void, format: i32) @extern();
-private AAudioStreamBuilder_setSampleRate :: (b: *void, rate: i32) @extern();
 private AAudioStreamBuilder_setChannelCount :: (b: *void, count: i32) @extern();
 private AAudioStreamBuilder_setDataCallback :: (b: *void, cb: (*void, *void, *void, i32) -> i32 @abi(.c), user_data: *void) @extern();
 private AAudioStreamBuilder_openStream :: (b: *void, stream: **void) -> i32 @extern();
@@ -25,15 +25,18 @@ private AAudioStream_getState :: (s: *void) -> i32 @extern();
 private AAudioStream_close :: (s: *void) -> i32 @extern();
 
 // AAudio constants and AAudioStream_state_t subset (<aaudio/AAudio.h>).
-private AAUDIO_DIRECTION_OUTPUT         :: 0;
-private AAUDIO_SHARING_MODE_SHARED      :: 0;
-private AAUDIO_PERFORMANCE_MODE_NONE    :: 10;
-private AAUDIO_FORMAT_PCM_I16           :: 1;
-private AAUDIO_CALLBACK_RESULT_CONTINUE :: 0;
-private AAUDIO_STATE_PAUSED             :: 5;
-private AAUDIO_STATE_FLUSHED            :: 6;
-private AAUDIO_STATE_STOPPED            :: 7;
-private AAUDIO_STATE_DISCONNECTED       :: 9;
+private AAUDIO_DIRECTION_OUTPUT            :: 0;
+private AAUDIO_SHARING_MODE_SHARED         :: 0;
+private AAUDIO_PERFORMANCE_MODE_LOW_LATENCY :: 12;
+private AAUDIO_USAGE_GAME                  :: 14;
+private AAUDIO_FORMAT_PCM_I16              :: 1;
+private AAUDIO_CALLBACK_RESULT_CONTINUE    :: 0;
+private AAUDIO_STATE_PAUSED                :: 5;
+private AAUDIO_STATE_FLUSHED               :: 6;
+private AAUDIO_STATE_STOPPED               :: 7;
+private AAUDIO_STATE_DISCONNECTED          :: 9;
+
+private AAudioSetUsageFn :: (*void, i32) -> void @abi(.c);
 
 private g_stream_mu           : thread.Mutex = .{};
 private g_stream_mu_state     : atomic.Atomic(u32) = .{ value = 0 };
@@ -44,6 +47,8 @@ private g_android_inited      : bool = false;
 private g_android_bg          : atomic.Atomic(i64) = .{ value = 0 };
 private g_watchdog_t          : f32 = 0.0;
 private g_watchdog_last       : ?i32 = null;
+private g_set_usage_probed    : bool = false;
+private g_set_usage_fn        : ?AAudioSetUsageFn = null;
 
 private android_audio_lock :: () {
     if g_stream_mu_state.load(.acquire) != 2 {
@@ -69,6 +74,20 @@ private sx_audio_mix_cb :: (stream: *void, user: *void, audio_data: *void, num_f
     AAUDIO_CALLBACK_RESULT_CONTINUE
 }
 
+// AAudioStreamBuilder_setUsage is API 28+; resolve from libaaudio.so for API 26 targets.
+private android_apply_usage :: (builder: *void, usage: i32) {
+    if !g_set_usage_probed {
+        g_set_usage_probed = true;
+        // RTLD_LAZY is 1 across both 32-bit and 64-bit Bionic ABIs.
+        if lib := c.dlopen("libaaudio.so", 1) {
+            if sym := c.dlsym(lib, "AAudioStreamBuilder_setUsage") {
+                g_set_usage_fn = sym as AAudioSetUsageFn;
+            }
+        }
+    }
+    if fn := g_set_usage_fn { fn(builder, usage); }
+}
+
 // Opens and starts a fresh AAudio output stream over the loaded mixer bank.
 // Caller holds g_stream_mu and ensures g_stream is null.
 private android_audio_open_stream :: () -> bool {
@@ -79,9 +98,9 @@ private android_audio_open_stream :: () -> bool {
     }
     AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
     AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
-    AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_NONE);
+    AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    android_apply_usage(builder, AAUDIO_USAGE_GAME);
     AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
-    AAudioStreamBuilder_setSampleRate(builder, 44100);
     AAudioStreamBuilder_setChannelCount(builder, 2);
     AAudioStreamBuilder_setDataCallback(builder, sx_audio_mix_cb, null);
 
@@ -92,6 +111,8 @@ private android_audio_open_stream :: () -> bool {
         mx_log("[sx] audio: AAudio openStream failed");
         return false;
     }
+    actual_rate := AAudioStream_getSampleRate(stream);
+    if actual_rate > 0 { mixer_set_output_rate(actual_rate); }
     g_channels.store(math.max(AAudioStream_getChannelCount(stream), 1 as i32), .release);
 
     if AAudioStream_requestStart(stream) != 0 {
@@ -100,9 +121,9 @@ private android_audio_open_stream :: () -> bool {
         return false;
     }
     g_stream = stream;
-    mx_log(if AAudioStream_getSampleRate(stream) == 44100
-        then "[sx] audio: stream started (44100 Hz)"
-        else "[sx] audio: stream started (NON-44100 rate — cues will play off-pitch)");
+    msg := format("[sx] audio: stream started ({} Hz)", actual_rate);
+    defer context.allocator.free(msg);
+    mx_log(msg);
     true
 }
 
@@ -121,7 +142,8 @@ android_audio_init :: () -> bool {
     }
     g_android_inited = true;
     if g_android_bg.load(.acquire) != 0 return true;
-    android_audio_open_stream()
+    _ = android_audio_open_stream();
+    true
 }
 
 android_audio_shutdown :: () {

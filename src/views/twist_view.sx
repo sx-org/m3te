@@ -1,0 +1,1559 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/path.sx";
+@import "modules/ui/render.sx";
+@import "candy.sx";
+@import "src/game/board.sx";
+@import "src/game/board_layout.sx";
+@import "src/game/board_anim.sx";
+@import "src/game/board_fx.sx";
+@import "src/game/levels.sx";
+@import "src/game/twist.sx";
+@import "src/game/foresight.sx";
+
+private TWIST_SOCKET_INSET  :f32: 1.5;
+private TWIST_SOCKET_RAD    :f32: 0.20;
+private TWIST_BEAM_SPEED    :f32: 1.0 / BEAM_IMPACT_STEP_S;
+private TWIST_PREVIEW_LILAC :: Color{ r = 0xC8, g = 0xA2, b = 0xFF, a = 115 };
+private TWIST_PREVIEW_IVORY :: Color{ r = 0xF7, g = 0xE7, b = 0xCE, a = 96 };
+
+private twist_clamp_u8 :: (v: f32) -> u8 =>
+    math.clamp(v + 0.5, 0.0, 255.0) as u8;
+
+private twist_stroke_scale :: (lay: BoardLayout) -> f32 =>
+    math.clamp(lay.cell_size / 45.0, 0.8, 2.0);
+
+private twist_ease_out_cubic :: (t: f32) -> f32 {
+    u := math.clamp(t, 0.0, 1.0) - 1.0;
+    u * u * u + 1.0
+}
+
+private cell_is_charged :: (charged: ?ForesightCharge, cell: i64) -> bool {
+    ch := charged ?? return false;
+    ch.cells[0] == cell or ch.cells[1] == cell
+}
+
+private pos_mod :: (x: f32, m: f32) -> f32 {
+    if m <= 0.0001 return 0.0;
+    r := x - math.floor(x / m) * m;
+    if r < 0.0 then r + m else r
+}
+
+private path_add_octagon :: (p: *Path, cx: f32, cy: f32, r: f32) {
+    a := r * 0.41421356;
+    p.moveTo(cx - a, cy - r);
+    p.lineTo(cx + a, cy - r);
+    p.lineTo(cx + r, cy - a);
+    p.lineTo(cx + r, cy + a);
+    p.lineTo(cx + a, cy + r);
+    p.lineTo(cx - a, cy + r);
+    p.lineTo(cx - r, cy + a);
+    p.lineTo(cx - r, cy - a);
+    p.close();
+}
+
+private path_add_arc :: (p: *Path, cx: f32, cy: f32, r: f32, a0: f32, a1: f32, segs: i64) {
+    n := math.max(2, segs);
+    for k in 0..(n + 1) {
+        ang := math.lerp(a0, a1, (k as f32) / (n as f32));
+        px := cx + math.cos(ang) * r;
+        py := cy + math.sin(ang) * r;
+        if k == 0 { p.moveTo(px, py); } else { p.lineTo(px, py); }
+    }
+}
+
+private path_add_diamond_glint :: (p: *Path, cx: f32, cy: f32, r: f32, w_frac: f32 = 0.24) {
+    if r <= 0.4 return;
+    w := math.max(0.5, r * w_frac);
+    p.moveTo(cx, cy - r);
+    p.lineTo(cx + w, cy - w);
+    p.lineTo(cx + r, cy);
+    p.lineTo(cx + w, cy + w);
+    p.lineTo(cx, cy + r);
+    p.lineTo(cx - w, cy + w);
+    p.lineTo(cx - r, cy);
+    p.lineTo(cx - w, cy - w);
+    p.close();
+}
+
+private path_add_eight_glint :: (p: *Path, cx: f32, cy: f32, r: f32) {
+    path_add_diamond_glint(p, cx, cy, r, 0.22);
+    d := r * 0.62 * 0.70710678;
+    w := math.max(0.5, r * 0.14);
+    p.moveTo(cx + d, cy - d);
+    p.lineTo(cx + w, cy);
+    p.lineTo(cx + d, cy + d);
+    p.lineTo(cx, cy + w);
+    p.lineTo(cx - d, cy + d);
+    p.lineTo(cx - w, cy);
+    p.lineTo(cx - d, cy - d);
+    p.lineTo(cx, cy - w);
+    p.close();
+}
+
+private add_dew_sheen_quad :: (p: *Path, sf: Frame, sr: f32, s: f32) {
+    ins := sf.expand(-1.4 * s);
+    if ins.size.width <= 1.0 or ins.size.height <= 1.0 return;
+    rr := math.min(sr, math.min(ins.size.width, ins.size.height) * 0.5);
+    p.moveTo(ins.origin.x + rr * 0.55, ins.origin.y);
+    p.lineTo(ins.maxX() - rr * 0.65, ins.origin.y);
+    p.lineTo(ins.origin.x, ins.maxY() - rr * 0.65);
+    p.lineTo(ins.origin.x, ins.origin.y + rr * 0.55);
+    p.close();
+}
+
+draw_twist_underlays :: (
+    rc: *RenderContext,
+    lay: BoardLayout,
+    board: *Board,
+    tw: *TwistField,
+    trans: ?*TwistEvalTransition = null,
+    scratch: ?*Path = null,
+) {
+    kind := tw.kind ?? return;
+    cs := lay.cell_size;
+    if cs <= 4.0 return;
+    s := twist_stroke_scale(lay);
+    sr := cs * TWIST_SOCKET_RAD;
+
+    local_p : Path;
+    owned := scratch == null;
+    if owned { local_p = Path.init(); }
+    defer { if owned { local_p.deinit(); } }
+    p : *Path = scratch ?? *local_p;
+
+    match kind {
+        case .dew_glass: {
+            dew_idx : [BOARD_CELLS]i64 = ---;
+            dew_n : i64 = 0;
+
+            for i in 0..BOARD_CELLS {
+                if !board.active[i] continue;
+                if tw.cells[i] == .dew {
+                    dew_idx[dew_n] = i;
+                    dew_n += 1;
+                } else if tr := trans {
+                    f := tr.dew_fade[i];
+                    if f > 0.01 {
+                        col := i % BOARD_COLS;
+                        row := i / BOARD_COLS;
+                        sf := lay.cell_frame(col, row).expand(-TWIST_SOCKET_INSET);
+                        shrink := (1.0 - f) * 0.07 * cs;
+                        fsf := sf.expand(-shrink);
+                        fsr := math.max(1.0, sr - shrink * 0.5);
+
+                        p.reset();
+                        p.addRoundedRect(fsf, fsr);
+                        rc.addFill(p, Color{ r = 0xCE, g = 0xEE, b = 0xFF, a = twist_clamp_u8(78.0 * f) });
+
+                        p.reset();
+                        add_dew_sheen_quad(p, fsf, fsr, s);
+                        rc.addFill(p, Color{ r = 0xEC, g = 0xF9, b = 0xFF, a = twist_clamp_u8(32.0 * f) });
+
+                        p.reset();
+                        p.addRoundedRect(fsf.expand(-0.5 * s), math.max(1.0, fsr - 0.5 * s));
+                        rc.addStroke(p, Color{ r = 0xC4, g = 0xEA, b = 0xFF, a = twist_clamp_u8(105.0 * f) },
+                            StrokeStyle{ width = math.max(0.85, 1.0 * s), cap = .round, join = .round });
+
+                        p.reset();
+                        p.addCircle(
+                            fsf.origin.x + fsf.size.width * 0.22,
+                            fsf.origin.y + fsf.size.height * 0.21,
+                            math.max(0.85, 1.05 * s));
+                        rc.addFill(p, Color{ r = 0xF2, g = 0xFB, b = 0xFF, a = twist_clamp_u8(110.0 * f) });
+                    }
+                }
+            }
+            if dew_n > 0 {
+                p.reset();
+                for k in 0..dew_n {
+                    i := dew_idx[k];
+                    sf := lay.cell_frame(i % BOARD_COLS, i / BOARD_COLS).expand(-TWIST_SOCKET_INSET);
+                    p.addRoundedRect(sf, sr);
+                }
+                rc.addFill(p, Color{ r = 0xCE, g = 0xEE, b = 0xFF, a = 78 });
+
+                p.reset();
+                for k in 0..dew_n {
+                    i := dew_idx[k];
+                    sf := lay.cell_frame(i % BOARD_COLS, i / BOARD_COLS).expand(-TWIST_SOCKET_INSET);
+                    add_dew_sheen_quad(p, sf, sr, s);
+                }
+                rc.addFill(p, Color{ r = 0xEC, g = 0xF9, b = 0xFF, a = 32 });
+
+                p.reset();
+                for k in 0..dew_n {
+                    i := dew_idx[k];
+                    sf := lay.cell_frame(i % BOARD_COLS, i / BOARD_COLS).expand(-TWIST_SOCKET_INSET);
+                    p.addRoundedRect(sf.expand(-0.5 * s), math.max(1.0, sr - 0.5 * s));
+                }
+                rc.addStroke(p, Color{ r = 0xC4, g = 0xEA, b = 0xFF, a = 105 },
+                    StrokeStyle{ width = math.max(0.85, 1.0 * s), cap = .round, join = .round });
+
+                p.reset();
+                dot_r := math.max(0.85, 1.05 * s);
+                for k in 0..dew_n {
+                    i := dew_idx[k];
+                    sf := lay.cell_frame(i % BOARD_COLS, i / BOARD_COLS).expand(-TWIST_SOCKET_INSET);
+                    p.addCircle(
+                        sf.origin.x + sf.size.width * 0.22,
+                        sf.origin.y + sf.size.height * 0.21,
+                        dot_r);
+                }
+                rc.addFill(p, Color{ r = 0xF2, g = 0xFB, b = 0xFF, a = 110 });
+            }
+        }
+        case .clover_bloom: {
+            clv_idx : [BOARD_CELLS]i64 = ---;
+            clv_n : i64 = 0;
+
+            for i in 0..BOARD_CELLS {
+                if !board.active[i] or tw.cells[i] != .clover continue;
+                prog : f32 = if tr := trans { tr.clover_bloom[i] } else { 1.0 };
+                if prog < 0.995 {
+                    if prog <= 0.005 continue;
+                    sf := lay.cell_frame(i % BOARD_COLS, i / BOARD_COLS).expand(-TWIST_SOCKET_INSET);
+                    e := twist_ease_out_cubic(prog);
+                    sc := math.lerp(0.55, 1.0, e);
+                    cx := sf.midX();
+                    cy := sf.midY();
+                    bw := sf.size.width * sc;
+                    bh := sf.size.height * sc;
+                    bsf := Frame.make(cx - bw * 0.5, cy - bh * 0.5, bw, bh);
+                    bsr := math.max(1.0, sr * sc);
+
+                    p.reset();
+                    p.addRoundedRect(bsf, bsr);
+                    rc.addFill(p, Color{ r = 0x47, g = 0xD1, b = 0x8C, a = twist_clamp_u8(64.0 * e) });
+                    rc.addStroke(p, Color{ r = 0x8C, g = 0xEB, b = 0xB0, a = twist_clamp_u8(84.0 * e) },
+                        StrokeStyle{ width = math.max(0.8, 0.95 * s), cap = .round, join = .round });
+
+                    glow_t := math.clamp((prog - 0.65) / 0.35, 0.0, 1.0);
+                    if glow_t > 0.01 {
+                        p.reset();
+                        p.addRoundedRect(bsf.expand(-0.14 * cs * sc), math.max(1.0, bsr * 0.70));
+                        rc.addFill(p, Color{ r = 0x9B, g = 0xF2, b = 0xBA, a = twist_clamp_u8(34.0 * glow_t) });
+                    }
+                    continue;
+                }
+                clv_idx[clv_n] = i;
+                clv_n += 1;
+            }
+            if clv_n > 0 {
+                p.reset();
+                for k in 0..clv_n {
+                    i := clv_idx[k];
+                    sf := lay.cell_frame(i % BOARD_COLS, i / BOARD_COLS).expand(-TWIST_SOCKET_INSET);
+                    p.addRoundedRect(sf, sr);
+                }
+                rc.addFill(p, Color{ r = 0x47, g = 0xD1, b = 0x8C, a = 64 });
+
+                p.reset();
+                for k in 0..clv_n {
+                    i := clv_idx[k];
+                    sf := lay.cell_frame(i % BOARD_COLS, i / BOARD_COLS).expand(-TWIST_SOCKET_INSET);
+                    p.addRoundedRect(sf.expand(-0.14 * cs), math.max(1.0, sr * 0.70));
+                }
+                rc.addFill(p, Color{ r = 0x9B, g = 0xF2, b = 0xBA, a = 34 });
+
+                p.reset();
+                for k in 0..clv_n {
+                    i := clv_idx[k];
+                    sf := lay.cell_frame(i % BOARD_COLS, i / BOARD_COLS).expand(-TWIST_SOCKET_INSET);
+                    p.addRoundedRect(sf.expand(-1.0 * s), math.max(1.0, sr - 1.0 * s));
+                }
+                rc.addStroke(p, Color{ r = 0x8C, g = 0xEB, b = 0xB0, a = 84 },
+                    StrokeStyle{ width = math.max(0.8, 0.95 * s), cap = .round, join = .round });
+            }
+        }
+        case .amethyst_mirror: {
+            unlit_idx : [BOARD_CELLS]i64 = ---;
+            lit_idx : [BOARD_CELLS]i64 = ---;
+            unlit_cnt : i64 = 0;
+            lit_cnt : i64 = 0;
+
+            for i in 0..BOARD_CELLS {
+                if !board.active[i] continue;
+                match tw.cells[i] {
+                    case .mirror: |m| {
+                        if m.lit {
+                            lit_idx[lit_cnt] = i;
+                            lit_cnt += 1;
+                        } else {
+                            unlit_idx[unlit_cnt] = i;
+                            unlit_cnt += 1;
+                        }
+                    }
+                    else: {}
+                }
+            }
+            if unlit_cnt + lit_cnt == 0 return;
+
+            margin := 0.14 * cs;
+            sh_off := 0.90 * s;
+
+            if unlit_cnt > 0 {
+                p.reset();
+                for k in 0..unlit_cnt {
+                    i := unlit_idx[k];
+                    sf := lay.cell_frame(i % BOARD_COLS, i / BOARD_COLS).expand(-TWIST_SOCKET_INSET);
+                    p.addRoundedRect(sf, sr);
+                }
+                rc.addFill(p, Color{ r = 0x35, g = 0x1E, b = 0x52, a = 52 });
+            }
+            if lit_cnt > 0 {
+                p.reset();
+                for k in 0..lit_cnt {
+                    i := lit_idx[k];
+                    sf := lay.cell_frame(i % BOARD_COLS, i / BOARD_COLS).expand(-TWIST_SOCKET_INSET);
+                    p.addRoundedRect(sf, sr);
+                }
+                rc.addFill(p, Color{ r = 0x6F, g = 0x42, b = 0xB8, a = 68 });
+            }
+
+            p.reset();
+            for i in 0..BOARD_CELLS {
+                if !board.active[i] continue;
+                match tw.cells[i] {
+                    case .mirror: |m| {
+                        sf := lay.cell_frame(i % BOARD_COLS, i / BOARD_COLS).expand(-TWIST_SOCKET_INSET);
+                        p0 := Point{
+                            x = sf.origin.x + margin,
+                            y = if m.dir == .slash then sf.maxY() - margin else sf.origin.y + margin,
+                        };
+                        p1 := Point{
+                            x = sf.maxX() - margin,
+                            y = if m.dir == .slash then sf.origin.y + margin else sf.maxY() - margin,
+                        };
+                        nx : f32 = if m.dir == .slash then 0.70710678 else -0.70710678;
+                        ny : f32 = 0.70710678;
+                        p.moveTo(p0.x + nx * sh_off, p0.y + ny * sh_off);
+                        p.lineTo(p1.x + nx * sh_off, p1.y + ny * sh_off);
+                    }
+                    else: {}
+                }
+            }
+            rc.addStroke(p, Color{ r = 0x2B, g = 0x10, b = 0x44, a = 96 },
+                StrokeStyle{ width = math.max(1.4, 1.8 * s), cap = .round });
+
+            if unlit_cnt > 0 {
+                p.reset();
+                for k in 0..unlit_cnt {
+                    i := unlit_idx[k];
+                    match tw.cells[i] {
+                        case .mirror: |m| {
+                            sf := lay.cell_frame(i % BOARD_COLS, i / BOARD_COLS).expand(-TWIST_SOCKET_INSET);
+                            p.moveTo(sf.origin.x + margin, if m.dir == .slash then sf.maxY() - margin else sf.origin.y + margin);
+                            p.lineTo(sf.maxX() - margin, if m.dir == .slash then sf.origin.y + margin else sf.maxY() - margin);
+                        }
+                        else: {}
+                    }
+                }
+                rc.addStroke(p, Color{ r = 0xC6, g = 0xB0, b = 0xEC, a = 128 },
+                    StrokeStyle{ width = math.max(1.5, 1.85 * s), cap = .round });
+
+                p.reset();
+                for k in 0..unlit_cnt {
+                    i := unlit_idx[k];
+                    match tw.cells[i] {
+                        case .mirror: |m| {
+                            sf := lay.cell_frame(i % BOARD_COLS, i / BOARD_COLS).expand(-TWIST_SOCKET_INSET);
+                            nx : f32 = if m.dir == .slash then 0.70710678 else -0.70710678;
+                            ny : f32 = 0.70710678;
+                            p0y := if m.dir == .slash then sf.maxY() - margin else sf.origin.y + margin;
+                            p1y := if m.dir == .slash then sf.origin.y + margin else sf.maxY() - margin;
+                            p.moveTo(sf.origin.x + margin - nx * 0.30 * s, p0y - ny * 0.30 * s);
+                            p.lineTo(sf.maxX() - margin - nx * 0.30 * s, p1y - ny * 0.30 * s);
+                        }
+                        else: {}
+                    }
+                }
+                rc.addStroke(p, Color{ r = 0xE8, g = 0xD4, b = 0xFF, a = 115 },
+                    StrokeStyle{ width = math.max(0.75, 0.90 * s), cap = .round });
+            }
+            if lit_cnt > 0 {
+                p.reset();
+                for k in 0..lit_cnt {
+                    i := lit_idx[k];
+                    match tw.cells[i] {
+                        case .mirror: |m| {
+                            sf := lay.cell_frame(i % BOARD_COLS, i / BOARD_COLS).expand(-TWIST_SOCKET_INSET);
+                            p.moveTo(sf.origin.x + margin, if m.dir == .slash then sf.maxY() - margin else sf.origin.y + margin);
+                            p.lineTo(sf.maxX() - margin, if m.dir == .slash then sf.origin.y + margin else sf.maxY() - margin);
+                        }
+                        else: {}
+                    }
+                }
+                rc.addStroke(p, Color{ r = 0xC8, g = 0xA2, b = 0xFF, a = 66 },
+                    StrokeStyle{ width = math.max(3.2, 4.0 * s), cap = .round });
+                rc.addStroke(p, Color{ r = 0xE4, g = 0xCE, b = 0xFF, a = 158 },
+                    StrokeStyle{ width = math.max(2.05, 2.35 * s), cap = .round });
+
+                p.reset();
+                for k in 0..lit_cnt {
+                    i := lit_idx[k];
+                    match tw.cells[i] {
+                        case .mirror: |m| {
+                            sf := lay.cell_frame(i % BOARD_COLS, i / BOARD_COLS).expand(-TWIST_SOCKET_INSET);
+                            nx : f32 = if m.dir == .slash then 0.70710678 else -0.70710678;
+                            ny : f32 = 0.70710678;
+                            p0y := if m.dir == .slash then sf.maxY() - margin else sf.origin.y + margin;
+                            p1y := if m.dir == .slash then sf.origin.y + margin else sf.maxY() - margin;
+                            p.moveTo(sf.origin.x + margin - nx * 0.35 * s, p0y - ny * 0.35 * s);
+                            p.lineTo(sf.maxX() - margin - nx * 0.35 * s, p1y - ny * 0.35 * s);
+                        }
+                        else: {}
+                    }
+                }
+                rc.addStroke(p, Color{ r = 0xFA, g = 0xF0, b = 0xFF, a = 165 },
+                    StrokeStyle{ width = math.max(0.95, 1.15 * s), cap = .round });
+            }
+        }
+        case .ruby_geode: {
+            all_idx : [BOARD_CELLS]i64 = ---;
+            mid_idx : [BOARD_CELLS]i64 = ---;
+            hi_idx : [BOARD_CELLS]i64 = ---;
+            cnt : i64 = 0;
+            cnt_mid : i64 = 0;
+            cnt_hi : i64 = 0;
+
+            for i in 0..BOARD_CELLS {
+                if !board.active[i] continue;
+                match tw.cells[i] {
+                    case .geode: |hp| {
+                        if hp == 0 continue;
+                        all_idx[cnt] = i;
+                        cnt += 1;
+                        if hp == 2 {
+                            mid_idx[cnt_mid] = i;
+                            cnt_mid += 1;
+                        } else if hp == 1 {
+                            hi_idx[cnt_hi] = i;
+                            cnt_hi += 1;
+                        }
+                    }
+                    else: {}
+                }
+            }
+            if cnt == 0 return;
+
+            p.reset();
+            for k in 0..cnt {
+                i := all_idx[k];
+                pt := lay.cell_center(i % BOARD_COLS, i / BOARD_COLS);
+                path_add_octagon(p, pt.x, pt.y, 0.44 * cs);
+            }
+            rc.addFill(p, Color{ r = 0x3D, g = 0x1A, b = 0x2B, a = 84 });
+
+            if cnt_hi > 0 {
+                p.reset();
+                for k in 0..cnt_hi {
+                    i := hi_idx[k];
+                    pt := lay.cell_center(i % BOARD_COLS, i / BOARD_COLS);
+                    path_add_octagon(p, pt.x, pt.y, 0.42 * cs);
+                }
+                rc.addStroke(p, Color{ r = 0xFF, g = 0x3B, b = 0x6E, a = 118 },
+                    StrokeStyle{ width = 3.0 * s, cap = .round, join = .round });
+            }
+
+            p.reset();
+            for k in 0..cnt {
+                i := all_idx[k];
+                pt := lay.cell_center(i % BOARD_COLS, i / BOARD_COLS);
+                path_add_octagon(p, pt.x, pt.y, 0.43 * cs);
+            }
+            rc.addStroke(p, Color{ r = 0x59, g = 0x22, b = 0x3B, a = 172 },
+                StrokeStyle{ width = 2.6 * s, cap = .round, join = .round });
+
+            if cnt_mid > 0 {
+                p.reset();
+                for k in 0..cnt_mid {
+                    i := mid_idx[k];
+                    pt := lay.cell_center(i % BOARD_COLS, i / BOARD_COLS);
+                    p.moveTo(pt.x + 0.36 * cs, pt.y - 0.16 * cs);
+                    p.lineTo(pt.x + 0.43 * cs, pt.y - 0.18 * cs);
+                    p.moveTo(pt.x - 0.36 * cs, pt.y + 0.16 * cs);
+                    p.lineTo(pt.x - 0.43 * cs, pt.y + 0.18 * cs);
+                }
+                rc.addStroke(p, Color{ r = 0xF0, g = 0x3A, b = 0x6C, a = 155 },
+                    StrokeStyle{ width = 1.4 * s, cap = .round });
+            }
+            if cnt_hi > 0 {
+                p.reset();
+                for k in 0..cnt_hi {
+                    i := hi_idx[k];
+                    pt := lay.cell_center(i % BOARD_COLS, i / BOARD_COLS);
+                    p.moveTo(pt.x + 0.35 * cs, pt.y - 0.16 * cs);
+                    p.lineTo(pt.x + 0.44 * cs, pt.y - 0.19 * cs);
+                    p.moveTo(pt.x - 0.35 * cs, pt.y - 0.16 * cs);
+                    p.lineTo(pt.x - 0.44 * cs, pt.y - 0.19 * cs);
+                    p.moveTo(pt.x + 0.35 * cs, pt.y + 0.16 * cs);
+                    p.lineTo(pt.x + 0.44 * cs, pt.y + 0.19 * cs);
+                    p.moveTo(pt.x - 0.35 * cs, pt.y + 0.16 * cs);
+                    p.lineTo(pt.x - 0.44 * cs, pt.y + 0.19 * cs);
+                }
+                rc.addStroke(p, Color{ r = 0xFF, g = 0x66, b = 0x8E, a = 185 },
+                    StrokeStyle{ width = 1.6 * s, cap = .round });
+            }
+        }
+        case .constellation_socket: {
+            unlit_idx : [BOARD_CELLS]i64 = ---;
+            lit_idx : [BOARD_CELLS]i64 = ---;
+            unlit_cnt : i64 = 0;
+            lit_cnt : i64 = 0;
+
+            for i in 0..BOARD_CELLS {
+                if !board.active[i] continue;
+                match tw.cells[i] {
+                    case .socket: |st| {
+                        if st.ticks >= SOCKET_LIT_TICKS {
+                            lit_idx[lit_cnt] = i;
+                            lit_cnt += 1;
+                        } else {
+                            unlit_idx[unlit_cnt] = i;
+                            unlit_cnt += 1;
+                        }
+                    }
+                    else: {}
+                }
+            }
+            if unlit_cnt + lit_cnt == 0 return;
+
+            ro := 0.39 * cs;
+            p.reset();
+            for k in 0..unlit_cnt {
+                i := unlit_idx[k];
+                pt := lay.cell_center(i % BOARD_COLS, i / BOARD_COLS);
+                p.addCircle(pt.x, pt.y, 0.41 * cs);
+            }
+            for k in 0..lit_cnt {
+                i := lit_idx[k];
+                pt := lay.cell_center(i % BOARD_COLS, i / BOARD_COLS);
+                p.addCircle(pt.x, pt.y, 0.41 * cs);
+            }
+            rc.addFill(p, Color{ r = 0x1E, g = 0x16, b = 0x36, a = 52 });
+
+            if lit_cnt > 0 {
+                p.reset();
+                for k in 0..lit_cnt {
+                    i := lit_idx[k];
+                    pt := lay.cell_center(i % BOARD_COLS, i / BOARD_COLS);
+                    p.addCircle(pt.x, pt.y, 0.38 * cs);
+                }
+                rc.addFill(p, Color{ r = 0xFF, g = 0xE3, b = 0x88, a = 34 });
+            }
+            if unlit_cnt > 0 {
+                p.reset();
+                for k in 0..unlit_cnt {
+                    i := unlit_idx[k];
+                    pt := lay.cell_center(i % BOARD_COLS, i / BOARD_COLS);
+                    p.addCircle(pt.x, pt.y, ro);
+                }
+                rc.addStroke(p, Color{ r = 0xD4, g = 0xB8, b = 0x82, a = 128 },
+                    StrokeStyle{ width = math.max(1.0, 1.2 * s) });
+            }
+            if lit_cnt > 0 {
+                p.reset();
+                for k in 0..lit_cnt {
+                    i := lit_idx[k];
+                    pt := lay.cell_center(i % BOARD_COLS, i / BOARD_COLS);
+                    p.addCircle(pt.x, pt.y, ro);
+                }
+                rc.addStroke(p, Color{ r = 0xFF, g = 0xDC, b = 0x7A, a = 62 },
+                    StrokeStyle{ width = 2.4 * s });
+                rc.addStroke(p, Color{ r = 0xFF, g = 0xE6, b = 0x9C, a = 178 },
+                    StrokeStyle{ width = math.max(1.15, 1.35 * s) });
+            }
+        }
+    }
+}
+
+draw_star_threads :: (
+    rc: *RenderContext,
+    lay: BoardLayout,
+    tw: *TwistField,
+    clock: f32,
+    reduce_motion: bool,
+    scratch: ?*Path = null,
+) {
+    if tw.thread_count <= 0 or lay.cell_size <= 4.0 return;
+    cs := lay.cell_size;
+    s := twist_stroke_scale(lay);
+    cnt := math.min(tw.thread_count, THREAD_MAX);
+
+    local_p : Path;
+    owned := scratch == null;
+    if owned { local_p = Path.init(); }
+    defer { if owned { local_p.deinit(); } }
+    p : *Path = scratch ?? *local_p;
+
+    dot_r := math.max(0.65, 0.80 * s);
+    dot_step := math.max(5.0, 6.8 * s);
+
+    unwelded_cnt : i64 = 0;
+    welded_cnt : i64 = 0;
+    p.reset();
+    for k in 0..cnt {
+        th := tw.threads[k];
+        if th.a < 0 or th.a >= BOARD_CELLS or th.b < 0 or th.b >= BOARD_CELLS continue;
+        if th.welded {
+            welded_cnt += 1;
+            continue;
+        }
+        pa := lay.grid_pt(((th.a % BOARD_COLS) as f32) + 0.5, ((th.a / BOARD_COLS) as f32) + 0.5);
+        pb := lay.grid_pt(((th.b % BOARD_COLS) as f32) + 0.5, ((th.b / BOARD_COLS) as f32) + 0.5);
+        dx := pb.x - pa.x;
+        dy := pb.y - pa.y;
+        dist := math.hypot(dx, dy);
+        if dist < 1.0 continue;
+        pad := math.min(dist * 0.24, 0.38 * cs);
+        usable := dist - pad * 2.0;
+        if usable >= dot_r {
+            ux := dx / dist;
+            uy := dy / dist;
+            steps := math.max(2, (usable / dot_step) as i64);
+            for j in 0..(steps + 1) {
+                d := pad + usable * ((j as f32) / (steps as f32));
+                p.addCircle(pa.x + ux * d, pa.y + uy * d, dot_r);
+            }
+            unwelded_cnt += 1;
+        }
+    }
+    if unwelded_cnt > 0 {
+        rc.addFill(p, Color{ r = 0xF7, g = 0xE7, b = 0xCE, a = 62 });
+    }
+
+    if welded_cnt > 0 {
+        p.reset();
+        drawn_weld : i64 = 0;
+        for k in 0..cnt {
+            th := tw.threads[k];
+            if !th.welded or th.a < 0 or th.a >= BOARD_CELLS or th.b < 0 or th.b >= BOARD_CELLS continue;
+            pa := lay.grid_pt(((th.a % BOARD_COLS) as f32) + 0.5, ((th.a / BOARD_COLS) as f32) + 0.5);
+            pb := lay.grid_pt(((th.b % BOARD_COLS) as f32) + 0.5, ((th.b / BOARD_COLS) as f32) + 0.5);
+            if math.hypot(pb.x - pa.x, pb.y - pa.y) < 1.0 continue;
+            p.moveTo(pa.x, pa.y);
+            p.lineTo(pb.x, pb.y);
+            drawn_weld += 1;
+        }
+        if drawn_weld > 0 {
+            rc.addStroke(p, Color{ r = 0xFF, g = 0xD8, b = 0x6B, a = 64 },
+                StrokeStyle{ width = 2.8 * s, cap = .round });
+            rc.addStroke(p, Color{ r = 0xFF, g = 0xE6, b = 0x94, a = 166 },
+                StrokeStyle{ width = 1.45 * s, cap = .round });
+        }
+
+        if !reduce_motion and drawn_weld > 0 {
+            shimmer_cnt : i64 = 0;
+            p.reset();
+            for k in 0..cnt {
+                th := tw.threads[k];
+                if !th.welded or th.a < 0 or th.a >= BOARD_CELLS or th.b < 0 or th.b >= BOARD_CELLS continue;
+                pa := lay.grid_pt(((th.a % BOARD_COLS) as f32) + 0.5, ((th.a / BOARD_COLS) as f32) + 0.5);
+                pb := lay.grid_pt(((th.b % BOARD_COLS) as f32) + 0.5, ((th.b / BOARD_COLS) as f32) + 0.5);
+                if math.hypot(pb.x - pa.x, pb.y - pa.y) < 1.0 continue;
+                u := pos_mod(clock * 0.52 + (k as f32) * 0.29, 1.0);
+                u0 := math.max(0.0, u - 0.10);
+                u1 := math.min(1.0, u + 0.10);
+                if u1 > u0 + 0.01 {
+                    p.moveTo(math.lerp(pa.x, pb.x, u0), math.lerp(pa.y, pb.y, u0));
+                    p.lineTo(math.lerp(pa.x, pb.x, u1), math.lerp(pa.y, pb.y, u1));
+                    shimmer_cnt += 1;
+                }
+            }
+            if shimmer_cnt > 0 {
+                rc.addStroke(p, Color{ r = 0xFF, g = 0xFC, b = 0xEB, a = 128 },
+                    StrokeStyle{ width = 1.15 * s, cap = .round });
+
+                p.reset();
+                for k in 0..cnt {
+                    th := tw.threads[k];
+                    if !th.welded or th.a < 0 or th.a >= BOARD_CELLS or th.b < 0 or th.b >= BOARD_CELLS continue;
+                    pa := lay.grid_pt(((th.a % BOARD_COLS) as f32) + 0.5, ((th.a / BOARD_COLS) as f32) + 0.5);
+                    pb := lay.grid_pt(((th.b % BOARD_COLS) as f32) + 0.5, ((th.b / BOARD_COLS) as f32) + 0.5);
+                    if math.hypot(pb.x - pa.x, pb.y - pa.y) < 1.0 continue;
+                    u := pos_mod(clock * 0.52 + (k as f32) * 0.29, 1.0);
+                    u0 := math.max(0.0, u - 0.10);
+                    u1 := math.min(1.0, u + 0.10);
+                    if u1 > u0 + 0.01 {
+                        path_add_diamond_glint(p, math.lerp(pa.x, pb.x, u), math.lerp(pa.y, pb.y, u), 2.0 * s, 0.28);
+                    }
+                }
+                rc.addFill(p, Color{ r = 0xFF, g = 0xFC, b = 0xE8, a = 148 });
+            }
+        }
+    }
+}
+
+draw_twist_overlays :: (
+    rc: *RenderContext,
+    lay: BoardLayout,
+    board: *Board,
+    tw: *TwistField,
+    clock: f32,
+    reduce_motion: bool,
+    charged: ?ForesightCharge = null,
+    trans: ?*TwistEvalTransition = null,
+    charge_q: f32 = 1.0,
+    scratch: ?*Path = null,
+) {
+    kind := tw.kind ?? return;
+    cs := lay.cell_size;
+    if cs <= 4.0 return;
+    s := twist_stroke_scale(lay);
+    cq := math.clamp(charge_q, 0.0, 1.0);
+
+    local_p : Path;
+    owned := scratch == null;
+    if owned { local_p = Path.init(); }
+    defer { if owned { local_p.deinit(); } }
+    p : *Path = scratch ?? *local_p;
+
+    match kind {
+        case .dew_glass: {
+            dew_idx : [BOARD_CELLS]i64 = ---;
+            cnt : i64 = 0;
+            arm := 0.13 * cs;
+            for i in 0..BOARD_CELLS {
+                if !board.active[i] continue;
+                if tw.cells[i] == .dew {
+                    dew_idx[cnt] = i;
+                    cnt += 1;
+                } else if tr := trans {
+                    f := tr.dew_fade[i];
+                    if f > 0.01 {
+                        sf := lay.cell_frame(i % BOARD_COLS, i / BOARD_COLS).expand(-TWIST_SOCKET_INSET);
+                        x0 := sf.origin.x + 2.0 * s;
+                        y0 := sf.origin.y + 2.0 * s;
+                        p.reset();
+                        p.moveTo(x0, y0 + arm);
+                        p.lineTo(x0, y0 + 1.8 * s);
+                        p.lineTo(x0 + 1.8 * s, y0);
+                        p.lineTo(x0 + arm, y0);
+                        rc.addStroke(p, Color{ r = 0xE6, g = 0xF8, b = 0xFF, a = twist_clamp_u8(62.0 * f) },
+                            StrokeStyle{ width = math.max(0.75, 0.85 * s), cap = .round, join = .round });
+                    }
+                }
+            }
+            if cnt > 0 {
+                p.reset();
+                for k in 0..cnt {
+                    i := dew_idx[k];
+                    sf := lay.cell_frame(i % BOARD_COLS, i / BOARD_COLS).expand(-TWIST_SOCKET_INSET);
+                    x0 := sf.origin.x + 2.0 * s;
+                    y0 := sf.origin.y + 2.0 * s;
+                    p.moveTo(x0, y0 + arm);
+                    p.lineTo(x0, y0 + 1.8 * s);
+                    p.lineTo(x0 + 1.8 * s, y0);
+                    p.lineTo(x0 + arm, y0);
+                }
+                rc.addStroke(p, Color{ r = 0xE6, g = 0xF8, b = 0xFF, a = 62 },
+                    StrokeStyle{ width = math.max(0.75, 0.85 * s), cap = .round, join = .round });
+            }
+        }
+        case .clover_bloom: {}
+        case .amethyst_mirror: {
+            pip_idx : [BOARD_CELLS]i64 = ---;
+            pip_cnt : i64 = 0;
+            margin := 0.14 * cs;
+
+            for i in 0..BOARD_CELLS {
+                if !board.active[i] continue;
+                match tw.cells[i] {
+                    case .mirror: |m| {
+                        sf := lay.cell_frame(i % BOARD_COLS, i / BOARD_COLS).expand(-TWIST_SOCKET_INSET);
+                        p0 := Point{
+                            x = sf.origin.x + margin,
+                            y = if m.dir == .slash then sf.maxY() - margin else sf.origin.y + margin,
+                        };
+                        p1 := Point{
+                            x = sf.maxX() - margin,
+                            y = if m.dir == .slash then sf.origin.y + margin else sf.maxY() - margin,
+                        };
+                        dx := p1.x - p0.x;
+                        dy := p1.y - p0.y;
+                        dlen := math.max(1.0, math.hypot(dx, dy));
+                        ux := dx / dlen;
+                        uy := dy / dlen;
+
+                        if m.lit {
+                            damp : f32 = if cell_is_charged(charged, i) then cq else 0.0;
+                            pulse : f32 = if reduce_motion then 0.78 else math.lerp(
+                                0.62 + 0.38 * math.sin(clock * 2.6 + (i as f32) * 0.9), 0.78, damp);
+                            p.reset();
+                            gx := p1.x - ux * (0.04 * cs);
+                            gy := p1.y - uy * (0.04 * cs);
+                            path_add_diamond_glint(p, gx, gy, (0.09 * cs) * (0.78 + 0.24 * pulse), 0.26);
+                            rc.addFill(p, Color{ r = 0xF4, g = 0xE8, b = 0xFF, a = twist_clamp_u8(140.0 * pulse) });
+                        } else if m.match_hits == 1 {
+                            pip_idx[pip_cnt] = i;
+                            pip_cnt += 1;
+                        }
+                    }
+                    else: {}
+                }
+            }
+            if pip_cnt > 0 {
+                p.reset();
+                pip_r := math.max(1.4, 1.8 * s);
+                for k in 0..pip_cnt {
+                    i := pip_idx[k];
+                    match tw.cells[i] {
+                        case .mirror: |m| {
+                            sf := lay.cell_frame(i % BOARD_COLS, i / BOARD_COLS).expand(-TWIST_SOCKET_INSET);
+                            p0 := Point{
+                                x = sf.origin.x + margin,
+                                y = if m.dir == .slash then sf.maxY() - margin else sf.origin.y + margin,
+                            };
+                            p1 := Point{
+                                x = sf.maxX() - margin,
+                                y = if m.dir == .slash then sf.origin.y + margin else sf.maxY() - margin,
+                            };
+                            dx := p1.x - p0.x;
+                            dy := p1.y - p0.y;
+                            dlen := math.max(1.0, math.hypot(dx, dy));
+                            p.addCircle(p1.x - (dx / dlen) * (0.06 * cs), p1.y - (dy / dlen) * (0.06 * cs), pip_r);
+                        }
+                        else: {}
+                    }
+                }
+                rc.addFill(p, Color{ r = 0xD8, g = 0xB8, b = 0xFF, a = 145 });
+            }
+        }
+        case .ruby_geode: {
+            pts : [BOARD_CELLS]Point = ---;
+            hps : [BOARD_CELLS]i64 = ---;
+            cnt : i64 = 0;
+            cnt_r1 : i64 = 0;
+            cnt_r2 : i64 = 0;
+
+            for i in 0..BOARD_CELLS {
+                if !board.active[i] continue;
+                match tw.cells[i] {
+                    case .geode: |hp| {
+                        if hp == 0 continue;
+                        pt := lay.cell_center(i % BOARD_COLS, i / BOARD_COLS);
+                        damp : f32 = if cell_is_charged(charged, i) then cq else 0.0;
+                        amp : f32 = if hp == 1 and !reduce_motion then (1.0 - damp) * 0.32 * s else 0.0;
+                        jx : f32 = if amp > 0.0 then amp * math.sin(clock * 38.0 + (i as f32) * 1.7) else 0.0;
+                        jy : f32 = if amp > 0.0 then amp * math.cos(clock * 43.0 + (i as f32) * 2.3) else 0.0;
+                        pts[cnt] = Point{ x = pt.x + jx, y = pt.y + jy };
+                        hps[cnt] = hp as i64;
+                        cnt += 1;
+                        if hp == 2 { cnt_r1 += 1; } else if hp == 1 { cnt_r2 += 1; }
+                    }
+                    else: {}
+                }
+            }
+            if cnt == 0 return;
+
+            ro := 0.43 * cs;
+            p.reset();
+            for k in 0..cnt {
+                path_add_octagon(p, pts[k].x, pts[k].y, ro);
+            }
+            rc.addStroke(p, Color{ r = 0x6E, g = 0x2B, b = 0x48, a = 135 },
+                StrokeStyle{ width = math.max(1.0, 1.2 * s), cap = .round, join = .round });
+
+            if cnt_r1 > 0 {
+                p.reset();
+                for k in 0..cnt {
+                    if hps[k] != 2 continue;
+                    cx := pts[k].x;
+                    cy := pts[k].y;
+                    p.moveTo(cx + 0.36 * cs, cy - 0.16 * cs);
+                    p.lineTo(cx + 0.43 * cs, cy - 0.18 * cs);
+                    p.moveTo(cx - 0.36 * cs, cy + 0.16 * cs);
+                    p.lineTo(cx - 0.43 * cs, cy + 0.18 * cs);
+                }
+                rc.addStroke(p, Color{ r = 0xFF, g = 0x7A, b = 0x9E, a = 165 },
+                    StrokeStyle{ width = 1.2 * s, cap = .round });
+            }
+            if cnt_r2 > 0 {
+                p.reset();
+                for k in 0..cnt {
+                    if hps[k] != 1 continue;
+                    cx := pts[k].x;
+                    cy := pts[k].y;
+                    p.moveTo(cx + 0.35 * cs, cy - 0.16 * cs);
+                    p.lineTo(cx + 0.44 * cs, cy - 0.19 * cs);
+                    p.moveTo(cx - 0.35 * cs, cy - 0.16 * cs);
+                    p.lineTo(cx - 0.44 * cs, cy - 0.19 * cs);
+                    p.moveTo(cx + 0.35 * cs, cy + 0.16 * cs);
+                    p.lineTo(cx + 0.44 * cs, cy + 0.19 * cs);
+                    p.moveTo(cx - 0.35 * cs, cy + 0.16 * cs);
+                    p.lineTo(cx - 0.44 * cs, cy + 0.19 * cs);
+                }
+                rc.addStroke(p, Color{ r = 0xFF, g = 0x9E, b = 0xB8, a = 195 },
+                    StrokeStyle{ width = 1.45 * s, cap = .round });
+            }
+        }
+        case .constellation_socket: {
+            sock_idx : [BOARD_CELLS]i64 = ---;
+            sock_ticks : [BOARD_CELLS]i64 = ---;
+            sock_n : i64 = 0;
+            off_cnt : i64 = 0;
+            on_cnt : i64 = 0;
+            lit_cnt : i64 = 0;
+
+            for i in 0..BOARD_CELLS {
+                if !board.active[i] continue;
+                match tw.cells[i] {
+                    case .socket: |st| {
+                        ticks := math.min(st.ticks as i64, SOCKET_LIT_TICKS);
+                        sock_idx[sock_n] = i;
+                        sock_ticks[sock_n] = ticks;
+                        sock_n += 1;
+                        on_cnt += ticks;
+                        off_cnt += SOCKET_LIT_TICKS - ticks;
+                        if ticks >= SOCKET_LIT_TICKS { lit_cnt += 1; }
+                    }
+                    else: {}
+                }
+            }
+            if sock_n == 0 return;
+
+            rad := 0.39 * cs;
+            r_off := math.max(0.95, 1.15 * s);
+            r_on := math.max(1.15, 1.45 * s);
+
+            if off_cnt > 0 {
+                p.reset();
+                for si in 0..sock_n {
+                    i := sock_idx[si];
+                    ticks := sock_ticks[si];
+                    if ticks >= SOCKET_LIT_TICKS continue;
+                    pt := lay.cell_center(i % BOARD_COLS, i / BOARD_COLS);
+                    for k in ticks..SOCKET_LIT_TICKS {
+                        ang := -math.PI * 0.5 + (k as f32) * (math.TAU / (SOCKET_LIT_TICKS as f32));
+                        p.addCircle(pt.x + math.cos(ang) * rad, pt.y + math.sin(ang) * rad, r_off);
+                    }
+                }
+                rc.addFill(p, Color{ r = 0xA8, g = 0x8A, b = 0x58, a = 88 });
+            }
+            if on_cnt > 0 {
+                p.reset();
+                for si in 0..sock_n {
+                    i := sock_idx[si];
+                    ticks := sock_ticks[si];
+                    if ticks <= 0 continue;
+                    pt := lay.cell_center(i % BOARD_COLS, i / BOARD_COLS);
+                    for k in 0..ticks {
+                        ang := -math.PI * 0.5 + (k as f32) * (math.TAU / (SOCKET_LIT_TICKS as f32));
+                        p.addCircle(pt.x + math.cos(ang) * rad, pt.y + math.sin(ang) * rad, r_on);
+                    }
+                }
+                rc.addFill(p, Color{ r = 0xFF, g = 0xE6, b = 0x9C, a = 195 });
+            }
+            if lit_cnt > 0 {
+                p.reset();
+                for si in 0..sock_n {
+                    if sock_ticks[si] < SOCKET_LIT_TICKS continue;
+                    i := sock_idx[si];
+                    pt := lay.cell_center(i % BOARD_COLS, i / BOARD_COLS);
+                    damp : f32 = if cell_is_charged(charged, i) then cq else 0.0;
+                    pulse : f32 = if reduce_motion then 0.85 else math.lerp(
+                        0.72 + 0.28 * math.sin(clock * 2.8 + (i as f32) * 0.7), 0.85, damp);
+                    path_add_diamond_glint(p, pt.x, pt.y - rad, (0.075 * cs) * pulse, 0.28);
+                }
+                rc.addFill(p, Color{ r = 0xFF, g = 0xF5, b = 0xCC, a = 175 });
+            }
+        }
+    }
+}
+
+private beam_point_grid :: (poly: *BeamPolyline, idx: i64, n: i64, extend_exit: f32) -> Point {
+    c := poly.pts[idx] as i64;
+    gx := ((c % BOARD_COLS) as f32) + 0.5;
+    gy := ((c / BOARD_COLS) as f32) + 0.5;
+    if extend_exit > 0.0 and idx == n - 1 and n >= 2 {
+        prev := poly.pts[idx - 1] as i64;
+        pc := prev % BOARD_COLS;
+        pr := prev / BOARD_COLS;
+        cc := c % BOARD_COLS;
+        cr := c / BOARD_COLS;
+        if cc > pc and cc == BOARD_COLS - 1 { gx += extend_exit; }
+        else if cc < pc and cc == 0 { gx -= extend_exit; }
+        if cr > pr and cr == BOARD_ROWS - 1 { gy += extend_exit; }
+        else if cr < pr and cr == 0 { gy -= extend_exit; }
+    }
+    Point{ x = gx, y = gy }
+}
+
+draw_beam_preview :: (
+    rc: *RenderContext,
+    lay: BoardLayout,
+    board: *Board,
+    zone: Zone,
+    beams: []BeamPolyline,
+    clock: f32,
+    reduce_motion: bool,
+    scratch: ?*Path = null,
+) {
+    if beams.len == 0 or lay.cell_size <= 4.0 return;
+    cs := lay.cell_size;
+    s := twist_stroke_scale(lay);
+
+    dash_len := 5.5 * s;
+    gap_len := 5.5 * s;
+    period := dash_len + gap_len;
+    speed := if reduce_motion then 0.0 else 44.0 * s;
+    phase := pos_mod(clock * speed, period);
+    stroke_w := 1.2 * s;
+
+    col := if zone == .amethyst_grove then TWIST_PREVIEW_LILAC else TWIST_PREVIEW_IVORY;
+    glow_col := col.withAlpha(twist_clamp_u8((col.a as f32) * 0.24));
+
+    local_p : Path;
+    owned := scratch == null;
+    if owned { local_p = Path.init(); }
+    defer { if owned { local_p.deinit(); } }
+    p : *Path = scratch ?? *local_p;
+
+    mirror_cells : [BOARD_CELLS]i64 = ---;
+    mirror_cnt : i64 = 0;
+    seen_mirror : [BOARD_CELLS]bool;
+
+    for bi in 0..beams.len {
+        poly := beams[bi];
+        n := math.min(poly.len as i64, BEAM_MAX_PTS);
+        if n < 2 continue;
+        for seg in 0..(n - 1) {
+            cell_b := poly.pts[seg + 1] as i64;
+            if 0 <= cell_b < BOARD_CELLS and !seen_mirror[cell_b] {
+                is_mirror := match board.twist.cells[cell_b] {
+                    case .mirror: |_| true;
+                    else: false;
+                };
+                if is_mirror {
+                    seen_mirror[cell_b] = true;
+                    mirror_cells[mirror_cnt] = cell_b;
+                    mirror_cnt += 1;
+                }
+            }
+        }
+    }
+
+    if mirror_cnt > 0 {
+        p.reset();
+        dot_r := math.max(2.2, 0.075 * cs);
+        for k in 0..mirror_cnt {
+            c := mirror_cells[k];
+            mp := lay.grid_pt(((c % BOARD_COLS) as f32) + 0.5, ((c / BOARD_COLS) as f32) + 0.5);
+            p.addCircle(mp.x, mp.y, dot_r);
+        }
+        rc.addFill(p, Color{ r = 0xE8, g = 0xD4, b = 0xFF, a = 145 });
+
+        p.reset();
+        for k in 0..mirror_cnt {
+            c := mirror_cells[k];
+            mp := lay.grid_pt(((c % BOARD_COLS) as f32) + 0.5, ((c / BOARD_COLS) as f32) + 0.5);
+            path_add_diamond_glint(p, mp.x, mp.y, 0.10 * cs, 0.26);
+        }
+        rc.addFill(p, Color{ r = 0xF2, g = 0xE2, b = 0xFF, a = 120 });
+    }
+
+    dash_cnt : i64 = 0;
+    p.reset();
+    for bi in 0..beams.len {
+        poly := beams[bi];
+        n := math.min(poly.len as i64, BEAM_MAX_PTS);
+        if n < 2 continue;
+
+        acc_px : f32 = 0.0;
+        for seg in 0..(n - 1) {
+            ga := beam_point_grid(*poly, seg, n, 0.45);
+            gb := beam_point_grid(*poly, seg + 1, n, 0.45);
+            pa := lay.grid_pt(ga.x, ga.y);
+            pb := lay.grid_pt(gb.x, gb.y);
+            dx := pb.x - pa.x;
+            dy := pb.y - pa.y;
+            seg_px := math.hypot(dx, dy);
+            if seg_px < 0.5 continue;
+
+            ux := dx / seg_px;
+            uy := dy / seg_px;
+            k0 := math.floor((acc_px - phase) / period) - 1.0;
+            d_start := k0 * period + phase;
+            while d_start < acc_px + seg_px {
+                a_px := math.max(acc_px, d_start);
+                b_px := math.min(acc_px + seg_px, d_start + dash_len);
+                if b_px > a_px + 0.5 {
+                    t0 := a_px - acc_px;
+                    t1 := b_px - acc_px;
+                    p.moveTo(pa.x + ux * t0, pa.y + uy * t0);
+                    p.lineTo(pa.x + ux * t1, pa.y + uy * t1);
+                    dash_cnt += 1;
+                }
+                d_start += period;
+            }
+            acc_px += seg_px;
+        }
+    }
+
+    if dash_cnt > 0 {
+        rc.addStroke(p, glow_col, StrokeStyle{ width = stroke_w * 2.0, cap = .round });
+        rc.addStroke(p, col, StrokeStyle{ width = stroke_w, cap = .round });
+    }
+}
+
+private PolySample :: struct {
+    pt:     Point;
+    dir_x:  f32;
+    dir_y:  f32;
+    perp_x: f32;
+    perp_y: f32;
+}
+
+private sample_poly :: (
+    pts: *[BEAM_MAX_PTS]Point,
+    cum_c: *[BEAM_MAX_PTS]f32,
+    n: i64,
+    dist_c: f32,
+) -> PolySample {
+    d := math.clamp(dist_c, 0.0, cum_c[n - 1]);
+    seg : i64 = n - 2;
+    for s in 0..(n - 1) {
+        if d <= cum_c[s + 1] or s == n - 2 {
+            seg = s;
+            break;
+        }
+    }
+    c0 := cum_c[seg];
+    c1 := cum_c[seg + 1];
+    span := math.max(0.0001, c1 - c0);
+    f := math.clamp((d - c0) / span, 0.0, 1.0);
+    p0 := pts[seg];
+    p1 := pts[seg + 1];
+    dx := p1.x - p0.x;
+    dy := p1.y - p0.y;
+    plen := math.max(0.001, math.hypot(dx, dy));
+    ux := dx / plen;
+    uy := dy / plen;
+    PolySample{
+        pt = Point{ x = math.lerp(p0.x, p1.x, f), y = math.lerp(p0.y, p1.y, f) },
+        dir_x = ux,
+        dir_y = uy,
+        perp_x = -uy,
+        perp_y = ux,
+    }
+}
+
+draw_starlance_beam :: (
+    rc: *RenderContext,
+    lay: BoardLayout,
+    poly: *BeamPolyline,
+    t_move: f32,
+    scale: f32,
+    scratch: ?*Path = null,
+) {
+    if t_move < 0.0 or lay.cell_size <= 1.0 or scale <= 0.001 return;
+    n := math.min(poly.len as i64, BEAM_MAX_PTS);
+    if n < 2 return;
+
+    cs := lay.cell_size;
+    pts : [BEAM_MAX_PTS]Point;
+    cum_c : [BEAM_MAX_PTS]f32;
+    gprev := beam_point_grid(poly, 0, n, 0.5);
+    pts[0] = lay.grid_pt(gprev.x, gprev.y);
+    cum_c[0] = 0.0;
+    for i in 1..n {
+        gcur := beam_point_grid(poly, i, n, 0.5);
+        pts[i] = lay.grid_pt(gcur.x, gcur.y);
+        cum_c[i] = cum_c[i - 1] + math.abs(gcur.x - gprev.x) + math.abs(gcur.y - gprev.y);
+        gprev = gcur;
+    }
+    total_cells := cum_c[n - 1];
+    if total_cells <= 0.01 return;
+
+    tip_dist := t_move * TWIST_BEAM_SPEED;
+    body_len := 2.6 * scale;
+    if tip_dist - body_len > total_cells + 1.5 return;
+
+    travel_dur := math.max(0.160, total_cells * BEAM_IMPACT_STEP_S);
+    hair_fade := math.clamp(1.0 - math.max(0.0, t_move - (travel_dur - 0.040)) / 0.160, 0.0, 1.0);
+    body_fade := math.clamp(1.0 - math.max(0.0, t_move - travel_dur) / 0.180, 0.0, 1.0);
+    if body_fade <= 0.01 and hair_fade <= 0.01 return;
+
+    local_p : Path;
+    owned := scratch == null;
+    if owned { local_p = Path.init(); }
+    defer { if owned { local_p.deinit(); } }
+    path : *Path = scratch ?? *local_p;
+
+    if body_fade > 0.01 {
+        d_tail := math.max(0.0, tip_dist - body_len);
+        d_head := math.min(total_cells, tip_dist);
+        if d_head > d_tail + 0.01 {
+            beam_stops : [4]GradientStop = .[
+                GradientStop{ at = 0.0,  color = Color{ r = 255, g = 255, b = 255, a = twist_clamp_u8(235.0 * body_fade) } },
+                GradientStop{ at = 0.30, color = Color{ r = 191, g = 233, b = 255, a = twist_clamp_u8(190.0 * body_fade) } },
+                GradientStop{ at = 0.70, color = Color{ r = 201, g = 179, b = 255, a = twist_clamp_u8(105.0 * body_fade) } },
+                GradientStop{ at = 1.0,  color = Color{ r = 201, g = 179, b = 255, a = 0 } },
+            ];
+            for seg in 0..(n - 1) {
+                sc0 := cum_c[seg];
+                sc1 := cum_c[seg + 1];
+                if sc1 <= d_tail or sc0 >= d_head continue;
+                ov0 := math.max(sc0, d_tail);
+                ov1 := math.min(sc1, d_head);
+                if ov1 <= ov0 + 0.005 continue;
+
+                p0 := pts[seg];
+                p1 := pts[seg + 1];
+                dx := p1.x - p0.x;
+                dy := p1.y - p0.y;
+                plen := math.max(0.001, math.hypot(dx, dy));
+                px_x := -dy / plen;
+                px_y := dx / plen;
+                seg_span := math.max(0.0001, sc1 - sc0);
+
+                sub_n := math.clamp((math.ceil((ov1 - ov0) * 4.0) as i64), 2, 16);
+                l_pts : [17]Point = ---;
+                r_pts : [17]Point = ---;
+                for k in 0..(sub_n + 1) {
+                    dk := math.lerp(ov0, ov1, (k as f32) / (sub_n as f32));
+                    uk := math.clamp((tip_dist - dk) / body_len, 0.0, 1.0);
+                    w_u := if uk <= 0.25 then uk / 0.25 else (1.0 - uk) / 0.75;
+                    hw := 0.5 * 0.20 * cs * scale * math.clamp(w_u, 0.0, 1.0);
+                    wave := 0.03 * cs * scale * math.sin(math.TAU * (2.2 * uk - 9.0 * t_move)) * math.sin(math.PI * uk);
+                    fk := math.clamp((dk - sc0) / seg_span, 0.0, 1.0);
+                    cx := math.lerp(p0.x, p1.x, fk) + px_x * wave;
+                    cy := math.lerp(p0.y, p1.y, fk) + px_y * wave;
+                    l_pts[k] = Point{ x = cx + px_x * hw, y = cy + px_y * hw };
+                    r_pts[k] = Point{ x = cx - px_x * hw, y = cy - px_y * hw };
+                }
+
+                path.reset();
+                path.moveTo(l_pts[0].x, l_pts[0].y);
+                for k in 1..(sub_n + 1) { path.lineTo(l_pts[k].x, l_pts[k].y); }
+                rk := sub_n;
+                while rk >= 0 {
+                    path.lineTo(r_pts[rk].x, r_pts[rk].y);
+                    rk -= 1;
+                }
+                path.close();
+
+                if box := path.bounds() {
+                    f_u0 := (tip_dist - sc0) / seg_span;
+                    f_u1 := (tip_dist - body_len - sc0) / seg_span;
+                    pt_u0 := Point{ x = p0.x + dx * f_u0, y = p0.y + dy * f_u0 };
+                    pt_u1 := Point{ x = p0.x + dx * f_u1, y = p0.y + dy * f_u1 };
+                    bw := box.size.width;
+                    bh := box.size.height;
+                    beam_grad := LinearGradient{
+                        from = Point{
+                            x = if bw > 0.001 then (pt_u0.x - box.origin.x) / bw else 0.5,
+                            y = if bh > 0.001 then (pt_u0.y - box.origin.y) / bh else 0.5,
+                        },
+                        to = Point{
+                            x = if bw > 0.001 then (pt_u1.x - box.origin.x) / bw else 0.5,
+                            y = if bh > 0.001 then (pt_u1.y - box.origin.y) / bh else 0.5,
+                        },
+                        stops = beam_stops[..],
+                    };
+                    rc.addFill(path, beam_grad);
+                }
+            }
+        }
+    }
+
+    if hair_fade > 0.01 {
+        h_offs : [3]f32   = .[ -0.12, 0.0, 0.12 ];
+        h_lags : [3]f32   = .[ 0.0, 0.20, 0.40 ];
+        h_cols : [3]Color = .[ FX_AQUA, FX_GOLD_MID, FX_ROSE ];
+        h_len := 1.8 * scale;
+        h_w := math.max(0.8, 0.015 * cs * scale);
+        for h in 0..3 {
+            raw_head := tip_dist - h_lags[h] * scale;
+            hd0 := math.min(total_cells, raw_head);
+            hd1 := math.max(0.0, raw_head - h_len);
+            if hd0 <= 0.02 or hd0 <= hd1 + 0.01 continue;
+
+            lat := h_offs[h] * cs * scale;
+            path.reset();
+            s_back := sample_poly(*pts, *cum_c, n, hd1);
+            path.moveTo(s_back.pt.x + s_back.perp_x * lat, s_back.pt.y + s_back.perp_y * lat);
+            for v in 1..(n - 1) {
+                if cum_c[v] > hd1 + 0.01 and cum_c[v] < hd0 - 0.01 {
+                    path.lineTo(pts[v].x, pts[v].y);
+                }
+            }
+            s_front := sample_poly(*pts, *cum_c, n, hd0);
+            path.lineTo(s_front.pt.x + s_front.perp_x * lat, s_front.pt.y + s_front.perp_y * lat);
+            rc.addStroke(path, h_cols[h].withAlpha(twist_clamp_u8(0.70 * hair_fade * 255.0)),
+                StrokeStyle{ width = h_w, cap = .round, join = .round });
+        }
+    }
+
+    if body_fade > 0.05 {
+        n_len := 2.2 * scale;
+        nd_front := math.min(total_cells, tip_dist);
+        nd_back := math.max(0.0, tip_dist - n_len);
+        if nd_front > nd_back + 0.04 {
+            n_ds : [BEAM_MAX_PTS + 3]f32;
+            n_cnt : i64 = 0;
+            n_ds[n_cnt] = nd_back;
+            n_cnt += 1;
+            nd_mid := math.lerp(nd_front, nd_back, 0.25);
+            mid_added := false;
+            for v in 1..(n - 1) {
+                cv := cum_c[v];
+                if cv > nd_back + 0.02 and cv < nd_front - 0.02 {
+                    if !mid_added and nd_mid < cv {
+                        n_ds[n_cnt] = nd_mid;
+                        n_cnt += 1;
+                        mid_added = true;
+                    }
+                    n_ds[n_cnt] = cv;
+                    n_cnt += 1;
+                }
+            }
+            if !mid_added {
+                n_ds[n_cnt] = nd_mid;
+                n_cnt += 1;
+            }
+            n_ds[n_cnt] = nd_front;
+            n_cnt += 1;
+
+            max_hw := 0.5 * 0.08 * cs * scale;
+            span_n := math.max(0.01, nd_front - nd_back);
+            left_pts : [BEAM_MAX_PTS + 3]Point;
+            right_pts : [BEAM_MAX_PTS + 3]Point;
+            for k in 0..n_cnt {
+                d := n_ds[k];
+                u := math.clamp((nd_front - d) / span_n, 0.0, 1.0);
+                w_u := if u <= 0.25 then u / 0.25 else (1.0 - u) / 0.75;
+                hw := max_hw * math.clamp(w_u, 0.0, 1.0);
+                sp := sample_poly(*pts, *cum_c, n, d);
+                left_pts[k] = Point{ x = sp.pt.x + sp.perp_x * hw, y = sp.pt.y + sp.perp_y * hw };
+                right_pts[k] = Point{ x = sp.pt.x - sp.perp_x * hw, y = sp.pt.y - sp.perp_y * hw };
+            }
+            path.reset();
+            path.moveTo(left_pts[0].x, left_pts[0].y);
+            for k in 1..n_cnt { path.lineTo(left_pts[k].x, left_pts[k].y); }
+            k := n_cnt - 2;
+            while k >= 1 {
+                path.lineTo(right_pts[k].x, right_pts[k].y);
+                k -= 1;
+            }
+            path.close();
+            rc.addFill(path, Color{
+                r = 255, g = 255, b = 255,
+                a = twist_clamp_u8(255.0 * math.min(1.0, body_fade * 1.4)),
+            });
+        }
+    }
+
+    for v in 1..(n - 1) {
+        hit_t := cum_c[v] * BEAM_IMPACT_STEP_S;
+        age := t_move - hit_t;
+        if age < 0.0 or age >= 0.220 continue;
+        u := age / 0.220;
+        fade := 1.0 - u;
+        bp := pts[v];
+        ring_r := cs * math.lerp(0.14, 0.56, twist_ease_out_cubic(u));
+        path.reset();
+        path.addCircle(bp.x, bp.y, ring_r);
+        rc.addStroke(path, Color{ r = 0xE2, g = 0xC4, b = 0xFF, a = twist_clamp_u8(220.0 * fade) },
+            StrokeStyle{ width = math.max(1.0, 0.032 * cs * scale * (0.35 + 0.65 * fade)) });
+
+        path.reset();
+        path_add_diamond_glint(path, bp.x, bp.y, cs * 0.42 * scale * (0.45 + 0.55 * fade), 0.24);
+        rc.addFill(path, Color{ r = 0xF8, g = 0xEC, b = 0xFF, a = twist_clamp_u8(245.0 * fade) });
+    }
+}
+
+private zone_seal_accent :: (zone: Zone) -> Color => match zone {
+    case .dewdrop_shore:  Color{ r = 0x2A, g = 0x9C, b = 0xD8, a = 255 };
+    case .clover_glade:   Color{ r = 0x1F, g = 0x9E, b = 0x62, a = 255 };
+    case .amethyst_grove: Color{ r = 0x86, g = 0x4E, b = 0xD8, a = 255 };
+    case .ruby_cliffs:    Color{ r = 0xCE, g = 0x2A, b = 0x5B, a = 255 };
+    case .star_summit:    Color{ r = 0xC6, g = 0x86, b = 0x1C, a = 255 };
+};
+
+private build_zone_glyph :: (p: *Path, cx: f32, cy: f32, r: f32, zone: Zone) {
+    match zone {
+        case .dewdrop_shore: {
+            // Pointed teardrop built purely with cubic curves (zero quad verbs).
+            p.moveTo(cx, cy - r * 1.05);
+            p.cubicTo(cx + r * 0.42, cy - r * 0.35, cx + r * 0.88, cy + r * 0.18, cx + r * 0.72, cy + r * 0.62);
+            p.cubicTo(cx + r * 0.56, cy + r * 1.06, cx - r * 0.56, cy + r * 1.06, cx - r * 0.72, cy + r * 0.62);
+            p.cubicTo(cx - r * 0.88, cy + r * 0.18, cx - r * 0.42, cy - r * 0.35, cx, cy - r * 1.05);
+            p.close();
+        }
+        case .clover_glade: {
+            lr := r * 0.46;
+            lo := r * 0.40;
+            p.addCircle(cx - lo, cy - lo * 0.92, lr);
+            p.addCircle(cx + lo, cy - lo * 0.92, lr);
+            p.addCircle(cx - lo, cy + lo * 0.68, lr);
+            p.addCircle(cx + lo, cy + lo * 0.68, lr);
+            sw := r * 0.12;
+            p.moveTo(cx - sw, cy + r * 0.45);
+            p.lineTo(cx + sw, cy + r * 0.45);
+            p.lineTo(cx + sw * 0.7, cy + r * 1.02);
+            p.lineTo(cx - sw * 0.7, cy + r * 1.02);
+            p.close();
+        }
+        case .amethyst_grove: {
+            ux : f32 = 0.70710678;
+            uy : f32 = -0.70710678;
+            nx : f32 = 0.70710678;
+            ny : f32 = 0.70710678;
+            len := r * 1.04;
+            sh := r * 0.68;
+            hw := r * 0.30;
+            p.moveTo(cx + ux * len, cy + uy * len);
+            p.lineTo(cx + ux * sh + nx * hw, cy + uy * sh + ny * hw);
+            p.lineTo(cx - ux * sh + nx * hw, cy - uy * sh + ny * hw);
+            p.lineTo(cx - ux * len, cy - uy * len);
+            p.lineTo(cx - ux * sh - nx * hw, cy - uy * sh - ny * hw);
+            p.lineTo(cx + ux * sh - nx * hw, cy + uy * sh - ny * hw);
+            p.close();
+        }
+        case .ruby_cliffs: {
+            path_add_octagon(p, cx, cy, r * 0.94);
+        }
+        case .star_summit: {
+            start_ang : f32 = -math.PI * 0.5;
+            step : f32 = math.TAU / 10.0;
+            for i in 0..10 {
+                ang := start_ang + (i as f32) * step;
+                rad := if (i % 2) == 0 then r * 1.02 else r * 0.44;
+                px := cx + rad * math.cos(ang);
+                py := cy + rad * math.sin(ang);
+                if i == 0 { p.moveTo(px, py); } else { p.lineTo(px, py); }
+            }
+            p.close();
+        }
+    }
+}
+
+draw_zone_seal :: (
+    rc: *RenderContext,
+    center: Point,
+    diam: f32,
+    zone: Zone,
+    state: *ArchPulseState,
+    scratch: ?*Path = null,
+) {
+    if diam <= 4.0 return;
+
+    rem := math.max(0, state.objective_remaining);
+    total := math.max(0, state.objective_total);
+    is_lit := state.seal_lit or (total > 0 and rem == 0);
+    ignite_t := state.seal_ignite_t();
+    scale := if is_lit then state.seal_scale() else 1.0;
+
+    r := diam * 0.5 * scale;
+    cx := center.x;
+    cy := center.y;
+    accent := zone_seal_accent(zone);
+
+    sh_r := r * 1.02;
+    sh_cy := cy + math.max(1.0, r * 0.10);
+    rc.addRoundedRect(
+        Frame.make(cx - sh_r, sh_cy - sh_r, sh_r * 2.0, sh_r * 2.0),
+        Color{ r = 36, g = 14, b = 64, a = if is_lit then 84 else 56 },
+        sh_r);
+
+    body_f := Frame.make(cx - r, cy - r, r * 2.0, r * 2.0);
+    if is_lit {
+        lit_grad := LinearGradient{
+            from = Point{ x = 0.40, y = 0.0 },
+            to = Point{ x = 0.60, y = 1.0 },
+            stops = .[
+                GradientStop{ at = 0.0,  color = Color{ r = 0xFF, g = 0xF7, b = 0xD6, a = 252 } },
+                GradientStop{ at = 0.45, color = Color{ r = 0xFF, g = 0xD4, b = 0x66, a = 252 } },
+                GradientStop{ at = 1.0,  color = Color{ r = 0xE0, g = 0x98, b = 0x2A, a = 252 } },
+            ],
+        };
+        rc.addStrokedRect(body_f, lit_grad, Color{ r = 0xB9, g = 0x6E, b = 0x17, a = 240 },
+            math.clamp(r * 0.10, 1.1, 2.2), r);
+    } else {
+        glass_grad := LinearGradient{
+            from = Point{ x = 0.5, y = 0.0 },
+            to = Point{ x = 0.5, y = 1.0 },
+            stops = .[
+                GradientStop{ at = 0.0, color = Color{ r = 0xF6, g = 0xF0, b = 0xFF, a = 236 } },
+                GradientStop{ at = 1.0, color = Color{ r = 0xD8, g = 0xCC, b = 0xF0, a = 232 } },
+            ],
+        };
+        rc.addStrokedRect(body_f, glass_grad, Color{ r = 0x9E, g = 0x82, b = 0xC4, a = 205 },
+            math.clamp(r * 0.09, 1.0, 2.0), r);
+    }
+
+    local_p : Path;
+    owned := scratch == null;
+    if owned { local_p = Path.init(); }
+    defer { if owned { local_p.deinit(); } }
+    p : *Path = scratch ?? *local_p;
+
+    done_segs : i64 = 0;
+    if is_lit {
+        done_segs = 8;
+    } else if total > 0 and rem < total {
+        frac := math.clamp(((total - rem) as f32) / (total as f32), 0.0, 1.0);
+        done_segs = math.clamp((frac * 8.0 + 0.5) as i64, 1, 7);
+    }
+
+    ring_r := r * 0.82;
+    ring_w := math.clamp(r * 0.13, 1.35, 3.0);
+    step_a : f32 = math.TAU / 8.0;
+    gap_a : f32 = 0.16;
+    if done_segs < 8 {
+        p.reset();
+        for k in done_segs..8 {
+            a0 := -math.PI * 0.5 + (k as f32) * step_a + gap_a * 0.5;
+            path_add_arc(p, cx, cy, ring_r, a0, a0 + step_a - gap_a, 5);
+        }
+        rc.addStroke(p, Color{ r = 0x8E, g = 0x7C, b = 0xB2, a = 96 },
+            StrokeStyle{ width = ring_w, cap = .round });
+    }
+    if done_segs > 0 {
+        p.reset();
+        for k in 0..done_segs {
+            a0 := -math.PI * 0.5 + (k as f32) * step_a + gap_a * 0.5;
+            path_add_arc(p, cx, cy, ring_r, a0, a0 + step_a - gap_a, 5);
+        }
+        ring_col := if is_lit
+            then Color{ r = 0xFF, g = 0xF3, b = 0xBE, a = 248 }
+            else Color{ r = 0xEA, g = 0xA8, b = 0x32, a = 242 };
+        rc.addStroke(p, ring_col, StrokeStyle{ width = ring_w, cap = .round });
+    }
+
+    p.reset();
+    build_zone_glyph(p, cx, cy, r * 0.52, zone);
+    if is_lit {
+        glow_boost : f32 = if it := ignite_t { 1.0 - it } else { 0.0 };
+        rc.addFill(p, Color{ r = 0xFF, g = 0xFA, b = 0xE2, a = 248 });
+        rc.addStroke(p, Color{ r = 0xB9, g = 0x6E, b = 0x17, a = 225 },
+            StrokeStyle{ width = math.clamp(r * 0.08, 0.9, 1.8), cap = .round, join = .round });
+        if zone == .ruby_cliffs {
+            p.reset();
+            path_add_octagon(p, cx, cy, r * 0.28);
+            rc.addStroke(p, Color{ r = 0xE8, g = 0xA4, b = 0x2E, a = 200 },
+                StrokeStyle{ width = math.max(0.8, r * 0.05) });
+        }
+        if glow_boost > 0.01 {
+            it := ignite_t ?? 1.0;
+            fade := 1.0 - it;
+            ir := r * (0.96 + 0.92 * twist_ease_out_cubic(it));
+            rc.addStrokedRect(
+                Frame.make(cx - ir, cy - ir, ir * 2.0, ir * 2.0),
+                COLOR_TRANSPARENT,
+                Color{ r = 0xFF, g = 0xD8, b = 0x6B, a = twist_clamp_u8(230.0 * fade) },
+                math.max(1.0, r * 0.14 * fade),
+                ir);
+            p.reset();
+            path_add_eight_glint(p, cx + r * 0.42, cy - r * 0.42, r * (0.42 + 0.30 * fade));
+            rc.addFill(p, Color{ r = 0xFF, g = 0xF5, b = 0xCC, a = twist_clamp_u8(240.0 * fade) });
+        }
+    } else {
+        rc.addFill(p, accent.withAlpha(142));
+        rc.addStroke(p, accent.withAlpha(178),
+            StrokeStyle{ width = math.max(0.85, r * 0.06), cap = .round, join = .round });
+    }
+}

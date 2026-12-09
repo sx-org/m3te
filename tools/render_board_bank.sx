@@ -1,0 +1,688 @@
+// Offline generator for the 39 48-kHz mono s16 G-major board audio cues.
+
+@import "modules/std.sx";
+@import "modules/std/endian.sx";
+@import "modules/std/math.sx";
+@import "src/audio/scale.sx";
+@import "src/audio/synth.sx";
+
+BANK_RATE              :: 48000;
+MAX_PEAK_SAMPLE        :: 30146; // 0.92 FS
+FORESIGHT_HUM_MAX_PEAK :: 9830;  // 0.30 FS
+private FULL_SCALE_F64 :f64: 32767.0;
+private DC_CUT_HZ      :f64: 25.0;
+private INV_2_53       :f64: 1.0 / 9007199254740992.0;
+
+private rng_next :: (state: *u64) -> f64 {
+    s, _ := math.addOverflow(state.*, 0x9E3779B97F4A7C15 as u64);
+    state.* = s;
+    z1, _ := math.mulOverflow(s ^ (s >> 30), 0xBF58476D1CE4E5B9 as u64);
+    z2, _ := math.mulOverflow(z1 ^ (z1 >> 27), 0x94D049BB133111EB as u64);
+    r := z2 ^ (z2 >> 31);
+    ((r >> 11) as f64) * INV_2_53 * 2.0 - 1.0
+}
+
+private frames_for_s :: (dur_s: f64) -> i64 => math.max(1 as i64, math.round(dur_s * (BANK_RATE as f64)) as i64);
+
+private apply_dc_and_edges :: (buf: []f32, atk_s: f64, fade_s: f64) {
+    sr := BANK_RATE as f64;
+    dc_r := math.clamp(1.0 - math.TAU * DC_CUT_HZ / sr, 0.9, 0.9999);
+    x1 : f64 = 0.0;
+    y1 : f64 = 0.0;
+    atk_n := math.min(buf.len, math.max(1 as i64, math.round(atk_s * sr) as i64));
+    fade_n := math.min(buf.len, math.max(1 as i64, math.round(fade_s * sr) as i64));
+    fade_start := buf.len - fade_n;
+    for i in 0..buf.len {
+        x := buf[i] as f64;
+        y := x - x1 + dc_r * y1;
+        x1 = x;
+        y1 = y;
+        if i < atk_n {
+            y *= 0.5 * (1.0 - math.cos(math.PI * (i as f64) / (atk_n as f64)));
+        }
+        if i >= fade_start {
+            k := (i - fade_start + 1) as f64;
+            y *= 0.5 * (1.0 + math.cos(math.PI * k / (fade_n as f64)));
+        }
+        buf[i] = y as f32;
+    }
+}
+
+private normalize_peak :: (buf: []f32, target_peak: f64) {
+    pk : f64 = 0.0;
+    for s in buf {
+        a := math.abs(s as f64);
+        if a > pk { pk = a; }
+    }
+    if pk <= 0.0 return;
+    scale := target_peak / pk;
+    for *s in buf {
+        s.* = ((s.* as f64) * scale) as f32;
+    }
+}
+
+private add_scaled :: (dst: []f32, src: []f32, start_frame: i64, gain: f64) {
+    if start_frame >= dst.len or src.len <= 0 return;
+    n := math.min(src.len, dst.len - start_frame);
+    for i in 0..n {
+        dst[start_frame + i] = ((dst[start_frame + i] as f64) + (src[i] as f64) * gain) as f32;
+    }
+}
+
+private add_scaled_wrapped :: (dst: []f32, src: []f32, start_frame: i64, gain: f64) {
+    if dst.len <= 0 or src.len <= 0 return;
+    for i in 0..src.len {
+        idx := (start_frame + i) % dst.len;
+        dst[idx] = ((dst[idx] as f64) + (src[i] as f64) * gain) as f32;
+    }
+}
+
+private add_harp_note :: (out: []f32, start_frame: i64, freq_hz: f32, gain: f64, dur_s: f64) {
+    if start_frame >= out.len or freq_hz <= 0.0 return;
+    want := math.min(frames_for_s(dur_s), out.len - start_frame);
+    if want <= 0 return;
+
+    g_frames := synth_map_guitar_frames(true, BANK_RATE);
+    p_frames := synth_map_piano_frames(true, BANK_RATE);
+    g_buf := context.allocator.alloc(f32, g_frames);
+    defer context.allocator.free(g_buf);
+    p_buf := context.allocator.alloc(f32, p_frames);
+    defer context.allocator.free(p_buf);
+
+    gn := synth_render_map_guitar(freq_hz, 0.50, true, BANK_RATE, g_buf);
+    pn := synth_render_map_piano(freq_hz, true, BANK_RATE, p_buf);
+
+    // Above 1.2 kHz Karplus-Strong delay lines shorten, so weight piano partials higher for pitch lock.
+    p_mix := if freq_hz > 1200.0 then 0.72 else 0.40;
+    g_mix := 1.0 - 0.35 * p_mix;
+
+    sr := BANK_RATE as f64;
+    fade_n := math.min(want, math.max(1 as i64, math.round(0.024 * sr) as i64));
+    fade_start := want - fade_n;
+    for i in 0..want {
+        sg := if i < gn then (g_buf[i] as f64) else 0.0;
+        sp := if i < pn then (p_buf[i] as f64) else 0.0;
+        v := (sg * g_mix + sp * p_mix) * gain;
+        if i >= fade_start {
+            k := (i - fade_start + 1) as f64;
+            v *= 0.5 * (1.0 + math.cos(math.PI * k / (fade_n as f64)));
+        }
+        out[start_frame + i] = ((out[start_frame + i] as f64) + v) as f32;
+    }
+}
+
+private add_quartz_pair :: (out: []f32, start_frame: i64, freq_hz: f32, gain: f64, dur_s: f64, tau_s: f64) {
+    if start_frame >= out.len or freq_hz <= 0.0 return;
+    n := math.min(frames_for_s(dur_s), out.len - start_frame);
+    sr := BANK_RATE as f64;
+    f0 := freq_hz as f64;
+    w0 := math.TAU * f0 / sr;
+    w1 := math.TAU * (f0 * 1.0032) / sr;
+    w2 := math.TAU * (f0 * 2.0) / sr;
+    use_h2 := (f0 * 2.0) < 0.48 * sr;
+    atk_n := math.max(1.0, 0.0015 * sr);
+    dec0 := math.exp(-1.0 / (tau_s * sr));
+    dec2 := math.exp(-1.0 / ((tau_s * 0.42) * sr));
+    e0 : f64 = 1.0;
+    e2 : f64 = 0.16;
+    for i in 0..n {
+        fi := i as f64;
+        atk := math.min(fi / atk_n, 1.0);
+        s := (math.sin(w0 * fi) + 0.55 * math.sin(w1 * fi)) * e0;
+        if use_h2 { s += math.sin(w2 * fi) * e2; }
+        out[start_frame + i] = ((out[start_frame + i] as f64) + s * atk * gain) as f32;
+        e0 *= dec0;
+        e2 *= dec2;
+    }
+}
+
+private add_marimba_note :: (out: []f32, start_frame: i64, freq_hz: f32, gain: f64, dur_s: f64, tau_s: f64, seed: u64) {
+    if start_frame >= out.len or freq_hz <= 0.0 return;
+    n := math.min(frames_for_s(dur_s), out.len - start_frame);
+    sr := BANK_RATE as f64;
+    f0 := freq_hz as f64;
+    ratios : [3]f64 = .[ 1.0, 3.98, 9.20 ];
+    amps   : [3]f64 = .[ 1.0, 0.30, 0.09 ];
+    taus   : [3]f64 = .[ tau_s, tau_s * 0.28, tau_s * 0.08 ];
+    w   : [3]f64;
+    dec : [3]f64;
+    env : [3]f64;
+    act : [3]bool;
+    for k in 0..3 {
+        fk := f0 * ratios[k];
+        act[k] = fk < 0.48 * sr;
+        w[k] = math.TAU * fk / sr;
+        dec[k] = math.exp(-1.0 / (taus[k] * sr));
+        env[k] = amps[k];
+    }
+
+    // Short woody mallet strike around 1.8 kHz.
+    mw0 := math.TAU * 1800.0 / sr;
+    mal := math.sin(mw0) / (2.0 * 1.8);
+    ma0 := 1.0 + mal;
+    mb0 := mal / ma0;
+    mb2 := -mal / ma0;
+    ma1 := (-2.0 * math.cos(mw0)) / ma0;
+    ma2 := (1.0 - mal) / ma0;
+    mn_hit := math.max(1 as i64, math.round(0.0035 * sr) as i64);
+    rng := seed;
+    mx1 : f64 = 0.0; mx2 : f64 = 0.0; my1 : f64 = 0.0; my2 : f64 = 0.0;
+    atk_n := math.max(1.0, 0.0012 * sr);
+
+    for i in 0..n {
+        fi := i as f64;
+        atk := math.min(fi / atk_n, 1.0);
+        s : f64 = 0.0;
+        for k in 0..3 {
+            if act[k] { s += env[k] * math.sin(w[k] * fi); }
+            env[k] *= dec[k];
+        }
+        x0 := if i < mn_hit then rng_next(*rng) * math.sin(math.PI * fi / (mn_hit as f64)) else 0.0;
+        y0 := mb0 * x0 + mb2 * mx2 - ma1 * my1 - ma2 * my2;
+        mx2 = mx1; mx1 = x0; my2 = my1; my1 = y0;
+        v := (s * atk + y0 * 0.22) * gain;
+        out[start_frame + i] = ((out[start_frame + i] as f64) + v) as f32;
+    }
+}
+
+private add_bell_note :: (out: []f32, start_frame: i64, freq_hz: f32, gain: f64, dur_s: f64) {
+    if start_frame >= out.len or freq_hz <= 0.0 return;
+    n := math.min(frames_for_s(dur_s), out.len - start_frame);
+    sr := BANK_RATE as f64;
+    f0 := freq_hz as f64;
+    ratios : [5]f64 = .[ 1.00, 2.00, 3.01, 4.20, 5.40 ];
+    amps   : [5]f64 = .[ 1.00, 0.44, 0.22, 0.12, 0.06 ];
+    taus   : [5]f64 = .[ 0.34, 0.24, 0.16, 0.10, 0.06 ];
+    w   : [5]f64;
+    dec : [5]f64;
+    env : [5]f64;
+    act : [5]bool;
+    for k in 0..5 {
+        fk := f0 * ratios[k];
+        act[k] = fk < 0.48 * sr;
+        w[k] = math.TAU * fk / sr;
+        dec[k] = math.exp(-1.0 / (taus[k] * sr));
+        env[k] = amps[k];
+    }
+    atk_n := math.max(1.0, 0.002 * sr);
+    for i in 0..n {
+        fi := i as f64;
+        atk := math.min(fi / atk_n, 1.0);
+        s : f64 = 0.0;
+        for k in 0..5 {
+            if act[k] { s += env[k] * math.sin(w[k] * fi); }
+            env[k] *= dec[k];
+        }
+        out[start_frame + i] = ((out[start_frame + i] as f64) + s * atk * gain) as f32;
+    }
+}
+
+private write_wav_checked :: (name: string, buf: []f32, max_peak_i16: i64) -> bool {
+    if buf.len <= 0 {
+        print("FAIL {}: empty buffer\n", name);
+        return false;
+    }
+    pcm_bytes := buf.len * 2;
+    wav := context.allocator.alloc(u8, 44 + pcm_bytes);
+    if wav.ptr == null {
+        print("FAIL {}: out of memory\n", name);
+        return false;
+    }
+    defer context.allocator.free(wav);
+
+    _ = mem.copy(wav[0..4], "RIFF");
+    endian.write(wav[4..], (36 + pcm_bytes) as u32, .little);
+    _ = mem.copy(wav[8..16], "WAVEfmt ");
+    endian.write(wav[16..], 16 as u32, .little);
+    endian.write(wav[20..], 1 as u16, .little);
+    endian.write(wav[22..], 1 as u16, .little);
+    endian.write(wav[24..], BANK_RATE as u32, .little);
+    endian.write(wav[28..], (BANK_RATE * 2) as u32, .little);
+    endian.write(wav[32..], 2 as u16, .little);
+    endian.write(wav[34..], 16 as u16, .little);
+    _ = mem.copy(wav[36..40], "data");
+    endian.write(wav[40..], pcm_bytes as u32, .little);
+
+    peak : i64 = 0;
+    for i in 0..buf.len {
+        s := buf[i];
+        if !math.isFinite(s) {
+            print("FAIL {}: non-finite sample at {}\n", name, i);
+            return false;
+        }
+        raw := math.round((s as f64) * FULL_SCALE_F64) as i64;
+        clamped := math.clamp(raw, i16.min as i64, i16.max as i64);
+        a := math.abs(clamped);
+        if a > peak { peak = a; }
+        endian.write(wav[44 + i * 2..], clamped as i16, .little);
+    }
+
+    if peak <= 0 or peak > max_peak_i16 {
+        print("FAIL {}: peak {} exceeds limit {}\n", name, peak, max_peak_i16);
+        return false;
+    }
+
+    path := format("assets/audio/{}", name);
+    defer context.allocator.free(path);
+    f := fs.openFile(path, .write) catch {
+        print("FAIL {}: could not open {}\n", name, path);
+        return false;
+    };
+    ok := true;
+    f.writeAll(wav) catch { ok = false; };
+    f.close();
+    if !ok {
+        print("FAIL {}: write failed\n", name);
+        return false;
+    }
+    print("  ok {}  {} Hz  {:.3f} s  peak={} ({:.3f} FS)\n",
+        name, BANK_RATE, (buf.len as f64) / (BANK_RATE as f64), peak, (peak as f64) / FULL_SCALE_F64);
+    true
+}
+
+private render_ladders :: () -> bool {
+    fifth_gain := math.pow(10.0, -9.0 / 20.0);
+    ninth_gain := math.pow(10.0, -12.0 / 20.0);
+    for step in 0..12 {
+        dur_s := 0.46 + 0.018 * (step as f64);
+        n := frames_for_s(dur_s);
+        buf := context.allocator.alloc(f32, n);
+        defer context.allocator.free(buf);
+        for *s in buf { s.* = 0.0; }
+
+        f0 := note_hz(LADDER[step]);
+        add_harp_note(buf, 0, f0, 1.0, dur_s);
+        if step >= 3 {
+            add_harp_note(buf, frames_for_s(0.004), (f0 as f64 * 1.5) as f32, fifth_gain, dur_s - 0.004);
+        }
+        if step >= 7 {
+            add_harp_note(buf, frames_for_s(0.008), (f0 as f64 * 2.25) as f32, ninth_gain, dur_s - 0.008);
+        }
+        apply_dc_and_edges(buf, 0.0015, 0.018);
+        normalize_peak(buf, 0.65 + 0.005 * (step as f64));
+
+        fname := format("ladder{}.wav", step + 1);
+        defer context.allocator.free(fname);
+        if !write_wav_checked(fname, buf, MAX_PEAK_SAMPLE) return false;
+    }
+    true
+}
+
+private render_cadences :: () -> bool {
+    v_notes : [4]Note = .[ .d4, .fs4, .a4, .d5 ];
+    v_n := frames_for_s(0.82);
+    v_buf := context.allocator.alloc(f32, v_n);
+    defer context.allocator.free(v_buf);
+    for *s in v_buf { s.* = 0.0; }
+    for note, k in v_notes, 0.. {
+        start := frames_for_s(0.022 * (k as f64));
+        add_harp_note(v_buf, start, note_hz(note), 0.90 + 0.05 * (k as f64), 0.80 - 0.022 * (k as f64));
+    }
+    apply_dc_and_edges(v_buf, 0.0015, 0.022);
+    normalize_peak(v_buf, 0.68);
+    if !write_wav_checked("cadence_v.wav", v_buf, MAX_PEAK_SAMPLE) return false;
+
+    i_notes : [6]Note = .[ .g3, .d4, .fs4, .a4, .b4, .d5 ];
+    i_n := frames_for_s(1.10);
+    i_buf := context.allocator.alloc(f32, i_n);
+    defer context.allocator.free(i_buf);
+    for *s in i_buf { s.* = 0.0; }
+    for note, k in i_notes, 0.. {
+        start := frames_for_s(0.020 * (k as f64));
+        add_harp_note(i_buf, start, note_hz(note), 0.92 + 0.04 * (k as f64), 1.08 - 0.020 * (k as f64));
+    }
+    apply_dc_and_edges(i_buf, 0.0015, 0.025);
+    normalize_peak(i_buf, 0.72);
+    write_wav_checked("cadence_i.wav", i_buf, MAX_PEAK_SAMPLE)
+}
+
+private render_foresight :: () -> bool {
+    hum_dur :: 2.4;
+    n := frames_for_s(hum_dur);
+    buf := context.allocator.alloc(f32, n);
+    defer context.allocator.free(buf);
+    for *s in buf { s.* = 0.0; }
+
+    triad : [3]Note = .[ .d4, .fs4, .a4 ];
+    g_len := synth_map_guitar_frames(true, BANK_RATE);
+    g_tmp := context.allocator.alloc(f32, g_len);
+    defer context.allocator.free(g_tmp);
+
+    for cycle in 0..3 {
+        base_s := 0.80 * (cycle as f64);
+        for note, k in triad, 0.. {
+            gn := synth_render_map_guitar(note_hz(note), 0.22, true, BANK_RATE, g_tmp);
+            start := frames_for_s(base_s + 0.22 * (k as f64));
+            add_scaled_wrapped(buf, g_tmp[0..gn], start, 0.42);
+        }
+    }
+
+    // Phase-locked nylon body harmonics quantized to integer cycles over 2.4 s.
+    sr := BANK_RATE as f64;
+    for note in triad {
+        f0 := note_hz(note) as f64;
+        cycles1 := math.round(f0 * hum_dur);
+        w1 := math.TAU * cycles1 / (n as f64);
+        w2 := w1 * 2.0;
+        w3 := w1 * 3.0;
+        for i in 0..n {
+            fi := i as f64;
+            breath := 0.86 + 0.14 * math.cos(math.TAU * fi / (n as f64));
+            v := (math.sin(w1 * fi) + 0.28 * math.sin(w2 * fi) + 0.08 * math.sin(w3 * fi)) * 0.10 * breath;
+            buf[i] = ((buf[i] as f64) + v) as f32;
+        }
+    }
+    _ = sr;
+
+    // Exact zero-mean removal preserves loop continuity without IIR edge transients.
+    mean : f64 = 0.0;
+    for s in buf { mean += s as f64; }
+    mean /= n as f64;
+    for *s in buf { s.* = ((s.* as f64) - mean) as f32; }
+    normalize_peak(buf, 0.28);
+    if !write_wav_checked("foresight_hum.wav", buf, FORESIGHT_HUM_MAX_PEAK) return false;
+
+    b_notes : [5]Note = .[ .g3, .b3, .d4, .fs4, .a4 ];
+    bn := frames_for_s(1.15);
+    b_buf := context.allocator.alloc(f32, bn);
+    defer context.allocator.free(b_buf);
+    for *s in b_buf { s.* = 0.0; }
+    for note, k in b_notes, 0.. {
+        start := frames_for_s(0.018 * (k as f64));
+        add_harp_note(b_buf, start, note_hz(note), 0.90, 1.12 - 0.018 * (k as f64));
+    }
+    tine_len := synth_hinge_tine_frames(0.32, BANK_RATE);
+    tine_tmp := context.allocator.alloc(f32, tine_len);
+    defer context.allocator.free(tine_tmp);
+    tn := synth_render_hinge_tine(note_hz(.g5), 0.45, 0.32, null, BANK_RATE, tine_tmp);
+    add_scaled(b_buf, tine_tmp[0..tn], frames_for_s(0.054), 0.85);
+    add_quartz_pair(b_buf, frames_for_s(0.072), note_hz(.g5), 0.22, 0.72, 0.24);
+    apply_dc_and_edges(b_buf, 0.0015, 0.025);
+    normalize_peak(b_buf, 0.74);
+    write_wav_checked("foresight_bloom.wav", b_buf, MAX_PEAK_SAMPLE)
+}
+
+private render_ricochets :: () -> bool {
+    for k in 0..5 {
+        dur_s := 0.34 - 0.018 * (k as f64);
+        tau_s := 0.088 - 0.006 * (k as f64);
+        n := frames_for_s(dur_s);
+        buf := context.allocator.alloc(f32, n);
+        defer context.allocator.free(buf);
+        for *s in buf { s.* = 0.0; }
+
+        add_quartz_pair(buf, 0, note_hz(RICOCHET[k]), 1.0, dur_s, tau_s);
+        apply_dc_and_edges(buf, 0.0012, 0.014);
+        normalize_peak(buf, 0.60);
+
+        fname := format("ricochet{}.wav", k + 1);
+        defer context.allocator.free(fname);
+        if !write_wav_checked(fname, buf, MAX_PEAK_SAMPLE) return false;
+    }
+    true
+}
+
+private render_dew :: () -> bool {
+    sr := BANK_RATE as f64;
+
+    tn := frames_for_s(0.16);
+    t_buf := context.allocator.alloc(f32, tn);
+    defer context.allocator.free(t_buf);
+    f_b5 := note_hz(.b5) as f64;
+    levels : [4]f64 = .[ 1.0, 0.32, 0.14, 0.05 ];
+    taus   : [4]f64 = .[ 0.036, 0.020, 0.010, 0.006 ];
+    w   : [4]f64;
+    dec : [4]f64;
+    env : [4]f64;
+    act : [4]bool;
+    for k in 0..4 {
+        fk := f_b5 * GLOBE_CLINK_PARTIAL_RATIOS[k];
+        act[k] = fk < 0.48 * sr;
+        w[k] = math.TAU * fk / sr;
+        dec[k] = math.exp(-1.0 / (taus[k] * sr));
+        env[k] = levels[k];
+    }
+    atk_n := math.max(1.0, 0.0008 * sr);
+    for i in 0..tn {
+        fi := i as f64;
+        atk := math.min(fi / atk_n, 1.0);
+        s : f64 = 0.0;
+        for k in 0..4 {
+            if act[k] { s += env[k] * math.sin(w[k] * fi); }
+            env[k] *= dec[k];
+        }
+        t_buf[i] = (s * atk) as f32;
+    }
+    apply_dc_and_edges(t_buf, 0.0008, 0.012);
+    normalize_peak(t_buf, 0.56);
+    if !write_wav_checked("dew_tick.wav", t_buf, MAX_PEAK_SAMPLE) return false;
+
+    dn := frames_for_s(0.36);
+    d_buf := context.allocator.alloc(f32, dn);
+    defer context.allocator.free(d_buf);
+    f_start := note_hz(.d6) as f64;
+    f_end := note_hz(.b5) as f64;
+    phase : f64 = 0.0;
+    dec_d := math.exp(-1.0 / (0.090 * sr));
+    env_d : f64 = 1.0;
+    atk_d := math.max(1.0, 0.002 * sr);
+    for i in 0..dn {
+        t := (i as f64) / sr;
+        f_inst := f_end + (f_start - f_end) * math.exp(-t / 0.055);
+        phase += math.TAU * f_inst / sr;
+        atk := math.min((i as f64) / atk_d, 1.0);
+        s := (math.sin(phase) + 0.16 * math.sin(phase * 2.0) * math.exp(-t / 0.040)) * env_d * atk;
+        d_buf[i] = s as f32;
+        env_d *= dec_d;
+    }
+    apply_dc_and_edges(d_buf, 0.0015, 0.016);
+    normalize_peak(d_buf, 0.64);
+    write_wav_checked("dew_drop.wav", d_buf, MAX_PEAK_SAMPLE)
+}
+
+private render_clover :: () -> bool {
+    sr := BANK_RATE as f64;
+
+    pn := frames_for_s(0.44);
+    p_buf := context.allocator.alloc(f32, pn);
+    defer context.allocator.free(p_buf);
+    for *s in p_buf { s.* = 0.0; }
+    g_len := synth_map_guitar_frames(true, BANK_RATE);
+    g_tmp := context.allocator.alloc(f32, g_len);
+    defer context.allocator.free(g_tmp);
+    gn := synth_render_map_guitar(note_hz(.e4), 0.55, true, BANK_RATE, g_tmp);
+    add_scaled(p_buf, g_tmp[0..gn], 0, 1.0);
+    apply_dc_and_edges(p_buf, 0.0015, 0.020);
+    normalize_peak(p_buf, 0.58);
+    if !write_wav_checked("clover_pluck.wav", p_buf, MAX_PEAK_SAMPLE) return false;
+
+    bn := frames_for_s(0.42);
+    b_buf := context.allocator.alloc(f32, bn);
+    defer context.allocator.free(b_buf);
+    w0 := math.TAU * (note_hz(.g4) as f64) / sr;
+    al := math.sin(w0) / (2.0 * 2.6);
+    a0 := 1.0 + al;
+    b0 := al / a0;
+    b2 := -al / a0;
+    a1 := (-2.0 * math.cos(w0)) / a0;
+    a2 := (1.0 - al) / a0;
+
+    w_hi := math.TAU * (note_hz(.g5) as f64) / sr;
+    al_hi := math.sin(w_hi) / (2.0 * 2.2);
+    a0_hi := 1.0 + al_hi;
+    b0_hi := al_hi / a0_hi;
+    b2_hi := -al_hi / a0_hi;
+    a1_hi := (-2.0 * math.cos(w_hi)) / a0_hi;
+    a2_hi := (1.0 - al_hi) / a0_hi;
+
+    rng : u64 = 0xC107E2B2EA71;
+    // Two cascaded G4 bandpass stages sharpen tonal centering on G4.
+    x1 : f64 = 0.0; x2 : f64 = 0.0; y1 : f64 = 0.0; y2 : f64 = 0.0;
+    u1 : f64 = 0.0; u2 : f64 = 0.0; v1 : f64 = 0.0; v2 : f64 = 0.0;
+    hx1 : f64 = 0.0; hx2 : f64 = 0.0; hy1 : f64 = 0.0; hy2 : f64 = 0.0;
+
+    atk_n := frames_for_s(0.045);
+    for i in 0..bn {
+        x0 := rng_next(*rng);
+        y0 := b0 * x0 + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1; x1 = x0; y2 = y1; y1 = y0;
+        v0 := b0 * y0 + b2 * u2 - a1 * v1 - a2 * v2;
+        u2 = u1; u1 = y0; v2 = v1; v1 = v0;
+        hy0 := b0_hi * x0 + b2_hi * hx2 - a1_hi * hy1 - a2_hi * hy2;
+        hx2 = hx1; hx1 = x0; hy2 = hy1; hy1 = hy0;
+
+        env := if i < atk_n
+            then 0.5 * (1.0 - math.cos(math.PI * (i as f64) / (atk_n as f64)))
+            else math.exp(-((i - atk_n) as f64) / (0.120 * sr));
+        b_buf[i] = ((v0 + 0.25 * hy0) * env) as f32;
+    }
+    apply_dc_and_edges(b_buf, 0.005, 0.025);
+    normalize_peak(b_buf, 0.46);
+    write_wav_checked("clover_breath.wav", b_buf, MAX_PEAK_SAMPLE)
+}
+
+private render_quartz_light :: () -> bool {
+    n := frames_for_s(0.54);
+    buf := context.allocator.alloc(f32, n);
+    defer context.allocator.free(buf);
+    for *s in buf { s.* = 0.0; }
+
+    add_quartz_pair(buf, 0, note_hz(.d5), 1.0, 0.52, 0.14);
+    add_quartz_pair(buf, frames_for_s(0.016), note_hz(.a5), 0.78, 0.50, 0.13);
+    apply_dc_and_edges(buf, 0.0015, 0.018);
+    normalize_peak(buf, 0.66);
+    write_wav_checked("quartz_light.wav", buf, MAX_PEAK_SAMPLE)
+}
+
+private render_geodes :: () -> bool {
+    crack_notes : [3]Note = .[ .g3, .b3, .d4 ];
+    for k in 0..3 {
+        n := frames_for_s(0.34);
+        buf := context.allocator.alloc(f32, n);
+        defer context.allocator.free(buf);
+        for *s in buf { s.* = 0.0; }
+
+        add_marimba_note(buf, 0, note_hz(crack_notes[k]), 1.0, 0.34, 0.095, 0x6E0DE001 + (k as u64) * 97);
+        apply_dc_and_edges(buf, 0.0012, 0.015);
+        normalize_peak(buf, 0.64);
+
+        fname := format("geode_crack{}.wav", k + 1);
+        defer context.allocator.free(fname);
+        if !write_wav_checked(fname, buf, MAX_PEAK_SAMPLE) return false;
+    }
+
+    en := frames_for_s(0.64);
+    e_buf := context.allocator.alloc(f32, en);
+    defer context.allocator.free(e_buf);
+    for *s in e_buf { s.* = 0.0; }
+
+    f_g2 := note_hz(.g3) * 0.5;
+    f_d3 := note_hz(.d4) * 0.5;
+    f_g3 := note_hz(.g3);
+    add_marimba_note(e_buf, 0, f_g2, 1.00, 0.62, 0.17, 0xE201001);
+    add_marimba_note(e_buf, frames_for_s(0.006), f_d3, 0.85, 0.60, 0.15, 0xE201002);
+    add_marimba_note(e_buf, frames_for_s(0.012), f_g3, 0.78, 0.58, 0.14, 0xE201003);
+
+    // Low-passed stone rumble burst.
+    sr := BANK_RATE as f64;
+    lp_a := 1.0 - math.exp(-math.TAU * 420.0 / sr);
+    lp_y : f64 = 0.0;
+    rng : u64 = 0xE201F00D;
+    for i in 0..frames_for_s(0.28) {
+        lp_y += lp_a * (rng_next(*rng) - lp_y);
+        env := math.exp(-((i as f64) / (0.075 * sr)));
+        e_buf[i] = ((e_buf[i] as f64) + lp_y * 0.35 * env) as f32;
+    }
+    apply_dc_and_edges(e_buf, 0.0015, 0.022);
+    normalize_peak(e_buf, 0.74);
+    write_wav_checked("geode_erupt.wav", e_buf, MAX_PEAK_SAMPLE)
+}
+
+private render_summit_and_hero :: () -> bool {
+    socket_names : [5]string = .[
+        "socket_g3.wav",
+        "socket_d4.wav",
+        "socket_b4.wav",
+        "socket_g5.wav",
+        "socket_d6.wav",
+    ];
+    tine_tau : f32 = 0.24;
+    tine_n := synth_hinge_tine_frames(tine_tau, BANK_RATE);
+    for k in 0..5 {
+        buf := context.allocator.alloc(f32, tine_n);
+        defer context.allocator.free(buf);
+        n := synth_render_hinge_tine(note_hz(SUMMIT_NOTES[k]), 0.62, tine_tau, null, BANK_RATE, buf);
+        normalize_peak(buf[0..n], 0.62);
+        if !write_wav_checked(socket_names[k], buf[0..n], MAX_PEAK_SAMPLE) return false;
+    }
+
+    wn := frames_for_s(1.24);
+    w_buf := context.allocator.alloc(f32, wn);
+    defer context.allocator.free(w_buf);
+    for *s in w_buf { s.* = 0.0; }
+    t_tmp := context.allocator.alloc(f32, tine_n);
+    defer context.allocator.free(t_tmp);
+    n1 := synth_render_hinge_tine(note_hz(.g4), 0.60, tine_tau, null, BANK_RATE, t_tmp);
+    add_scaled(w_buf, t_tmp[0..n1], 0, 1.0);
+    n2 := synth_render_hinge_tine(note_hz(.d5), 0.58, tine_tau, null, BANK_RATE, t_tmp);
+    add_scaled(w_buf, t_tmp[0..n2], frames_for_s(0.022), 1.0);
+    apply_dc_and_edges(w_buf, 0.0015, 0.022);
+    normalize_peak(w_buf, 0.66);
+    if !write_wav_checked("starline_weld.wav", w_buf, MAX_PEAK_SAMPLE) return false;
+
+    open_nat := synth_hinge_open_frames(BANK_RATE);
+    open_raw := context.allocator.alloc(f32, open_nat);
+    defer context.allocator.free(open_raw);
+    _ = synth_render_hinge_open_chord(BANK_RATE, open_raw);
+    sum_n := math.min(open_nat, frames_for_s(2.40));
+    sum_buf := context.allocator.alloc(f32, sum_n);
+    defer context.allocator.free(sum_buf);
+    for i in 0..sum_n { sum_buf[i] = open_raw[i]; }
+    apply_dc_and_edges(sum_buf, 0.001, 0.035);
+    normalize_peak(sum_buf, 0.74);
+    if !write_wav_checked("summit_chord.wav", sum_buf, MAX_PEAK_SAMPLE) return false;
+
+    fn := frames_for_s(1.65);
+    f_buf := context.allocator.alloc(f32, fn);
+    defer context.allocator.free(f_buf);
+    for *s in f_buf { s.* = 0.0; }
+    for note, k in FINALE_ARP, 0.. {
+        start_s := 0.070 * (k as f64);
+        start := frames_for_s(start_s);
+        rem_s := 1.63 - start_s;
+        hz := note_hz(note);
+        add_harp_note(f_buf, start, hz, 0.85 + 0.03 * (k as f64), rem_s);
+        tn := synth_render_hinge_tine(hz, 0.42, 0.24, null, BANK_RATE, t_tmp);
+        add_scaled(f_buf, t_tmp[0..tn], start, 0.55);
+    }
+    apply_dc_and_edges(f_buf, 0.0015, 0.030);
+    normalize_peak(f_buf, 0.76);
+    if !write_wav_checked("finale_arp.wav", f_buf, MAX_PEAK_SAMPLE) return false;
+
+    sn := frames_for_s(0.95);
+    s_buf := context.allocator.alloc(f32, sn);
+    defer context.allocator.free(s_buf);
+    for *s in s_buf { s.* = 0.0; }
+    bell_notes : [3]Note = .[ .g4, .b4, .d5 ];
+    for note, k in bell_notes, 0.. {
+        add_bell_note(s_buf, frames_for_s(0.012 * (k as f64)), note_hz(note), 1.0 - 0.08 * (k as f64), 0.93 - 0.012 * (k as f64));
+    }
+    apply_dc_and_edges(s_buf, 0.0015, 0.024);
+    normalize_peak(s_buf, 0.74);
+    write_wav_checked("seal_ignite.wav", s_buf, MAX_PEAK_SAMPLE)
+}
+
+main :: () -> i32 {
+    print("Rendering 39 G-major board cues at {} Hz mono s16...\n", BANK_RATE);
+    if !render_ladders() return 1;
+    if !render_cadences() return 1;
+    if !render_foresight() return 1;
+    if !render_ricochets() return 1;
+    if !render_dew() return 1;
+    if !render_clover() return 1;
+    if !render_quartz_light() return 1;
+    if !render_geodes() return 1;
+    if !render_summit_and_hero() return 1;
+    print("All 39 cues rendered and verified <= {} (0.92 FS).\n", MAX_PEAK_SAMPLE);
+    0
+}

@@ -1,0 +1,472 @@
+// Deterministic music-box comb, page breath, ducking, haptics, and M3TE_HINGE_LOG state machine.
+
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "src/platform/hinge.sx";
+@import "scale.sx";
+@import "synth.sx";
+@import "audio.sx";
+@import "conductor.sx";
+@import "haptics.sx";
+
+HINGE_DETENT_COUNT             :: 5;
+HINGE_DETENT_REARM_RAD         :f32: 0.07;
+HINGE_NOTE_MIN_GAP_S           :f32: 0.060;
+HINGE_NOTE_MAX_AGE_S           :f32: 0.120;
+HINGE_FLUTTER_WINDOW_S         :f32: 2.0;
+HINGE_FLUTTER_MAX_CROSSES      :: 3;
+HINGE_FLUTTER_SILENCE_S        :f32: 2.0;
+HINGE_LANDMARK_COOLDOWN_S      :f32: 1.2;
+HINGE_HAPTIC_DETENT_COOLDOWN_S :f32: 0.080;
+HINGE_DUCK_TARGET_DB           :f32: 3.0;
+HINGE_DUCK_ENERGY_THRESH       :f32: 0.1;
+HINGE_DUCK_ATTACK_TAU_S        :f32: 0.080;
+HINGE_DUCK_RELEASE_TAU_S       :f32: 0.400;
+HINGE_BREATH_ATTACK_TAU_S      :f32: 0.030;
+HINGE_BREATH_RELEASE_TAU_S     :f32: 0.200;
+HINGE_TINE_VOICE_WINDOW_S      :f32: 0.76;
+HINGE_OPEN_VOICE_WINDOW_S      :f32: 0.90;
+HINGE_CLOSED_VOICE_WINDOW_S    :f32: 0.50;
+HINGE_LOG_CAP                  :: 512;
+
+private HINGE_QUEUE_CAP        :: 8;
+private HINGE_FLUTTER_RING_CAP :: 8;
+private HINGE_TIME_EPS         :f32: 0.000001;
+
+HINGE_DETENT_ANGLES : [HINGE_DETENT_COUNT]f32 : .[
+    (math.PI / 6.0) as f32,
+    (math.PI / 3.0) as f32,
+    (math.PI / 2.0) as f32,
+    (2.0 * math.PI / 3.0) as f32,
+    (5.0 * math.PI / 6.0) as f32,
+];
+
+private build_hinge_detent_freqs :: () -> [HINGE_DETENT_COUNT]f32 {
+    notes : [HINGE_DETENT_COUNT]Note = .[ .g4, .b4, .d5, .g5, .b5 ];
+    out : [HINGE_DETENT_COUNT]f32;
+    for n, i in notes, 0.. { out[i] = note_hz(n); }
+    out
+}
+
+HINGE_DETENT_FREQS : [HINGE_DETENT_COUNT]f32 : @run build_hinge_detent_freqs();
+
+HINGE_DETENT_NOTES : [HINGE_DETENT_COUNT]string : .[
+    "G4",
+    "B4",
+    "D5",
+    "G5",
+    "B5",
+];
+
+HingeAudioEventKind :: enum {
+    tine;
+    open_chord;
+    close_chord;
+    haptic_detent;
+    haptic_open;
+    haptic_close;
+}
+
+impl Default for HingeAudioEventKind {
+    default :: (self: *HingeAudioEventKind) { self.* = .tine; }
+}
+
+hinge_event_kind_name :: (kind: HingeAudioEventKind) -> string {
+    match kind {
+        case .tine:          "tine";
+        case .open_chord:    "open_chord";
+        case .close_chord:   "close_chord";
+        case .haptic_detent: "haptic_detent";
+        case .haptic_open:   "haptic_open";
+        case .haptic_close:  "haptic_close";
+    }
+}
+
+HingeAudioEvent :: struct {
+    time:      f32;
+    kind:      HingeAudioEventKind = .tine;
+    note:      string;
+    freq_hz:   f32;
+    gain:      f32;
+    sharpness: f32;
+}
+
+private DetentState :: struct {
+    armed:          bool;
+    cross_times:    [HINGE_FLUTTER_RING_CAP]?f32;
+    cross_head:     i64;
+    silenced_until: ?f32 = null;
+}
+
+private QueuedTine :: struct {
+    detent_idx:  i64;
+    enqueued_at: f32;
+    gain:        f32;
+}
+
+HingeAudioController :: struct {
+    time:                   f32;
+    prev_theta:             ?f32 = null;
+    prev_status:            ?HingeStatus = null;
+    detents:                [HINGE_DETENT_COUNT]DetentState;
+    queue:                  [HINGE_QUEUE_CAP]QueuedTine;
+    queue_head:             i64;
+    queue_len:              i64;
+    last_note_time:         ?f32 = null;
+    last_open_time:         ?f32 = null;
+    last_close_time:        ?f32 = null;
+    last_haptic_detent_time: ?f32 = null;
+    voice_end_times:        [HINGE_MAX_VOICES]?f32;
+    duck_db:                f32;
+    music_duck_linear:      f32 = 1.0;
+    breath_gain:            f32;
+    breath_center_hz:       f32 = 700.0;
+    log_events:             [HINGE_LOG_CAP]HingeAudioEvent;
+    log_head:               i64;
+    log_count:              i64;
+    log_total:              i64;
+
+    reset :: (self: *HingeAudioController) {
+        self.* = HingeAudioController{};
+    }
+
+    event_at :: (self: *HingeAudioController, idx: i64) -> ?HingeAudioEvent {
+        if idx < 0 or idx >= self.log_count return null;
+        self.log_events[(self.log_head + idx) % HINGE_LOG_CAP]
+    }
+
+    active_voices :: (self: *HingeAudioController) -> i64 {
+        n : i64 = 0;
+        for end_opt in self.voice_end_times {
+            if end_t := end_opt {
+                if end_t > self.time { n += 1; }
+            }
+        }
+        n
+    }
+
+    step :: (
+        self: *HingeAudioController,
+        dt: f32,
+        theta: f32,
+        omega: f32,
+        energy: f32,
+        status: HingeStatus,
+        sfx_on: bool,
+        haptics_on: bool,
+        reduce_motion: bool,
+        emit_hardware: bool,
+    ) {
+        step_dt := math.max(dt, 0.0 as f32);
+        self.time += step_dt;
+        hinge_retire_voices(self);
+
+        omega_abs := math.abs(omega);
+        was_audio_idle := self.duck_db == 0.0 and self.breath_gain == 0.0;
+
+        target_duck_db : f32 = if sfx_on and !reduce_motion and status != .unknown and energy > HINGE_DUCK_ENERGY_THRESH
+            then HINGE_DUCK_TARGET_DB
+            else 0.0;
+        if step_dt > 0.0 {
+            duck_tau := if target_duck_db > self.duck_db then HINGE_DUCK_ATTACK_TAU_S else HINGE_DUCK_RELEASE_TAU_S;
+            self.duck_db += (target_duck_db - self.duck_db) * (1.0 - math.exp(-step_dt / duck_tau));
+            if target_duck_db == 0.0 and self.duck_db < 1e-5 { self.duck_db = 0.0; }
+        }
+        self.music_duck_linear = math.pow(10.0 as f32, -self.duck_db / 20.0);
+
+        target_breath : f32 = if sfx_on and !reduce_motion and status != .unknown
+            then (PAGE_BREATH_MAX_GAIN as f32) * math.clamp(omega_abs / 5.0, 0.0 as f32, 1.0 as f32)
+            else 0.0;
+        if step_dt > 0.0 {
+            b_tau := if target_breath > self.breath_gain then HINGE_BREATH_ATTACK_TAU_S else HINGE_BREATH_RELEASE_TAU_S;
+            self.breath_gain += (target_breath - self.breath_gain) * (1.0 - math.exp(-step_dt / b_tau));
+            if target_breath == 0.0 and self.breath_gain < 1e-5 { self.breath_gain = 0.0; }
+        }
+        self.breath_center_hz = 700.0 + 1900.0 * math.clamp(theta / (math.PI as f32), 0.0 as f32, 1.0 as f32);
+
+        if emit_hardware {
+            if !(status == .unknown and was_audio_idle and self.duck_db == 0.0 and self.breath_gain == 0.0) {
+                if g_conductor != null {
+                    g_conductor.set_hinge_duck(self.music_duck_linear);
+                }
+                hw_breath_omega : f32 = 0.0;
+                if sfx_on and !reduce_motion and status != .unknown {
+                    inline if @host.os == .ios {
+                        hw_breath_omega = 5.0 * (self.breath_gain / (PAGE_BREATH_MAX_GAIN as f32));
+                    } else {
+                        hw_breath_omega = omega_abs;
+                    }
+                }
+                audio_set_page_breath(theta, hw_breath_omega);
+            }
+            haptic_tick(step_dt);
+        }
+
+        if status == .unknown {
+            hinge_clear_queue(self);
+            self.prev_theta = null;
+            self.prev_status = .unknown;
+            return;
+        }
+
+        // First active observation seeds angle, status, and detent arming without emitting startup events.
+        p_theta := self.prev_theta ?? {
+            self.prev_theta = theta;
+            self.prev_status = status;
+            for i in 0..HINGE_DETENT_COUNT {
+                self.detents[i].armed = math.abs(theta - HINGE_DETENT_ANGLES[i]) >= HINGE_DETENT_REARM_RAD;
+            }
+            return;
+        };
+        p_status := self.prev_status ?? HingeStatus.unknown;
+
+        if reduce_motion {
+            hinge_clear_queue(self);
+        } else {
+            if !sfx_on { hinge_clear_queue(self); }
+
+            if theta > p_theta {
+                for i in 0..HINGE_DETENT_COUNT {
+                    ang := HINGE_DETENT_ANGLES[i];
+                    if self.detents[i].armed and p_theta < ang and theta >= ang {
+                        hinge_on_detent_crossed(self, i, omega_abs, sfx_on, haptics_on, emit_hardware);
+                    }
+                }
+            } else if theta < p_theta {
+                i := HINGE_DETENT_COUNT - 1;
+                while i >= 0 {
+                    ang := HINGE_DETENT_ANGLES[i];
+                    if self.detents[i].armed and p_theta > ang and theta <= ang {
+                        hinge_on_detent_crossed(self, i, omega_abs, sfx_on, haptics_on, emit_hardware);
+                    }
+                    i -= 1;
+                }
+            }
+
+            for i in 0..HINGE_DETENT_COUNT {
+                if !self.detents[i].armed and math.abs(theta - HINGE_DETENT_ANGLES[i]) >= HINGE_DETENT_REARM_RAD {
+                    self.detents[i].armed = true;
+                }
+            }
+
+            if sfx_on {
+                while self.queue_len > 0 {
+                    q := self.queue[self.queue_head];
+                    if (self.time - q.enqueued_at) > HINGE_NOTE_MAX_AGE_S + HINGE_TIME_EPS {
+                        hinge_pop_queue(self);
+                        continue;
+                    }
+                    if !cooldown_elapsed(self.last_note_time, self.time, HINGE_NOTE_MIN_GAP_S) break;
+                    if !hinge_try_alloc_voice(self, self.time + HINGE_TINE_VOICE_WINDOW_S, false) break;
+                    hinge_pop_queue(self);
+                    freq := HINGE_DETENT_FREQS[q.detent_idx];
+                    hinge_record_event(self, .tine, HINGE_DETENT_NOTES[q.detent_idx], freq, q.gain, 0.0);
+                    if emit_hardware { audio_play_hinge_tine(freq, q.gain, HINGE_TINE_DECAY_TAU_S); }
+                    self.last_note_time = self.time;
+                    break;
+                }
+            }
+        }
+
+        if status == .fully_open and p_status != .fully_open and p_status != .unknown {
+            if cooldown_elapsed(self.last_open_time, self.time, HINGE_LANDMARK_COOLDOWN_S) {
+                fired := false;
+                if sfx_on {
+                    _ = hinge_try_alloc_voice(self, self.time + HINGE_OPEN_VOICE_WINDOW_S, true);
+                    hinge_record_event(self, .open_chord, "D6+Gmaj", note_hz(.d6), HINGE_OPEN_GAIN, 0.0);
+                    if emit_hardware { audio_play_hinge_open(); }
+                    fired = true;
+                }
+                if haptics_on {
+                    hinge_record_event(self, .haptic_open, "open", 0.0, 0.70, 0.35);
+                    if emit_hardware { haptic_hinge_open(); }
+                    fired = true;
+                }
+                if fired { self.last_open_time = self.time; }
+            }
+        } else if status == .closed and p_status != .closed and p_status != .unknown {
+            if cooldown_elapsed(self.last_close_time, self.time, HINGE_LANDMARK_COOLDOWN_S) {
+                fired := false;
+                if sfx_on {
+                    _ = hinge_try_alloc_voice(self, self.time + HINGE_CLOSED_VOICE_WINDOW_S, true);
+                    hinge_record_event(self, .close_chord, "G3+D4", note_hz(.g3), HINGE_CLOSED_GAIN, 0.0);
+                    if emit_hardware { audio_play_hinge_close(); }
+                    fired = true;
+                }
+                if haptics_on {
+                    hinge_record_event(self, .haptic_close, "close", 0.0, 0.55, 0.10);
+                    if emit_hardware { haptic_hinge_close(); }
+                    fired = true;
+                }
+                if fired { self.last_close_time = self.time; }
+            }
+        }
+
+        self.prev_theta = theta;
+        self.prev_status = status;
+    }
+}
+
+private hinge_record_event :: (self: *HingeAudioController, kind: HingeAudioEventKind, note: string, freq_hz: f32, gain: f32, sharpness: f32) {
+    idx := (self.log_head + self.log_count) % HINGE_LOG_CAP;
+    self.log_events[idx] = .{
+        time      = self.time,
+        kind      = kind,
+        note      = note,
+        freq_hz   = freq_hz,
+        gain      = gain,
+        sharpness = sharpness,
+    };
+    if self.log_count < HINGE_LOG_CAP {
+        self.log_count += 1;
+    } else {
+        self.log_head = (self.log_head + 1) % HINGE_LOG_CAP;
+    }
+    self.log_total += 1;
+}
+
+private hinge_retire_voices :: (self: *HingeAudioController) {
+    for *slot in self.voice_end_times {
+        if end_t := slot.* {
+            if end_t <= self.time { slot.* = null; }
+        }
+    }
+}
+
+private hinge_try_alloc_voice :: (self: *HingeAudioController, end_time: f32, steal_oldest: bool) -> bool {
+    for *slot in self.voice_end_times {
+        if slot.* == null {
+            slot.* = end_time;
+            return true;
+        }
+    }
+    if !steal_oldest return false;
+    oldest_idx : i64 = 0;
+    oldest_end := self.voice_end_times[0] ?? end_time;
+    for i in 1..HINGE_MAX_VOICES {
+        if t := self.voice_end_times[i] {
+            if t < oldest_end {
+                oldest_end = t;
+                oldest_idx = i;
+            }
+        }
+    }
+    self.voice_end_times[oldest_idx] = end_time;
+    true
+}
+
+private hinge_clear_queue :: (self: *HingeAudioController) {
+    self.queue_head = 0;
+    self.queue_len = 0;
+}
+
+private hinge_push_queue :: (self: *HingeAudioController, item: QueuedTine) {
+    if self.queue_len == HINGE_QUEUE_CAP {
+        self.queue_head = (self.queue_head + 1) % HINGE_QUEUE_CAP;
+        self.queue_len -= 1;
+    }
+    tail := (self.queue_head + self.queue_len) % HINGE_QUEUE_CAP;
+    self.queue[tail] = item;
+    self.queue_len += 1;
+}
+
+private hinge_pop_queue :: (self: *HingeAudioController) {
+    if self.queue_len <= 0 return;
+    self.queue_head = (self.queue_head + 1) % HINGE_QUEUE_CAP;
+    self.queue_len -= 1;
+}
+
+private hinge_detent_allow_sound :: (d: *DetentState, now: f32) -> bool {
+    if su := d.silenced_until {
+        if now < su return false;
+        d.silenced_until = null;
+        for *ts in d.cross_times { ts.* = null; }
+        d.cross_head = 0;
+    }
+    d.cross_times[d.cross_head] = now;
+    d.cross_head = (d.cross_head + 1) % HINGE_FLUTTER_RING_CAP;
+    recent : i64 = 0;
+    for ts_opt in d.cross_times {
+        if ts := ts_opt {
+            if (now - ts) <= HINGE_FLUTTER_WINDOW_S + HINGE_TIME_EPS {
+                recent += 1;
+            }
+        }
+    }
+    if recent > HINGE_FLUTTER_MAX_CROSSES {
+        d.silenced_until = now + HINGE_FLUTTER_SILENCE_S;
+        return false;
+    }
+    true
+}
+
+private cooldown_elapsed :: (last_t: ?f32, now: f32, cooldown: f32) -> bool {
+    if t0 := last_t { return (now - t0) >= cooldown - HINGE_TIME_EPS; }
+    true
+}
+
+private hinge_on_detent_crossed :: (
+    self: *HingeAudioController,
+    idx: i64,
+    omega_abs: f32,
+    sfx_on: bool,
+    haptics_on: bool,
+    emit_hardware: bool,
+) {
+    self.detents[idx].armed = false;
+    if sfx_on and hinge_detent_allow_sound(*self.detents[idx], self.time) {
+        gain := 0.10 + 0.14 * math.clamp(omega_abs / 4.0, 0.0 as f32, 1.0 as f32);
+        hinge_push_queue(self, .{ detent_idx = idx, enqueued_at = self.time, gain = gain });
+    }
+    if haptics_on and cooldown_elapsed(self.last_haptic_detent_time, self.time, HINGE_HAPTIC_DETENT_COOLDOWN_S) {
+        h_gain := 0.30 + 0.25 * math.clamp(omega_abs / 4.0, 0.0 as f32, 1.0 as f32);
+        hinge_record_event(self, .haptic_detent, HINGE_DETENT_NOTES[idx], 0.0, h_gain, 0.55);
+        if emit_hardware { haptic_hinge_detent(omega_abs); }
+        self.last_haptic_detent_time = self.time;
+    }
+}
+
+// Returned string is owned by the caller via context.allocator.
+format_hinge_log :: ufcs (self: *HingeAudioController) -> string {
+    sb := StringBuilder.init();
+    for i in 0..self.log_count {
+        ev := self.log_events[(self.log_head + i) % HINGE_LOG_CAP];
+        sb.write("t=");
+        sb.writeFixed(ev.time, 4);
+        sb.write(" kind=");
+        sb.write(hinge_event_kind_name(ev.kind));
+        sb.write(" note=");
+        sb.write(ev.note);
+        sb.write(" freq=");
+        sb.writeFixed(ev.freq_hz, 2);
+        sb.write(" gain=");
+        sb.writeFixed(ev.gain, 3);
+        sb.write("\n");
+    }
+    sb.flush();
+    sb.finish()
+}
+
+flush_hinge_log :: ufcs (self: *HingeAudioController, path: string) -> bool {
+    if path.len == 0 return false;
+    inline if @host.os == .wasm {
+        return false;
+    } else {
+        last_slash : ?i64 = null;
+        for i in 0..path.len {
+            if path[i] == '/' { last_slash = i; }
+        }
+        if slash := last_slash {
+            if slash > 0 {
+                fs.createDirAll(path[0..slash]) catch {};
+            }
+        }
+        text := self.format_hinge_log();
+        defer context.allocator.free(text);
+        f := fs.openFile(path, .write) catch return false;
+        ok := true;
+        f.writeAll(text) catch { ok = false; };
+        f.close();
+        ok
+    }
+}

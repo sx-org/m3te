@@ -1,0 +1,260 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/test.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "src/platform/gyro.sx";
+@import "src/game/levels.sx";
+@import "src/game/map_perspective.sx";
+@import "src/game/map_cutouts_data.sx";
+@import "src/game/map_cutouts.sx";
+
+@test("cutout table spans all five biomes with valid source boxes, atlas UVs, and back-to-front order") {
+    zone_counts : [5]i64 = .[0, 0, 0, 0, 0];
+
+    for i in 0..MAP_CUTOUT_COUNT {
+        c := MAP_CUTOUTS[i];
+        try test.expect(c.u0 >= 0.0 and c.u1 <= 1.0 and c.u1 > c.u0);
+        try test.expect(c.v0 >= 0.0 and c.v1 <= 1.0 and c.v1 > c.v0);
+        try test.expect(c.v_base > c.v0 and c.v_base <= c.v1);
+        try test.expect(c.au0 >= 0.0 and c.au1 <= 1.0 and c.au1 > c.au0);
+        try test.expect(c.av0 >= 0.0 and c.av1 <= 1.0 and c.av1 > c.av0);
+        try test.expect(c.sh_u0 >= 0.0 and c.sh_u1 <= 1.0 and c.sh_u1 > c.sh_u0);
+        try test.expect(c.sh_v0 >= 0.0 and c.sh_v1 <= 1.0 and c.sh_v1 > c.sh_v0);
+        try test.expect(c.ed_u0 >= 0.0 and c.ed_u1 <= 1.0 and c.ed_u1 > c.ed_u0);
+        try test.expect(c.ed_v0 >= 0.0 and c.ed_v1 <= 1.0 and c.ed_v1 > c.ed_v0);
+        if i > 0 {
+            try test.expect(c.v_base >= MAP_CUTOUTS[i - 1].v_base);
+        }
+
+        zone_idx := match c.zone {
+            case .dewdrop_shore:  0;
+            case .clover_glade:   1;
+            case .amethyst_grove: 2;
+            case .ruby_cliffs:    3;
+            case .star_summit:    4;
+        };
+        zone_counts[zone_idx] += 1;
+    }
+
+    for z in 0..5 {
+        try test.expect(zone_counts[z] >= 5);
+    }
+}
+
+@test("upright portrait renders cutouts at exact 1-to-1 map alignment with zero lift or shadow overhead") {
+    w : f32 = 393.0;
+    h : f32 = 852.0;
+    col_x : f32 = -23.5;
+    col_w : f32 = w * 1.12;
+    art_h : f32 = col_w * 4.85;
+    art_y : f32 = h * 0.5 - 0.52 * art_h;
+
+    st := MapPerspectiveState{};
+    st.tick(1.0 / 60.0, w, h, MotionSample{ g2 = .{ x = 0.0, y = 1.0 }, gz = 0.12, active = true }, false);
+    cam := st.camera(col_x, col_w, h);
+    try test.expect(!cam.active);
+
+    for i in 0..MAP_CUTOUT_COUNT {
+        prop := MAP_CUTOUTS[i];
+        pose := map_cutout_pose(prop, *cam, col_x, col_w, art_y, art_h, 0.5, false);
+        try test.expect(pose.visible);
+        try test.expectEqual(pose.lift_t, 0.0 as f32);
+        try test.expectEqual(pose.lean_shear, 0.0 as f32);
+        try test.expectEqual(pose.shadow_h, 0.0 as f32);
+        try test.expectApproxEqual(pose.base_screen.x, col_x + 0.5 * (prop.u0 + prop.u1) * col_w, 1e-4 as f32);
+        try test.expectApproxEqual(pose.base_screen.y, art_y + prop.v_base * art_h, 1e-4 as f32);
+        try test.expectApproxEqual(pose.top_y, art_y + prop.v0 * art_h, 1e-4 as f32);
+        try test.expectApproxEqual(pose.bot_y, art_y + prop.v1 * art_h, 1e-4 as f32);
+        try test.expectApproxEqual(pose.w_scr, (prop.u1 - prop.u0) * col_w, 1e-4 as f32);
+    }
+
+    tree := RenderTree.init();
+    defer tree.deinit();
+    rc := RenderContext.init(*tree);
+    draw_map_cutouts(*rc, *cam, 7, col_x, col_w, art_y, art_h, 0.0, h, 1.0, 0.5, false);
+    // Flat upright portrait emits 1 single image quad per visible cutout (no shadow or paper-edge nodes).
+    vis_count : i64 = 0;
+    for i in 0..MAP_CUTOUT_COUNT {
+        p := map_cutout_pose(MAP_CUTOUTS[i], *cam, col_x, col_w, art_y, art_h, 0.5, false);
+        if p.visible and p.bot_y >= -40.0 and p.top_y <= h + 60.0 {
+            vis_count += 1;
+        }
+    }
+    try test.expect(vis_count >= 4);
+    try test.expectEqual(tree.nodes.len, vis_count);
+    for node in tree.nodes {
+        try test.expectEqual(node.type, .image);
+        try test.expectEqual(node.textureId, 7 as u32);
+    }
+}
+
+@test("forward portrait tilt and landscape lift cutouts with anchored roots, cast shadows, and roll lean") {
+    w_p : f32 = 393.0;
+    h_p : f32 = 852.0;
+    col_x_p : f32 = -23.5;
+    col_w_p : f32 = w_p * 1.12;
+    art_h_p : f32 = col_w_p * 4.85;
+    dt : f32 = 1.0 / 60.0;
+
+    // Portrait forward tilt lifts cutouts smoothly off the inclined map!
+    st_port := MapPerspectiveState{};
+    m_fwd := MotionSample{ g2 = .{ x = 0.45, y = 0.45 }, gz = 0.84, active = true };
+    for _ in 0..90 {
+        st_port.tick(dt, w_p, h_p, m_fwd, false);
+    }
+    cam_port := st_port.camera(col_x_p, col_w_p, h_p);
+    try test.expect(cam_port.active);
+
+    // Pick foreground Amethyst tree (in zone 3).
+    tree_idx : i64 = 0;
+    for i in 0..MAP_CUTOUT_COUNT {
+        if MAP_CUTOUTS[i].zone == .amethyst_grove and MAP_CUTOUTS[i].wind_amp > 0.018 {
+            tree_idx = i;
+            break;
+        }
+    }
+    prop := MAP_CUTOUTS[tree_idx];
+    art_y_p := cam_port.pivot_y - prop.v_base * art_h_p;
+    pose_p := map_cutout_pose(prop, *cam_port, col_x_p, col_w_p, art_y_p, art_h_p, 0.0, true);
+    try test.expect(pose_p.visible);
+    try test.expect(pose_p.lift_t > 0.8);
+    try test.expect(pose_p.stand_mult > 1.05);
+    try test.expect(pose_p.shadow_h > 10.0);
+    try test.expect(pose_p.lean_shear > 0.05);
+
+    // Base stays mathematically locked to the projected map ground coordinate (including overscan)!
+    tex_w := cam_port.col_w * cam_port.overscan;
+    tex_x0 := cam_port.col_x + 0.5 * (cam_port.col_w - tex_w);
+    exp_ground := cam_port.project(Point{
+        x = tex_x0 + 0.5 * (prop.u0 + prop.u1) * tex_w,
+        y = art_y_p + prop.v_base * art_h_p,
+    }, 0.0);
+    try test.expectApproxEqual(pose_p.base_screen.x, exp_ground.pos.x, 1e-4 as f32);
+    try test.expectApproxEqual(pose_p.base_screen.y, exp_ground.pos.y, 1e-4 as f32);
+
+    // Sensor roll drives lean_shear monotonically across negative -> neutral -> positive in landscape!
+    w_l : f32 = 852.0;
+    h_l : f32 = 393.0;
+    col_x_l : f32 = 0.0;
+    col_w_l : f32 = w_l;
+    art_h_l : f32 = 3000.0;
+
+    roll_inputs : [5]f32 = .[-0.6, -0.25, 0.0, 0.25, 0.6];
+    prev_lean : f32 = -2.0;
+    for ri in 0..5 {
+        st_r := MapPerspectiveState{};
+        m := MotionSample{ g2 = .{ x = roll_inputs[ri], y = 0.5 }, gz = 0.42, active = true };
+        for _ in 0..90 {
+            st_r.tick(dt, w_l, h_l, m, false);
+        }
+        cam_r := st_r.camera(col_x_l, col_w_l, h_l);
+        art_y := cam_r.pivot_y - prop.v_base * art_h_l;
+        pose := map_cutout_pose(prop, *cam_r, col_x_l, col_w_l, art_y, art_h_l, 0.0, true);
+        try test.expect(pose.visible);
+        if ri > 0 {
+            try test.expect(pose.lean_shear > prev_lean + 0.025);
+        }
+        prev_lean = pose.lean_shear;
+    }
+
+    // Reduce motion freezes breeze sway on trees/corals.
+    st_sw := MapPerspectiveState{};
+    st_sw.tick(dt, w_l, h_l, MotionSample{}, false);
+    cam_sw := st_sw.camera(col_x_l, col_w_l, h_l);
+    art_y_sw := cam_sw.pivot_y - prop.v_base * art_h_l;
+    t0_live := map_cutout_pose(prop, *cam_sw, col_x_l, col_w_l, art_y_sw, art_h_l, 0.0, false);
+    t1_live := map_cutout_pose(prop, *cam_sw, col_x_l, col_w_l, art_y_sw, art_h_l, 1.35, false);
+    try test.expect(math.abs(t1_live.lean_shear - t0_live.lean_shear) > 0.008);
+    t0_rm := map_cutout_pose(prop, *cam_sw, col_x_l, col_w_l, art_y_sw, art_h_l, 0.0, true);
+    t1_rm := map_cutout_pose(prop, *cam_sw, col_x_l, col_w_l, art_y_sw, art_h_l, 1.35, true);
+    try test.expectEqual(t0_rm.lean_shear, t1_rm.lean_shear);
+}
+
+@test("draw_map_cutouts batches all visible cutouts, shadows, and paper rims onto one texture without leaks") {
+    w : f32 = 852.0;
+    h : f32 = 393.0;
+    col_x : f32 = 0.0;
+    col_w : f32 = w;
+    art_h : f32 = 3000.0;
+    dt : f32 = 1.0 / 60.0;
+
+    st := MapPerspectiveState{};
+    m := MotionSample{ g2 = .{ x = 0.4, y = 0.5 }, gz = 0.72, active = true };
+    for _ in 0..60 {
+        st.tick(dt, w, h, m, false);
+    }
+    cam := st.camera(col_x, col_w, h);
+    try test.expect(cam.active);
+
+    scroll_vs : [5]f32 = .[0.08, 0.42, 0.56, 0.74, 0.88];
+    for si in 0..5 {
+        art_y := cam.pivot_y - scroll_vs[si] * art_h;
+        tree := RenderTree.init();
+        defer tree.deinit();
+        rc := RenderContext.init(*tree);
+        draw_map_cutouts(*rc, *cam, 42, col_x, col_w, art_y, art_h, 0.0, h, 1.0, (si as f32) * 0.5, false);
+        img_n : i64 = 0;
+        for node in tree.nodes {
+            if node.type == .image {
+                try test.expectEqual(node.textureId, 42 as u32);
+                img_n += 1;
+            }
+        }
+        try test.expect(img_n > 15);
+    }
+
+    // Off-screen scroll band culls cleanly to zero nodes.
+    tree_off := RenderTree.init();
+    defer tree_off.deinit();
+    rc_off := RenderContext.init(*tree_off);
+    draw_map_cutouts(*rc_off, *cam, 42, col_x, col_w, -art_h * 3.0, art_h, 0.0, h, 1.0, 0.0, true);
+    try test.expectEqual(tree_off.nodes.len, 0);
+}
+
+@test("panoramic cutouts align to 2688px wings, cull outer wings in portrait, and reveal both flanks in landscape") {
+    // Verify cutouts populate left wing (u < 0.35), center corridor (0.35..0.65), and right wing (u > 0.65).
+    left_n : i64 = 0;
+    center_n : i64 = 0;
+    right_n : i64 = 0;
+    for i in 0..MAP_CUTOUT_COUNT {
+        uc := 0.5 * (MAP_CUTOUTS[i].u0 + MAP_CUTOUTS[i].u1);
+        if uc < 0.35 {
+            left_n += 1;
+        } else if uc > 0.65 {
+            right_n += 1;
+        } else {
+            center_n += 1;
+        }
+    }
+    try test.expect(left_n >= 8);
+    try test.expect(center_n >= 20);
+    try test.expect(right_n >= 5);
+
+    // Pixel 7 Pro landscape (891x411) with full panoramic camera reveals wing cutouts on both flanks with 1.0 overscan.
+    scale_s : f32 = 411.0 / 402.0;
+    trail_w : f32 = 402.0 * scale_s * 1.12;
+    pano_w : f32 = trail_w * (2688.0 / 768.0);
+    pano_x : f32 = 891.0 * 0.5 - pano_w * 0.5;
+    art_h : f32 = trail_w * 4.85;
+
+    st := MapPerspectiveState{};
+    st.tick(1.0 / 60.0, 891.0, 411.0, MotionSample{}, false);
+    cam := st.camera(0.0, 891.0, 411.0, 0.0, pano_x, pano_w);
+    try test.expect(cam.active);
+    try test.expectEqual(cam.overscan, 1.0 as f32);
+
+    // Scroll to Amethyst Grove (v ~ 0.55) where left & right crystal trees flank the center trail.
+    art_y := cam.pivot_y - 0.55 * art_h;
+    seen_left_flank := false;
+    seen_right_flank := false;
+    for i in 0..MAP_CUTOUT_COUNT {
+        prop := MAP_CUTOUTS[i];
+        pose := map_cutout_pose(prop, *cam, 0.0, 891.0, art_y, art_h, 0.0, true, 0.0, 0.0, 0.0, pano_x, pano_w);
+        if !pose.visible or pose.bot_y < 0.0 or pose.top_y > 411.0 continue;
+        if pose.base_screen.x > 0.0 and pose.base_screen.x < 240.0 { seen_left_flank = true; }
+        if pose.base_screen.x > 650.0 and pose.base_screen.x < 891.0 { seen_right_flank = true; }
+    }
+    try test.expect(seen_left_flank);
+    try test.expect(seen_right_flank);
+}

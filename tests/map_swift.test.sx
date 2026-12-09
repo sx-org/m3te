@@ -1,0 +1,404 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/test.sx";
+@import "modules/gpu/types.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "src/game/levels.sx";
+@import "src/game/swift3d.sx";
+@import "src/game/sparrow_sim.sx";
+@import "src/game/map_swift.sx";
+
+private make_test_nodes :: (pts: *[LEVEL_COUNT]Point, radii: *[LEVEL_COUNT]f32) {
+    for i in 0..LEVEL_COUNT {
+        pts[i] = Point{
+            x = 200.0 + math.sin((i as f32) * 0.9) * 65.0,
+            y = 760.0 - (i as f32) * 44.0,
+        };
+        radii[i] = 28.0;
+    }
+}
+
+@test("46-sparrow world map spawns 45 level sparrows plus Black Pioneer and renders in chunked GPU passes") {
+    pts : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    make_test_nodes(*pts, *radii);
+
+    stars : [LEVEL_COUNT]u8;
+    for i in 0..LEVEL_COUNT { stars[i] = 3; }
+
+    sin := MapSwiftInput{
+        node_pts = *pts,
+        node_radii = *radii,
+        level_stars = stars,
+        focused_level = 15,
+        frontier = 15,
+        all_cleared = true,
+        scale_s = 1.0,
+        clock = 0.0,
+        unlocked = LEVEL_COUNT,
+    };
+
+    sw := MapSwift{};
+    for step in 0..40 {
+        sin.clock = (step as f32) * (1.0 / 60.0);
+        _ = sw.tick(*sin, 0.0, 1.0 / 60.0);
+    }
+    try test.expectEqual(sw.active_level_sparrow_count(), 45);
+    try test.expectEqual(sw.total_world_sparrows(), 46);
+
+    bank := SwiftMeshBank{};
+    swift_build_template(*bank);
+    bank.uploaded = true;
+    palette : [GPU_MAX_BONES]BoneMatrix = ---;
+    map_live := false;
+
+    tree := RenderTree.init();
+    defer tree.deinit();
+    rc := RenderContext.init(*tree);
+    frame := map_swift_frame(*sin, *sw);
+    mask := Frame.make(0.0, 0.0, 402.0, 874.0);
+    map_swift_draw(*rc, *sin, *frame, 402.0, 874.0, mask, Point.zero(),
+        *bank, *palette, true, *map_live, false, *sw, null, null, 0);
+
+    try test.expect(map_live);
+    pal_nodes : i64 = 0;
+    mesh_nodes : i64 = 0;
+    for n in tree.nodes {
+        if n.type == .bonePalette { pal_nodes += 1; }
+        else if n.type == .skinnedMesh { mesh_nodes += 1; }
+    }
+    // All 46 sparrows visible inside tall test layout -> 6 palette chunks, 45*6 + 1*7 = 277 coalesced skinnedMesh draws.
+    try test.expectEqual(pal_nodes, 6);
+    try test.expectEqual(mesh_nodes, 45 * (SWIFT_MAT_COUNT - 1) + SWIFT_MAT_COUNT);
+    try test.expectEqual(tree.bonePalettes.len, 46 * SWIFT_BONES_PER_BIRD);
+
+    // Masking 2 returning slots on level 3 hides exactly those 2 permanent sparrows cleanly.
+    sin.level_handoff_mask[2] = 0b011;
+    t2 := RenderTree.init();
+    defer t2.deinit();
+    rc2 := RenderContext.init(*t2);
+    map_swift_draw(*rc2, *sin, *frame, 402.0, 874.0, mask, Point.zero(),
+        *bank, *palette, true, *map_live, false, *sw, null, null, 0);
+    mesh2 : i64 = 0;
+    for n in t2.nodes {
+        if n.type == .skinnedMesh { mesh2 += 1; }
+    }
+    try test.expectEqual(mesh2, 43 * (SWIFT_MAT_COUNT - 1) + SWIFT_MAT_COUNT);
+}
+
+@test("medallion flocks keep focused level 100% circling while unfocused levels alternate circling and J-scoop resting") {
+    pts : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    make_test_nodes(*pts, *radii);
+
+    stars : [LEVEL_COUNT]u8 = .[ 3, 3, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+    sin := MapSwiftInput{
+        node_pts = *pts,
+        node_radii = *radii,
+        level_stars = stars,
+        focused_level = 1,
+        frontier = 6,
+        scale_s = 1.0,
+        clock = 0.0,
+        unlocked = 6,
+    };
+
+    sw := MapSwift{};
+    dt : f32 = 1.0 / 60.0;
+    saw_unfocused_landing := false;
+    saw_unfocused_perched := false;
+    for step in 0..480 {
+        sin.clock = (step as f32) * dt;
+        _ = sw.tick(*sin, 0.0, dt);
+        // Focused level 1 MUST stay 100% circling!
+        for sl in 0..3 {
+            try test.expectEqual(sw.level_flocks[0][sl].state, .orbiting);
+        }
+        // Unfocused levels 2..5 organically transition through J-scoop landing and perched rest!
+        for lv in 1..5 {
+            for sl in 0..3 {
+                st := sw.level_flocks[lv][sl].state;
+                if st == .landing { saw_unfocused_landing = true; }
+                if st == .perched { saw_unfocused_perched = true; }
+            }
+        }
+    }
+    try test.expect(saw_unfocused_landing);
+    try test.expect(saw_unfocused_perched);
+
+    // Exciting / tapping an unfocused medallion immediately flushes its perched sparrows back into circling!
+    sw.excite_level(2, 4.0);
+    sin.clock += dt;
+    _ = sw.tick(*sin, 0.0, dt);
+    for sl in 0..3 {
+        try test.expectEqual(sw.level_flocks[1][sl].state, .orbiting);
+    }
+}
+
+@test("Black Pioneer migrates organically across zone crossing gem with 0.5s pause, ribbon color adoption, and arrival") {
+    pts : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    make_test_nodes(*pts, *radii);
+
+    sin := MapSwiftInput{
+        node_pts = *pts,
+        node_radii = *radii,
+        frontier = 3,
+        scale_s = 1.0,
+        clock = 0.0,
+        unlocked = 3,
+    };
+
+    sw := MapSwift{};
+    dt : f32 = 1.0 / 60.0;
+    _ = sw.tick(*sin, 0.0, dt);
+    try test.expectEqual(sw.pioneer.ribbon_zone, .dewdrop_shore);
+
+    // Unlock level 4 (crossing from Dewdrop Shore into Clover Glade!).
+    sin.frontier = 4;
+    sin.unlocked = 4;
+    sin.unlock_level = 4;
+    sin.unlock_pending = false;
+
+    saw_gem_pass := false;
+    saw_gem_rest := false;
+    saw_arrived := false;
+    for step in 1..420 {
+        sin.clock = (step as f32) * dt;
+        sin.unlock_age = sin.clock;
+        ev := sw.tick(*sin, 0.0, dt);
+        if ev.gem_pass { saw_gem_pass = true; }
+        if sw.pioneer.state == .migrate_gem_rest { saw_gem_rest = true; }
+        if ev.arrived { saw_arrived = true; break; }
+    }
+    try test.expect(saw_gem_pass);
+    try test.expect(saw_gem_rest);
+    try test.expect(saw_arrived);
+    try test.expectEqual(sw.pioneer.ribbon_zone, .clover_glade);
+    try test.expect(map_swift_is_crossing(4) and map_swift_is_crossing(7) and map_swift_is_crossing(10) and map_swift_is_crossing(13));
+    try test.expect(!map_swift_is_crossing(2));
+}
+
+@test("Harmonic Dance attractor organically recruits Black Pioneer and nearest level sparrows") {
+    pts : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    make_test_nodes(*pts, *radii);
+
+    stars : [LEVEL_COUNT]u8 = .[ 3, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+    sin := MapSwiftInput{
+        node_pts = *pts,
+        node_radii = *radii,
+        level_stars = stars,
+        frontier = 3,
+        scale_s = 1.0,
+        clock = 0.0,
+        unlocked = 3,
+    };
+
+    sw := MapSwift{};
+    dt : f32 = 1.0 / 60.0;
+    for step in 0..10 {
+        sin.clock = (step as f32) * dt;
+        _ = sw.tick(*sin, 0.0, dt);
+    }
+
+    // Play G-major triad (levels 0, 2, 4).
+    try test.expectEqual(sw.on_musical_note(0, false, pts[0], 1.0, false), .none);
+    try test.expectEqual(sw.on_musical_note(2, false, pts[2], 1.2, false), .none);
+    try test.expectEqual(sw.on_musical_note(4, false, pts[4], 1.4, false), .ribbon_waltz);
+    try test.expectEqual(sw.pioneer.state, .dancing);
+    try test.expectEqual(sw.dance_dancer_count, 4);
+
+    // Step organically through the dance until smooth release back into normal flight.
+    for step in 0..240 {
+        sin.clock = 1.4 + (step as f32) * dt;
+        _ = sw.tick(*sin, 0.0, dt);
+    }
+    try test.expectEqual(sw.dance_kind, .none);
+    try test.expectEqual(sw.pioneer.state, .cruise);
+}
+
+@test("map_swift_level_snapshots captures screen poses for befriended level sparrows and all 15 levels have distinct plumage") {
+    for a in 1..(LEVEL_COUNT + 1) {
+        ca := swift_level_accent_color(a);
+        for b in (a + 1)..(LEVEL_COUNT + 1) {
+            cb := swift_level_accent_color(b);
+            diff := math.abs((ca.r as i64) - (cb.r as i64))
+                + math.abs((ca.g as i64) - (cb.g as i64))
+                + math.abs((ca.b as i64) - (cb.b as i64));
+            try test.expect(diff >= 24);
+        }
+    }
+
+    pts : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    for i in 0..LEVEL_COUNT {
+        pts[i] = Point{ x = 200.0, y = 760.0 - (i as f32) * 50.0 };
+        radii[i] = 28.0;
+    }
+    stars : [LEVEL_COUNT]u8 = .[ 3, 3, 3, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+    sin := MapSwiftInput{
+        node_pts = *pts,
+        node_radii = *radii,
+        level_stars = stars,
+        scale_s = 1.0,
+        clock = 0.0,
+        unlocked = 6,
+        frontier = 6,
+    };
+
+    sw := MapSwift{};
+    for step in 0..30 {
+        sin.clock = (step as f32) * (1.0 / 60.0);
+        _ = sw.tick(*sin, 0.0, 1.0 / 60.0);
+    }
+
+    snaps : [3]PioneerScreenSnapshot;
+    map_swift_level_snapshots(*sw, *sin, null, 4, 2, *snaps);
+    try test.expect(snaps[0].valid);
+    try test.expect(snaps[1].valid);
+    try test.expect(!snaps[2].valid);
+    try test.expect(snaps[0].screen_pos.distance(pts[3]) < 120.0);
+    try test.expect(snaps[1].screen_pos.distance(pts[3]) < 120.0);
+
+    // After completing Level 15 (all_cleared), Black Pioneer refuses to rest on Level 15 and stays restlessly airborne!
+    sin_c := sin;
+    sin_c.unlocked = LEVEL_COUNT + 1;
+    sin_c.frontier = LEVEL_COUNT;
+    sin_c.all_cleared = true;
+    sw_c := MapSwift{};
+    for step in 0..240 {
+        sin_c.clock = (step as f32) * (1.0 / 60.0);
+        _ = sw_c.tick(*sin_c, 0.0, 1.0 / 60.0);
+        try test.expect(sw_c.pioneer.state != .perched);
+    }
+}
+
+@test("Black Pioneer rises up on scroll, always stays on screen across fast flings, and returns close to current level") {
+    // Tall 15-level vertical trail spanning map y = 2500..260 (2240 px tall) inside an 800 px viewport.
+    base_map : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    for i in 0..LEVEL_COUNT {
+        base_map[i] = Point{
+            x = 200.0 + math.sin((i as f32) * 0.85) * 60.0,
+            y = 2500.0 - (i as f32) * 160.0,
+        };
+        radii[i] = 28.0;
+    }
+
+    pts : [LEVEL_COUNT]Point;
+    scroll_y : f32 = 1850.0; // Level 1 (y=2500 -> screen y=650) and Level 2 (y=2340 -> screen y=490) on screen.
+    for i in 0..LEVEL_COUNT {
+        pts[i] = Point{ x = base_map[i].x, y = base_map[i].y - scroll_y };
+    }
+
+    sin := MapSwiftInput{
+        node_pts = *pts,
+        node_radii = *radii,
+        frontier = 2,
+        scale_s = 1.0,
+        clock = 0.0,
+        unlocked = 2,
+        view_bounds_valid = true,
+        view_top_y = 60.0,
+        view_bot_y = 820.0,
+        view_left_x = 20.0,
+        view_right_x = 382.0,
+    };
+
+    sw := MapSwift{};
+    dt : f32 = 1.0 / 60.0;
+    t : f32 = 0.0;
+    // Seed and force Pioneer perched on Level 2 rim first.
+    for step in 0..10 {
+        t += dt;
+        sin.clock = t;
+        _ = sw.tick(*sin, scroll_y, dt);
+    }
+    sw.pioneer.state = .perched;
+    sw.pioneer.perch_id = 1;
+    sw.pioneer.body.pos = Point{ x = base_map[1].x, y = base_map[1].y - 27.0 };
+    sw.pioneer.body.z = 0.14;
+    sw.pioneer.body.land_phase = .perched;
+
+    // Fast upward scroll fling moving viewport 1400 px away from Level 2 (all the way up to Level 11!).
+    saw_rise_state := false;
+    max_z_scroll : f32 = 0.0;
+    for step in 0..70 {
+        scroll_y -= 20.0; // 1200 px/s scroll velocity!
+        for i in 0..LEVEL_COUNT {
+            pts[i] = Point{ x = base_map[i].x, y = base_map[i].y - scroll_y };
+        }
+        t += dt;
+        sin.clock = t;
+        _ = sw.tick(*sin, scroll_y, dt);
+        scr_y := sw.pioneer.body.pos.y - scroll_y;
+        try test.expect(scr_y >= sin.view_top_y and scr_y <= sin.view_bot_y);
+        try test.expect(sw.pioneer.body.pos.x >= sin.view_left_x and sw.pioneer.body.pos.x <= sin.view_right_x);
+        if sw.pioneer.state == .follow_viewport { saw_rise_state = true; }
+        if sw.pioneer.body.z > max_z_scroll { max_z_scroll = sw.pioneer.body.z; }
+    }
+    try test.expect(saw_rise_state);
+    try test.expect(max_z_scroll >= 1.05);
+
+    // Pause scrolled far away from Level 2: Pioneer remains strictly on screen.
+    for step in 0..90 {
+        t += dt;
+        sin.clock = t;
+        _ = sw.tick(*sin, scroll_y, dt);
+        scr_y := sw.pioneer.body.pos.y - scroll_y;
+        try test.expect(scr_y >= sin.view_top_y and scr_y <= sin.view_bot_y);
+    }
+
+    // Scroll back down so Level 2 is on screen again: Pioneer curves back close to Level 2!
+    for step in 0..70 {
+        scroll_y += 20.0;
+        for i in 0..LEVEL_COUNT {
+            pts[i] = Point{ x = base_map[i].x, y = base_map[i].y - scroll_y };
+        }
+        t += dt;
+        sin.clock = t;
+        _ = sw.tick(*sin, scroll_y, dt);
+        scr_y := sw.pioneer.body.pos.y - scroll_y;
+        try test.expect(scr_y >= sin.view_top_y and scr_y <= sin.view_bot_y);
+    }
+    for step in 0..180 {
+        t += dt;
+        sin.clock = t;
+        _ = sw.tick(*sin, scroll_y, dt);
+    }
+    try test.expect(sw.pioneer.state == .cruise or sw.pioneer.state == .landing or sw.pioneer.state == .perched);
+    dist_home := sw.pioneer.body.pos.distance(Point{ x = base_map[1].x, y = base_map[1].y - 46.0 });
+    try test.expect(dist_home < 130.0);
+}
+
+@test("Reduce Motion keeps Black Pioneer clamped on screen and screen snapshot round-trips cleanly") {
+    pts : [LEVEL_COUNT]Point;
+    radii : [LEVEL_COUNT]f32;
+    for i in 0..LEVEL_COUNT {
+        pts[i] = Point{ x = 200.0, y = 1400.0 - (i as f32) * 80.0 };
+        radii[i] = 28.0;
+    }
+    sin := MapSwiftInput{
+        node_pts = *pts,
+        node_radii = *radii,
+        frontier = 1, // y = 1400 (off bottom of viewport 60..820!)
+        scale_s = 1.0,
+        clock = 1.0,
+        reduce_motion = true,
+        view_bounds_valid = true,
+        view_top_y = 60.0,
+        view_bot_y = 820.0,
+        view_left_x = 20.0,
+        view_right_x = 382.0,
+    };
+    sw := MapSwift{};
+    fr := map_swift_frame(*sin, *sw);
+    try test.expect(fr.pose.visible);
+    try test.expect(fr.ground_pt.y >= 60.0 and fr.ground_pt.y <= 820.0);
+
+    snap := map_swift_pioneer_snapshot(*sw, *sin, null);
+    try test.expect(snap.valid);
+    try test.expect(snap.screen_pos.y >= 50.0 and snap.screen_pos.y <= 820.0);
+}

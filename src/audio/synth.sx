@@ -2,9 +2,10 @@
 
 @import "modules/std.sx";
 @import "modules/std/math.sx";
+@import "scale.sx";
 
-GLOBE_CLINK_B6_HZ        :f64: 1975.5;
-GLOBE_CLINK_D7_HZ        :f64: 2349.3;
+GLOBE_CLINK_B6_HZ        :f64: @run (note_hz(.b6) as f64);
+GLOBE_CLINK_D7_HZ        :f64: @run ((note_hz(.d6) as f64) * 2.0);
 GLOBE_CLINK_ATTACK_S     :f64: 0.001;
 GLOBE_CLINK_TICK_DUR_S   :f64: 0.004;
 GLOBE_CLINK_TICK_HZ      :f64: 6000.0;
@@ -222,6 +223,1243 @@ synth_render_globe_clink :: (vn_abs: f32, sfx_on: bool, detune_seed: ?u64 = null
         m := out_stereo[i * 2] as f64;
         out_stereo[i * 2] = (m * gl) as f32;
         out_stereo[i * 2 + 1] = (m * gr) as f32;
+    }
+    frames
+}
+
+HINGE_MAX_VOICES          :: 6;
+PCM_MAX_VOICES            :: 12;
+HINGE_TINE_PARTIAL_RATIOS : [4]f64 : .[ 1.00, 2.00, 3.01, 5.40 ];
+HINGE_TINE_PARTIAL_AMPS   : [4]f64 : .[ 1.00, 0.28, 0.10, 0.04 ];
+HINGE_TINE_ATTACK_S       :f64: 0.004;
+HINGE_TINE_DECAY_TAU_S    :f32: 0.38;
+HINGE_OPEN_DECAY_TAU_S    :f32: 0.90;
+HINGE_CLOSED_DECAY_TAU_S  :f32: 0.25;
+HINGE_CLOSED_LP_HZ        :f32: 900.0;
+HINGE_OPEN_STRUM_S        :f64: 0.028;
+HINGE_OPEN_GAIN           :f32: 0.12;
+HINGE_CLOSED_GAIN         :f32: 0.14;
+PAGE_BREATH_Q             :f64: 0.9;
+PAGE_BREATH_ATTACK_S      :f64: 0.030;
+PAGE_BREATH_RELEASE_S     :f64: 0.200;
+PAGE_BREATH_MAX_GAIN      :f64: 0.08;
+
+private HINGE_TINE_PARTIAL_NORM :f64: 1.0 / (1.00 + 0.28 + 0.10 + 0.04);
+private HINGE_DECAY_SPAN_TAUS   :f64: 5.0;
+private HINGE_TAIL_FADE_S       :f64: 0.010;
+private PAGE_BREATH_RNG_SEED    :u32: 0x6D2B79F5;
+private INV_U32_HALF            :f64: 1.0 / 2147483647.5;
+
+PageBreathFilter :: struct {
+    rng: u32 = PAGE_BREATH_RNG_SEED;
+    x1:  f64;
+    x2:  f64;
+    y1:  f64;
+    y2:  f64;
+    env: f64;
+}
+
+private xorshift32_next :: (state: *u32) -> u32 {
+    x := state.*;
+    if x == 0 { x = PAGE_BREATH_RNG_SEED; }
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    state.* = x;
+    x
+}
+
+synth_hinge_tine_frames :: (decay_tau: f32, sample_rate: i64) -> i64 {
+    if sample_rate <= 0 or decay_tau <= 0.0 return 0;
+    dur := math.max(0.05, HINGE_DECAY_SPAN_TAUS * (decay_tau as f64));
+    math.round(dur * (sample_rate as f64)) as i64
+}
+
+synth_hinge_open_frames :: (sample_rate: i64) -> i64 {
+    if sample_rate <= 0 return 0;
+    dur := 3.0 * HINGE_OPEN_STRUM_S + HINGE_DECAY_SPAN_TAUS * (HINGE_OPEN_DECAY_TAU_S as f64);
+    math.round(dur * (sample_rate as f64)) as i64
+}
+
+synth_hinge_closed_frames :: (sample_rate: i64) -> i64 {
+    synth_hinge_tine_frames(HINGE_CLOSED_DECAY_TAU_S, sample_rate)
+}
+
+private mix_hinge_tine_into :: (
+    freq_hz: f32,
+    gain: f32,
+    decay_tau: f32,
+    lp_hz: ?f32,
+    start_frame: i64,
+    sample_rate: i64,
+    out: []f32,
+    frames: i64,
+) {
+    if freq_hz <= 0.0 or gain <= 0.0 or decay_tau <= 0.0 return;
+    if start_frame >= frames return;
+
+    sr := sample_rate as f64;
+    f0 := freq_hz as f64;
+    nyquist_lim := 0.495 * sr;
+
+    cw     : [4]f64;
+    sw     : [4]f64;
+    ps     : [4]f64;
+    pc     : [4]f64;
+    active : [4]bool;
+    for k in 0..4 {
+        pf := f0 * HINGE_TINE_PARTIAL_RATIOS[k];
+        active[k] = pf < nyquist_lim;
+        w := math.TAU * pf / sr;
+        cw[k] = math.cos(w);
+        sw[k] = math.sin(w);
+        ps[k] = 0.0;
+        pc[k] = 1.0;
+    }
+
+    atk_samples := math.max(HINGE_TINE_ATTACK_S * sr, 1.0);
+    decay_mul := math.exp(-1.0 / ((decay_tau as f64) * sr));
+    scale := (gain as f64) * HINGE_TINE_PARTIAL_NORM;
+    use_lp := false;
+    lp_alpha : f64 = 1.0;
+    if cut := lp_hz {
+        if cut > 0.0 {
+            use_lp = true;
+            lp_alpha = 1.0 - math.exp(-math.TAU * (cut as f64) / sr);
+        }
+    }
+    lp_y : f64 = 0.0;
+    dec : f64 = 1.0;
+
+    n := frames - start_frame;
+    for i in 0..n {
+        fi := i as f64;
+        atk := math.min(fi / atk_samples, 1.0);
+        s : f64 = 0.0;
+        for k in 0..4 {
+            if active[k] {
+                s += HINGE_TINE_PARTIAL_AMPS[k] * ps[k];
+                ns := ps[k] * cw[k] + pc[k] * sw[k];
+                nc := pc[k] * cw[k] - ps[k] * sw[k];
+                ps[k] = ns;
+                pc[k] = nc;
+            }
+        }
+        v := s * scale * atk * dec;
+        dec *= decay_mul;
+        if use_lp {
+            lp_y += lp_alpha * (v - lp_y);
+            v = lp_y;
+        }
+        idx := start_frame + i;
+        out[idx] = ((out[idx] as f64) + v) as f32;
+    }
+}
+
+private apply_hinge_tail_fade :: (out: []f32, frames: i64, natural_frames: i64, sample_rate: i64) {
+    if frames < natural_frames or frames <= 0 return;
+    fade_n := math.min(frames, math.max(1 as i64, math.round(HINGE_TAIL_FADE_S * (sample_rate as f64)) as i64));
+    fade_start := frames - fade_n;
+    for i in fade_start..frames {
+        k := (i - fade_start + 1) as f64;
+        w := 0.5 * (1.0 + math.cos(math.PI * k / (fade_n as f64)));
+        out[i] = ((out[i] as f64) * w) as f32;
+    }
+}
+
+synth_render_hinge_tine :: (freq_hz: f32, gain: f32, decay_tau: f32, lp_hz: ?f32 = null, sample_rate: i64, out: []f32) -> i64 {
+    for *s in out { s.* = 0.0; }
+    if sample_rate <= 0 or out.len == 0 or freq_hz <= 0.0 or gain <= 0.0 or decay_tau <= 0.0 return 0;
+    natural := synth_hinge_tine_frames(decay_tau, sample_rate);
+    frames := math.min(out.len, natural);
+    mix_hinge_tine_into(freq_hz, gain, decay_tau, lp_hz, 0, sample_rate, out, frames);
+    apply_hinge_tail_fade(out, frames, natural, sample_rate);
+    frames
+}
+
+synth_render_hinge_open_chord :: (sample_rate: i64, out: []f32) -> i64 {
+    for *s in out { s.* = 0.0; }
+    if sample_rate <= 0 or out.len == 0 return 0;
+    natural := synth_hinge_open_frames(sample_rate);
+    frames := math.min(out.len, natural);
+    sr := sample_rate as f64;
+    strum := math.round(HINGE_OPEN_STRUM_S * sr) as i64;
+
+    mix_hinge_tine_into(note_hz(.d6), HINGE_OPEN_GAIN, HINGE_OPEN_DECAY_TAU_S, null, 0, sample_rate, out, frames);
+    mix_hinge_tine_into(note_hz(.g3), HINGE_OPEN_GAIN, HINGE_OPEN_DECAY_TAU_S, null, 0, sample_rate, out, frames);
+    mix_hinge_tine_into(note_hz(.d4), HINGE_OPEN_GAIN, HINGE_OPEN_DECAY_TAU_S, null, strum, sample_rate, out, frames);
+    mix_hinge_tine_into(note_hz(.b4), HINGE_OPEN_GAIN, HINGE_OPEN_DECAY_TAU_S, null, strum * 2, sample_rate, out, frames);
+    mix_hinge_tine_into(note_hz(.g5), HINGE_OPEN_GAIN, HINGE_OPEN_DECAY_TAU_S, null, strum * 3, sample_rate, out, frames);
+    apply_hinge_tail_fade(out, frames, natural, sample_rate);
+    frames
+}
+
+synth_render_hinge_closed_chord :: (sample_rate: i64, out: []f32) -> i64 {
+    for *s in out { s.* = 0.0; }
+    if sample_rate <= 0 or out.len == 0 return 0;
+    natural := synth_hinge_closed_frames(sample_rate);
+    frames := math.min(out.len, natural);
+    mix_hinge_tine_into(note_hz(.g3), HINGE_CLOSED_GAIN, HINGE_CLOSED_DECAY_TAU_S, HINGE_CLOSED_LP_HZ, 0, sample_rate, out, frames);
+    mix_hinge_tine_into(note_hz(.d4), HINGE_CLOSED_GAIN, HINGE_CLOSED_DECAY_TAU_S, HINGE_CLOSED_LP_HZ, 0, sample_rate, out, frames);
+    apply_hinge_tail_fade(out, frames, natural, sample_rate);
+    frames
+}
+
+synth_render_page_breath_chunk :: (theta: f32, omega_abs: f32, state: *PageBreathFilter, sample_rate: i64, out: []f32) -> i64 {
+    if sample_rate <= 0 or out.len == 0 return 0;
+    sr := sample_rate as f64;
+    norm_theta := math.clamp((theta as f64) / math.PI, 0.0, 1.0);
+    fc := math.min(700.0 + 1900.0 * norm_theta, 0.45 * sr);
+
+    w0 := math.TAU * fc / sr;
+    alpha := math.sin(w0) / (2.0 * PAGE_BREATH_Q);
+    a0 := 1.0 + alpha;
+    b0 := alpha / a0;
+    b2 := -alpha / a0;
+    a1 := (-2.0 * math.cos(w0)) / a0;
+    a2 := (1.0 - alpha) / a0;
+
+    target_env := PAGE_BREATH_MAX_GAIN * math.clamp(math.abs(omega_abs as f64) / 5.0, 0.0, 1.0);
+    dt_s := 1.0 / sr;
+    k_atk := 1.0 - math.exp(-dt_s / PAGE_BREATH_ATTACK_S);
+    k_rel := 1.0 - math.exp(-dt_s / PAGE_BREATH_RELEASE_S);
+
+    rng := state.rng;
+    x1 := state.x1;
+    x2 := state.x2;
+    y1 := state.y1;
+    y2 := state.y2;
+    env := state.env;
+
+    for i in 0..out.len {
+        k := if target_env > env then k_atk else k_rel;
+        env += (target_env - env) * k;
+        x0 := (xorshift32_next(*rng) as f64) * INV_U32_HALF - 1.0;
+        y0 := b0 * x0 + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1;
+        x1 = x0;
+        y2 = y1;
+        y1 = y0;
+        out[i] = (y0 * env) as f32;
+    }
+
+    state.rng = rng;
+    state.x1 = x1;
+    state.x2 = x2;
+    state.y1 = y1;
+    state.y2 = y2;
+    state.env = env;
+    out.len
+}
+
+MapNoteInstrument :: enum {
+    piano;
+    guitar;
+}
+
+impl Default for MapNoteInstrument {
+    default :: (self: *MapNoteInstrument) { self.* = .piano; }
+}
+
+MAP_NOTE_COUNT    :: 15;
+private build_map_note_freqs :: () -> [MAP_NOTE_COUNT]f32 {
+    scale : [MAP_NOTE_COUNT]Note = .[
+        .g3, .a3, .b3, .c4, .d4, .e4, .fs4,
+        .g4, .a4, .b4, .c5, .d5, .e5, .fs5, .g5,
+    ];
+    out : [MAP_NOTE_COUNT]f32;
+    for n, i in scale, 0.. { out[i] = note_hz(n); }
+    out
+}
+
+MAP_NOTE_FREQS_HZ : [MAP_NOTE_COUNT]f32 : @run build_map_note_freqs();
+
+MAP_PIANO_DUR_UNLOCKED_S  :f64: 0.85;
+MAP_PIANO_DUR_LOCKED_S    :f64: 0.58;
+MAP_PIANO_PEAK_UNLOCKED   :f64: 0.32;
+MAP_PIANO_PEAK_LOCKED     :f64: 0.24;
+MAP_GUITAR_DUR_UNLOCKED_S :f64: 1.05;
+MAP_GUITAR_DUR_LOCKED_S   :f64: 0.72;
+
+private MAP_PIANO_PARTIALS        :: 6;
+private MAP_PIANO_INHARMONICITY_B :f64: 0.00024;
+private MAP_PIANO_UNISON_CENTS    :f64: 1.5;
+private MAP_PIANO_ATTACK_S        :f64: 0.0025;
+private MAP_PIANO_HAMMER_DUR_S    :f64: 0.006;
+private MAP_PIANO_HAMMER_TAIL_S   :f64: 0.024;
+private MAP_PIANO_TAU1_UNLOCKED_S :f64: 0.34;
+private MAP_PIANO_TAU1_LOCKED_S   :f64: 0.24;
+private MAP_PIANO_AMPS_UNLOCKED   : [MAP_PIANO_PARTIALS]f64 : .[ 1.00, 0.68, 0.38, 0.20, 0.11, 0.06 ];
+private MAP_PIANO_AMPS_LOCKED     : [MAP_PIANO_PARTIALS]f64 : .[ 1.00, 0.52, 0.24, 0.10, 0.04, 0.02 ];
+private MAP_NOTE_TAIL_FADE_S      :f64: 0.015;
+private MAP_NOTE_DC_CUT_HZ        :f64: 25.0;
+private MAP_GUITAR_RING_CAP       :: 512;
+private MAP_GUITAR_RING_MASK      :: MAP_GUITAR_RING_CAP - 1;
+private MAP_GUITAR_ATTACK_S       :f64: 0.002;
+private MAP_GUITAR_PEAK_UNLOCKED  :f64: 0.38;
+private MAP_GUITAR_PEAK_LOCKED    :f64: 0.28;
+private MAP_PIANO_SEED_MIX        :u64: 0x517CC1B727220A95;
+private MAP_GUITAR_SEED_MIX       :u64: 0x9E3779B97F4A7C15;
+
+private PeakingBiquad :: struct {
+    b0: f64;
+    b1: f64;
+    b2: f64;
+    a1: f64;
+    a2: f64;
+    x1: f64;
+    x2: f64;
+    y1: f64;
+    y2: f64;
+}
+
+private peaking_biquad_init :: (fc: f64, q: f64, gain_db: f64, sr: f64) -> PeakingBiquad {
+    if fc <= 0.0 or fc >= 0.45 * sr or q <= 0.0 {
+        return PeakingBiquad{ b0 = 1.0 };
+    }
+    amp := math.pow(10.0, gain_db / 40.0);
+    w0 := math.TAU * fc / sr;
+    alpha := math.sin(w0) / (2.0 * q);
+    cos_w0 := math.cos(w0);
+    a0 := 1.0 + alpha / amp;
+    PeakingBiquad{
+        b0 = (1.0 + alpha * amp) / a0,
+        b1 = (-2.0 * cos_w0) / a0,
+        b2 = (1.0 - alpha * amp) / a0,
+        a1 = (-2.0 * cos_w0) / a0,
+        a2 = (1.0 - alpha / amp) / a0,
+    }
+}
+
+private peaking_biquad_step :: (f: *PeakingBiquad, x0: f64) -> f64 {
+    y0 := f.b0 * x0 + f.b1 * f.x1 + f.b2 * f.x2 - f.a1 * f.y1 - f.a2 * f.y2;
+    f.x2 = f.x1;
+    f.x1 = x0;
+    f.y2 = f.y1;
+    f.y1 = y0;
+    y0
+}
+
+private finalize_map_note :: (out: []f32, frames: i64, total_frames: i64, sample_rate: i64, target_peak: f64) {
+    sr := sample_rate as f64;
+    dc_r := math.clamp(1.0 - math.TAU * MAP_NOTE_DC_CUT_HZ / sr, 0.9, 0.9999);
+    dc_x1 : f64 = 0.0;
+    dc_y1 : f64 = 0.0;
+
+    fade_n := math.min(total_frames, math.max(1 as i64, math.round(MAP_NOTE_TAIL_FADE_S * sr) as i64));
+    fade_start := total_frames - fade_n;
+    raw_peak : f64 = 0.0;
+
+    for i in 0..frames {
+        x := out[i] as f64;
+        y := x - dc_x1 + dc_r * dc_y1;
+        dc_x1 = x;
+        dc_y1 = y;
+        if i >= fade_start {
+            k := (i - fade_start + 1) as f64;
+            y *= 0.5 * (1.0 + math.cos(math.PI * k / (fade_n as f64)));
+        }
+        out[i] = y as f32;
+        ay := math.abs(y);
+        if ay > raw_peak { raw_peak = ay; }
+    }
+
+    scale := if raw_peak > 0.0 then target_peak / raw_peak else 0.0;
+    for i in 0..frames {
+        out[i] = ((out[i] as f64) * scale) as f32;
+    }
+}
+
+synth_map_note_hz :: (level_idx: i64) -> f32 {
+    idx := math.clamp(level_idx, 0 as i64, (MAP_NOTE_COUNT - 1) as i64);
+    MAP_NOTE_FREQS_HZ[idx]
+}
+
+synth_map_piano_frames :: (unlocked: bool, sample_rate: i64) -> i64 {
+    if sample_rate <= 0 return 0;
+    dur := if unlocked then MAP_PIANO_DUR_UNLOCKED_S else MAP_PIANO_DUR_LOCKED_S;
+    math.round(dur * (sample_rate as f64)) as i64
+}
+
+synth_render_map_piano :: (freq_hz: f32, unlocked: bool = true, sample_rate: i64, out: []f32) -> i64 {
+    for *s in out { s.* = 0.0; }
+    if sample_rate <= 0 or out.len == 0 or freq_hz <= 0.0 return 0;
+
+    total_frames := synth_map_piano_frames(unlocked, sample_rate);
+    frames := math.min(out.len, total_frames);
+    sr := sample_rate as f64;
+    f0 := freq_hz as f64;
+    nyquist_lim := 0.495 * sr;
+
+    tau1_base := if unlocked then MAP_PIANO_TAU1_UNLOCKED_S else MAP_PIANO_TAU1_LOCKED_S;
+    tau1 := tau1_base * math.pow((note_hz(.g4) as f64) / math.clamp(f0, 120.0, 1600.0), 0.22);
+
+    cw        : [MAP_PIANO_PARTIALS]f64;
+    sw        : [MAP_PIANO_PARTIALS]f64;
+    ps        : [MAP_PIANO_PARTIALS]f64;
+    pc        : [MAP_PIANO_PARTIALS]f64;
+    active    : [MAP_PIANO_PARTIALS]bool;
+    decay_mul : [MAP_PIANO_PARTIALS]f64;
+    env       : [MAP_PIANO_PARTIALS]f64;
+
+    det_hi := math.exp2(MAP_PIANO_UNISON_CENTS / 1200.0);
+    det_lo := math.exp2(-MAP_PIANO_UNISON_CENTS / 1200.0);
+    cw_hi : [2]f64;
+    sw_hi : [2]f64;
+    ps_hi : [2]f64;
+    pc_hi : [2]f64;
+    cw_lo : [2]f64;
+    sw_lo : [2]f64;
+    ps_lo : [2]f64;
+    pc_lo : [2]f64;
+
+    for p in 0..MAP_PIANO_PARTIALS {
+        kf := (p + 1) as f64;
+        fk := kf * f0 * math.sqrt(1.0 + MAP_PIANO_INHARMONICITY_B * kf * kf);
+        active[p] = fk < nyquist_lim;
+        w := math.TAU * fk / sr;
+        cw[p] = math.cos(w);
+        sw[p] = math.sin(w);
+        ps[p] = 0.0;
+        pc[p] = 1.0;
+        tau_k := tau1 / (1.0 + 0.65 * (p as f64));
+        decay_mul[p] = math.exp(-1.0 / (tau_k * sr));
+        env[p] = if unlocked then MAP_PIANO_AMPS_UNLOCKED[p] else MAP_PIANO_AMPS_LOCKED[p];
+        if p < 2 {
+            wh := math.TAU * (fk * det_hi) / sr;
+            wl := math.TAU * (fk * det_lo) / sr;
+            cw_hi[p] = math.cos(wh);
+            sw_hi[p] = math.sin(wh);
+            ps_hi[p] = 0.0;
+            pc_hi[p] = 1.0;
+            cw_lo[p] = math.cos(wl);
+            sw_lo[p] = math.sin(wl);
+            ps_lo[p] = 0.0;
+            pc_lo[p] = 1.0;
+        }
+    }
+
+    atk_n := math.max(1 as i64, math.round(MAP_PIANO_ATTACK_S * sr) as i64);
+    inv_atk := 1.0 / (atk_n as f64);
+    tonal_peak : f64 = 0.0;
+
+    for i in 0..frames {
+        atk := if i < atk_n then 0.5 * (1.0 - math.cos(math.PI * (i as f64) * inv_atk)) else 1.0;
+        s : f64 = 0.0;
+        for p in 0..MAP_PIANO_PARTIALS {
+            a := env[p];
+            if active[p] {
+                osc := ps[p];
+                if p < 2 {
+                    osc = 0.60 * osc + 0.20 * ps_hi[p] + 0.20 * ps_lo[p];
+                    nh_s := ps_hi[p] * cw_hi[p] + pc_hi[p] * sw_hi[p];
+                    nh_c := pc_hi[p] * cw_hi[p] - ps_hi[p] * sw_hi[p];
+                    ps_hi[p] = nh_s;
+                    pc_hi[p] = nh_c;
+                    nl_s := ps_lo[p] * cw_lo[p] + pc_lo[p] * sw_lo[p];
+                    nl_c := pc_lo[p] * cw_lo[p] - ps_lo[p] * sw_lo[p];
+                    ps_lo[p] = nl_s;
+                    pc_lo[p] = nl_c;
+                }
+                s += a * osc;
+                ns := ps[p] * cw[p] + pc[p] * sw[p];
+                nc := pc[p] * cw[p] - ps[p] * sw[p];
+                ps[p] = ns;
+                pc[p] = nc;
+            }
+            env[p] = a * decay_mul[p];
+        }
+        v := s * atk;
+        av := math.abs(v);
+        if av > tonal_peak { tonal_peak = av; }
+        out[i] = v as f32;
+    }
+
+    // 6-ms felt-hammer thump (540 Hz) and key-strike sheen (2600 Hz) bandpass transients.
+    if tonal_peak > 0.0 and 540.0 < 0.45 * sr {
+        w_lo := math.TAU * 540.0 / sr;
+        al_lo := math.sin(w_lo) / (2.0 * 1.4);
+        a0_lo := 1.0 + al_lo;
+        b0_lo := al_lo / a0_lo;
+        b2_lo := -al_lo / a0_lo;
+        a1_lo := (-2.0 * math.cos(w_lo)) / a0_lo;
+        a2_lo := (1.0 - al_lo) / a0_lo;
+
+        use_sheen := 2600.0 < 0.45 * sr;
+        w_hi := math.TAU * 2600.0 / sr;
+        al_hi := math.sin(w_hi) / (2.0 * 2.0);
+        a0_hi := 1.0 + al_hi;
+        b0_hi := al_hi / a0_hi;
+        b2_hi := -al_hi / a0_hi;
+        a1_hi := (-2.0 * math.cos(w_hi)) / a0_hi;
+        a2_hi := (1.0 - al_hi) / a0_hi;
+        sheen_mix := if unlocked then 0.42 else 0.18;
+
+        n_ham := math.max(1 as i64, math.round(MAP_PIANO_HAMMER_DUR_S * sr) as i64);
+        n_run := math.min(frames, n_ham + (math.round(MAP_PIANO_HAMMER_TAIL_S * sr) as i64));
+        inv_ham := 1.0 / (n_ham as f64);
+        hseed := (math.round(f0 * 100.0) as u64) ^ MAP_PIANO_SEED_MIX;
+
+        ham_peak : f64 = 0.0;
+        st := hseed;
+        lx1 : f64 = 0.0; lx2 : f64 = 0.0; ly1 : f64 = 0.0; ly2 : f64 = 0.0;
+        hx1 : f64 = 0.0; hx2 : f64 = 0.0; hy1 : f64 = 0.0; hy2 : f64 = 0.0;
+        for i in 0..n_run {
+            x0 : f64 = 0.0;
+            if i < n_ham {
+                x0 = rng_bipolar(*st) * math.sin(math.PI * (i as f64) * inv_ham);
+            }
+            yl := b0_lo * x0 + b2_lo * lx2 - a1_lo * ly1 - a2_lo * ly2;
+            lx2 = lx1; lx1 = x0; ly2 = ly1; ly1 = yl;
+            yh : f64 = 0.0;
+            if use_sheen {
+                yh = b0_hi * x0 + b2_hi * hx2 - a1_hi * hy1 - a2_hi * hy2;
+                hx2 = hx1; hx1 = x0; hy2 = hy1; hy1 = yh;
+            }
+            ah := math.abs(yl + sheen_mix * yh);
+            if ah > ham_peak { ham_peak = ah; }
+        }
+
+        if ham_peak > 0.0 {
+            ham_ratio := if unlocked then 0.12 else 0.07;
+            ham_scale := (tonal_peak * ham_ratio) / ham_peak;
+            st = hseed;
+            lx1 = 0.0; lx2 = 0.0; ly1 = 0.0; ly2 = 0.0;
+            hx1 = 0.0; hx2 = 0.0; hy1 = 0.0; hy2 = 0.0;
+            for i in 0..n_run {
+                x0 : f64 = 0.0;
+                if i < n_ham {
+                    x0 = rng_bipolar(*st) * math.sin(math.PI * (i as f64) * inv_ham);
+                }
+                yl := b0_lo * x0 + b2_lo * lx2 - a1_lo * ly1 - a2_lo * ly2;
+                lx2 = lx1; lx1 = x0; ly2 = ly1; ly1 = yl;
+                yh : f64 = 0.0;
+                if use_sheen {
+                    yh = b0_hi * x0 + b2_hi * hx2 - a1_hi * hy1 - a2_hi * hy2;
+                    hx2 = hx1; hx1 = x0; hy2 = hy1; hy1 = yh;
+                }
+                out[i] = ((out[i] as f64) + (yl + sheen_mix * yh) * ham_scale) as f32;
+            }
+        }
+    }
+
+    target_peak := if unlocked then MAP_PIANO_PEAK_UNLOCKED else MAP_PIANO_PEAK_LOCKED;
+    finalize_map_note(out, frames, total_frames, sample_rate, target_peak);
+    frames
+}
+
+synth_map_guitar_frames :: (unlocked: bool, sample_rate: i64) -> i64 {
+    if sample_rate <= 0 return 0;
+    dur := if unlocked then MAP_GUITAR_DUR_UNLOCKED_S else MAP_GUITAR_DUR_LOCKED_S;
+    math.round(dur * (sample_rate as f64)) as i64
+}
+
+synth_render_map_guitar :: (freq_hz: f32, pull_strength: f32 = 0.75, unlocked: bool = true, sample_rate: i64, out: []f32) -> i64 {
+    for *s in out { s.* = 0.0; }
+    if sample_rate <= 0 or out.len == 0 or freq_hz <= 0.0 return 0;
+
+    total_frames := synth_map_guitar_frames(unlocked, sample_rate);
+    frames := math.min(out.len, total_frames);
+    sr := sample_rate as f64;
+    f0 := freq_hz as f64;
+    pull := math.clamp(pull_strength as f64, 0.0, 1.0);
+
+    w0 := math.TAU * f0 / sr;
+    lp_b := if unlocked then (0.54 - 0.28 * pull) else 0.56 - 0.10 * pull;
+    delay_lp := if w0 > 1e-9 then math.atan2(lp_b * math.sin(w0), (1.0 - lp_b) + lp_b * math.cos(w0)) / w0 else lp_b;
+
+    d_delay := math.clamp((sr / f0) - delay_lp, 2.2, (MAP_GUITAR_RING_CAP - 4) as f64);
+    // Keep allpass fractional delay in [0.2, 1.2) so pole magnitude stays <= 0.67.
+    m := math.max(2 as i64, math.floor(d_delay - 0.2) as i64);
+    delta := d_delay - (m as f64);
+    ap_denom := math.sin(0.5 * (1.0 + delta) * w0);
+    ap_c := if math.abs(ap_denom) > 1e-12
+        then math.sin(0.5 * (1.0 - delta) * w0) / ap_denom
+        else (1.0 - delta) / (1.0 + delta);
+    ap_c = math.clamp(ap_c, -0.85, 0.85);
+
+    base_tau := if unlocked then (0.36 + 0.30 * pull) else (0.22 + 0.14 * pull);
+    note_tau := base_tau * math.pow((note_hz(.g4) as f64) / math.clamp(f0, 120.0, 1600.0), 0.28);
+    lp_mag0 := math.sqrt(math.max(0.01, 1.0 - 2.0 * lp_b * (1.0 - lp_b) * (1.0 - math.cos(w0))));
+    loop_gain := math.clamp(math.exp(-1.0 / (f0 * note_tau)) / lp_mag0, 0.982, 0.9988);
+
+    exc  : [MAP_GUITAR_RING_CAP]f64;
+    ring : [MAP_GUITAR_RING_CAP]f64;
+
+    rng := (math.round(f0 * 100.0) as u64) ^ MAP_GUITAR_SEED_MIX;
+    exc_cut := if unlocked then (1200.0 + 5800.0 * pull) else (800.0 + 1800.0 * pull);
+    exc_alpha := 1.0 - math.exp(-math.TAU * math.min(exc_cut, 0.45 * sr) / sr);
+    exc_lp : f64 = 0.0;
+    for _ in 0..16 {
+        exc_lp += exc_alpha * (rng_bipolar(*rng) - exc_lp);
+    }
+
+    pluck_beta := 0.34 - 0.18 * pull;
+    comb_p := math.clamp(math.round(pluck_beta * (m as f64)) as i64, 1, m - 1);
+    for i in 0..m {
+        exc_lp += exc_alpha * (rng_bipolar(*rng) - exc_lp);
+        exc[i] = exc_lp;
+    }
+
+    // Comb-filter pluck noise at pick position and blend with triangular string displacement.
+    noise_mix := 0.30 + 0.45 * pull;
+    inv_p := 1.0 / (comb_p as f64);
+    inv_mp := 1.0 / ((m - comb_p) as f64);
+    mean : f64 = 0.0;
+    for i in 0..m {
+        src_prev := (i + m - comb_p) % m;
+        comb_n := exc[i] - exc[src_prev];
+        tri := (if i < comb_p then (i as f64) * inv_p else ((m - i) as f64) * inv_mp) - 0.5;
+        v := tri + noise_mix * comb_n;
+        ring[i] = v;
+        mean += v;
+    }
+    mean /= (m as f64);
+    sq_sum : f64 = 0.0;
+    for i in 0..m {
+        v := ring[i] - mean;
+        ring[i] = v;
+        sq_sum += v * v;
+    }
+    rms := math.sqrt(sq_sum / (m as f64));
+    if rms > 0.0 {
+        inv_rms := 1.0 / rms;
+        for i in 0..m { ring[i] *= inv_rms; }
+    }
+
+    body1 := peaking_biquad_init(215.0, 2.2, if unlocked then 4.0 else 3.0, sr);
+    body2 := peaking_biquad_init(440.0, 2.0, if unlocked then 3.0 else 2.0, sr);
+
+    atk_n := math.max(1 as i64, math.round(MAP_GUITAR_ATTACK_S * sr) as i64);
+    inv_atk := 1.0 / (atk_n as f64);
+
+    wr := m;
+    ap_x1 : f64 = 0.0;
+    ap_y1 : f64 = 0.0;
+    for i in 0..frames {
+        x_cur := ring[(wr - m) & MAP_GUITAR_RING_MASK];
+        x_prev := ring[(wr - m - 1) & MAP_GUITAR_RING_MASK];
+        lp_out := loop_gain * ((1.0 - lp_b) * x_cur + lp_b * x_prev);
+        ap_out := ap_c * (lp_out - ap_y1) + ap_x1;
+        ap_x1 = lp_out;
+        ap_y1 = ap_out;
+        ring[wr & MAP_GUITAR_RING_MASK] = ap_out;
+        wr += 1;
+
+        y := peaking_biquad_step(*body2, peaking_biquad_step(*body1, ap_out));
+        if i < atk_n {
+            y *= 0.5 * (1.0 - math.cos(math.PI * (i as f64) * inv_atk));
+        }
+        out[i] = y as f32;
+    }
+
+    peak_base := if unlocked then MAP_GUITAR_PEAK_UNLOCKED else MAP_GUITAR_PEAK_LOCKED;
+    rms_base := if unlocked then 0.088 else 0.062;
+    dyn := 0.22 + 0.78 * math.pow(pull, 0.85);
+    peak_cap := peak_base * dyn;
+    target_rms := rms_base * dyn;
+
+    dc_r := math.clamp(1.0 - math.TAU * MAP_NOTE_DC_CUT_HZ / sr, 0.9, 0.9999);
+    dc_x1 : f64 = 0.0;
+    dc_y1 : f64 = 0.0;
+    fade_n := math.min(total_frames, math.max(1 as i64, math.round(MAP_NOTE_TAIL_FADE_S * sr) as i64));
+    fade_start := total_frames - fade_n;
+
+    sum_sq : f64 = 0.0;
+    for i in 0..frames {
+        x := out[i] as f64;
+        y := x - dc_x1 + dc_r * dc_y1;
+        dc_x1 = x;
+        dc_y1 = y;
+        if i >= fade_start {
+            k := (i - fade_start + 1) as f64;
+            y *= 0.5 * (1.0 + math.cos(math.PI * k / (fade_n as f64)));
+        }
+        out[i] = y as f32;
+        sum_sq += y * y;
+    }
+
+    raw_rms := math.sqrt(sum_sq / (frames as f64));
+    scale := if raw_rms > 0.0 then target_rms / raw_rms else 0.0;
+    knee := 0.80 * peak_cap;
+    head := 0.20 * peak_cap;
+    for i in 0..frames {
+        v := (out[i] as f64) * scale;
+        av := math.abs(v);
+        if av > knee {
+            ex := av - knee;
+            mag := knee + (head * ex) / (head + ex);
+            v = if v < 0.0 then -mag else mag;
+        }
+        out[i] = v as f32;
+    }
+    frames
+}
+
+SHRINE_NOTE_DUR_S        :f64: 1.35;
+SHRINE_NOTE_ACCENT_DUR_S :f64: 2.05;
+SHRINE_NOTE_MAX_PEAK     :f64: 0.42;
+SHRINE_NOTE_LH_MAX_PEAK  :f64: 0.45;
+
+private SHRINE_NOTE_PARTIALS     :: 5;
+private SHRINE_NOTE_ATTACK_S     :f64: 0.003;
+private SHRINE_NOTE_UNISON_CENTS :f64: 2.2;
+private SHRINE_NOTE_TAU_SCALES   : [SHRINE_NOTE_PARTIALS]f64 : .[ 1.00, 0.62, 0.38, 0.24, 0.15 ];
+private SHRINE_NOTE_TAIL_FADE_S  :f64: 0.035;
+private SHRINE_LH_VOICE_DUR_S    :f64: 1.65;
+private SHRINE_LH_ATTACK_S       :f64: 0.006;
+private SHRINE_LH_TAU_S          :f64: 0.65;
+private SHRINE_LH_PARTIAL_AMPS   : [3]f64 : .[ 1.00, 0.38, 0.14 ];
+private SHRINE_LH_PARTIAL_TAUS   : [3]f64 : .[ 1.00, 0.58, 0.34 ];
+private SHRINE_LH_PARTIAL_NORM   :f64: 1.0 / (1.00 + 0.38 + 0.14);
+
+synth_shrine_note_frames_with_lh :: (accent: bool, lh_count: i64, lh_step_s: f32, sample_rate: i64) -> i64 {
+    if sample_rate <= 0 return 0;
+    dur := if accent then SHRINE_NOTE_ACCENT_DUR_S else SHRINE_NOTE_DUR_S;
+    n_lh := math.clamp(lh_count, 0 as i64, 3 as i64);
+    if n_lh > 0 {
+        step := math.max(lh_step_s as f64, 0.0);
+        lh_end := ((n_lh - 1) as f64) * step + SHRINE_LH_VOICE_DUR_S;
+        if lh_end > dur { dur = lh_end; }
+    }
+    math.round(dur * (sample_rate as f64)) as i64
+}
+
+synth_shrine_note_frames :: (accent: bool, sample_rate: i64) -> i64 =>
+    synth_shrine_note_frames_with_lh(accent, 0, 0.0, sample_rate);
+
+private mix_shrine_lh_voice_into :: (
+    freq_hz: f64,
+    voice_amp: f64,
+    start_frame: i64,
+    sample_rate: i64,
+    out: []f32,
+    frames: i64,
+) {
+    if freq_hz <= 0.0 or voice_amp <= 0.0 or start_frame >= frames return;
+    sr := sample_rate as f64;
+    nyquist_lim := 0.495 * sr;
+    if freq_hz >= nyquist_lim return;
+
+    tau_base := SHRINE_LH_TAU_S * math.pow(165.0 / math.clamp(freq_hz, 70.0, 350.0), 0.12);
+    cw        : [3]f64;
+    sw        : [3]f64;
+    ps        : [3]f64;
+    pc        : [3]f64;
+    active    : [3]bool;
+    decay_mul : [3]f64;
+    env       : [3]f64;
+    for k in 0..3 {
+        fk := freq_hz * ((k + 1) as f64);
+        active[k] = fk < nyquist_lim;
+        w := math.TAU * fk / sr;
+        cw[k] = math.cos(w);
+        sw[k] = math.sin(w);
+        ps[k] = 0.0;
+        pc[k] = 1.0;
+        decay_mul[k] = math.exp(-1.0 / ((tau_base * SHRINE_LH_PARTIAL_TAUS[k]) * sr));
+        env[k] = SHRINE_LH_PARTIAL_AMPS[k];
+    }
+
+    atk_n := math.max(1 as i64, math.round(SHRINE_LH_ATTACK_S * sr) as i64);
+    inv_atk := 1.0 / (atk_n as f64);
+    lp_cut := math.min(math.min(4.5 * freq_hz, 950.0), 0.45 * sr);
+    lp_alpha := 1.0 - math.exp(-math.TAU * lp_cut / sr);
+    lp_y : f64 = 0.0;
+    scale := voice_amp * SHRINE_LH_PARTIAL_NORM;
+
+    n := frames - start_frame;
+    for i in 0..n {
+        atk := if i < atk_n then 0.5 * (1.0 - math.cos(math.PI * (i as f64) * inv_atk)) else 1.0;
+        s : f64 = 0.0;
+        for k in 0..3 {
+            a := env[k];
+            if active[k] {
+                s += a * ps[k];
+                ns := ps[k] * cw[k] + pc[k] * sw[k];
+                nc := pc[k] * cw[k] - ps[k] * sw[k];
+                ps[k] = ns;
+                pc[k] = nc;
+            }
+            env[k] = a * decay_mul[k];
+        }
+        v := s * atk * scale;
+        lp_y += lp_alpha * (v - lp_y);
+        idx := start_frame + i;
+        out[idx] = ((out[idx] as f64) + lp_y) as f32;
+    }
+}
+
+synth_render_shrine_note_with_lh :: (
+    freq_hz: f32,
+    beam_power: f32,
+    accent: bool,
+    lh_hz: [3]f32,
+    lh_count: i64,
+    lh_step_s: f32,
+    lh_gain: f32,
+    sample_rate: i64,
+    out: []f32,
+) -> i64 {
+    for *s in out { s.* = 0.0; }
+    if sample_rate <= 0 or out.len == 0 or freq_hz <= 0.0 return 0;
+
+    n_lh := math.clamp(lh_count, 0 as i64, 3 as i64);
+    has_lh := n_lh > 0 and lh_gain > 0.001;
+    eff_lh_count : i64 = if has_lh then n_lh else 0;
+    total_frames := synth_shrine_note_frames_with_lh(accent, eff_lh_count, lh_step_s, sample_rate);
+    frames := math.min(out.len, total_frames);
+    sr := sample_rate as f64;
+    f0 := freq_hz as f64;
+    nyquist_lim := 0.495 * sr;
+
+    p := math.clamp(beam_power as f64, 0.0, 1.15);
+    bright := math.clamp((p - 0.22) / 0.78, 0.0, 1.15);
+
+    tau1_base := if accent then 0.95 else 0.55;
+    tau1 := tau1_base * math.pow(440.0 / math.clamp(f0, 180.0, 1800.0), 0.18);
+    amps : [SHRINE_NOTE_PARTIALS]f64 = .[
+        1.00,
+        0.26 + 0.28 * bright,
+        0.08 + 0.22 * bright,
+        0.02 + 0.15 * bright,
+        0.005 + 0.10 * bright,
+    ];
+
+    cw        : [SHRINE_NOTE_PARTIALS]f64;
+    sw        : [SHRINE_NOTE_PARTIALS]f64;
+    ps        : [SHRINE_NOTE_PARTIALS]f64;
+    pc        : [SHRINE_NOTE_PARTIALS]f64;
+    active    : [SHRINE_NOTE_PARTIALS]bool;
+    decay_mul : [SHRINE_NOTE_PARTIALS]f64;
+    env       : [SHRINE_NOTE_PARTIALS]f64;
+
+    for k in 0..SHRINE_NOTE_PARTIALS {
+        fk := f0 * ((k + 1) as f64);
+        active[k] = fk < nyquist_lim;
+        w := math.TAU * fk / sr;
+        cw[k] = math.cos(w);
+        sw[k] = math.sin(w);
+        ps[k] = 0.0;
+        pc[k] = 1.0;
+        decay_mul[k] = math.exp(-1.0 / ((tau1 * SHRINE_NOTE_TAU_SCALES[k]) * sr));
+        env[k] = amps[k];
+    }
+
+    det_hi := math.exp2(SHRINE_NOTE_UNISON_CENTS / 1200.0);
+    det_lo := math.exp2(-SHRINE_NOTE_UNISON_CENTS / 1200.0);
+    wh := math.TAU * (f0 * det_hi) / sr;
+    wl := math.TAU * (f0 * det_lo) / sr;
+    cwh := math.cos(wh); swh := math.sin(wh);
+    cwl := math.cos(wl); swl := math.sin(wl);
+    psh : f64 = 0.0; pch : f64 = 1.0;
+    psl : f64 = 0.0; pcl : f64 = 1.0;
+    use_unison := (f0 * det_hi) < nyquist_lim;
+
+    f_fifth := f0 * 1.5;
+    f_oct   := f0 * 2.0;
+    use_halo_5 := accent and f_fifth < nyquist_lim;
+    use_halo_8 := accent and f_oct < nyquist_lim;
+    w5 := math.TAU * f_fifth / sr;
+    w8 := math.TAU * f_oct / sr;
+    cw5 := math.cos(w5); sw5 := math.sin(w5);
+    cw8 := math.cos(w8); sw8 := math.sin(w8);
+    ps5 : f64 = 0.0; pc5 : f64 = 1.0;
+    ps8 : f64 = 0.0; pc8 : f64 = 1.0;
+    halo_delay := math.round(0.012 * sr) as i64;
+    halo_atk_n := math.max(1 as i64, math.round(0.018 * sr) as i64);
+    inv_halo_atk := 1.0 / (halo_atk_n as f64);
+    halo_dec := math.exp(-1.0 / ((tau1 * 0.85) * sr));
+    halo_gain := 0.65 + 0.35 * math.clamp(bright, 0.0, 1.0);
+    halo_env : f64 = 1.0;
+
+    atk_n := math.max(1 as i64, math.round(SHRINE_NOTE_ATTACK_S * sr) as i64);
+    inv_atk := 1.0 / (atk_n as f64);
+
+    rh_peak : f64 = 0.0;
+    for i in 0..frames {
+        atk := if i < atk_n then 0.5 * (1.0 - math.cos(math.PI * (i as f64) * inv_atk)) else 1.0;
+        s : f64 = 0.0;
+        for k in 0..SHRINE_NOTE_PARTIALS {
+            a := env[k];
+            if active[k] {
+                s += a * ps[k];
+                ns := ps[k] * cw[k] + pc[k] * sw[k];
+                nc := pc[k] * cw[k] - ps[k] * sw[k];
+                ps[k] = ns;
+                pc[k] = nc;
+            }
+            env[k] = a * decay_mul[k];
+        }
+        if use_unison {
+            s += env[0] * 0.16 * (psh + psl);
+            nh_s := psh * cwh + pch * swh;
+            nh_c := pch * cwh - psh * swh;
+            psh = nh_s; pch = nh_c;
+            nl_s := psl * cwl + pcl * swl;
+            nl_c := pcl * cwl - psl * swl;
+            psl = nl_s; pcl = nl_c;
+        }
+        v := s * atk;
+        if accent and i >= halo_delay {
+            hi := i - halo_delay;
+            hatk := if hi < halo_atk_n then 0.5 * (1.0 - math.cos(math.PI * (hi as f64) * inv_halo_atk)) else 1.0;
+            hs : f64 = 0.0;
+            if use_halo_5 {
+                hs += 0.14 * ps5;
+                n5s := ps5 * cw5 + pc5 * sw5;
+                n5c := pc5 * cw5 - ps5 * sw5;
+                ps5 = n5s; pc5 = n5c;
+            }
+            if use_halo_8 {
+                hs += 0.16 * ps8;
+                n8s := ps8 * cw8 + pc8 * sw8;
+                n8c := pc8 * cw8 - ps8 * sw8;
+                ps8 = n8s; pc8 = n8c;
+            }
+            v += hs * halo_gain * hatk * halo_env;
+            halo_env *= halo_dec;
+        }
+        av := math.abs(v);
+        if av > rh_peak { rh_peak = av; }
+        out[i] = v as f32;
+    }
+
+    base_peak := 0.24 + 0.14 * math.clamp(bright, 0.0, 1.0);
+    target_peak := math.min(SHRINE_NOTE_MAX_PEAK, base_peak + (if accent then 0.04 else 0.0));
+
+    if has_lh {
+        // Normalize right-hand chime before mixing left-hand voices so melody level stays steady.
+        if rh_peak > 0.0 {
+            rh_scale := target_peak / rh_peak;
+            for i in 0..frames {
+                out[i] = ((out[i] as f64) * rh_scale) as f32;
+            }
+        }
+        step := math.max(lh_step_s as f64, 0.0);
+        chord_scale := if n_lh > 1 and step <= 0.02 then 1.0 / math.sqrt(n_lh as f64) else 1.0;
+        voice_amp := 0.18 * math.clamp(lh_gain as f64, 0.0, 1.0) * (0.45 + 0.30 * math.clamp(p, 0.0, 1.0)) * chord_scale;
+        for j in 0..n_lh {
+            start_frame := math.round(((j as f64) * step) * sr) as i64;
+            mix_shrine_lh_voice_into(lh_hz[j] as f64, voice_amp, start_frame, sample_rate, out, frames);
+        }
+    }
+
+    dc_r := math.clamp(1.0 - math.TAU * MAP_NOTE_DC_CUT_HZ / sr, 0.9, 0.9999);
+    dc_x1 : f64 = 0.0;
+    dc_y1 : f64 = 0.0;
+    fade_s := if accent then 0.055 else SHRINE_NOTE_TAIL_FADE_S;
+    fade_n := math.min(total_frames, math.max(1 as i64, math.round(fade_s * sr) as i64));
+    fade_start := total_frames - fade_n;
+    raw_peak : f64 = 0.0;
+
+    for i in 0..frames {
+        x := out[i] as f64;
+        y := x - dc_x1 + dc_r * dc_y1;
+        dc_x1 = x;
+        dc_y1 = y;
+        if i >= fade_start {
+            k := (i - fade_start + 1) as f64;
+            y *= 0.5 * (1.0 + math.cos(math.PI * k / (fade_n as f64)));
+        }
+        out[i] = y as f32;
+        ay := math.abs(y);
+        if ay > raw_peak { raw_peak = ay; }
+    }
+
+    if has_lh {
+        if raw_peak > SHRINE_NOTE_LH_MAX_PEAK {
+            scale := SHRINE_NOTE_LH_MAX_PEAK / raw_peak;
+            for i in 0..frames {
+                out[i] = ((out[i] as f64) * scale) as f32;
+            }
+        }
+    } else {
+        scale := if raw_peak > 0.0 then target_peak / raw_peak else 0.0;
+        for i in 0..frames {
+            out[i] = ((out[i] as f64) * scale) as f32;
+        }
+    }
+    frames
+}
+
+synth_render_shrine_note :: (freq_hz: f32, beam_power: f32, accent: bool, sample_rate: i64, out: []f32) -> i64 =>
+    synth_render_shrine_note_with_lh(freq_hz, beam_power, accent, .[ 0.0, 0.0, 0.0 ], 0, 0.0, 0.0, sample_rate, out);
+
+CORD_STRETCH_RNG_SEED :u32: 0x13579BDF;
+
+CordStretchSynth :: struct {
+    phase:       f32 = 0.0;
+    cur_tension: f32 = 0.0;
+    cur_vel:     f32 = 0.0;
+    cur_gain:    f32 = 0.0;
+    prev_noise:  f32 = 0.0;
+    rng_state:   u32 = CORD_STRETCH_RNG_SEED;
+}
+
+CordStretchCoeffs :: struct {
+    inv_sr:    f32;
+    t_alpha:   f32;
+    v_alpha:   f32;
+    atk_alpha: f32;
+    rel_alpha: f32;
+}
+
+cord_stretch_coeffs :: (sample_rate: i64) -> CordStretchCoeffs {
+    sr := math.max(sample_rate, 1) as f64;
+    CordStretchCoeffs{
+        inv_sr    = (1.0 / sr) as f32,
+        t_alpha   = (1.0 - math.exp(-1.0 / (0.010 * sr))) as f32,
+        v_alpha   = (1.0 - math.exp(-1.0 / (0.015 * sr))) as f32,
+        atk_alpha = (1.0 - math.exp(-1.0 / (0.012 * sr))) as f32,
+        rel_alpha = (1.0 - math.exp(-1.0 / (0.035 * sr))) as f32,
+    }
+}
+
+// Advances the continuous-phase harmonic cord synth by one normalized mono sample in [-1, 1].
+synth_cord_stretch_sample :: (
+    st: *CordStretchSynth,
+    target_t: f32,
+    target_v: f32,
+    gain_scale: f32,
+    c: CordStretchCoeffs,
+) -> f32 {
+    active_want := target_t > 0.005 and gain_scale > 0.0001;
+    if active_want {
+        if st.cur_gain <= 0.00005 {
+            st.cur_tension = target_t;
+        } else {
+            st.cur_tension += (target_t - st.cur_tension) * c.t_alpha;
+        }
+    }
+    st.cur_vel += (target_v - st.cur_vel) * c.v_alpha;
+
+    target_cg : f32 = if active_want then
+        (0.04 + 0.34 * math.pow(math.max(st.cur_tension, 0.0 as f32), 1.35 as f32) + 0.08 * st.cur_vel) * gain_scale
+    else
+        0.0;
+    cg_alpha := if target_cg > st.cur_gain then c.atk_alpha else c.rel_alpha;
+    st.cur_gain += (target_cg - st.cur_gain) * cg_alpha;
+
+    if st.cur_gain > 0.00002 {
+        freq := 196.0 * math.exp2(2.0 * st.cur_tension);
+        st.phase += freq * c.inv_sr;
+        if st.phase >= 1.0 { st.phase -= math.floor(st.phase); }
+
+        ang := (math.TAU as f32) * st.phase;
+        s1 := math.sin(ang);
+        c1 := math.cos(ang);
+        s2 := 2.0 * s1 * c1;
+        c2 := c1 * c1 - s1 * s1;
+        c1_2 := c1 * c1;
+        s3 := s1 * (4.0 * c1_2 - 1.0);
+        c3 := c1 * (4.0 * c1_2 - 3.0);
+        s5 := s3 * c2 + c3 * s2;
+        h1 := s1;
+        h2 := 0.42 * s2;
+        h3 := 0.20 * s3;
+        h5 := 0.12 * st.cur_tension * s5;
+
+        rng := if st.rng_state != 0 then st.rng_state else CORD_STRETCH_RNG_SEED;
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        st.rng_state = rng;
+        white := ((rng >> 8) as f32) * (1.0 / 8388608.0) - 1.0;
+        hp_n := 0.5 * (white - st.prev_noise);
+        st.prev_noise = white * 0.72 + st.prev_noise * 0.28;
+        rosin := hp_n * (0.015 + 0.14 * st.cur_vel) * (0.25 + 0.75 * st.cur_tension);
+
+        return (h1 + h2 + h3 + h5 + rosin) * 0.65 * st.cur_gain;
+    }
+    if !active_want {
+        st.cur_gain = 0.0;
+    }
+    0.0
+}
+
+// Renders mono 16-bit PCM for the stretched globe cord and reports whether any sample was audible.
+synth_render_cord_stretch_i16 :: (
+    st: *CordStretchSynth,
+    target_t: f32,
+    target_v: f32,
+    gain_scale: f32,
+    sample_rate: i64,
+    out: []i16,
+) -> bool {
+    t := math.clamp(target_t, 0.0 as f32, 1.0 as f32);
+    v := math.clamp(math.abs(target_v), 0.0 as f32, 1.0 as f32);
+    gs := math.clamp(gain_scale, 0.0 as f32, 1.0 as f32);
+    active := (t > 0.005 and gs > 0.0001) or st.cur_gain > 0.00002;
+    if !active {
+        for *s in out { s.* = 0; }
+        return false;
+    }
+    c := cord_stretch_coeffs(sample_rate);
+    audible := false;
+    for i in 0..out.len {
+        s := synth_cord_stretch_sample(st, t, v, gs, c);
+        if s != 0.0 { audible = true; }
+        out[i] = math.clamp(s * 32767.0, i16.min as f32, i16.max as f32) as i16;
+    }
+    audible
+}
+
+BIRD_FLUTTER_DUR_S      :f64: 0.26;
+BIRD_FLUTTER_PEAK       :f64: 0.126; // -18 dBFS
+BIRD_CHIRP_PEAK         :f64: 0.100; // -20 dBFS
+BIRD_FLUTTER_MAX_PEAK   :f64: 0.200;
+
+synth_bird_flutter_frames :: (sample_rate: i64) -> i64 {
+    sr := math.max(sample_rate, 1) as f64;
+    math.max(1 as i64, math.round(BIRD_FLUTTER_DUR_S * sr) as i64)
+}
+
+// Renders whisper-soft multi-beat feather flutter with an optional two-syllable sparrow trill.
+synth_render_bird_flutter :: (gain: f32, with_chirp: bool, bird_idx: i64, sample_rate: i64, out: []f32) -> i64 {
+    if out.len <= 0 return 0;
+    g := math.clamp(gain as f64, 0.0, 1.0);
+    if g <= 0.001 return 0;
+    sr := math.max(sample_rate, 1) as f64;
+    inv_sr := 1.0 / sr;
+    total := synth_bird_flutter_frames(sample_rate);
+    frames := math.min(total, out.len);
+
+    pulse_t0   : [4]f64 = .[ 0.000, 0.054, 0.112, 0.174 ];
+    pulse_dur  : [4]f64 = .[ 0.068, 0.064, 0.060, 0.058 ];
+    pulse_gain : [4]f64 = .[ 1.00,  0.84,  0.60,  0.34  ];
+
+    bidx := math.clamp(bird_idx, 0 as i64, 3 as i64);
+    rng : u32 = 0x5A3C7E19 ^ ((bidx as u32) * 0x27D4EB2D);
+    if rng == 0 { rng = 0x5A3C7E19; }
+
+    // Cytomic SVF states for band 1 (sweeping 720->520 Hz air-rush) and band 2 (2350 Hz feather rustle).
+    ic1_a : f64 = 0.0;
+    ic2_a : f64 = 0.0;
+    k_a   : f64 = 1.0 / 1.15;
+
+    fc_b := math.min(2350.0, sr * 0.42);
+    g_b  := math.tan(math.PI * fc_b * inv_sr);
+    k_b  := 1.0 / 1.65;
+    a1_b := 1.0 / (1.0 + g_b * (g_b + k_b));
+    a2_b := g_b * a1_b;
+    a3_b := g_b * a2_b;
+    ic1_b : f64 = 0.0;
+    ic2_b : f64 = 0.0;
+
+    lp_a := 1.0 - math.exp(-math.TAU * math.min(4000.0, sr * 0.44) * inv_sr);
+    lp_y : f64 = 0.0;
+
+    flut_peak : f64 = 0.0;
+    a1_a : f64 = 0.0;
+    a2_a : f64 = 0.0;
+    a3_a : f64 = 0.0;
+    for i in 0..frames {
+        t := (i as f64) * inv_sr;
+        env : f64 = 0.0;
+        for p in 0..4 {
+            dt_p := t - pulse_t0[p];
+            if dt_p > 0.0 and dt_p < pulse_dur[p] {
+                u := dt_p / pulse_dur[p];
+                env += pulse_gain[p] * 0.5 * (1.0 - math.cos(math.TAU * u));
+            }
+        }
+
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        white := ((rng >> 8) as f64) * (1.0 / 8388608.0) - 1.0;
+        x := white * env;
+
+        if (i & 15) == 0 {
+            u_sweep := math.clamp(t / BIRD_FLUTTER_DUR_S, 0.0, 1.0);
+            fc_a := math.min(720.0 - 200.0 * u_sweep, sr * 0.42);
+            g_a  := math.tan(math.PI * fc_a * inv_sr);
+            a1_a = 1.0 / (1.0 + g_a * (g_a + k_a));
+            a2_a = g_a * a1_a;
+            a3_a = g_a * a2_a;
+        }
+        v3_a := x - ic2_a;
+        v1_a := a1_a * ic1_a + a2_a * v3_a;
+        v2_a := ic2_a + a2_a * ic1_a + a3_a * v3_a;
+        ic1_a = 2.0 * v1_a - ic1_a;
+        ic2_a = 2.0 * v2_a - ic2_a;
+        bp_a := k_a * v1_a;
+
+        v3_b := x - ic2_b;
+        v1_b := a1_b * ic1_b + a2_b * v3_b;
+        v2_b := ic2_b + a2_b * ic1_b + a3_b * v3_b;
+        ic1_b = 2.0 * v1_b - ic1_b;
+        ic2_b = 2.0 * v2_b - ic2_b;
+        bp_b := k_b * v1_b;
+
+        comb := bp_a * 0.78 + bp_b * 0.30;
+        lp_y += (comb - lp_y) * lp_a;
+        ay := math.abs(lp_y);
+        if ay > flut_peak { flut_peak = ay; }
+        out[i] = lp_y as f32;
+    }
+
+    flut_scale := if flut_peak > 1e-6 then (BIRD_FLUTTER_PEAK * g) / flut_peak else 0.0;
+    for i in 0..frames {
+        out[i] = ((out[i] as f64) * flut_scale) as f32;
+    }
+
+    if with_chirp {
+        chirp_f0 : [4]f64 = .[ 2650.0, 2820.0, 3040.0, 3220.0 ];
+        f0 := chirp_f0[bidx];
+        nyq := sr * 0.44;
+        ph1 : f64 = 0.0;
+        ph2 : f64 = 0.0;
+        for i in 0..frames {
+            t := (i as f64) * inv_sr;
+            c_val : f64 = 0.0;
+            if t >= 0.020 and t <= 0.072 {
+                u := (t - 0.020) / 0.052;
+                s_env := math.pow(math.max(0.0, math.sin(math.PI * u)), 1.4);
+                freq := math.min(f0 * (0.94 + 0.12 * math.sin(math.PI * u)), nyq);
+                ph1 += math.TAU * freq * inv_sr;
+                h2 := if freq * 2.0 < nyq then 0.07 * math.sin(2.0 * ph1) else 0.0;
+                c_val += (math.sin(ph1) + h2) * s_env;
+            }
+            if t >= 0.095 and t <= 0.138 {
+                u := (t - 0.095) / 0.043;
+                s_env := math.pow(math.max(0.0, math.sin(math.PI * u)), 1.4);
+                freq := math.min(f0 * (1.03 + 0.09 * math.sin(math.PI * u)), nyq);
+                ph2 += math.TAU * freq * inv_sr;
+                h2 := if freq * 2.0 < nyq then 0.06 * math.sin(2.0 * ph2) else 0.0;
+                c_val += 0.55 * (math.sin(ph2) + h2) * s_env;
+            }
+            if c_val != 0.0 {
+                out[i] = ((out[i] as f64) + c_val * (BIRD_CHIRP_PEAK * g)) as f32;
+            }
+        }
+    }
+
+    dc_r := math.clamp(1.0 - math.TAU * MAP_NOTE_DC_CUT_HZ * inv_sr, 0.9, 0.9999);
+    dc_x1 : f64 = 0.0;
+    dc_y1 : f64 = 0.0;
+    fade_n := math.min(frames, math.max(1 as i64, math.round(0.012 * sr) as i64));
+    fade_start := frames - fade_n;
+    peak : f64 = 0.0;
+    for i in 0..frames {
+        x := out[i] as f64;
+        y := x - dc_x1 + dc_r * dc_y1;
+        dc_x1 = x;
+        dc_y1 = y;
+        if i >= fade_start {
+            k := (i - fade_start + 1) as f64;
+            y *= 0.5 * (1.0 + math.cos(math.PI * k / (fade_n as f64)));
+        }
+        out[i] = y as f32;
+        ay := math.abs(y);
+        if ay > peak { peak = ay; }
+    }
+    if peak > BIRD_FLUTTER_MAX_PEAK {
+        sc := BIRD_FLUTTER_MAX_PEAK / peak;
+        for i in 0..frames {
+            out[i] = ((out[i] as f64) * sc) as f32;
+        }
     }
     frames
 }

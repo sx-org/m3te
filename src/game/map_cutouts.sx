@@ -1,0 +1,421 @@
+// Portrait-matched watercolor pop-up paper-cutout diorama layer for the World Map.
+// Cutout sprites are extracted directly from world_map_source.jpg so upright portrait aligns pixel-for-pixel,
+// then hinge upright with cast shadows, tactile cardstock rims, and roll lean under forward tilt or landscape.
+
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "levels.sx";
+@import "map_perspective.sx";
+@import "map_cutouts_data.sx";
+@import "map_sun.sx";
+
+MAP_CUTOUT_SHEAR_STRIPS_MAX :: 48;
+MAP_CUTOUT_EDGE_PAD_U       :f32: 3.0 / 2688.0;
+MAP_CUTOUT_EDGE_PAD_V       :f32: 3.0 / 3098.0;
+MAP_CUTOUT_SH_PAD_U         :f32: 8.0 / 2688.0;
+MAP_CUTOUT_SH_PAD_V         :f32: 8.0 / 3098.0;
+
+CutoutPose :: struct {
+    visible: bool = false;
+    base_screen: Point = .{ x = 0.0, y = 0.0 };
+    w_scr: f32 = 0.0;
+    h_scr: f32 = 0.0;
+    top_y: f32 = 0.0;
+    bot_y: f32 = 0.0;
+    lift_t: f32 = 0.0;
+    stand_mult: f32 = 1.0;
+    lean_shear: f32 = 0.0;
+    shadow_h: f32 = 0.0;
+    shadow_skew: f32 = 0.0;
+    edge_dx: f32 = 0.0;
+    edge_dy: f32 = 0.0;
+    edge_pad_x: f32 = 0.0;
+    edge_pad_y: f32 = 0.0;
+    k: f32 = 1.0;
+}
+
+private cutout_smoothstep :: (edge0: f32, edge1: f32, x: f32) -> f32 {
+    if edge1 <= edge0 return if x >= edge1 then 1.0 else 0.0;
+    t := math.clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+private cutout_stretch_curve :: (u: f32) -> f32 {
+    uc := math.clamp(u, 0.0, 1.0);
+    uc - math.sin(math.PI * uc) / math.PI
+}
+
+// Mirrors WorldMapCanvas elastic edge stretch so flat-portrait cutouts stay locked during overscroll.
+private map_stretch_y :: (
+    v: f32,
+    art_y: f32,
+    art_h: f32,
+    top_over: f32,
+    bot_over: f32,
+    band_h: f32,
+) -> f32 {
+    base_y := art_y + v * art_h;
+    eff_band := math.clamp(band_h, 0.0, art_h * 0.45);
+    if eff_band <= 1.0 {
+        if top_over > 0.01 return base_y - top_over * (1.0 - v);
+        if bot_over > 0.01 return base_y + bot_over * v;
+        return base_y;
+    }
+    band_uv := eff_band / math.max(1.0, art_h);
+    if top_over > 0.01 and v < band_uv {
+        t := 1.0 - (v / band_uv);
+        return base_y - top_over * cutout_stretch_curve(t);
+    }
+    if bot_over > 0.01 and v > 1.0 - band_uv {
+        u := (v - (1.0 - band_uv)) / band_uv;
+        return base_y + bot_over * cutout_stretch_curve(u);
+    }
+    base_y
+}
+
+map_cutout_pose :: (
+    prop: MapCutoutSprite,
+    cam: *MapCamera,
+    col_x: f32,
+    col_w: f32,
+    art_y: f32,
+    art_h: f32,
+    clock: f32,
+    reduce_motion: bool,
+    top_over: f32 = 0.0,
+    bot_over: f32 = 0.0,
+    band_h: f32 = 0.0,
+    pano_x: ?f32 = null,
+    pano_w: ?f32 = null,
+    light: ?*MapSceneLight = null,
+    scale_s: ?f32 = null,
+) -> CutoutPose {
+    if col_w <= 1e-4 or art_h <= 1e-4 {
+        return CutoutPose{ visible = false };
+    }
+
+    eff_col_w := if cam.active and cam.col_w > 0.0 then cam.col_w else col_w;
+    base_tex_w := pano_w ?? (if cam.tex_w > 0.0 then cam.tex_w else eff_col_w);
+    base_tex_x := pano_x ?? (if cam.tex_w > 0.0 then cam.tex_x else (if cam.active then cam.col_x else col_x));
+    overscan := if cam.active then cam.overscan else 1.0;
+    tex_w := base_tex_w * overscan;
+    tex_x0 := (base_tex_x + base_tex_w * 0.5) - tex_w * 0.5;
+
+    flat_x0 := tex_x0 + prop.u0 * tex_w;
+    flat_x1 := tex_x0 + prop.u1 * tex_w;
+    flat_mid_x := 0.5 * (flat_x0 + flat_x1);
+    flat_w := flat_x1 - flat_x0;
+
+    flat_y0 : f32 = if top_over > 0.01 or bot_over > 0.01
+        then map_stretch_y(prop.v0, art_y, art_h, top_over, bot_over, band_h)
+        else art_y + prop.v0 * art_h;
+    flat_y1 : f32 = if top_over > 0.01 or bot_over > 0.01
+        then map_stretch_y(prop.v1, art_y, art_h, top_over, bot_over, band_h)
+        else art_y + prop.v1 * art_h;
+    flat_base_y : f32 = if top_over > 0.01 or bot_over > 0.01
+        then map_stretch_y(prop.v_base, art_y, art_h, top_over, bot_over, band_h)
+        else art_y + prop.v_base * art_h;
+    flat_h := math.max(1e-4, flat_y1 - flat_y0);
+
+    above_frac := math.clamp((flat_base_y - flat_y0) / flat_h, 0.0, 1.0);
+    below_frac := 1.0 - above_frac;
+
+    sun_golden : f32 = 0.0;
+    sun_dusk : f32 = 0.0;
+    sun_x : f32 = 0.0;
+    if l := light {
+        sun_golden = l.golden;
+        sun_dusk = l.dusk;
+        sun_x = l.sun_screen.x;
+    }
+    has_sun := sun_golden > 0.005;
+
+    if !cam.active {
+        shadow_h : f32 = 0.0;
+        shadow_skew : f32 = 0.0;
+        if has_sun {
+            s_eff := math.max(0.25, scale_s ?? math.max(0.5, eff_col_w / 450.0));
+            lift_eff := 0.55 * sun_golden;
+            away_x := math.clamp((flat_mid_x - sun_x) / (260.0 * s_eff), -1.0, 1.0);
+            shadow_skew = math.clamp(0.42 * sun_golden * away_x, -0.75, 0.75);
+            if prop.cast_shadow {
+                shadow_h = flat_h * (0.16 + 0.16 * lift_eff) * prop.pop_lift
+                    * (1.0 + 0.9 * sun_golden + 0.5 * sun_dusk);
+            }
+        }
+        return CutoutPose{
+            visible = true,
+            base_screen = Point{ x = flat_mid_x, y = flat_base_y },
+            w_scr = flat_w,
+            h_scr = flat_h,
+            top_y = flat_y0,
+            bot_y = flat_y1,
+            lift_t = 0.0,
+            stand_mult = 1.0,
+            lean_shear = 0.0,
+            shadow_h = shadow_h,
+            shadow_skew = shadow_skew,
+            edge_dx = 0.0,
+            edge_dy = 0.0,
+            edge_pad_x = 0.0,
+            edge_pad_y = 0.0,
+            k = 1.0,
+        };
+    }
+
+    proj := cam.project(Point{ x = flat_mid_x, y = flat_base_y }, 0.0);
+    if !proj.visible or proj.k <= 0.0 {
+        return CutoutPose{ visible = false };
+    }
+
+    k := proj.k;
+    lift_t := cutout_smoothstep(0.02, 0.78, cam.tilt_t);
+    extra_pop := math.max(0.0, cam.tilt_t - 0.78) * 0.12;
+
+    // C1-continuous from flat cos_p=1.0 -> upright paper stand-up above the foreshortened floor.
+    stand_mult := math.lerp(cam.cos_p, 1.0 + (0.13 * prop.pop_lift + extra_pop), lift_t);
+    w_scr := flat_w * k;
+    h_scr := flat_h * k * stand_mult;
+    top_y := proj.pos.y - above_frac * h_scr;
+    bot_y := proj.pos.y + below_frac * h_scr;
+
+    rel_x := (proj.pos.x - cam.vp_x) / math.max(1.0, eff_col_w);
+    vp_lean := rel_x * 0.16 * cam.sin_p;
+    sensor_lean := cam.roll_parallax_px / 44.0;
+    sway : f32 = if reduce_motion or prop.wind_amp <= 0.0
+        then 0.0
+        else math.sin(clock * 1.15 + prop.phase) * prop.wind_amp;
+    lean_shear := math.clamp((vp_lean + sensor_lean + sway) * lift_t, -0.26, 0.26);
+
+    lift_eff := if has_sun then math.max(lift_t, 0.55 * sun_golden) else lift_t;
+    shadow_h := if !prop.cast_shadow then 0.0
+        else if has_sun then h_scr * (0.16 + 0.16 * lift_eff) * prop.pop_lift * (1.0 + 0.9 * sun_golden + 0.5 * sun_dusk)
+        else h_scr * (0.16 + 0.16 * lift_t) * prop.pop_lift;
+    shadow_skew := if has_sun then {
+        s_eff := math.max(0.25, scale_s ?? math.max(0.5, eff_col_w / 450.0));
+        away_x := math.clamp((proj.pos.x - sun_x) / (260.0 * s_eff), -1.0, 1.0);
+        math.clamp(lean_shear * 0.55 + rel_x * 0.25 * lift_t + 0.42 * sun_golden * away_x, -0.75, 0.75)
+    } else {
+        math.clamp(lean_shear * 0.55 + rel_x * 0.25 * lift_t, -0.40, 0.40)
+    };
+
+    u_mid := 0.5 * (prop.u0 + prop.u1);
+    side_bias : f32 = if u_mid < 0.5 then 1.2 else -1.2;
+    edge_dx := (-lean_shear * 2.4 + side_bias) * lift_t * k;
+    edge_dy := 1.1 * lift_t * k;
+    edge_pad_x := MAP_CUTOUT_EDGE_PAD_U * tex_w * k;
+    edge_pad_y := MAP_CUTOUT_EDGE_PAD_V * art_h * k * stand_mult;
+
+    CutoutPose{
+        visible = true,
+        base_screen = proj.pos,
+        w_scr = w_scr,
+        h_scr = h_scr,
+        top_y = top_y,
+        bot_y = bot_y,
+        lift_t = lift_t,
+        stand_mult = stand_mult,
+        lean_shear = lean_shear,
+        shadow_h = shadow_h,
+        shadow_skew = shadow_skew,
+        edge_dx = edge_dx,
+        edge_dy = edge_dy,
+        edge_pad_x = edge_pad_x,
+        edge_pad_y = edge_pad_y,
+        k = k,
+    }
+}
+
+private draw_sheared_sprite :: (
+    rc: *RenderContext,
+    tex: u32,
+    cx_base: f32,
+    base_y: f32,
+    top_y: f32,
+    bot_y: f32,
+    w: f32,
+    lean_shear: f32,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    offset_x: f32 = 0.0,
+    offset_y: f32 = 0.0,
+) {
+    h := bot_y - top_y;
+    if w <= 0.5 or h <= 0.5 return;
+
+    total_dx := math.abs(lean_shear) * h;
+    if total_dx < 0.45 {
+        rc.addImageUv(
+            Frame.make(cx_base - w * 0.5 + offset_x, top_y + offset_y, w, h),
+            tex,
+            Point{ x = u0, y = v0 },
+            Point{ x = u1, y = v1 },
+        );
+        return;
+    }
+
+    // Sub-pixel horizontal step (<= 0.65 pt per strip) eliminates staircase jaggies while sharing exact strip Y boundaries.
+    strips := math.clamp(math.ceil(total_dx * 1.55) as i64, 2, MAP_CUTOUT_SHEAR_STRIPS_MAX);
+    n_f := strips as f32;
+    half_w := w * 0.5;
+    prev_y := top_y;
+    prev_v := v0;
+    for i in 0..strips {
+        t1 := ((i + 1) as f32) / n_f;
+        next_y := if i + 1 == strips then bot_y else math.lerp(top_y, bot_y, t1);
+        next_v := if i + 1 == strips then v1 else math.lerp(v0, v1, t1);
+        sy_mid := 0.5 * (prev_y + next_y);
+        dx := (base_y - sy_mid) * lean_shear;
+        rc.addImageUv(
+            Frame.make(cx_base - half_w + dx + offset_x, prev_y + offset_y, w, next_y - prev_y),
+            tex,
+            Point{ x = u0, y = prev_v },
+            Point{ x = u1, y = next_v },
+        );
+        prev_y = next_y;
+        prev_v = next_v;
+    }
+}
+
+private draw_cast_shadow :: (
+    rc: *RenderContext,
+    tex: u32,
+    prop: MapCutoutSprite,
+    pose: CutoutPose,
+    tex_w: f32,
+    art_h: f32,
+    light: ?*MapSceneLight = null,
+) {
+    sun_golden : f32 = 0.0;
+    sun_dusk : f32 = 0.0;
+    if l := light {
+        sun_golden = l.golden;
+        sun_dusk = l.dusk;
+    }
+    has_sun := sun_golden > 0.005;
+    lift_eff := if has_sun then math.max(pose.lift_t, 0.55 * sun_golden) else pose.lift_t;
+    if !prop.cast_shadow or pose.shadow_h <= 1.0 or lift_eff <= 0.01 return;
+    base_alpha := 0.24 * lift_eff * (0.65 + 0.35 * pose.k);
+    sh_alpha := if has_sun
+        then math.clamp(base_alpha * (1.0 + 0.25 * sun_golden - 0.35 * sun_dusk), 0.0, 0.36)
+        else math.clamp(base_alpha, 0.0, 0.32);
+    if sh_alpha <= 0.004 return;
+
+    // Single smooth blurred shadow quad avoids any semi-transparent horizontal strip banding.
+    pad_x := MAP_CUTOUT_SH_PAD_U * tex_w * pose.k;
+    pad_y := MAP_CUTOUT_SH_PAD_V * art_h * pose.k * (pose.shadow_h / math.max(1.0, pose.h_scr));
+    sw := pose.w_scr + pad_x * 2.0;
+    sh := pose.shadow_h + pad_y * 2.0;
+    dx := 0.5 * pose.shadow_h * pose.shadow_skew;
+
+    prev_op := rc.opacity;
+    rc.pushOpacity(sh_alpha);
+    rc.addImageUv(
+        Frame.make(pose.base_screen.x - sw * 0.5 + dx, pose.base_screen.y - pad_y * 0.85, sw, sh),
+        tex,
+        Point{ x = prop.sh_u0, y = prop.sh_v0 },
+        Point{ x = prop.sh_u1, y = prop.sh_v1 },
+    );
+    rc.popOpacity(prev_op);
+}
+
+draw_map_cutouts :: (
+    rc: *RenderContext,
+    cam: *MapCamera,
+    cutouts_tex: u32,
+    col_x: f32,
+    col_w: f32,
+    art_y: f32,
+    art_h: f32,
+    view_y0: f32,
+    view_y1: f32,
+    s: f32,
+    clock: f32,
+    reduce_motion: bool,
+    top_over: f32 = 0.0,
+    bot_over: f32 = 0.0,
+    band_h: f32 = 0.0,
+    pano_x: ?f32 = null,
+    pano_w: ?f32 = null,
+    light: ?*MapSceneLight = null,
+) {
+    if cutouts_tex == 0 or col_w <= 1e-4 or art_h <= 1e-4 or s <= 0.0 return;
+
+    cull_top := view_y0 - 40.0 * s;
+    cull_bot := view_y1 + 60.0 * s;
+    eff_x0 := if cam.active and cam.col_w > 0.0 then cam.col_x else col_x;
+    eff_col_w := if cam.active and cam.col_w > 0.0 then cam.col_w else col_w;
+    eff_x1 := eff_x0 + eff_col_w;
+    base_tex_w := pano_w ?? (if cam.tex_w > 0.0 then cam.tex_w else eff_col_w);
+    tex_w := base_tex_w * (if cam.active then cam.overscan else 1.0);
+    sun_golden : f32 = 0.0;
+    if l := light {
+        sun_golden = l.golden;
+    }
+
+    y_cull_lo : f32 = cull_top - 120.0 * s;
+    y_cull_hi : f32 = cull_bot + 120.0 * s;
+    if cam.active {
+        u_top := cam.unproject(Point{ x = eff_x0 + eff_col_w * 0.5, y = cull_top });
+        u_bot := cam.unproject(Point{ x = eff_x0 + eff_col_w * 0.5, y = cull_bot });
+        y_cull_lo = math.min(u_top.y, u_bot.y) - 220.0 * s - top_over;
+        y_cull_hi = math.max(u_top.y, u_bot.y) + 220.0 * s + bot_over;
+    }
+
+    for i in 0..MAP_CUTOUT_COUNT {
+        prop := MAP_CUTOUTS[i];
+        est_y0 := art_y + prop.v0 * art_h;
+        est_y1 := art_y + prop.v1 * art_h;
+        if est_y1 < y_cull_lo or est_y0 > y_cull_hi continue;
+        pose := map_cutout_pose(
+            prop, cam, col_x, col_w, art_y, art_h, clock, reduce_motion,
+            top_over, bot_over, band_h, pano_x, pano_w, light, s,
+        );
+        if !pose.visible continue;
+        if pose.bot_y + pose.shadow_h < cull_top or pose.top_y > cull_bot continue;
+
+        // Horizontal frustum cull against the visible map plate.
+        half_span := pose.w_scr * 0.5 + math.abs(pose.lean_shear) * pose.h_scr
+            + 0.5 * math.abs(pose.shadow_skew) * pose.shadow_h + 16.0 * s;
+        if pose.base_screen.x + half_span < eff_x0 or pose.base_screen.x - half_span > eff_x1 continue;
+
+        lift_eff := if sun_golden > 0.005 then math.max(pose.lift_t, 0.55 * sun_golden) else pose.lift_t;
+        if lift_eff > 0.01 {
+            // 1. Soft valley-floor cast silhouette shadow (single smooth quad, zero strip banding).
+            draw_cast_shadow(rc, cutouts_tex, prop, pose, tex_w, art_h, light);
+        }
+
+        if pose.lift_t > 0.01 {
+            // 2. Crisp archival cream cardstock edge that appears only as the cutout lifts off the map.
+            edge_a := math.clamp(0.72 * pose.lift_t, 0.0, 0.78);
+            if edge_a > 0.004 {
+                prev_op := rc.opacity;
+                rc.pushOpacity(edge_a);
+                draw_sheared_sprite(
+                    rc, cutouts_tex,
+                    pose.base_screen.x, pose.base_screen.y,
+                    pose.top_y - pose.edge_pad_y, pose.bot_y + pose.edge_pad_y,
+                    pose.w_scr + pose.edge_pad_x * 2.0,
+                    pose.lean_shear,
+                    prop.ed_u0, prop.ed_v0, prop.ed_u1, prop.ed_v1,
+                    pose.edge_dx, pose.edge_dy,
+                );
+                rc.popOpacity(prev_op);
+            }
+        }
+
+        // 3. Real portrait-matched painted watercolor cutout.
+        draw_sheared_sprite(
+            rc, cutouts_tex,
+            pose.base_screen.x, pose.base_screen.y,
+            pose.top_y, pose.bot_y,
+            pose.w_scr,
+            pose.lean_shear,
+            prop.au0, prop.av0, prop.au1, prop.av1,
+        );
+    }
+}

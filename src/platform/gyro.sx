@@ -1,13 +1,15 @@
-// Device gravity, linear acceleration, and gyroscope reader (iOS CoreMotion)
+// Device gravity, linear acceleration, and gyroscope reader (iOS CoreMotion, Android ASensorManager)
 // plus deterministic motion scripts.
 //
 // Screen axes: +X right, +Y down, +Z into the display (clockwise rotation positive).
 
 @import "modules/std.sx";
+@import "modules/std/atomic.sx";
 @import "modules/std/math.sx";
 @import "modules/ui/types.sx";
 
 MOTION_ACCEL_CLAMP :f32: 3.0;
+ANDROID_STD_GRAVITY :f32: 9.80665;
 
 // Named by where hardware top (+Y) sits on screen: UIInterfaceOrientation 3 is LandscapeRight, 4 is LandscapeLeft.
 ScreenOrient :: enum {
@@ -19,7 +21,9 @@ ScreenOrient :: enum {
 
 MotionSample :: struct {
     g2: Point = .{ x = 0.0, y = 1.0 };
+    gz: f32 = 0.0;
     a_true: Point = .{ x = 0.0, y = 0.0 };
+    a_true_z: f32 = 0.0;
     omega_x: f32 = 0.0;
     omega_y: f32 = 0.0;
     omega_z: f32 = 0.0;
@@ -33,6 +37,8 @@ MotionScript :: enum {
     jerk_right;
     roll_right;
     flat;
+    face_up;
+    face_down;
 }
 
 gyro_map_screen :: (x: f32, y: f32, orient: ScreenOrient) -> Point => match orient {
@@ -49,24 +55,55 @@ gyro_map_motion :: (
     ux: f32, uy: f32,
     rx: f32, ry: f32, rz: f32,
     orient: ScreenOrient,
+    gz: f32 = 0.0,
+    uz: f32 = 0.0,
 ) -> MotionSample {
     g2 := gyro_map_screen(gx, gy, orient);
     u2 := gyro_map_screen(ux, uy, orient);
     a_raw := Point{ x = -u2.x, y = -u2.y };
-    a_mag := math.hypot(a_raw.x, a_raw.y);
-    a_clamped := if a_mag > MOTION_ACCEL_CLAMP
-        then a_raw.scale(MOTION_ACCEL_CLAMP / a_mag)
-        else a_raw;
+    a_raw_z := uz;
+    a_mag := math.sqrt(a_raw.x * a_raw.x + a_raw.y * a_raw.y + a_raw_z * a_raw_z);
+    a_scale : f32 = if a_mag > MOTION_ACCEL_CLAMP then MOTION_ACCEL_CLAMP / a_mag else 1.0;
     w2 := gyro_map_screen(rx, ry, orient);
     MotionSample{
         g2 = g2,
-        a_true = a_clamped,
+        gz = -gz,
+        a_true = a_raw.scale(a_scale),
+        a_true_z = a_raw_z * a_scale,
         omega_x = w2.x,
         omega_y = w2.y,
         omega_z = -rz,
         active = true,
     }
 }
+
+// Android NDK reports gravity as upward reaction force (+9.80665 m/s^2 on +Y upright),
+// linear acceleration as +a_true in m/s^2, and gyroscope in right-handed rad/s.
+gyro_map_android_motion :: (
+    grav_x: f32, grav_y: f32,
+    lin_x: f32, lin_y: f32,
+    rx: f32, ry: f32, rz: f32,
+    orient: ScreenOrient,
+    grav_z: f32 = 0.0,
+    lin_z: f32 = 0.0,
+) -> MotionSample {
+    inv_g : f32 = 1.0 / ANDROID_STD_GRAVITY;
+    gyro_map_motion(
+        -grav_x * inv_g, -grav_y * inv_g,
+        -lin_x * inv_g, -lin_y * inv_g,
+        rx, ry, rz,
+        orient,
+        -grav_z * inv_g,
+        -lin_z * inv_g)
+}
+
+gyro_orient_from_android_rotation :: (rot: i32) -> ScreenOrient => match rot {
+    case 0: .portrait;
+    case 1: .landscape_top_left;
+    case 2: .portrait_upside_down;
+    case 3: .landscape_top_right;
+    else:   .portrait;
+};
 
 private g_script       : MotionScript = .none;
 private g_script_clock : f32 = 0.0;
@@ -77,6 +114,8 @@ private parse_motion_script :: (script: string) -> MotionScript {
     if script == "jerk_right"  return .jerk_right;
     if script == "roll_right"  return .roll_right;
     if script == "flat"        return .flat;
+    if script == "face_up"     return .face_up;
+    if script == "face_down"   return .face_down;
     .none
 }
 
@@ -133,6 +172,21 @@ gyro_sample_script_kind :: (kind: MotionScript, t: f32) -> MotionSample {
         case .flat: {
             return MotionSample{
                 g2 = .{ x = 0.0, y = 0.0 },
+                gz = 0.0,
+                active = true,
+            };
+        }
+        case .face_up: {
+            return MotionSample{
+                g2 = .{ x = 0.0, y = 0.0 },
+                gz = 1.0,
+                active = true,
+            };
+        }
+        case .face_down: {
+            return MotionSample{
+                g2 = .{ x = 0.0, y = 0.0 },
+                gz = -1.0,
                 active = true,
             };
         }
@@ -160,8 +214,6 @@ inline if @host.os == .ios and !@host.isSimulator {
     }
 
     private CMMotionManager :: @ObjcClass("CMMotionManager", extends = NSObject) @extern() {
-        alloc                         :: () -> *CMMotionManager;
-        init                          :: (self: *Self) -> *CMMotionManager;
         isDeviceMotionAvailable       :: (self: *Self) -> BOOL;
         setDeviceMotionUpdateInterval :: (self: *Self, sec: f64);
         startDeviceMotionUpdates      :: (self: *Self);
@@ -195,7 +247,7 @@ inline if @host.os == .ios and !@host.isSimulator {
         want := g_foreground and g_map_visible;
         if want and !g_motion_running {
             if mgr.isDeviceMotionAvailable() != 0 {
-                mgr.setDeviceMotionUpdateInterval(1.0 / 60.0);
+                mgr.setDeviceMotionUpdateInterval(1.0 / 120.0);
                 mgr.startDeviceMotionUpdates();
                 g_motion_running = true;
             }
@@ -207,15 +259,203 @@ inline if @host.os == .ios and !@host.isSimulator {
     }
 }
 
+inline if @host.os == .android {
+    @import "modules/std/thread.sx";
+
+    private ASENSOR_TYPE_ACCELEROMETER       :i32: 1;
+    private ASENSOR_TYPE_GYROSCOPE           :i32: 4;
+    private ASENSOR_TYPE_GRAVITY             :i32: 9;
+    private ASENSOR_TYPE_LINEAR_ACCELERATION :i32: 10;
+    private ALOOPER_PREPARE_ALLOW_NON_CALLBACKS :i32: 1;
+    private ANDROID_SENSOR_PERIOD_US         :i32: 8333;
+
+    // Matches NDK <android/sensor.h> ASensorEvent (104 bytes on aarch64).
+    private ASensorEvent :: struct {
+        version:   i32;
+        sensor:    i32;
+        type:      i32;
+        reserved0: i32;
+        timestamp: i64;
+        data:      [16]f32;
+        flags:     u32;
+        reserved1: [3]i32;
+    }
+
+    private ALooper_prepare :: (opts: i32) -> ?*void @extern();
+    private ASensorManager_getInstanceForPackage :: (pkg: [*:0]u8) -> ?*void @extern();
+    private ASensorManager_getDefaultSensor :: (mgr: *void, sensor_type: i32) -> ?*void @extern();
+    private ASensorManager_createEventQueue :: (mgr: *void, looper: *void, ident: i32, cb: ?*void, data: ?*void) -> ?*void @extern();
+    private ASensorManager_destroyEventQueue :: (mgr: *void, q: *void) -> i32 @extern();
+    private ASensorEventQueue_registerSensor :: (q: *void, sensor: *void, sampling_period_us: i32, max_batch_report_latency_us: i64) -> i32 @extern();
+    private ASensorEventQueue_disableSensor :: (q: *void, sensor: *void) -> i32 @extern();
+    private ASensorEventQueue_getEvents :: (q: *void, events: *void, count: usize) -> isize @extern();
+    private ASensor_getMinDelay :: (sensor: *void) -> i32 @extern();
+
+    private g_and_mgr        : ?*void = null;
+    private g_and_queue      : ?*void = null;
+    private g_and_s_grav     : ?*void = null;
+    private g_and_s_lin      : ?*void = null;
+    private g_and_s_gyro     : ?*void = null;
+    private g_and_s_accel    : ?*void = null;
+    private g_and_running    : bool = false;
+    private g_and_map_vis    : bool = false;
+    private g_and_fg         : atomic.Atomic(i64) = .{ value = 1 };
+    private g_and_rot        : atomic.Atomic(i64) = .{ value = 0 };
+    private g_and_grav_x     : f32 = 0.0;
+    private g_and_grav_y     : f32 = ANDROID_STD_GRAVITY;
+    private g_and_grav_z     : f32 = 0.0;
+    private g_and_lin_x      : f32 = 0.0;
+    private g_and_lin_y      : f32 = 0.0;
+    private g_and_lin_z      : f32 = 0.0;
+    private g_and_gyro_x     : f32 = 0.0;
+    private g_and_gyro_y     : f32 = 0.0;
+    private g_and_gyro_z     : f32 = 0.0;
+    private g_and_has_grav      : bool = false;
+    private g_and_accel_prev_ns : ?i64 = null;
+    private g_and_latest        : MotionSample = .{};
+    private g_and_gyro_mu       : thread.Mutex = .{};
+    private g_and_gyro_mu_state : atomic.Atomic(u32) = .{ value = 0 };
+
+    private and_gyro_lock :: () {
+        if g_and_gyro_mu_state.load(.acquire) != 2 {
+            if g_and_gyro_mu_state.compareExchange(0, 1, .acquire, .acquire) == null {
+                g_and_gyro_mu.setup() catch {};
+                g_and_gyro_mu_state.store(2, .release);
+            } else {
+                while g_and_gyro_mu_state.load(.acquire) != 2 {}
+            }
+        }
+        g_and_gyro_mu.lock();
+    }
+
+    private and_gyro_unlock :: () {
+        g_and_gyro_mu.unlock();
+    }
+
+    private android_enable_sensor :: (q: *void, s_opt: ?*void) {
+        s := s_opt ?? return;
+        min_us := ASensor_getMinDelay(s);
+        rate := if min_us > ANDROID_SENSOR_PERIOD_US then min_us else ANDROID_SENSOR_PERIOD_US;
+        _ = ASensorEventQueue_registerSensor(q, s, rate, 0);
+    }
+
+    private android_disable_sensor :: (q: *void, s_opt: ?*void) {
+        s := s_opt ?? return;
+        _ = ASensorEventQueue_disableSensor(q, s);
+    }
+
+    private android_flush_queue :: (q: *void) {
+        evs : [32]ASensorEvent = ---;
+        for _ in 0..4096 {
+            if ASensorEventQueue_getEvents(q, *evs[0] as *void, 32) <= 0 break;
+        }
+    }
+
+    private android_gyro_sync :: () {
+        q := g_and_queue ?? return;
+        want := g_and_fg.load(.acquire) != 0 and g_and_map_vis;
+        if want and !g_and_running {
+            android_flush_queue(q);
+            if g_and_s_grav != null {
+                android_enable_sensor(q, g_and_s_grav);
+                android_enable_sensor(q, g_and_s_lin);
+            } else {
+                android_enable_sensor(q, g_and_s_accel);
+            }
+            android_enable_sensor(q, g_and_s_gyro);
+            g_and_running = true;
+        } else if !want and g_and_running {
+            if g_and_s_grav != null {
+                android_disable_sensor(q, g_and_s_grav);
+                android_disable_sensor(q, g_and_s_lin);
+            } else {
+                android_disable_sensor(q, g_and_s_accel);
+            }
+            android_disable_sensor(q, g_and_s_gyro);
+            android_flush_queue(q);
+            g_and_running = false;
+            g_and_has_grav = false;
+            g_and_accel_prev_ns = null;
+            g_and_grav_z = 0.0;
+            g_and_lin_x = 0.0;
+            g_and_lin_y = 0.0;
+            g_and_lin_z = 0.0;
+            g_and_gyro_x = 0.0;
+            g_and_gyro_y = 0.0;
+            g_and_gyro_z = 0.0;
+            g_and_latest = .{};
+        }
+    }
+}
+
+gyro_set_android_rotation :: (rot: i32) {
+    inline if @host.os == .android {
+        g_and_rot.store(rot as i64, .release);
+    } else {
+        _ = rot;
+    }
+}
+
 gyro_init :: () {
     inline if @host.os == .ios and !@host.isSimulator {
         if g_motion_mgr != null return;
         mgr := CMMotionManager.alloc().init();
         g_motion_mgr = mgr;
         if mgr.isDeviceMotionAvailable() != 0 {
-            mgr.setDeviceMotionUpdateInterval(1.0 / 60.0);
+            mgr.setDeviceMotionUpdateInterval(1.0 / 120.0);
         }
         gyro_sync_running();
+    }
+    inline if @host.os == .android {
+        and_gyro_lock();
+        defer and_gyro_unlock();
+        if g_and_queue != null return;
+        looper := ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS) ?? return;
+        pkg : [*:0]u8 = "co.swipelab.m3te";
+        mgr := ASensorManager_getInstanceForPackage(pkg) ?? return;
+        q := ASensorManager_createEventQueue(mgr, looper, 1, null, null) ?? return;
+        g_and_mgr = mgr;
+        g_and_queue = q;
+        g_and_s_grav = ASensorManager_getDefaultSensor(mgr, ASENSOR_TYPE_GRAVITY);
+        g_and_s_lin = ASensorManager_getDefaultSensor(mgr, ASENSOR_TYPE_LINEAR_ACCELERATION);
+        g_and_s_gyro = ASensorManager_getDefaultSensor(mgr, ASENSOR_TYPE_GYROSCOPE);
+        if g_and_s_grav == null {
+            g_and_s_accel = ASensorManager_getDefaultSensor(mgr, ASENSOR_TYPE_ACCELEROMETER);
+        }
+        android_gyro_sync();
+    }
+}
+
+gyro_shutdown :: () {
+    inline if @host.os == .ios and !@host.isSimulator {
+        if mgr := g_motion_mgr {
+            if g_motion_running {
+                mgr.stopDeviceMotionUpdates();
+                g_motion_running = false;
+            }
+            (mgr as *NSObject).release();
+            g_motion_mgr = null;
+        }
+        g_latest_sample = .{};
+    }
+    inline if @host.os == .android {
+        and_gyro_lock();
+        defer and_gyro_unlock();
+        g_and_map_vis = false;
+        android_gyro_sync();
+        if q := g_and_queue {
+            if mgr := g_and_mgr {
+                _ = ASensorManager_destroyEventQueue(mgr, q);
+            }
+            g_and_queue = null;
+        }
+        g_and_mgr = null;
+        g_and_s_grav = null;
+        g_and_s_lin = null;
+        g_and_s_gyro = null;
+        g_and_s_accel = null;
+        g_and_accel_prev_ns = null;
+        g_and_latest = .{};
     }
 }
 
@@ -224,6 +464,12 @@ gyro_set_map_visible :: (visible: bool) {
         g_map_visible = visible;
         gyro_sync_running();
     }
+    inline if @host.os == .android {
+        and_gyro_lock();
+        defer and_gyro_unlock();
+        g_and_map_vis = visible;
+        android_gyro_sync();
+    }
 }
 
 gyro_on_background :: () {
@@ -231,12 +477,24 @@ gyro_on_background :: () {
         g_foreground = false;
         gyro_sync_running();
     }
+    inline if @host.os == .android {
+        and_gyro_lock();
+        defer and_gyro_unlock();
+        g_and_fg.store(0, .release);
+        android_gyro_sync();
+    }
 }
 
 gyro_on_foreground :: () {
     inline if @host.os == .ios and !@host.isSimulator {
         g_foreground = true;
         gyro_sync_running();
+    }
+    inline if @host.os == .android {
+        and_gyro_lock();
+        defer and_gyro_unlock();
+        g_and_fg.store(1, .release);
+        android_gyro_sync();
     }
 }
 
@@ -271,7 +529,72 @@ gyro_tick :: (dt: f32) {
             g.x as f32, g.y as f32,
             u.x as f32, u.y as f32,
             r.x as f32, r.y as f32, r.z as f32,
-            g_orient);
+            g_orient,
+            g.z as f32, u.z as f32);
+    }
+    inline if @host.os == .android {
+        and_gyro_lock();
+        defer and_gyro_unlock();
+        android_gyro_sync();
+        if !g_and_running return;
+        q := g_and_queue ?? return;
+        evs : [32]ASensorEvent = ---;
+        // ASensorEventQueue uses a SOCK_SEQPACKET socket, so each getEvents call returns one packet.
+        // Drain until EAGAIN (<= 0) so the socket and SensorService cache never build a multi-second backlog.
+        for _ in 0..4096 {
+            n := ASensorEventQueue_getEvents(q, *evs[0] as *void, 32);
+            if n <= 0 break;
+            for i in 0..n {
+                ev := evs[i];
+                if !math.isFinite(ev.data[0]) or !math.isFinite(ev.data[1]) or !math.isFinite(ev.data[2]) continue;
+                if ev.type == ASENSOR_TYPE_GRAVITY {
+                    g_and_grav_x = ev.data[0];
+                    g_and_grav_y = ev.data[1];
+                    g_and_grav_z = ev.data[2];
+                    g_and_has_grav = true;
+                } else if ev.type == ASENSOR_TYPE_LINEAR_ACCELERATION {
+                    g_and_lin_x = ev.data[0];
+                    g_and_lin_y = ev.data[1];
+                    g_and_lin_z = ev.data[2];
+                } else if ev.type == ASENSOR_TYPE_GYROSCOPE {
+                    g_and_gyro_x = ev.data[0];
+                    g_and_gyro_y = ev.data[1];
+                    g_and_gyro_z = ev.data[2];
+                } else if ev.type == ASENSOR_TYPE_ACCELEROMETER and g_and_s_grav == null {
+                    if !g_and_has_grav {
+                        g_and_grav_x = ev.data[0];
+                        g_and_grav_y = ev.data[1];
+                        g_and_grav_z = ev.data[2];
+                        g_and_has_grav = true;
+                        g_and_accel_prev_ns = ev.timestamp;
+                    } else {
+                        dt_s : f32 = 1.0 / 120.0;
+                        if prev_ns := g_and_accel_prev_ns {
+                            if ev.timestamp > prev_ns {
+                                dt_s = math.clamp(((ev.timestamp - prev_ns) as f64) * 1e-9, 0.001, 0.25) as f32;
+                            }
+                        }
+                        g_and_accel_prev_ns = ev.timestamp;
+                        alpha := math.exp(-dt_s / 0.10);
+                        g_and_grav_x = alpha * g_and_grav_x + (1.0 - alpha) * ev.data[0];
+                        g_and_grav_y = alpha * g_and_grav_y + (1.0 - alpha) * ev.data[1];
+                        g_and_grav_z = alpha * g_and_grav_z + (1.0 - alpha) * ev.data[2];
+                    }
+                    g_and_lin_x = ev.data[0] - g_and_grav_x;
+                    g_and_lin_y = ev.data[1] - g_and_grav_y;
+                    g_and_lin_z = ev.data[2] - g_and_grav_z;
+                }
+            }
+        }
+        if g_and_has_grav {
+            orient := gyro_orient_from_android_rotation(g_and_rot.load(.acquire) as i32);
+            g_and_latest = gyro_map_android_motion(
+                g_and_grav_x, g_and_grav_y,
+                g_and_lin_x, g_and_lin_y,
+                g_and_gyro_x, g_and_gyro_y, g_and_gyro_z,
+                orient,
+                g_and_grav_z, g_and_lin_z);
+        }
     }
 }
 
@@ -282,6 +605,9 @@ gyro_sample :: (reduce_motion: bool = false) -> MotionSample {
     if reduce_motion return .{};
     inline if @host.os == .ios and !@host.isSimulator {
         if g_motion_running return g_latest_sample;
+    }
+    inline if @host.os == .android {
+        if g_and_running and g_and_has_grav return g_and_latest;
     }
     .{}
 }

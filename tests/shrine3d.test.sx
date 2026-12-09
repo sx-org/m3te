@@ -1,0 +1,1625 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/test.sx";
+@import "modules/gpu/types.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "src/platform/gyro.sx";
+@import "src/game/levels.sx";
+@import "src/game/swift3d.sx";
+@import "src/game/shrine3d.sx";
+@import "src/game/shrine_guardian.sx";
+@import "src/game/map_perspective.sx";
+@import "src/game/map_cutouts_data.sx";
+
+private bones_equal :: (a: BoneMatrix, b: BoneMatrix) -> bool {
+    for r in 0..3 {
+        for c in 0..4 {
+            if a.rows[r][c] != b.rows[r][c] return false;
+        }
+    }
+    true
+}
+
+private make_sentinel_bone :: () -> BoneMatrix => BoneMatrix{
+    rows = .[
+        .[ 9.0, 0.0, 0.0, 1.25 ],
+        .[ 0.0, 9.0, 0.0, 2.50 ],
+        .[ 0.0, 0.0, 9.0, 3.75 ],
+    ],
+};
+
+@test("shrine template has contiguous single-material ranges, bones 72..79, and nominal shader luminance inside every material band") {
+    try test.expectEqual(SHRINE_BONE_BASE, 72);
+    try test.expectEqual(SHRINE_BONES, 8);
+    try test.expectEqual(SWIFT_TOTAL_BONES + SHRINE_BONES, GPU_MAX_BONES);
+    try test.expectEqual(SHRINE_MAT_COUNT, 9);
+    try test.expectEqual(SHRINE_VERTS, SHRINE_TRIS * 3);
+    try test.expectEqual(SHRINE_VERTS_OFFSET, 5508);
+    try test.expectEqual(SHRINE_COMBINED_VERTS, 5508 + SHRINE_VERTS);
+    try test.expectApproxEqual(SHRINE_UNIT_PX, 62.0 as f32, 1e-4 as f32);
+    try test.expectApproxEqual(SHRINE_MAP_V, 0.052 as f32, 1e-5 as f32);
+
+    mesh := context.allocator.make(ShrineMeshData{});
+    defer context.allocator.free(mesh);
+    shrine_build_template(mesh);
+    try test.expect(mesh.built);
+    try test.expectEqual(mesh.range_count, 22);
+
+    cursor : i32 = 0;
+    prev_layer : i64 = 0;
+    back_tris : i64 = 0;
+    core_tris : i64 = 0;
+    front_tris : i64 = 0;
+    mat_seen : [SHRINE_MAT_COUNT]bool = .[ false, false, false, false, false, false, false, false, false ];
+    for r_i in 0..mesh.range_count {
+        rg := mesh.ranges[r_i];
+        try test.expectEqual(rg.first, cursor);
+        try test.expect(rg.count > 0 and (rg.count % 3) == 0);
+        try test.expect(rg.layer >= prev_layer);
+        prev_layer = rg.layer;
+        try test.expect(0 <= rg.mat and rg.mat < SHRINE_MAT_COUNT);
+        mat_seen[rg.mat] = true;
+        for i in (rg.first as i64)..((rg.first + rg.count) as i64) {
+            try test.expectEqual(mesh.verts[i].mat, rg.mat);
+        }
+        if rg.layer == SHRINE_LAYER_BACK  { back_tris  += (rg.count as i64) / 3; }
+        if rg.layer == SHRINE_LAYER_CORE  { core_tris  += (rg.count as i64) / 3; }
+        if rg.layer == SHRINE_LAYER_FRONT { front_tris += (rg.count as i64) / 3; }
+        cursor += rg.count;
+    }
+    try test.expectEqual(cursor as i64, SHRINE_VERTS);
+    try test.expectEqual(back_tris + core_tris + front_tris, SHRINE_TRIS);
+    try test.expect(back_tris > 0 and core_tris == 338 and front_tris > 0);
+    for m in 0..SHRINE_MAT_COUNT {
+        try test.expect(mat_seen[m]);
+    }
+
+    // Nominal 12 deg pitch pose: every vertex's shader luminance stays inside its material band.
+    anim := ShrineAnimState{};
+    nom_bones : [SHRINE_BONES]BoneMatrix = ---;
+    shrine_fill_bones_local(*anim, 0.0, math.Mat4.rotateX(12.0 * math.DEG2RAD), true, *nom_bones);
+
+    bone_seen : [SHRINE_BONES]bool = .[ false, false, false, false, false, false, false, false ];
+    for t in 0..SHRINE_TRIS {
+        v0 := mesh.verts[t * 3 + 0];
+        v1 := mesh.verts[t * 3 + 1];
+        v2 := mesh.verts[t * 3 + 2];
+
+        for v in .[ v0, v1, v2 ] {
+            try test.expect(math.isFinite(v.pos.x) and math.isFinite(v.pos.y) and math.isFinite(v.pos.z));
+            try test.expect(math.isFinite(v.normal.x) and math.isFinite(v.normal.y) and math.isFinite(v.normal.z));
+            try test.expect(SHRINE_BONE_BASE <= v.bone and v.bone < GPU_MAX_BONES);
+            try test.expect(0 <= v.mat and v.mat < SHRINE_MAT_COUNT);
+            try test.expectApproxEqual(v.normal.length(), 1.0 as f32, 0.0005 as f32);
+            bone_seen[v.bone - SHRINE_BONE_BASE] = true;
+
+            bm := nom_bones[v.bone - SHRINE_BONE_BASE];
+            nw := shrine_bone_transform_dir(bm, v.normal).normalize();
+            lum := shrine_shader_lum(nw);
+            try test.expect(lum >= SHRINE_MAT_L_MIN[v.mat] and lum <= SHRINE_MAT_L_MAX[v.mat]);
+        }
+        try test.expectEqual(v0.mat, v1.mat);
+        try test.expectEqual(v1.mat, v2.mat);
+        try test.expectEqual(v0.bone, v1.bone);
+        try test.expectEqual(v1.bone, v2.bone);
+
+        ccw := v1.pos.sub(v0.pos).cross(v2.pos.sub(v0.pos));
+        try test.expect(ccw.length() > 1e-6);
+    }
+    for b in 0..SHRINE_BONES {
+        try test.expect(bone_seen[b]);
+    }
+
+    // paint_normal hits explicit target luminances across opposed geometric directions.
+    rot12 := math.Mat4.rotateX(12.0 * math.DEG2RAD);
+    bm12 := BoneMatrix{
+        rows = .[
+            .[ rot12.data[0], rot12.data[4], rot12.data[8],  0.0 ],
+            .[ rot12.data[1], rot12.data[5], rot12.data[9],  0.0 ],
+            .[ rot12.data[2], rot12.data[6], rot12.data[10], 0.0 ],
+        ],
+    };
+    p_lo := paint_normal(math.Vec3{ x = 0.0, y = -1.0, z = -1.0 }, 0.80);
+    p_hi := paint_normal(math.Vec3{ x = -1.0, y = 0.0, z = 0.0 }, 0.96);
+    try test.expectApproxEqual(shrine_shader_lum(shrine_bone_transform_dir(bm12, p_lo)), 0.80 as f32, 0.001 as f32);
+    try test.expectApproxEqual(shrine_shader_lum(shrine_bone_transform_dir(bm12, p_hi)), 0.96 as f32, 0.001 as f32);
+}
+
+@test("shrine slab 0.94 stays disjoint from map family slots 5..8 and keeps guardian NDC depth bounded") {
+    try test.expect(0.05 < SHRINE_SLAB and SHRINE_SLAB < 0.95);
+
+    cfg := ShrineDrawConfig{ col_x = -24.0, col_w = 450.0, art_y = 128.0, art_h = 2183.0, scale_s = 1.0, view_w = 402.0, view_h = 874.0 };
+    rig := shrine_compute_camera(*cfg, null);
+    try test.expect(rig.visible);
+    try test.expectEqual(rig.proj_params.slab_center, SHRINE_SLAB);
+    proj := swift_build_proj(rig.proj_params);
+
+    // Highest family depth (slot 5 slab 0.4025) must stay strictly closer than shrine + guardian minimum NDC z.
+    p_fam := SwiftPose{ gx = 2.0, gy = 3.0, z = 0.85, visible = true };
+    fam5_pp := swift_proj_params(Point.zero(), 30.0, 402.0, 874.0, *p_fam, 1.0, 5);
+    fam5_far := swift_build_proj(fam5_pp).mulVec4(math.Vec4{ x = 0.0, y = 0.0, z = -1.0, w = 1.0 });
+    fam5_max_ndc := fam5_far.z / fam5_far.w;
+
+    mesh := context.allocator.make(ShrineMeshData{});
+    defer context.allocator.free(mesh);
+    shrine_build_template(mesh);
+    anim := ShrineAnimState{};
+    palette : [GPU_MAX_BONES]BoneMatrix;
+    shrine_fill_bones(*palette, *anim, 1.5, rig.root_rot, false);
+
+    min_shrine_ndc : f32 = 1.0;
+    max_shrine_ndc : f32 = 0.0;
+    for i in 0..SHRINE_VERTS {
+        tv := mesh.verts[i];
+        wp := swift_bone_transform_pos(palette[tv.bone], tv.pos);
+        cl := proj.mulVec4(math.Vec4{ x = wp.x, y = wp.y, z = wp.z, w = 1.0 });
+        try test.expect(cl.w > 0.1);
+        z_ndc := cl.z / cl.w;
+        if z_ndc < min_shrine_ndc { min_shrine_ndc = z_ndc; }
+        if z_ndc > max_shrine_ndc { max_shrine_ndc = z_ndc; }
+    }
+    try test.expect(min_shrine_ndc > fam5_max_ndc + 0.35);
+    try test.expect(max_shrine_ndc < 0.99);
+
+    // Full 14.0 s guardian cycle keeps NDC z disjoint from family slots and inside [0.80, 0.99].
+    min_g_ndc : f32 = 1.0;
+    max_g_ndc : f32 = 0.0;
+    for step in 0..700 {
+        t := (step as f32) * 0.02;
+        gs := guardian_sample(t, 0.02, false);
+        wp := swift_bone_transform_pos(palette[SHRINE_BONE_BASE], gs.pos);
+        cl := proj.mulVec4(math.Vec4{ x = wp.x, y = wp.y, z = wp.z, w = 1.0 });
+        try test.expect(cl.w > 0.1);
+        z_ndc := cl.z / cl.w;
+        if z_ndc < min_g_ndc { min_g_ndc = z_ndc; }
+        if z_ndc > max_g_ndc { max_g_ndc = z_ndc; }
+    }
+    try test.expect(min_g_ndc > fam5_max_ndc + 0.35 and min_g_ndc >= 0.80);
+    try test.expect(max_g_ndc <= 0.99);
+}
+
+@test("bone palette isolation: birds never write >= 72, shrine writes 72..79, shrine+guardian writes only 32..39 and 72..79") {
+    sentinel := make_sentinel_bone();
+    palette : [GPU_MAX_BONES]BoneMatrix;
+
+    for i in 0..GPU_MAX_BONES { palette[i] = sentinel; }
+    for slot in 0..SWIFT_BANK_SLOTS {
+        swift_fill_bind_bones(0.2, 0.1, -0.1, slot, *palette);
+    }
+    for i in SHRINE_BONE_BASE..GPU_MAX_BONES {
+        try test.expect(bones_equal(palette[i], sentinel));
+    }
+
+    for i in 0..GPU_MAX_BONES { palette[i] = sentinel; }
+    anim := ShrineAnimState{};
+    shrine_fill_bones(*palette, *anim, 2.0, math.Mat4.rotateX(12.0 * math.DEG2RAD), false);
+    for i in 0..SHRINE_BONE_BASE {
+        try test.expect(bones_equal(palette[i], sentinel));
+    }
+    for i in SHRINE_BONE_BASE..GPU_MAX_BONES {
+        try test.expect(!bones_equal(palette[i], sentinel));
+    }
+
+    for i in 0..GPU_MAX_BONES { palette[i] = sentinel; }
+    bank := context.allocator.make(SwiftMeshBank{});
+    defer context.allocator.free(bank);
+    mesh := context.allocator.make(ShrineMeshData{});
+    defer context.allocator.free(mesh);
+    cfg := ShrineDrawConfig{
+        col_x = -24.0, col_w = 450.0, art_y = 128.0, art_h = 2183.0,
+        scale_s = 1.0, view_w = 402.0, view_h = 874.0,
+        clock = 10.95, dt = 0.016, golden = 0.5,
+    };
+    map_live := false;
+    tree := RenderTree.init();
+    defer tree.deinit();
+    rc := RenderContext.init(*tree);
+    shrine_guardian_draw(*rc, *cfg, null, *anim, bank, mesh, *palette, false, *map_live);
+
+    try test.expect(map_live);
+    for i in 0..32 {
+        try test.expect(bones_equal(palette[i], sentinel));
+    }
+    for i in 32..40 {
+        try test.expect(!bones_equal(palette[i], sentinel));
+    }
+    for i in 40..72 {
+        try test.expect(bones_equal(palette[i], sentinel));
+    }
+    for i in 72..80 {
+        try test.expect(!bones_equal(palette[i], sentinel));
+    }
+    try test.expect(tree.nodes.len > SHRINE_TRIS);
+}
+
+@test("guardian swoop sampled at 1 ms clears both portals and heart, kicks chimes, flashes sanctuary, and perches on reduce_motion") {
+    try test.expectEqual(guardian_layer_for_z(-0.85), GUARDIAN_LAYER_BEHIND);
+    try test.expectEqual(guardian_layer_for_z( 0.00), GUARDIAN_LAYER_ARCH);
+    try test.expectEqual(guardian_layer_for_z( 0.85), GUARDIAN_LAYER_FRONT);
+
+    // Mid-swoop at t = 10.95 passes under the heart at (-0.08, 0.50, 0.02) with wings tucked.
+    mid := guardian_sample(10.95, 0.016, false);
+    try test.expectApproxEqual(mid.pos.x, -0.08 as f32, 0.005 as f32);
+    try test.expectApproxEqual(mid.pos.y,  0.50 as f32, 0.005 as f32);
+    try test.expectApproxEqual(mid.pos.z,  0.02 as f32, 0.005 as f32);
+    try test.expectEqual(mid.layer, GUARDIAN_LAYER_ARCH);
+    try test.expect(mid.wings_tucked);
+    try test.expectApproxEqual(mid.pose.wing_in_sweep,  38.0 * math.DEG2RAD, 0.002 as f32);
+    try test.expectApproxEqual(mid.pose.wing_out_sweep, 52.0 * math.DEG2RAD, 0.002 as f32);
+    try test.expectApproxEqual(mid.pose.wing_in_flap,   0.0 as f32, 0.002 as f32);
+    try test.expectApproxEqual(mid.pose.wing_out_flap,  0.0 as f32, 0.002 as f32);
+
+    // Sample the full 10.40..11.50 s swoop at 1 ms: clears every column, both portals, floor, and heart bottom (0.765).
+    col_degs : [5]f32 = .[ 54.0, 126.0, 198.0, 270.0, 342.0 ];
+    col_x : [5]f32 = ---;
+    col_z : [5]f32 = ---;
+    for k in 0..5 {
+        r := col_degs[k] * math.DEG2RAD;
+        col_x[k] = 0.78 * math.cos(r);
+        col_z[k] = 0.78 * math.sin(r);
+    }
+    saw_back_portal := false;
+    saw_front_portal := false;
+    for ms in 10400..=11500 {
+        t := (ms as f32) / 1000.0;
+        gs := guardian_sample(t, 0.0, false);
+        r_xz := math.hypot(gs.pos.x, gs.pos.z);
+
+        // Stay clear of all 5 columns (shaft r = 0.072, tucked half-span ~0.12 -> require >= 0.35 center clearance).
+        if gs.pos.y < 1.80 {
+            for k in 0..5 {
+                d_col := math.hypot(gs.pos.x - col_x[k], gs.pos.z - col_z[k]);
+                try test.expect(d_col >= 0.35);
+            }
+        }
+        // Inside rotunda: clear sanctuary floor (0.21) and under heart bottom (0.765) near center.
+        if r_xz <= 0.80 {
+            try test.expect(gs.pos.y >= 0.45);
+            try test.expect(gs.pos.y <= 1.05);
+            try test.expect(gs.wings_tucked);
+        }
+        if r_xz <= 0.20 {
+            try test.expect(gs.pos.y <= 0.60);
+        }
+        if ms == 10675 {
+            saw_back_portal = true;
+            try test.expectApproxEqual(gs.pos.x, -0.46 as f32, 0.01 as f32);
+            try test.expectApproxEqual(gs.pos.y,  0.78 as f32, 0.01 as f32);
+            try test.expectApproxEqual(gs.pos.z, -0.63 as f32, 0.01 as f32);
+            try test.expect(gs.wings_tucked);
+        }
+        if ms == 11225 {
+            saw_front_portal = true;
+            try test.expectApproxEqual(gs.pos.x, 0.00 as f32, 0.01 as f32);
+            try test.expectApproxEqual(gs.pos.y, 0.62 as f32, 0.01 as f32);
+            try test.expectApproxEqual(gs.pos.z, 0.78 as f32, 0.01 as f32);
+            try test.expect(gs.wings_tucked);
+        }
+    }
+    try test.expect(saw_back_portal and saw_front_portal);
+
+    g_a := guardian_sample(10.40, 0.0, false);
+    try test.expectEqual(g_a.layer, GUARDIAN_LAYER_BEHIND);
+    g_b := guardian_sample(11.50, 0.0, false);
+    try test.expectEqual(g_b.layer, GUARDIAN_LAYER_FRONT);
+
+    // C1 continuity across the 14.0 s wrap-around and phase joins (9.2, 10.4, 11.5).
+    joins : [4]f32 = .[ 0.0, 9.2, 10.4, 11.5 ];
+    eps : f32 = 0.0005;
+    for tj in joins {
+        lo := guardian_sample(tj - eps, 0.0, false);
+        hi := guardian_sample(tj + eps, 0.0, false);
+        try test.expect(lo.pos.sub(hi.pos).length() < 0.01);
+        try test.expect(lo.vel.sub(hi.vel).length() < 0.08);
+    }
+
+    // Swoop pass edge fires once per 14.0 s cycle, kicking chimes to ~9 deg, pulsing heart to 1.18, and flashing sanctuary to 1.25.
+    anim := ShrineAnimState{};
+    pass_count : i64 = 0;
+    peak_chime_deg : f32 = 0.0;
+    peak_heart_sc : f32 = 1.0;
+    peak_flash : f32 = 1.0;
+    dt : f32 = 0.01;
+    for step in 1..=1400 {
+        t := (step as f32) * dt;
+        gs := guardian_sample(t, dt, false);
+        if gs.swoop_pass_edge { pass_count += 1; }
+        anim.tick(dt, 0.0, gs.swoop_pass_edge, false);
+        ang_deg := math.abs(anim.chime_ang[0]) * math.RAD2DEG;
+        if ang_deg > peak_chime_deg { peak_chime_deg = ang_deg; }
+        hs := anim.heart_scale(t, false);
+        if hs > peak_heart_sc { peak_heart_sc = hs; }
+        fl := anim.sanctuary_flash(false);
+        if fl > peak_flash { peak_flash = fl; }
+    }
+    try test.expectEqual(pass_count, 1);
+    try test.expectApproxEqual(peak_chime_deg, 9.0 as f32, 0.35 as f32);
+    try test.expectApproxEqual(peak_heart_sc, 1.18 as f32, 0.02 as f32);
+    try test.expectApproxEqual(peak_flash, 1.25 as f32, 0.02 as f32);
+
+    // Front star bone responds to sensor_roll; reduce_motion perches on front-left dais (-0.52, 0.27, 0.86) and freezes bones.
+    root := math.Mat4.rotateX(12.0 * math.DEG2RAD);
+    b_r0 : [SHRINE_BONES]BoneMatrix;
+    b_r1 : [SHRINE_BONES]BoneMatrix;
+    shrine_fill_bones_local(*anim, 0.0, root, false, *b_r0, 0.0);
+    shrine_fill_bones_local(*anim, 0.0, root, false, *b_r1, 1.0);
+    try test.expect(!bones_equal(b_r0[SHRINE_BONE_STAR], b_r1[SHRINE_BONE_STAR]));
+
+    rm := guardian_sample(10.95, 0.016, true);
+    try test.expectApproxEqual(rm.pos.x, -0.52 as f32, 0.001 as f32);
+    try test.expectApproxEqual(rm.pos.y,  0.27 as f32, 0.001 as f32);
+    try test.expectApproxEqual(rm.pos.z,  0.86 as f32, 0.001 as f32);
+    try test.expectEqual(rm.layer, GUARDIAN_LAYER_FRONT);
+    try test.expect(!rm.swoop_pass_edge);
+
+    b_t0 : [SHRINE_BONES]BoneMatrix;
+    b_t1 : [SHRINE_BONES]BoneMatrix;
+    anim.tick(0.016, 0.8, true, true);
+    try test.expectEqual(anim.chime_ang[0], 0.0 as f32);
+    try test.expectEqual(anim.heart_pulse_t, 0.0 as f32);
+    try test.expectEqual(anim.sanctuary_flash(true), 1.0 as f32);
+    shrine_fill_bones_local(*anim, 0.0, root, true, *b_t0, 0.0);
+    shrine_fill_bones_local(*anim, 5.7, root, true, *b_t1, 0.9);
+    for i in 0..SHRINE_BONES {
+        try test.expect(bones_equal(b_t0[i], b_t1[i]));
+    }
+}
+
+@test("shrine camera modes and GPU layered 2D/3D draw order match aureole, BACK, sanctuary glow, CORE, FRONT, and chrome") {
+    cfg := ShrineDrawConfig{
+        col_x = -24.0, col_w = 450.0, art_y = 128.0, art_h = 2183.0,
+        scale_s = 1.0, view_w = 402.0, view_h = 874.0,
+        sensor_roll = 1.0, sensor_pitch = 1.0,
+    };
+    rig_flat := shrine_compute_camera(*cfg, null);
+    try test.expectApproxEqual(rig_flat.pitch_deg, 15.0 as f32, 0.01 as f32);
+    try test.expectApproxEqual(rig_flat.yaw_deg, 7.0 as f32, 0.01 as f32);
+
+    cfg_rm := cfg;
+    cfg_rm.reduce_motion = true;
+    rig_rm := shrine_compute_camera(*cfg_rm, null);
+    try test.expectApproxEqual(rig_rm.pitch_deg, 12.0 as f32, 0.01 as f32);
+    try test.expectApproxEqual(rig_rm.yaw_deg, 0.0 as f32, 0.01 as f32);
+
+    // Forward-tilted portrait clamps pitch_view >= 3.25 deg and landscape scales by 1.08.
+    st_land := MapPerspectiveState{};
+    st_land.tick(1.0 / 60.0, 891.0, 411.0, MotionSample{}, false);
+    cam_land := st_land.camera(0.0, 891.0, 411.0);
+    try test.expect(cam_land.active);
+    cfg_land := ShrineDrawConfig{
+        col_x = 220.0, col_w = 450.0, art_y = 128.0, art_h = 2183.0,
+        scale_s = 1.0, view_w = 891.0, view_h = 411.0,
+        landscape_t = 1.0,
+    };
+    rig_land := shrine_compute_camera(*cfg_land, *cam_land);
+    try test.expect(rig_land.visible);
+    try test.expect(rig_land.pitch_deg >= 3.25);
+    try test.expectApproxEqual(rig_land.proj_params.sc, SHRINE_UNIT_PX * rig_land.cam_k * 1.08, 0.05 as f32);
+
+    bank := context.allocator.make(SwiftMeshBank{});
+    defer context.allocator.free(bank);
+    swift_build_template(bank);
+    bank.uploaded = true;
+    mesh := context.allocator.make(ShrineMeshData{});
+    defer context.allocator.free(mesh);
+    shrine_build_template(mesh);
+    mesh.uploaded = true;
+    palette : [GPU_MAX_BONES]BoneMatrix;
+    anim := ShrineAnimState{};
+
+    back_ranges : i64 = 0;
+    core_ranges : i64 = 0;
+    for r_i in 0..mesh.range_count {
+        if mesh.ranges[r_i].layer == SHRINE_LAYER_BACK { back_ranges += 1; }
+        if mesh.ranges[r_i].layer == SHRINE_LAYER_CORE { core_ranges += 1; }
+    }
+
+    times : [3]f32 = .[ 10.40, 10.95, 11.50 ];
+    want_guard_pos : [3]i64 = .[ 0, back_ranges + core_ranges, mesh.range_count ];
+    guard_base : i32 = (GUARDIAN_SLOT * SWIFT_VERTS) as i32;
+    guard_pearl := guardian_default_tints()[SWIFT_MAT_PEARL];
+
+    for idx in 0..3 {
+        c := cfg_rm;
+        c.reduce_motion = false;
+        c.clock = times[idx];
+        c.golden = 0.8;
+        c.rim_glint_alpha = 0.55;
+        tree := RenderTree.init();
+        defer tree.deinit();
+        rc := RenderContext.init(*tree);
+        shrine_guardian_draw(*rc, *c, null, *anim, bank, mesh, *palette, true, null);
+
+        first_guard_node : ?i64 = null;
+        skinned_n : i64 = 0;
+        shrine_n : i64 = 0;
+        mesh_runs : i64 = 0;
+        pre_2d : i64 = 0;
+        mid_2d : i64 = 0;
+        post_2d : i64 = 0;
+        in_mesh := false;
+        for n in tree.nodes {
+            if n.type == .skinnedMesh {
+                if !in_mesh {
+                    mesh_runs += 1;
+                    in_mesh = true;
+                }
+                if first_guard_node == null and n.meshIndexFirst == guard_base {
+                    try test.expectEqual(n.meshTint, guard_pearl);
+                    first_guard_node = skinned_n;
+                }
+                if n.meshIndexFirst >= (SHRINE_VERTS_OFFSET as i32) {
+                    try test.expect(n.meshIndexFirst + n.meshIndexCount <= (SHRINE_COMBINED_VERTS as i32));
+                    shrine_n += 1;
+                }
+                skinned_n += 1;
+            } else {
+                in_mesh = false;
+                if mesh_runs == 0 {
+                    pre_2d += 1;
+                } else if mesh_runs == 1 {
+                    mid_2d += 1;
+                } else {
+                    post_2d += 1;
+                }
+            }
+        }
+        // Two 3D runs separated by the 2D sanctuary glow pass (aureole before run 1, chrome after run 2).
+        try test.expectEqual(mesh_runs, 2);
+        try test.expect(pre_2d >= 6);
+        try test.expectEqual(mid_2d, 2);
+        try test.expect(post_2d >= 15);
+        try test.expectEqual(shrine_n, mesh.range_count);
+        try test.expectEqual(skinned_n, mesh.range_count + SWIFT_MAT_COUNT);
+        try test.expectEqual(try test.expectNonNull(first_guard_node), want_guard_pos[idx]);
+    }
+}
+
+@test("map cutout table keeps 59 sprites with summit_shrine_cloud replacing summit_temple") {
+    try test.expectEqual(MAP_CUTOUT_COUNT, 59);
+
+    // First entry is summit_shrine_cloud: u ~ 0.428..0.572, v_base ~ 0.058, cast_shadow = false.
+    c0 := MAP_CUTOUTS[0];
+    try test.expectEqual(c0.zone, .star_summit);
+    try test.expectApproxEqual(c0.u0, 0.428 as f32, 0.005 as f32);
+    try test.expectApproxEqual(c0.u1, 0.572 as f32, 0.005 as f32);
+    try test.expectApproxEqual(c0.v_base, 0.058 as f32, 0.003 as f32);
+    try test.expect(!c0.cast_shadow);
+
+    for i in 0..MAP_CUTOUT_COUNT {
+        c := MAP_CUTOUTS[i];
+        if c.zone == .star_summit and c.v_base < 0.15 {
+            try test.expect(!c.cast_shadow);
+        }
+    }
+}
+
+@test("shrine_hit_rect bounds visible shrine and returns null offscreen") {
+    cfg := ShrineDrawConfig{
+        col_x = -24.0, col_w = 450.0, art_y = 128.0, art_h = 2183.0,
+        scale_s = 1.0, view_w = 402.0, view_h = 874.0,
+    };
+    rig := shrine_compute_camera(*cfg, null);
+    try test.expect(rig.visible);
+    hr := try test.expectNonNull(shrine_hit_rect(*cfg, null));
+
+    sc := rig.proj_params.sc;
+    try test.expectApproxEqual(hr.size.width,  2.70 * sc, 0.05 as f32);
+    try test.expectApproxEqual(hr.size.height, 3.45 * sc, 0.05 as f32);
+
+    anim := ShrineAnimState{};
+    bones : [SHRINE_BONES]BoneMatrix = ---;
+    shrine_fill_bones_local(*anim, 0.0, rig.root_rot, true, *bones);
+    hc := swift_project_point(rig.proj_params,
+        swift_bone_transform_pos(bones[SHRINE_BONE_HEART], math.Vec3{ x = 0.0, y = 1.02, z = 0.0 }));
+    fc := swift_project_point(rig.proj_params,
+        swift_bone_transform_pos(bones[SHRINE_BONE_FINIAL], math.Vec3{ x = 0.0, y = 2.64, z = 0.0 }));
+    try test.expect(hc.x >= hr.origin.x and hc.x <= hr.origin.x + hr.size.width);
+    try test.expect(hc.y >= hr.origin.y and hc.y <= hr.origin.y + hr.size.height);
+    try test.expect(fc.x >= hr.origin.x and fc.x <= hr.origin.x + hr.size.width);
+    try test.expect(fc.y >= hr.origin.y and fc.y <= hr.origin.y + hr.size.height);
+
+    cfg_above := cfg;
+    cfg_above.art_y = -400.0;
+    try test.expectNull(shrine_hit_rect(*cfg_above, null));
+
+    cfg_below := cfg;
+    cfg_below.art_y = 1200.0;
+    try test.expectNull(shrine_hit_rect(*cfg_below, null));
+}
+
+@test("shrine sun beam envelope rises, holds, fades to zero, kicks chimes, and runs calmly under reduce_motion") {
+    anim := ShrineAnimState{};
+    try test.expectEqual(anim.sun_beam_t, 0.0 as f32);
+    try test.expectEqual(anim.sun_beam_count, 0);
+    try test.expectEqual(anim.sun_beam_intensity(), 0.0 as f32);
+
+    _ = anim.trigger_sun_beam();
+    try test.expectApproxEqual(anim.sun_beam_t, 1.45 as f32, 1e-4 as f32);
+    try test.expectEqual(anim.sun_beam_count, 1);
+    try test.expect(anim.heart_pulse_t > 0.0);
+    try test.expect(anim.chime_vel[0] < 0.0);
+    try test.expectApproxEqual(anim.chime_vel[1], -anim.chime_vel[0], 1e-4 as f32);
+
+    i_05 : f32 = 0.0;
+    i_25 : f32 = 0.0;
+    i_55 : f32 = 0.0;
+    i_75 : f32 = 0.0;
+    i_95 : f32 = 0.0;
+    peak_chime_deg : f32 = 0.0;
+    peak_heart_sc : f32 = 1.0;
+    dt : f32 = 0.01;
+    for step in 1..=145 {
+        t := (step as f32) * dt;
+        anim.tick(dt, 0.0, false, false);
+        k := anim.sun_beam_intensity();
+        if step == 5  { i_05 = k; }
+        if step == 25 { i_25 = k; }
+        if step == 55 { i_55 = k; }
+        if step == 75 { i_75 = k; }
+        if step == 95 { i_95 = k; }
+        ang_deg := math.abs(anim.chime_ang[0]) * math.RAD2DEG;
+        if ang_deg > peak_chime_deg { peak_chime_deg = ang_deg; }
+        hs := anim.heart_scale(t, false);
+        if hs > peak_heart_sc { peak_heart_sc = hs; }
+    }
+    try test.expect(i_05 > 0.70 and i_05 < 1.0);
+    try test.expectApproxEqual(i_25, 1.0 as f32, 1e-4 as f32);
+    try test.expectApproxEqual(i_55, 1.0 as f32, 1e-4 as f32);
+    try test.expect(i_75 > i_95 and i_95 > 0.05 and i_75 < 0.95);
+    try test.expectApproxEqual(anim.sun_beam_t, 0.0 as f32, 1e-4 as f32);
+    try test.expectApproxEqual(anim.sun_beam_intensity(), 0.0 as f32, 1e-5 as f32);
+    anim.tick(dt, 0.0, false, false);
+    try test.expectEqual(anim.sun_beam_t, 0.0 as f32);
+    try test.expectEqual(anim.sun_beam_intensity(), 0.0 as f32);
+    try test.expectApproxEqual(peak_chime_deg, 6.3 as f32, 0.4 as f32);
+    try test.expectApproxEqual(peak_heart_sc, 1.18 as f32, 0.03 as f32);
+
+    _ = anim.trigger_sun_beam();
+    try test.expectEqual(anim.sun_beam_count, 2);
+
+    anim_rm := ShrineAnimState{};
+    _ = anim_rm.trigger_sun_beam();
+    for step in 1..=29 {
+        anim_rm.tick(0.05, 0.7, false, true);
+        try test.expectEqual(anim_rm.chime_ang[0], 0.0 as f32);
+        try test.expectEqual(anim_rm.chime_vel[0], 0.0 as f32);
+        try test.expectEqual(anim_rm.heart_pulse_t, 0.0 as f32);
+        if step == 5 {
+            try test.expectApproxEqual(anim_rm.sun_beam_intensity(), 1.0 as f32, 1e-4 as f32);
+            try test.expect(anim_rm.sanctuary_flash(true) > 1.10);
+        }
+    }
+    try test.expectApproxEqual(anim_rm.sun_beam_t, 0.0 as f32, 1e-4 as f32);
+    anim_rm.tick(0.05, 0.7, false, true);
+    try test.expectEqual(anim_rm.sun_beam_t, 0.0 as f32);
+    try test.expectEqual(anim_rm.sun_beam_intensity(), 0.0 as f32);
+    try test.expectEqual(anim_rm.sanctuary_flash(true), 1.0 as f32);
+}
+
+@test("shrine_guardian_draw emits layered sun beam primitives behind and in front of front arches") {
+    bank := context.allocator.make(SwiftMeshBank{});
+    defer context.allocator.free(bank);
+    swift_build_template(bank);
+    bank.uploaded = true;
+    mesh := context.allocator.make(ShrineMeshData{});
+    defer context.allocator.free(mesh);
+    shrine_build_template(mesh);
+    mesh.uploaded = true;
+    palette : [GPU_MAX_BONES]BoneMatrix;
+
+    cfg := ShrineDrawConfig{
+        col_x = -24.0, col_w = 450.0, art_y = 128.0, art_h = 2183.0,
+        scale_s = 1.0, view_w = 402.0, view_h = 874.0,
+        clock = 2.0, dt = 0.0, golden = 0.6,
+    };
+
+    anim_idle := ShrineAnimState{};
+    tree_idle := RenderTree.init();
+    defer tree_idle.deinit();
+    rc_idle := RenderContext.init(*tree_idle);
+    shrine_guardian_draw(*rc_idle, *cfg, null, *anim_idle, bank, mesh, *palette, true, null);
+
+    anim_beam := ShrineAnimState{};
+    _ = anim_beam.trigger_sun_beam();
+    for _ in 0..5 { anim_beam.tick(0.05, 0.0, false, false); }
+    tree_beam := RenderTree.init();
+    defer tree_beam.deinit();
+    rc_beam := RenderContext.init(*tree_beam);
+    shrine_guardian_draw(*rc_beam, *cfg, null, *anim_beam, bank, mesh, *palette, true, null);
+
+    count_runs :: (tree: *RenderTree, out_runs: *i64, out_mid: *i64, out_post: *i64) {
+        runs : i64 = 0;
+        mid : i64 = 0;
+        post : i64 = 0;
+        in_mesh := false;
+        for n in tree.nodes {
+            if n.type == .skinnedMesh {
+                if !in_mesh { runs += 1; in_mesh = true; }
+            } else {
+                in_mesh = false;
+                if runs == 1 { mid += 1; }
+                else if runs >= 2 { post += 1; }
+            }
+        }
+        out_runs.* = runs;
+        out_mid.* = mid;
+        out_post.* = post;
+    }
+
+    runs_i : i64 = 0; mid_i : i64 = 0; post_i : i64 = 0;
+    count_runs(*tree_idle, *runs_i, *mid_i, *post_i);
+    runs_b : i64 = 0; mid_b : i64 = 0; post_b : i64 = 0;
+    count_runs(*tree_beam, *runs_b, *mid_b, *post_b);
+
+    try test.expectEqual(runs_i, 2);
+    try test.expectEqual(runs_b, 2);
+    try test.expectEqual(mid_i, 2);
+    try test.expect(mid_b >= mid_i + 3);
+    try test.expect(post_b >= post_i + 10);
+
+    cfg_rm := cfg;
+    cfg_rm.reduce_motion = true;
+    anim_rm := ShrineAnimState{};
+    _ = anim_rm.trigger_sun_beam();
+    for _ in 0..5 { anim_rm.tick(0.05, 0.0, false, true); }
+    tree_rm := RenderTree.init();
+    defer tree_rm.deinit();
+    rc_rm := RenderContext.init(*tree_rm);
+    shrine_guardian_draw(*rc_rm, *cfg_rm, null, *anim_rm, bank, mesh, *palette, true, null);
+
+    runs_r : i64 = 0; mid_r : i64 = 0; post_r : i64 = 0;
+    count_runs(*tree_rm, *runs_r, *mid_r, *post_r);
+    try test.expectEqual(runs_r, 2);
+    try test.expect(mid_r >= mid_i + 3);
+    try test.expect(post_r > post_i and post_r < post_b);
+}
+
+@test("shrine beam power scales monotonically with completed levels and weakens shaft alpha, width, and motes at 0 vs 15") {
+    try test.expectApproxEqual(shrine_beam_power_for_completed(-3), 0.22 as f32, 1e-4 as f32);
+    try test.expectApproxEqual(shrine_beam_power_for_completed(0), 0.22 as f32, 1e-4 as f32);
+    try test.expectApproxEqual(shrine_beam_power_for_completed(15), 1.00 as f32, 1e-4 as f32);
+    try test.expectApproxEqual(shrine_beam_power_for_completed(20), 1.00 as f32, 1e-4 as f32);
+
+    prev_p := shrine_beam_power_for_completed(0);
+    for lv in 1..=SHRINE_MAX_LEVELS {
+        p := shrine_beam_power_for_completed(lv);
+        try test.expect(p > prev_p);
+        prev_p = p;
+    }
+
+    cfg := ShrineDrawConfig{
+        col_x = -24.0, col_w = 450.0, art_y = 128.0, art_h = 2183.0,
+        scale_s = 1.0, view_w = 402.0, view_h = 874.0,
+        clock = 2.0, dt = 0.0, golden = 0.6,
+    };
+    rig := shrine_compute_camera(*cfg, null);
+    try test.expect(rig.visible);
+
+    BeamMetrics :: struct {
+        behind_nodes: i64;
+        front_nodes:  i64;
+        max_alpha:    u8;
+        max_shaft_w:  f32;
+        flash:        f32;
+    }
+
+    measure_beam :: (rig_p: *ShrineCameraRig, completed: i64) -> BeamMetrics {
+        anim := ShrineAnimState{};
+        _ = anim.trigger_sun_beam(0.0, completed);
+        for _ in 0..8 { anim.tick(0.05, 0.0, false, false); }
+
+        bones : [SHRINE_BONES]BoneMatrix = ---;
+        shrine_fill_bones_local(*anim, 2.0, rig_p.root_rot, false, *bones);
+
+        t_back := RenderTree.init();
+        defer t_back.deinit();
+        rc_back := RenderContext.init(*t_back);
+        shrine_draw_sun_beam(*rc_back, bones[0..SHRINE_BONES], rig_p.proj_params, *anim, 2.0, false, .behind_arches);
+
+        t_front := RenderTree.init();
+        defer t_front.deinit();
+        rc_front := RenderContext.init(*t_front);
+        shrine_draw_sun_beam(*rc_front, bones[0..SHRINE_BONES], rig_p.proj_params, *anim, 2.0, false, .front);
+
+        max_a : u8 = 0;
+        for st in t_back.gradientStops {
+            if st.color.a > max_a { max_a = st.color.a; }
+        }
+        for st in t_front.gradientStops {
+            if st.color.a > max_a { max_a = st.color.a; }
+        }
+        max_w : f32 = 0.0;
+        for n in t_back.nodes {
+            if n.frame.size.width > max_w { max_w = n.frame.size.width; }
+        }
+
+        BeamMetrics{
+            behind_nodes = t_back.nodes.len,
+            front_nodes  = t_front.nodes.len,
+            max_alpha    = max_a,
+            max_shaft_w  = max_w,
+            flash        = anim.sanctuary_flash(false),
+        }
+    }
+
+    m0  := measure_beam(*rig, 0);
+    m7  := measure_beam(*rig, 7);
+    m15 := measure_beam(*rig, 15);
+
+    try test.expectEqual(m0.behind_nodes, 3);
+    try test.expectEqual(m15.behind_nodes, 3);
+    try test.expect(m0.max_alpha < m7.max_alpha and m7.max_alpha < m15.max_alpha);
+    try test.expect(m0.max_shaft_w < m7.max_shaft_w and m7.max_shaft_w < m15.max_shaft_w);
+    try test.expect(m0.front_nodes < m15.front_nodes);
+    try test.expectEqual(m15.front_nodes - m0.front_nodes, 5);
+    try test.expect(m0.flash < m15.flash);
+}
+
+@test("shrine tap rhythm plays all 7 sections of Fur Elise with precision-gated left-hand accompaniment") {
+    try test.expectEqual(FUR_ELISE_LEN, 250);
+    for i in 0..FUR_ELISE_LEN {
+        sc := FUR_ELISE_SCORE[i];
+        try test.expect(sc.midi >= 60 and sc.midi <= 88);
+        try test.expect(sc.lh_count >= 0 and sc.lh_count <= 3);
+        for j in 0..sc.lh_count {
+            try test.expect(sc.lh_notes[j] >= 40 and sc.lh_notes[j] <= 60);
+        }
+    }
+
+    anim := ShrineAnimState{};
+    clock : f32 = 1.0;
+    step_dt : f32 = 0.22;
+    breath_dt : f32 = 0.55;
+
+    for i in 0..FUR_ELISE_LEN {
+        if i > 0 {
+            clock += if FUR_ELISE_SCORE[i - 1].expect_hold then breath_dt else step_dt;
+        }
+        res := anim.trigger_sun_beam(clock, 12);
+        sc := FUR_ELISE_SCORE[i];
+        try test.expectEqual(res.mode, .fur_elise);
+        try test.expectEqual(res.midi, sc.midi);
+        try test.expectEqual(res.fur_elise_step, i);
+        try test.expectApproxEqual(res.freq_hz, shrine_midi_to_hz(sc.midi), 0.01 as f32);
+        try test.expectEqual(res.cadence_hit, sc.expect_hold);
+        try test.expectEqual(res.motif_complete, i == FUR_ELISE_LEN - 1);
+
+        if i < 4 {
+            try test.expect(!res.lh_active);
+            try test.expectEqual(res.lh_count, 0);
+            try test.expectEqual(res.lh_gain, 0.0 as f32);
+        } else {
+            try test.expect(res.lh_active);
+            try test.expect(res.lh_gain > 0.85);
+            try test.expectEqual(res.lh_count, sc.lh_count);
+            for j in 0..sc.lh_count {
+                try test.expectEqual(res.lh_notes[j], sc.lh_notes[j]);
+            }
+            if sc.lh_count > 0 {
+                if sc.lh_arpeggio {
+                    try test.expect(res.lh_step_s > 0.15);
+                } else {
+                    try test.expectEqual(res.lh_step_s, 0.0 as f32);
+                }
+            }
+        }
+
+        // A1 first A4 cadence locks LH A2-E3-A3 arpeggio and warms the sun beam.
+        if i == 8 {
+            try test.expectEqual(res.midi, 69);
+            try test.expect(res.lh_active);
+            try test.expectEqual(res.lh_count, 3);
+            try test.expectEqual(res.lh_notes[0], 45);
+            try test.expectEqual(res.lh_notes[1], 52);
+            try test.expectEqual(res.lh_notes[2], 57);
+            try test.expect(res.lh_step_s > 0.15);
+            try test.expectApproxEqual(anim.sun_beam_motif_boost, 0.14 as f32, 1e-4 as f32);
+        }
+        // A1 boundary at index 34 shimmers as a cadence without ending the piece.
+        if i == 34 {
+            try test.expectEqual(res.midi, 69);
+            try test.expect(res.cadence_hit and !res.motif_complete);
+            try test.expectEqual(res.lh_notes[0], 45);
+        }
+        // B1 C-major cadence (E5 -> C3 G3 C4) and octave bridge block bass.
+        if i == 38 {
+            try test.expectEqual(res.midi, 76);
+            try test.expectEqual(res.lh_notes[0], 48);
+            try test.expectEqual(res.lh_notes[1], 55);
+            try test.expectEqual(res.lh_notes[2], 60);
+            try test.expect(res.lh_step_s > 0.15);
+        }
+        if i == 51 {
+            try test.expectEqual(res.midi, 64);
+            try test.expectEqual(res.lh_count, 2);
+            try test.expectEqual(res.lh_notes[0], 40);
+            try test.expectEqual(res.lh_notes[1], 52);
+            try test.expectEqual(res.lh_step_s, 0.0 as f32);
+        }
+        if i == 54 {
+            try test.expectEqual(res.midi, 88);
+            try test.expectEqual(res.lh_count, 1);
+            try test.expectEqual(res.lh_notes[0], 52);
+            try test.expectEqual(res.lh_step_s, 0.0 as f32);
+        }
+        // B2 F-major lyrical episode (C5 -> F2 F3 A3, Bb5 -> Bb2 F3 Bb3).
+        if i == 93 {
+            try test.expectEqual(res.midi, 72);
+            try test.expectEqual(res.lh_notes[0], 41);
+            try test.expectEqual(res.lh_notes[1], 53);
+            try test.expectEqual(res.lh_notes[2], 57);
+            try test.expect(res.lh_step_s > 0.15);
+        }
+        if i == 98 {
+            try test.expectEqual(res.midi, 82);
+            try test.expectEqual(res.lh_notes[0], 46);
+            try test.expectEqual(res.lh_notes[1], 53);
+            try test.expectEqual(res.lh_notes[2], 58);
+            try test.expect(res.lh_step_s > 0.15);
+        }
+        // C stormy A-minor simultaneous chord, 3-octave arpeggio (69..88), and chromatic descent (86..77).
+        if i == 174 {
+            try test.expectEqual(res.midi, 76);
+            try test.expect(res.cadence_hit);
+            try test.expectEqual(res.lh_count, 3);
+            try test.expectEqual(res.lh_notes[0], 45);
+            try test.expectEqual(res.lh_notes[1], 52);
+            try test.expectEqual(res.lh_notes[2], 57);
+            try test.expectEqual(res.lh_step_s, 0.0 as f32);
+        }
+        if i == 199 {
+            try test.expectEqual(res.midi, 69);
+            try test.expectEqual(res.lh_count, 3);
+            try test.expectEqual(res.lh_step_s, 0.0 as f32);
+        }
+        if i == 204 {
+            try test.expectEqual(res.midi, 88);
+        }
+        if i >= 205 and i <= 214 {
+            try test.expectEqual(res.midi, 86 - (i - 205));
+        }
+        // Final A4 closing resolution on index 249.
+        if i == FUR_ELISE_LEN - 1 {
+            try test.expectEqual(res.midi, 69);
+            try test.expect(res.motif_complete and res.cadence_hit);
+            try test.expectApproxEqual(anim.sun_beam_motif_boost, 0.23 as f32, 1e-4 as f32);
+        }
+    }
+    try test.expectEqual(anim.rhythm.motif_count, 1);
+
+    clock += 2.10;
+    re := anim.trigger_sun_beam(clock, 12);
+    try test.expectEqual(re.mode, .fur_elise);
+    try test.expectEqual(re.midi, 76);
+    try test.expectEqual(re.fur_elise_step, 0);
+    try test.expect(!re.lh_active);
+    try test.expectEqual(re.rhythm_precision, 0.0 as f32);
+}
+
+@test("shrine left-hand stays silent on erratic timing, drops off on drift, and resets across alternate rhythm modes") {
+    anim_err := ShrineAnimState{};
+    clk : f32 = 1.0;
+    for i in 0..35 {
+        if i > 0 {
+            if FUR_ELISE_SCORE[i - 1].expect_hold {
+                clk += 0.60;
+            } else {
+                clk += if (i & 1) == 1 then 0.15 else 0.33;
+            }
+        }
+        r := anim_err.trigger_sun_beam(clk, 12);
+        try test.expectEqual(r.mode, .fur_elise);
+        try test.expectEqual(r.midi, FUR_ELISE_SCORE[i].midi);
+        try test.expect(!r.lh_active);
+        try test.expectEqual(r.lh_count, 0);
+        try test.expectEqual(r.lh_gain, 0.0 as f32);
+        if FUR_ELISE_SCORE[i].expect_hold {
+            try test.expectApproxEqual(anim_err.sun_beam_motif_boost, 0.06 as f32, 1e-4 as f32);
+        }
+    }
+
+    // Lock LH in at steady tempo, then drift with sloppy gaps until hysteresis drops it off.
+    anim_drop := ShrineAnimState{};
+    t_drop : f32 = 1.0;
+    for i in 0..9 {
+        if i > 0 { t_drop += 0.22; }
+        r := anim_drop.trigger_sun_beam(t_drop, 12);
+        if i == 8 { try test.expect(r.lh_active); }
+    }
+    t_drop += 0.55;
+    _ = anim_drop.trigger_sun_beam(t_drop, 12);
+    t_drop += 0.39;
+    r_slip1 := anim_drop.trigger_sun_beam(t_drop, 12);
+    try test.expect(r_slip1.lh_active);
+    t_drop += 0.12;
+    r_slip2 := anim_drop.trigger_sun_beam(t_drop, 12);
+    try test.expect(!r_slip2.lh_active);
+    try test.expectEqual(r_slip2.lh_count, 0);
+
+    anim_slow := ShrineAnimState{};
+    r0 := anim_slow.trigger_sun_beam(0.0, 5);
+    try test.expectEqual(r0.midi, 76);
+    for k in 0..8 {
+        r := anim_slow.trigger_sun_beam(((k + 1) as f32) * 0.95, 5);
+        try test.expectEqual(r.mode, .slow_chime);
+        try test.expectEqual(r.midi, SHRINE_SLOW_CHIME_NOTES[k]);
+        try test.expect(!r.lh_active);
+    }
+
+    anim_med := ShrineAnimState{};
+    _ = anim_med.trigger_sun_beam(0.0, 5);
+    for k in 0..8 {
+        r := anim_med.trigger_sun_beam(((k + 1) as f32) * 0.55, 5);
+        try test.expectEqual(r.mode, .medium_arp);
+        try test.expectEqual(r.midi, SHRINE_MED_ARP_NOTES[k]);
+        try test.expect(!r.lh_active);
+    }
+
+    anim_rapid := ShrineAnimState{};
+    for i in 0..9 {
+        r := anim_rapid.trigger_sun_beam((i as f32) * 0.18, 15);
+        try test.expectEqual(r.mode, .fur_elise);
+        try test.expectEqual(r.midi, FUR_ELISE_SCORE[i].midi);
+    }
+    for k in 0..4 {
+        r := anim_rapid.trigger_sun_beam(((9 + k) as f32) * 0.18, 15);
+        try test.expectEqual(r.mode, .rapid_cascade);
+        try test.expectEqual(r.midi, SHRINE_RAPID_CASCADE_NOTES[k]);
+        try test.expect(!r.lh_active);
+    }
+
+    r_reset := anim_rapid.trigger_sun_beam(10.0, 15);
+    try test.expectEqual(r_reset.mode, .fur_elise);
+    try test.expectEqual(r_reset.midi, 76);
+    try test.expectEqual(r_reset.fur_elise_step, 0);
+    try test.expect(!r_reset.lh_active);
+}
+
+@test("shrine dormant state turns off all lights and glints, and Level-15 awakening choreography plays cleanly with reduce_motion") {
+    bank := context.allocator.make(SwiftMeshBank{});
+    defer context.allocator.free(bank);
+    swift_build_template(bank);
+    bank.uploaded = true;
+
+    mesh := context.allocator.make(ShrineMeshData{});
+    defer context.allocator.free(mesh);
+    shrine_build_template(mesh);
+    mesh.uploaded = true;
+
+    palette : [GPU_MAX_BONES]BoneMatrix;
+
+    cfg := ShrineDrawConfig{
+        col_x = -24.0, col_w = 450.0, art_y = 128.0, art_h = 2183.0,
+        scale_s = 1.0, view_w = 402.0, view_h = 874.0,
+        clock = 2.0, dt = 0.0, golden = 0.7, heart_glow_alpha = 0.35, rim_glint_alpha = 0.65,
+        lit = true,
+        awaken_origin_screen = Point{ x = 201.0, y = 390.0 },
+    };
+
+    // Dormant state emits zero aureole, zero sanctuary glow, zero glints, and zero heart bloom.
+    rig := shrine_compute_camera(*cfg, null);
+    anim_idle := ShrineAnimState{};
+    bones : [SHRINE_BONES]BoneMatrix = ---;
+    dorm_ch := shrine_awaken_dormant_channels();
+    shrine_fill_bones_local(*anim_idle, 2.0, rig.root_rot, false, *bones, 0.0, *dorm_ch);
+
+    t_aur := RenderTree.init();
+    defer t_aur.deinit();
+    rc_aur := RenderContext.init(*t_aur);
+    shrine_draw_aureole(*rc_aur, bones[0..SHRINE_BONES], rig.proj_params, 2.0, false, dorm_ch.aureole_t, dorm_ch.aureole_reach);
+    try test.expectEqual(t_aur.nodes.len, 0);
+
+    t_sanc := RenderTree.init();
+    defer t_sanc.deinit();
+    rc_sanc := RenderContext.init(*t_sanc);
+    shrine_draw_sanctuary_glow(*rc_sanc, bones[0..SHRINE_BONES], rig.proj_params, 1.0, dorm_ch.sanctuary_t);
+    try test.expectEqual(t_sanc.nodes.len, 0);
+
+    cfg_dorm := cfg;
+    cfg_dorm.lit = false;
+    t_dorm := RenderTree.init();
+    defer t_dorm.deinit();
+    rc_dorm := RenderContext.init(*t_dorm);
+    shrine_guardian_draw(*rc_dorm, *cfg_dorm, null, *anim_idle, bank, mesh, *palette, true, null, null);
+
+    t_lit := RenderTree.init();
+    defer t_lit.deinit();
+    rc_lit := RenderContext.init(*t_lit);
+    shrine_guardian_draw(*rc_lit, *cfg, null, *anim_idle, bank, mesh, *palette, true, null, null);
+
+    // Lit adds aureole (6) + sanctuary glow (2) + 11 shrine glints + heart bloom (1) + 2 guardian rim glints.
+    try test.expect(t_lit.nodes.len > t_dorm.nodes.len + 15);
+
+    // Full 3.40 s awakening timeline and 3-note Fur Elise invitation cue without mutating rhythm state.
+    aw := ShrineAwakenState{};
+    aw.sync_progress(false, false);
+    try test.expect(!aw.lit and !aw.active and !aw.pending);
+    aw.arm();
+    try test.expect(aw.pending and aw.is_blocking_tap());
+    aw.start(1.5);
+    try test.expect(aw.active and !aw.pending and !aw.lit and aw.is_blocking_tap());
+
+    anim := ShrineAnimState{};
+    cues_count : i64 = 0;
+    cue_midis : [3]i64 = .[ 0, 0, 0 ];
+    cue_lh    : [3]bool = .[ false, false, false ];
+    cue_lh_n  : [3]i64 = .[ 0, 0, 0 ];
+
+    step_to :: (st: *ShrineAwakenState, an: *ShrineAnimState, target_s: f32, rm: bool,
+                cnt: *i64, midis: *[3]i64, lhs: *[3]bool, lh_n: *[3]i64) {
+        while st.active and st.elapsed < target_s - 1e-4 {
+            h := math.min(0.02 as f32, target_s - st.elapsed);
+            ev := st.tick(h, an, rm);
+            an.tick(h, 0.0, false, rm);
+            if ev.play_note and cnt.* < 3 {
+                midis.*[cnt.*] = ev.midi;
+                lhs.*[cnt.*] = ev.has_lh;
+                if ev.has_lh { lh_n.* = ev.lh_notes; }
+                cnt.* += 1;
+            }
+        }
+    }
+
+    step_to(*aw, *anim, 0.45, false, *cues_count, *cue_midis, *cue_lh, *cue_lh_n);
+    ch45 := aw.channels(false);
+    try test.expect(ch45.ribbon_u > 0.45 and ch45.ribbon_u < 0.55);
+    try test.expectEqual(ch45.glow_mat_t, 0.0 as f32);
+    try test.expectEqual(ch45.aureole_t, 0.0 as f32);
+    try test.expect(aw.is_blocking_tap());
+
+    t_rib := RenderTree.init();
+    defer t_rib.deinit();
+    rc_rib := RenderContext.init(*t_rib);
+    shrine_guardian_draw(*rc_rib, *cfg, null, *anim, bank, mesh, *palette, true, null, *aw);
+    try test.expect(t_rib.nodes.len > t_dorm.nodes.len + 10);
+
+    step_to(*aw, *anim, 1.10, false, *cues_count, *cue_midis, *cue_lh, *cue_lh_n);
+    ch110 := aw.channels(false);
+    try test.expect(aw.chime_kicked);
+    try test.expect(ch110.glow_mat_t > 0.5);
+    try test.expect(ch110.sanctuary_t > 0.5 and ch110.sanctuary_flash <= 1.15);
+    try test.expect(ch110.heart_glow_t > 0.0 and ch110.heart_glow_t <= 1.0);
+    try test.expect(ch110.arch_warm_t > 0.0);
+    try test.expect(!aw.beam_fired);
+
+    step_to(*aw, *anim, 1.95, false, *cues_count, *cue_midis, *cue_lh, *cue_lh_n);
+    ch195 := aw.channels(false);
+    try test.expect(aw.beam_fired);
+    try test.expect(!aw.is_blocking_tap());
+    try test.expectApproxEqual(anim.sun_beam_power, 0.82 as f32, 1e-4 as f32);
+    try test.expect(ch195.is_awakening_beam);
+    try test.expect(ch195.guardian_swoop_w > 0.95);
+    try test.expect(ch195.flame_t[3] >= 0.99 and ch195.star_glint_t > 0.5 and ch195.finial_t > 0.1);
+    try test.expect(ch195.aureole_t > 0.0 and ch195.aureole_t <= 1.0);
+    try test.expectEqual(cues_count, 1);
+    try test.expectEqual(cue_midis[0], 76);
+    try test.expect(!cue_lh[0]);
+
+    step_to(*aw, *anim, 2.80, false, *cues_count, *cue_midis, *cue_lh, *cue_lh_n);
+    ch280 := aw.channels(false);
+    try test.expect(ch280.dust_t > 0.5 and ch280.dust_t < 0.8);
+    try test.expectApproxEqual(ch280.aureole_t, 1.0 as f32, 1e-4 as f32);
+    try test.expectEqual(cues_count, 3);
+    try test.expectEqual(cue_midis[1], 75);
+    try test.expectEqual(cue_midis[2], 76);
+    try test.expect(!cue_lh[1] and cue_lh[2]);
+    try test.expectEqual(cue_lh_n[0], 45);
+    try test.expectEqual(cue_lh_n[1], 52);
+    try test.expectEqual(cue_lh_n[2], 57);
+
+    step_to(*aw, *anim, 3.50, false, *cues_count, *cue_midis, *cue_lh, *cue_lh_n);
+    try test.expect(!aw.active and aw.lit);
+    ch_done := aw.channels(false);
+    try test.expectEqual(ch_done.ribbon_u, 0.0 as f32);
+    try test.expectEqual(ch_done.dust_t, 0.0 as f32);
+    try test.expectApproxEqual(ch_done.aureole_t, 1.0 as f32, 1e-4 as f32);
+    try test.expect(!ch_done.is_awakening_beam);
+
+    // Musical cue must never mutate player rhythm state; first tap still starts at index 0.
+    try test.expect(anim.rhythm.last_tap_s == null);
+    try test.expectEqual(anim.rhythm.fe_idx, 0);
+    first_tap := anim.trigger_sun_beam(5.0, 15);
+    try test.expectEqual(first_tap.midi, 76);
+    try test.expectEqual(first_tap.fur_elise_step, 0);
+
+    // Reduce-motion awakening completes in 0.90 s with no ribbon, beam, chime kick, or dust.
+    aw_rm := ShrineAwakenState{};
+    aw_rm.start(0.0);
+    anim_rm := ShrineAnimState{};
+    rm_cues : i64 = 0;
+    rm_midis : [3]i64 = .[ 0, 0, 0 ];
+    rm_lhs   : [3]bool = .[ false, false, false ];
+    rm_lh_n  : [3]i64 = .[ 0, 0, 0 ];
+    step_to(*aw_rm, *anim_rm, 0.45, true, *rm_cues, *rm_midis, *rm_lhs, *rm_lh_n);
+    ch_rm := aw_rm.channels(true);
+    try test.expectEqual(ch_rm.ribbon_u, 0.0 as f32);
+    try test.expectEqual(ch_rm.dust_t, 0.0 as f32);
+    try test.expectEqual(ch_rm.guardian_swoop_w, 0.0 as f32);
+    try test.expect(ch_rm.aureole_t > 0.35 and ch_rm.aureole_t < 0.65);
+    try test.expect(!aw_rm.beam_fired and !aw_rm.chime_kicked);
+    step_to(*aw_rm, *anim_rm, 0.95, true, *rm_cues, *rm_midis, *rm_lhs, *rm_lh_n);
+    try test.expect(!aw_rm.active and aw_rm.lit);
+    try test.expectEqual(rm_cues, 3);
+    try test.expect(!aw_rm.beam_fired);
+}
+
+@test("shrine rhythm exposes next beat timing cues and classifies slip vs ominous_break without penalizing peaceful pauses") {
+    anim := ShrineAnimState{};
+    clk : f32 = 1.0;
+
+    // Steady Fur Elise opening (notes 0..8): all tight taps report .none, and note 8 signals cadence hold.
+    for i in 0..9 {
+        if i > 0 { clk += 0.22; }
+        res := anim.trigger_sun_beam(clk, 15);
+        try test.expectEqual(res.mode, .fur_elise);
+        try test.expectEqual(res.mistake, .none);
+        if i < 8 {
+            try test.expect(!res.next_is_hold);
+            try test.expectApproxEqual(res.next_ideal_dt, anim.rhythm.step_dt, 1e-4 as f32);
+        } else {
+            // Note 8 (A4) expects a cadence hold breath of ~2.35 * step_dt.
+            try test.expect(res.next_is_hold);
+            try test.expect(shrine_rhythm_next_is_hold(*anim.rhythm));
+            try test.expect(res.next_ideal_dt > anim.rhythm.step_dt * 2.2);
+            try test.expectApproxEqual(shrine_rhythm_next_interval(*anim.rhythm), anim.rhythm.step_dt * 2.35, 1e-4 as f32);
+        }
+    }
+
+    // Hold cadence cleanly, then make one minor slip (~30% slow): reports .slip with soft sanctuary dip and no omen chill.
+    clk += anim.rhythm.step_dt * 2.45;
+    r_after_hold := anim.trigger_sun_beam(clk, 15);
+    try test.expectEqual(r_after_hold.mistake, .none);
+    clk += anim.rhythm.step_dt * 1.30;
+    r_slip := anim.trigger_sun_beam(clk, 15);
+    try test.expectEqual(r_slip.mistake, .slip);
+    try test.expect(anim.slip_t > 0.0 and anim.omen_t == 0.0);
+    try test.expectApproxEqual(anim.omen_dim_factor(), 0.0 as f32, 1e-4 as f32);
+
+    // Now break out of Fur Elise with a sluggish mid-phrase tap (0.72 s): reports .ominous_break, chills Shrine, shivers Heart, gusts chimes.
+    anim.chime_vel = .[ 0.0, 0.0 ];
+    clk += 0.72;
+    r_omen := anim.trigger_sun_beam(clk, 15);
+    try test.expectEqual(r_omen.mistake, .ominous_break);
+    try test.expect(anim.omen_t > 0.5);
+    try test.expect(anim.omen_dim_factor() > 0.9);
+    try test.expect(anim.sanctuary_flash(false) < 0.5);
+    try test.expect(anim.sun_beam_power <= 0.30);
+    try test.expect(anim.chime_vel[0] > 0.3 and anim.chime_vel[1] > 0.3);
+    anim.tick(0.05, 0.0, false, false);
+    try test.expect(math.abs(anim.heart_shiver_x(false)) > 0.002);
+    try test.expectEqual(anim.heart_shiver_x(true), 0.0 as f32);
+
+    // Rushing straight through a cadence hold after fe_idx >= 3 also reports .ominous_break.
+    anim2 := ShrineAnimState{};
+    t2 : f32 = 1.0;
+    for i in 0..9 {
+        if i > 0 { t2 += 0.22; }
+        _ = anim2.trigger_sun_beam(t2, 15);
+    }
+    t2 += 0.16;
+    r_rush := anim2.trigger_sun_beam(t2, 15);
+    try test.expectEqual(r_rush.mode, .rapid_cascade);
+    try test.expectEqual(r_rush.mistake, .ominous_break);
+
+    // Peaceful pause > 1.65 s resets cleanly to Fur Elise note 0 with .none (never ominous).
+    anim3 := ShrineAnimState{};
+    t3 : f32 = 1.0;
+    for i in 0..6 {
+        if i > 0 { t3 += 0.22; }
+        _ = anim3.trigger_sun_beam(t3, 15);
+    }
+    t3 += SHRINE_RHYTHM_REST_S + 0.30;
+    r_rest := anim3.trigger_sun_beam(t3, 15);
+    try test.expectEqual(r_rest.mode, .fur_elise);
+    try test.expectEqual(r_rest.fur_elise_step, 0);
+    try test.expectEqual(r_rest.mistake, .none);
+    try test.expectEqual(anim3.omen_t, 0.0 as f32);
+}
+
+@test("shrine guardian guards before 45/45, runs dual-side Act 1 standoff, fights back in Act 2-3 with 15 chromatic friends in 2 GPU chunks, and scatters ominously") {
+    anim := ShrineAnimState{};
+    choir := ShrineChoirState{};
+    clk : f32 = 1.0;
+    choir.ensure_init(clk, false);
+
+    // Pre-45/45 or dormant Shrine: Golden Guardian calmly guards while Black Pioneer waits on the World Map.
+    choir.tick(0.016, clk, *anim, false, false, true, false);
+    try test.expectEqual(choir.act, .guarding);
+    try test.expectEqual(choir.active_bird_count(), 1);
+    try test.expect(!choir.hosts_pioneer());
+    try test.expectEqual(choir.map_skip_mask(), 0 as u32);
+
+    // Lit Shrine with 44/45 stars (all_max_sparrows = false) still stays in .guarding.
+    choir.tick(0.016, clk, *anim, true, false, true, false);
+    try test.expectEqual(choir.act, .guarding);
+    try test.expect(!choir.hosts_pioneer());
+
+    // Lit Shrine at 45/45 stars enters Act 1 Standoff: hosts Golden Guardian + Black Pioneer (bit 0).
+    choir.tick(0.016, clk, *anim, true, false, true, true);
+    try test.expectEqual(choir.act, .standoff);
+    try test.expectEqual(choir.active_bird_count(), 2);
+    try test.expect(choir.hosts_pioneer());
+    try test.expectEqual(choir.map_skip_mask(), 1 as u32);
+
+    // Simulate Act 1 standoff until Guardian rushes Side A, chases Pioneer, returns to crown, and Pioneer flips to Side B!
+    init_side := choir.standoff_side;
+    saw_rush := false;
+    saw_chase := false;
+    saw_side_flip := false;
+    for step in 0..600 {
+        clk += 0.016;
+        choir.tick(0.016, clk, *anim, true, false, true, true);
+        if choir.standoff_phase == .guardian_rush { saw_rush = true; }
+        if choir.standoff_phase == .chase_evade   { saw_chase = true; }
+        if choir.standoff_side != init_side {
+            saw_side_flip = true;
+            break;
+        }
+    }
+    try test.expect(saw_rush and saw_chase and saw_side_flip);
+
+    // Playing Fur Elise mid-standoff stays in standoff for notes 1..4 and sparks Act 2 Fight-Back right on the 5th correct note (fe_idx == 4)!
+    for i in 0..9 {
+        if i > 0 { clk += 0.22; }
+        res := anim.trigger_sun_beam(clk, 15);
+        choir.on_shrine_tap(res, *anim.rhythm, clk, false);
+        choir.tick(0.016, clk, *anim, true, false, true, true);
+        if i == 3 {
+            try test.expectEqual(choir.act, .standoff);
+        } else if i == 4 {
+            try test.expectEqual(choir.act, .fight_back);
+        }
+    }
+    try test.expect(choir.act == .fight_back or choir.act == .chromatic_battle);
+    try test.expect(choir.combo_stage >= 1);
+
+    // Verify full 6-stage recruitment ladder across all 5 biome waves (15 friends = slots 3..17).
+    r_st := anim.rhythm;
+    r_st.mode = .fur_elise;
+    r_st.last_tap_s = clk;
+    r_st.lh_active = true;
+    r_st.rhythm_precision = 0.90;
+    r_st.fe_idx = 3;   try test.expectEqual(shrine_choir_target_stage(*r_st, clk), 0);
+    r_st.fe_idx = 4;   try test.expectEqual(shrine_choir_target_stage(*r_st, clk), 1);
+    r_st.fe_idx = 10;  try test.expectEqual(shrine_choir_target_stage(*r_st, clk), 2);
+    r_st.fe_idx = 34;  try test.expectEqual(shrine_choir_target_stage(*r_st, clk), 3);
+    r_st.fe_idx = 68;  try test.expectEqual(shrine_choir_target_stage(*r_st, clk), 4);
+    r_st.fe_idx = 108; try test.expectEqual(shrine_choir_target_stage(*r_st, clk), 5);
+    r_st.fe_idx = 150; try test.expectEqual(shrine_choir_target_stage(*r_st, clk), 6);
+
+    anim.rhythm = r_st;
+    for k in 0..140 {
+        clk += 0.05;
+        anim.rhythm.last_tap_s = clk;
+        choir.tick(0.05, clk, *anim, true, false, true, true);
+        for ci in SHRINE_IDX_FRIEND_0..SHRINE_CHOIR_MAX {
+            if choir.birds[ci].join_state == .summoning {
+                choir.complete_map_handoff_in(ci, Point{ x = 0.0, y = -1.0 }, 0.0, false);
+            }
+        }
+    }
+    try test.expectEqual(choir.act, .chromatic_battle);
+    try test.expectEqual(choir.active_bird_count(), 17);
+    try test.expectEqual(choir.active_friend_count(), 15);
+    try test.expectEqual(choir.birds[SHRINE_IDX_MATE].join_state, .inactive);
+    try test.expectEqual(choir.map_skip_mask(), 0xFFFF as u32);
+
+    // Simulate 2.5 s of 17-bird chromatic battle: column + Heart clearance, all 4 depth buckets, chime wake, <= 2 GPU bonePalette chunks.
+    seen_bkt : [4]bool = .[ false, false, false, false ];
+    saw_chime_wake := false;
+    anim.chime_vel = .[ 0.0, 0.0 ];
+    heart_c := math.Vec3{ x = 0.0, y = SHRINE_HEART_Y, z = 0.0 };
+    for k in 0..150 {
+        clk += 1.0 / 60.0;
+        anim.rhythm.last_tap_s = clk;
+        choir.tick(1.0 / 60.0, clk, *anim, true, false, true, true);
+        if math.abs(anim.chime_vel[0]) > 0.01 or math.abs(anim.chime_vel[1]) > 0.01 {
+            saw_chime_wake = true;
+        }
+        for i in 0..SHRINE_CHOIR_MAX {
+            b := choir.birds[i];
+            if b.join_state == .inactive continue;
+            if b.pos.y < 1.94 {
+                for c in 0..5 {
+                    rad := SHRINE_COL_DEGS[c] * math.DEG2RAD;
+                    cx := SHRINE_COL_R * math.cos(rad);
+                    cz := SHRINE_COL_R * math.sin(rad);
+                    d_col := math.hypot(b.pos.x - cx, b.pos.z - cz);
+                    try test.expect(d_col >= 0.24);
+                }
+            }
+            d_heart := b.pos.sub(heart_c).length();
+            try test.expect(d_heart >= 0.25);
+            bkt := shrine_bird_bucket_for_z(b.pos.z);
+            seen_bkt[bkt] = true;
+        }
+    }
+    try test.expect(seen_bkt[SHRINE_BIRD_BEHIND] and seen_bkt[SHRINE_BIRD_INNER_BACK] and seen_bkt[SHRINE_BIRD_INNER_FRONT] and seen_bkt[SHRINE_BIRD_FRONT]);
+    try test.expect(saw_chime_wake);
+
+    // 17-bird global (bucket, z) 2-chunk GPU rendering emits <= 2 bonePalette uploads while keeping Shrine bones [72..79] populated!
+    bank := context.allocator.make(SwiftMeshBank{});
+    defer context.allocator.free(bank);
+    swift_build_template(bank);
+    bank.uploaded = true;
+    mesh := context.allocator.make(ShrineMeshData{});
+    defer context.allocator.free(mesh);
+    shrine_build_template(mesh);
+    mesh.uploaded = true;
+
+    palette : [GPU_MAX_BONES]BoneMatrix;
+    sentinel := make_sentinel_bone();
+    for i in 0..GPU_MAX_BONES { palette[i] = sentinel; }
+
+    cfg := ShrineDrawConfig{
+        col_x = -24.0, col_w = 450.0, art_y = 128.0, art_h = 2183.0,
+        scale_s = 1.0, view_w = 402.0, view_h = 874.0,
+        clock = clk, dt = 0.0, golden = 0.6,
+    };
+    tree_gpu := RenderTree.init();
+    defer tree_gpu.deinit();
+    rc_gpu := RenderContext.init(*tree_gpu);
+    shrine_guardian_draw(*rc_gpu, *cfg, null, *anim, bank, mesh, *palette, true, null, null, *choir);
+
+    pal_count : i64 = 0;
+    for n in tree_gpu.nodes {
+        if n.type == .bonePalette { pal_count += 1; }
+    }
+    try test.expect(pal_count >= 1 and pal_count <= 2);
+    try test.expectEqual(choir.telem.pal_uploads, pal_count);
+    try test.expect(!bones_equal(palette[SHRINE_BONE_BASE], sentinel));
+
+    // CPU fallback also renders all 17 birds + Shrine cleanly without leaks.
+    tree_cpu := RenderTree.init();
+    defer tree_cpu.deinit();
+    rc_cpu := RenderContext.init(*tree_cpu);
+    shrine_guardian_draw(*rc_cpu, *cfg, null, *anim, bank, mesh, null, false, null, null, *choir);
+    try test.expect(tree_cpu.nodes.len > 2000);
+
+    // Trigger ominous_break: Guardian territorial wing-clap vortex ring scatters Pioneer + all 15 chromatic friends back to the map!
+    omen_res := ShrineTapResult{ mode = .medium_arp, mistake = .ominous_break };
+    choir.on_shrine_tap(omen_res, *anim.rhythm, clk, false);
+    try test.expect(choir.scatter_active);
+    saw_vortex := false;
+    for vi in 0..SHRINE_VORTEX_MAX {
+        if choir.vortex_rings[vi].active { saw_vortex = true; }
+    }
+    try test.expect(saw_vortex);
+    try test.expect(choir.consume_omen_audio());
+    try test.expect(!choir.consume_omen_audio());
+    try test.expectEqual(choir.birds[SHRINE_IDX_PIONEER].join_state, .shock_freeze);
+    try test.expectEqual(choir.birds[SHRINE_IDX_FRIEND_0].join_state, .shock_freeze);
+
+    saw_scattering := false;
+    saw_flecks := false;
+    handed_startled_n : i64 = 0;
+    for k in 0..100 {
+        clk += 0.02;
+        choir.tick(0.02, clk, *anim, true, false, true, true);
+        if choir.birds[SHRINE_IDX_PIONEER].join_state == .scattering { saw_scattering = true; }
+        for f_i in 0..SHRINE_FLECK_MAX {
+            if choir.flecks[f_i].active { saw_flecks = true; }
+        }
+        for ci in SHRINE_IDX_FRIEND_0..SHRINE_CHOIR_MAX {
+            if choir.birds[ci].handed_back {
+                try test.expect(choir.birds[ci].handed_startled);
+                choir.birds[ci].handed_back = false;
+                handed_startled_n += 1;
+            }
+        }
+    }
+    try test.expect(saw_scattering and saw_flecks);
+    try test.expectEqual(handed_startled_n, 15);
+    try test.expect(!choir.scatter_active);
+    try test.expectEqual(choir.active_bird_count(), 2);
+    try test.expect(choir.wary_timer > 0.0);
+
+    // Reduce Motion perches friends serenely and returns them calmly on mistake without scatter or particle bursts.
+    choir_rm := ShrineChoirState{};
+    anim_rm := ShrineAnimState{};
+    anim_rm.rhythm = r_st;
+    anim_rm.rhythm.last_tap_s = 10.0;
+    choir_rm.tick(0.05, 10.0, *anim_rm, true, true, true, true);
+    try test.expectEqual(choir_rm.birds[SHRINE_IDX_FRIEND_0].join_state, .perched_dais);
+    choir_rm.on_shrine_tap(omen_res, *anim_rm.rhythm, 10.1, true);
+    try test.expect(!choir_rm.scatter_active);
+    for vi in 0..SHRINE_VORTEX_MAX {
+        try test.expect(!choir_rm.vortex_rings[vi].active);
+    }
+    try test.expectEqual(choir_rm.birds[SHRINE_IDX_FRIEND_0].join_state, .returning);
+    for step in 0..15 { choir_rm.tick(0.05, 10.5, *anim_rm, true, true, true, true); }
+    try test.expectEqual(choir_rm.birds[SHRINE_IDX_FRIEND_0].join_state, .inactive);
+}
+
+@test("completing Fur Elise triggers Act 4 hesitant Guardian exit, 15-friend council, Pioneer globe seat, Black Mate descent, lintel settle, duet replay, and reduce_motion") {
+    anim := ShrineAnimState{};
+    choir := ShrineChoirState{};
+    clk : f32 = 1.0;
+    choir.seed_battle_climax(clk, false);
+    try test.expect(!choir.mate_unlocked);
+    try test.expectEqual(choir.active_bird_count(), 17);
+
+    // Fire motif_complete (250th note of Fur Elise) -> Act 4 Victory Sequence!
+    fin_res := ShrineTapResult{ mode = .fur_elise, fur_elise_step = FUR_ELISE_LEN - 1, motif_complete = true, cadence_hit = true };
+    choir.on_shrine_tap(fin_res, *anim.rhythm, clk, false);
+    try test.expect(choir.mate_unlocked);
+    try test.expect(choir.consume_mate_unlocked());
+    try test.expect(!choir.consume_mate_unlocked());
+    try test.expectEqual(choir.act, .victory_sequence);
+    try test.expectEqual(choir.victory_phase, .crescendo);
+
+    saw_gift_feather := false;
+    saw_globe_ignition := false;
+    min_globe_err : f32 = 9.0;
+    max_perched_friends : i64 = 0;
+    saw_descent := false;
+    saw_meeting := false;
+    saw_duet := false;
+    saw_settling := false;
+    saw_beam := false;
+    saw_heart_pulse := false;
+    saw_chime_duet := false;
+    saw_j_scoop := false;
+    peak_scoop_tail : f32 = 0.0;
+    peak_scoop_pitch : f32 = 0.0;
+
+    for step in 0..960 {
+        dt : f32 = 1.0 / 60.0;
+        clk += dt;
+        choir.tick(dt, clk, *anim, true, false, true, true);
+        anim.tick(dt, 0.0, false, false);
+        if choir.guardian_gift_feather_fired { saw_gift_feather = true; }
+        if choir.victory_phase == .globe_ignition {
+            saw_globe_ignition = true;
+            if choir.telem.pioneer_globe_err < min_globe_err {
+                min_globe_err = choir.telem.pioneer_globe_err;
+            }
+        }
+        pf : i64 = 0;
+        for fi in 0..SHRINE_FRIEND_COUNT {
+            if choir.birds[SHRINE_IDX_FRIEND_0 + fi].join_state == .perched_dais { pf += 1; }
+        }
+        if pf > max_perched_friends { max_perched_friends = pf; }
+
+        ph := choir.mate_ceremony_phase();
+        if ph == .descent  { saw_descent = true; }
+        if ph == .meeting  { saw_meeting = true; }
+        if ph == .duet     { saw_duet = true; }
+        if ph == .settling { saw_settling = true; }
+        if choir.mate_celestial_thread_w > 0.7 { saw_beam = true; }
+        if choir.mate_heart_pulse_fired { saw_heart_pulse = true; }
+        if ph == .duet and (math.abs(anim.chime_vel[0]) > 0.05 or math.abs(anim.chime_vel[1]) > 0.05) {
+            saw_chime_duet = true;
+        }
+        if choir.birds[SHRINE_IDX_PIONEER].land_phase == .j_scoop {
+            saw_j_scoop = true;
+            peak_scoop_tail = math.max(peak_scoop_tail, choir.birds[SHRINE_IDX_PIONEER].tail_spread);
+            peak_scoop_pitch = math.max(peak_scoop_pitch, choir.birds[SHRINE_IDX_PIONEER].extra_pitch);
+        }
+        if choir.act == .paired_sanctuary break;
+    }
+
+    try test.expect(saw_gift_feather and choir.guardian_departed);
+    try test.expect(saw_globe_ignition and min_globe_err < 0.015);
+    try test.expectEqual(max_perched_friends, 15);
+    try test.expect(saw_descent and saw_meeting and saw_duet and saw_settling);
+    try test.expect(saw_beam and saw_heart_pulse and saw_chime_duet and saw_j_scoop);
+    try test.expect(peak_scoop_tail > 40.0 * math.DEG2RAD);
+    try test.expect(peak_scoop_pitch > 45.0 * math.DEG2RAD);
+    try test.expectEqual(choir.act, .paired_sanctuary);
+    try test.expect(!choir.mate_ceremony_active);
+    try test.expectApproxEqual(choir.mate_moon_ray_t, 1.0 as f32, 1e-4 as f32);
+    try test.expectEqual(choir.birds[SHRINE_IDX_GUARDIAN].join_state, .inactive);
+    try test.expectEqual(choir.birds[SHRINE_IDX_PIONEER].join_state, .perched_dais);
+    try test.expectEqual(choir.birds[SHRINE_IDX_MATE].join_state, .perched_dais);
+    try test.expect(choir.birds[SHRINE_IDX_PIONEER].pos.sub(PIONEER_LINTEL_POS).length() < 0.05);
+    try test.expect(choir.birds[SHRINE_IDX_MATE].pos.sub(MATE_LINTEL_POS).length() < 0.05);
+
+    // Replaying motif_complete when already unlocked replays the Courtship Duet without a second sky descent.
+    choir.on_shrine_tap(fin_res, *anim.rhythm, clk, false);
+    try test.expect(!choir.consume_mate_unlocked());
+    try test.expect(choir.mate_ceremony_active and choir.mate_ceremony_replay);
+    try test.expectEqual(choir.mate_ceremony_phase(), .duet);
+
+    // Persistent paired life from save launches tandem figure-8 after ~12.5 s perch and lands back side-by-side.
+    choir_p := ShrineChoirState{};
+    anim_p := ShrineAnimState{};
+    choir_p.sync_mate_unlocked(true, 0.0, false);
+    try test.expectEqual(choir_p.active_bird_count(), 2);
+    try test.expectApproxEqual(choir_p.mate_moon_ray_t, 1.0 as f32, 1e-4 as f32);
+    try test.expect(!choir_p.pair_flight_active);
+    saw_tandem_flight := false;
+    returned_to_lintel := false;
+    t_p : f32 = 0.0;
+    for step in 0..460 {
+        dt : f32 = 0.05;
+        t_p += dt;
+        choir_p.tick(dt, t_p, *anim_p, true, false, true, true);
+        if choir_p.pair_flight_active and choir_p.birds[SHRINE_IDX_PIONEER].join_state == .flying and choir_p.birds[SHRINE_IDX_MATE].join_state == .flying {
+            saw_tandem_flight = true;
+        }
+        if saw_tandem_flight and !choir_p.pair_flight_active and choir_p.birds[SHRINE_IDX_PIONEER].join_state == .perched_dais and choir_p.birds[SHRINE_IDX_MATE].join_state == .perched_dais {
+            returned_to_lintel = true;
+        }
+    }
+    try test.expect(saw_tandem_flight and returned_to_lintel);
+
+    // Reduce Motion dismisses Guardian calmly and crossfades Mate onto front lintel with moon-pearl ray and zero sky descent.
+    choir_rm := ShrineChoirState{};
+    anim_rm := ShrineAnimState{};
+    choir_rm.on_shrine_tap(fin_res, *anim_rm.rhythm, 1.0, true);
+    try test.expect(choir_rm.mate_ceremony_active and choir_rm.mate_ceremony_rm);
+    try test.expect(choir_rm.guardian_departed);
+    try test.expectEqual(choir_rm.mate_celestial_thread_w, 0.0 as f32);
+    for step in 0..30 {
+        choir_rm.tick(0.05, 1.0 + (step as f32) * 0.05, *anim_rm, true, true, true, true);
+    }
+    try test.expect(!choir_rm.mate_ceremony_active);
+    try test.expectApproxEqual(choir_rm.birds[SHRINE_IDX_MATE].alpha, 1.0 as f32, 1e-4 as f32);
+    try test.expectApproxEqual(choir_rm.mate_moon_ray_t, 1.0 as f32, 1e-4 as f32);
+}
+
+@test("organic chromatic Shrine battle uses 15 distinct per-level colors, staggered dive-passes, and raptor wing-gust setback with zero lasers") {
+    // All 15 levels have distinct plumage accent colors.
+    accents : [LEVEL_COUNT]Color;
+    for lv in 1..(LEVEL_COUNT + 1) {
+        accents[lv - 1] = swift_level_accent_color(lv);
+        tints := swift_tints_level_sparrow(lv, 2);
+        try test.expect(tints[SWIFT_MAT_AQUA].a == 255);
+    }
+    for i in 0..LEVEL_COUNT {
+        for j in (i + 1)..LEVEL_COUNT {
+            diff := math.abs((accents[i].r as i64) - (accents[j].r as i64))
+                + math.abs((accents[i].g as i64) - (accents[j].g as i64))
+                + math.abs((accents[i].b as i64) - (accents[j].b as i64));
+            try test.expect(diff >= 24);
+        }
+    }
+
+    anim := ShrineAnimState{};
+    choir := ShrineChoirState{};
+    clk : f32 = 1.0;
+    choir.seed_battle_climax(clk, false);
+    choir.mid_battle_pushback_fired = false;
+
+    // Step across Act 3 beats to confirm organic chromatic dive-passes and raptor wing-flare downdraft gust.
+    r_st := ShrineRhythmState{};
+    r_st.mode = .fur_elise;
+    r_st.lh_active = true;
+    r_st.rhythm_precision = 0.90;
+    r_st.fe_idx = 166;
+    r_st.last_tap_s = clk;
+    anim.rhythm = r_st;
+
+    tap_res := ShrineTapResult{ mode = .fur_elise, mistake = .none, cadence_hit = true };
+    choir.on_shrine_tap(tap_res, *anim.rhythm, clk, false);
+    saw_dive := false;
+    for fi in SHRINE_IDX_FRIEND_0..SHRINE_CHOIR_MAX {
+        if choir.birds[fi].dive_pass_t > 0.0 { saw_dive = true; }
+    }
+    try test.expect(saw_dive);
+
+    saw_windup := false;
+    saw_blast := false;
+    saw_vortex := false;
+    for step in 0..90 {
+        clk += 0.016;
+        anim.rhythm.last_tap_s = clk;
+        choir.tick(0.016, clk, *anim, true, false, true, true);
+        if choir.wing_gust_windup_t > 0.0 { saw_windup = true; }
+        if choir.wing_gust_blast_t > 0.0 { saw_blast = true; }
+        for vi in 0..SHRINE_VORTEX_MAX {
+            if choir.vortex_rings[vi].active { saw_vortex = true; }
+        }
+    }
+    try test.expect(saw_windup);
+    try test.expect(saw_blast);
+    try test.expect(saw_vortex);
+
+    // 10% shorter battle victory triggers cleanly on tonic A4 cadence at SHRINE_BATTLE_WIN_IDX (223).
+    anim.rhythm.fe_idx = SHRINE_BATTLE_WIN_IDX;
+    choir.on_shrine_tap(tap_res, *anim.rhythm, clk, false);
+    try test.expect(choir.victory_phase != .none);
+}

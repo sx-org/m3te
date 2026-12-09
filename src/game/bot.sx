@@ -1,21 +1,46 @@
 @import "modules/std.sx";
+@import "modules/std/math.sx";
 @import "levels.sx";
 @import "board.sx";
+@import "foresight.sx";
+@import "twist.sx";
 
 BotKind :: enum {
     casual;
     expert;
+    foresight;
 }
 
 BotGameResult :: struct {
-    won: bool;
-    stars: u8;
-    score: i64;
-    moves_used: i64;
-    link3_plus_score: i64 = 0;
-    move_score: i64 = 0;
-    finale_score: i64 = 0;
-    max_link: i64 = 0;
+    won:               bool;
+    stars:             u8;
+    score:             i64;
+    moves_used:        i64;
+    link3_plus_score:  i64 = 0;
+    move_score:        i64 = 0;
+    finale_score:      i64 = 0;
+    max_link:          i64 = 0;
+    moves_to_clear:    ?i64 = null;
+    foresight_payoffs: i64 = 0;
+}
+
+CAL_SEED_SALT :: 0x6D337465;
+
+TRAP_LEVELS : [5]i64 : .[3, 6, 9, 12, 15];
+AUDIT_SEEDS :: 32;
+AUDIT_MOVE_CAP :: 60;
+
+ForesightAuditStats :: struct {
+    level_id:            i64 = 0;
+    expert_mean_x100:    i64 = 0;
+    foresight_mean_x100: i64 = 0;
+    payoffs:             i64 = 0;
+    all_cleared:         bool = false;
+}
+
+ForesightMove :: enum {
+    action: MoveAction;
+    tactical: Swap;
 }
 
 EXPERT_ROLLOUTS :: 4;
@@ -26,8 +51,13 @@ private EXPERT_ROLLOUT_SEEDS : [EXPERT_ROLLOUTS]i64 : .[
     0x7F4A7C15,
 ];
 
+private EXPERT_OBJ_STEP_WEIGHT :: 500;
+
 private eval_action_expert :: (board: *Board, act: MoveAction) -> i64 {
     mix := (board.moves_made + 1) * 2654435761;
+    has_twist := board.twist.kind != null;
+    rem_before := if has_twist then objective_remaining(*board.twist) else 0;
+    obj_total := math.max(1, board.twist.total);
     total : i64 = 0;
     for r in 0..EXPERT_ROLLOUTS {
         sim := board.*;
@@ -36,14 +66,22 @@ private eval_action_expert :: (board: *Board, act: MoveAction) -> i64 {
         sim.finale_done = true;
         sim.move_limit = sim.moves_made + 1;
         rep := commit_action(*sim, act);
-        total += rep.awarded;
+        val := rep.awarded;
+        if has_twist {
+            rem_after := objective_remaining(*sim.twist);
+            if rem_before > rem_after {
+                val += (rem_before - rem_after) * EXPERT_OBJ_STEP_WEIGHT * board.move_limit * board.move_limit / obj_total;
+            }
+        }
+        total += val;
     }
     total
 }
 
 private eval_action :: (board: *Board, act: MoveAction, kind: BotKind) -> i64 => match kind {
-    case .casual: eval_action_link1_score(board, act);
-    case .expert: eval_action_expert(board, act);
+    case .casual:    eval_action_link1_score(board, act);
+    case .expert:    eval_action_expert(board, act);
+    case .foresight: eval_action_expert(board, act);
 };
 
 bot_legal_actions :: (board: *Board) -> List(MoveAction) {
@@ -89,8 +127,9 @@ bot_choose_action :: (board: *Board, kind: BotKind, rng: *Rng) -> ?MoveAction {
     if actions.len == 0 return null;
 
     use_random := match kind {
-        case .casual: rng.next_range(4) == 0;
-        case .expert: false;
+        case .casual:    rng.next_range(4) == 0;
+        case .expert:    false;
+        case .foresight: false;
     };
 
     if use_random return actions.items[rng.next_range(actions.len)];
@@ -112,153 +151,6 @@ bot_choose_action :: (board: *Board, kind: BotKind, rng: *Rng) -> ?MoveAction {
         }
     }
     actions.items[best_idx]
-}
-
-bot_play_board :: (board: *Board, kind: BotKind, bot_seed: i64, full_moves: bool = false) -> BotGameResult {
-    rng := rng_seeded(bot_seed);
-    moves_used : i64 = 0;
-    link3_plus : i64 = 0;
-    move_pts : i64 = 0;
-    finale_pts : i64 = 0;
-    max_link : i64 = 0;
-
-    if full_moves { board.finale_done = true; }
-
-    while (if full_moves then board.moves_remaining() > 0 else level_status(board) == .in_progress) {
-        if full_moves and !has_legal_swap(board) { _ = reshuffle(board); }
-        act := bot_choose_action(board, kind, *rng) ?? break;
-        moves_before := board.moves_made;
-        rep := commit_action(board, act);
-        if !rep.legal break;
-        moves_used = moves_before + 1;
-        link3_plus += rep.link3_plus_score;
-        finale_pts += rep.finale_awarded;
-        move_pts += (rep.awarded - rep.finale_awarded);
-        if rep.max_link > max_link { max_link = rep.max_link; }
-    }
-
-    BotGameResult{
-        won = level_status(board) == .won,
-        stars = board.stars_earned(),
-        score = board.score,
-        moves_used = moves_used,
-        link3_plus_score = link3_plus,
-        move_score = move_pts,
-        finale_score = finale_pts,
-        max_link = max_link,
-    }
-}
-
-bot_play_level :: (lv: LevelSpec, kind: BotKind, bot_seed: i64, flat: bool = false, full_moves: bool = false) -> BotGameResult {
-    b : Board;
-    b.init_level(lv);
-    b.flat_scoring = flat;
-    bot_play_board(*b, kind, bot_seed, full_moves)
-}
-
-TACTICIAN_MIN_MOVES     :: 6;
-TACTICIAN_CAL_SEED_SALT :: 0x6D337465;
-
-TacticianMove :: enum {
-    action: MoveAction;
-    tactical: Swap;
-}
-
-TacticianGameResult :: struct {
-    result: BotGameResult;
-    tactical_swaps_used: i64 = 0;
-}
-
-TacticianLevelStats :: struct {
-    level_id: i64 = 0;
-    seeds: i64 = 0;
-    expert_wins: i64 = 0;
-    tactician_wins: i64 = 0;
-    expert_stars_total: i64 = 0;
-    tactician_stars_total: i64 = 0;
-    tactical_swaps_used: i64 = 0;
-    expert_win_pct: f64 = 0.0;
-    tactician_win_pct: f64 = 0.0;
-    win_delta_pts: f64 = 0.0;
-    expert_mean_stars: f64 = 0.0;
-    tactician_mean_stars: f64 = 0.0;
-    stars_delta: f64 = 0.0;
-}
-
-private cell_makes_5line_fast :: (board: *Board, col: i64, row: i64) -> bool {
-    if !board.is_active_cell(col, row) return false;
-    g := board.at(col, row);
-    if !gem_is_normal(g) return false;
-
-    hl : i64 = 1;
-    c := col - 1;
-    while c >= 0 and board.is_active_cell(c, row) and board.at(c, row) == g { hl += 1; c -= 1; }
-    c = col + 1;
-    while c < BOARD_COLS and board.is_active_cell(c, row) and board.at(c, row) == g { hl += 1; c += 1; }
-    if hl >= 5 return true;
-
-    vl : i64 = 1;
-    r := row - 1;
-    while r >= 0 and board.is_active_cell(col, r) and board.at(col, r) == g { vl += 1; r -= 1; }
-    r = row + 1;
-    while r < BOARD_ROWS and board.is_active_cell(col, r) and board.at(col, r) == g { vl += 1; r += 1; }
-    vl >= 5
-}
-
-private action_is_tactician_payoff :: (board: *Board, act: MoveAction) -> bool {
-    match act {
-        case .activate: false;
-        case .swap: |sw| {
-            if !swap_legal(board, sw.a, sw.b) return false;
-            ga := board.at(sw.a.col, sw.a.row);
-            gb := board.at(sw.b.col, sw.b.row);
-            if gem_is_special(ga) and gem_is_special(gb) return true;
-            swap_creates_5line(board, sw)
-        }
-    }
-}
-
-private board_has_tactician_payoff :: (board: *Board) -> bool {
-    for row in 0..BOARD_ROWS {
-        for col in 0..BOARD_COLS {
-            if !board.is_active_cell(col, row) continue;
-            ga := board.at(col, row);
-            if ga == .empty continue;
-            here := Cell{ col = col, row = row };
-
-            if col + 1 < BOARD_COLS and board.is_active_cell(col + 1, row) {
-                gb := board.at(col + 1, row);
-                if gb != .empty {
-                    if gem_is_special(ga) and gem_is_special(gb) return true;
-                    if ga != gb {
-                        right := Cell{ col = col + 1, row = row };
-                        swap(board, here, right);
-                        hit := cell_makes_5line_fast(board, col, row) or cell_makes_5line_fast(board, col + 1, row);
-                        swap(board, here, right);
-                        if hit return true;
-                    }
-                }
-            }
-            if row + 1 < BOARD_ROWS and board.is_active_cell(col, row + 1) {
-                gb := board.at(col, row + 1);
-                if gb != .empty {
-                    if gem_is_special(ga) and gem_is_special(gb) return true;
-                    if ga != gb {
-                        down := Cell{ col = col, row = row + 1 };
-                        swap(board, here, down);
-                        hit := cell_makes_5line_fast(board, col, row) or cell_makes_5line_fast(board, col, row + 1);
-                        swap(board, here, down);
-                        if hit return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-private eval_best_expert_action :: (board: *Board, rng: *Rng) -> ?MoveAction {
-    bot_choose_action(board, .expert, rng)
 }
 
 private eval_best_expert_with_score :: (board: *Board, rng: *Rng, out_score: *i64) -> ?MoveAction {
@@ -286,15 +178,175 @@ private eval_best_expert_with_score :: (board: *Board, rng: *Rng, out_score: *i6
     actions.items[best_idx]
 }
 
-// Audit-only tactician: expert bot plus taking a tactical swap at moves_remaining >= 6
-// when the expert's best post-swap move makes a 5-line or pair combo and its current best does neither.
-bot_choose_tactician_move :: (board: *Board, rng_opt: ?*Rng = null) -> ?TacticianMove {
-    local_rng := rng_seeded(0x5A17C0DE ^ (board.moves_made + 1));
-    rng := rng_opt ?? *local_rng;
-    best_now := eval_best_expert_action(board, rng) ?? return null;
+private cell_forges_special_fast :: (board: *Board, col: i64, row: i64) -> bool {
+    if !board.is_active_cell(col, row) return false;
+    g := board.at(col, row);
+    if !gem_is_normal(g) return false;
 
-    if board.moves_remaining() < TACTICIAN_MIN_MOVES return .action(best_now);
-    if action_is_tactician_payoff(board, best_now) return .action(best_now);
+    hl : i64 = 1;
+    c := col - 1;
+    while c >= 0 and board.is_active_cell(c, row) and board.at(c, row) == g { hl += 1; c -= 1; }
+    c = col + 1;
+    while c < BOARD_COLS and board.is_active_cell(c, row) and board.at(c, row) == g { hl += 1; c += 1; }
+    if hl >= 4 return true;
+
+    vl : i64 = 1;
+    r := row - 1;
+    while r >= 0 and board.is_active_cell(col, r) and board.at(col, r) == g { vl += 1; r -= 1; }
+    r = row + 1;
+    while r < BOARD_ROWS and board.is_active_cell(col, r) and board.at(col, r) == g { vl += 1; r += 1; }
+    if vl >= 4 return true;
+    if hl >= 3 and vl >= 3 return true;
+
+    for dy in 0..2 {
+        for dx in 0..2 {
+            x0 := col - dx;
+            y0 := row - dy;
+            if 0 <= x0 < BOARD_COLS - 1 and 0 <= y0 < BOARD_ROWS - 1 {
+                if board.is_active_cell(x0, y0) and board.is_active_cell(x0 + 1, y0)
+                and board.is_active_cell(x0, y0 + 1) and board.is_active_cell(x0 + 1, y0 + 1)
+                and board.at(x0, y0) == g and board.at(x0 + 1, y0) == g
+                and board.at(x0, y0 + 1) == g and board.at(x0 + 1, y0 + 1) == g return true;
+            }
+        }
+    }
+    false
+}
+
+private best_post_tactical_value :: (board: *Board, sw: Swap) -> ?i64 {
+    ga := board.at(sw.a.col, sw.a.row);
+    gb := board.at(sw.b.col, sw.b.row);
+
+    post : Board = ---;
+    post_ready := false;
+    best_val : ?i64 = null;
+
+    dcols : [4]i64 = .[ 0, 1, 0, -1 ];
+    drows : [4]i64 = .[ -1, 0, 1, 0 ];
+
+    if gem_is_special(ga) or gem_is_special(gb) {
+        post = board.*;
+        rep_t := commit_tactical_swap(*post, sw, true);
+        if !rep_t.legal or rep_t.reshuffled return null;
+        post_ready = true;
+
+        sp_cell := if gem_is_special(ga) then sw.b else sw.a;
+        sp_idx := Board.idx(sp_cell.col, sp_cell.row);
+
+        for k in 0..4 {
+            nc := sp_cell.col + dcols[k];
+            nr := sp_cell.row + drows[k];
+            if !post.is_active_cell(nc, nr) continue;
+            if gem_is_special(post.at(nc, nr)) {
+                nb := Cell{ col = nc, row = nr };
+                v1 := eval_action_expert(*post, .swap(Swap{ a = sp_cell, b = nb }));
+                if cur := best_val {
+                    if v1 > cur { best_val = v1; }
+                } else {
+                    best_val = v1;
+                }
+                v2 := eval_action_expert(*post, .swap(Swap{ a = nb, b = sp_cell }));
+                if cur := best_val {
+                    if v2 > cur { best_val = v2; }
+                } else {
+                    best_val = v2;
+                }
+            }
+        }
+
+        va := eval_action_expert(*post, .activate(sp_idx));
+        if cur := best_val {
+            if va > cur { best_val = va; }
+        } else {
+            best_val = va;
+        }
+    }
+
+    if gem_is_normal(ga) or gem_is_normal(gb) {
+        scratch := board.*;
+        swap(*scratch, sw.a, sw.b);
+        scratch.foresight = ForesightCharge{
+            cells = .[ Board.idx(sw.a.col, sw.a.row), Board.idx(sw.b.col, sw.b.row) ],
+        };
+        post_a_gem := gb;
+        post_b_gem := ga;
+        r0 := math.max(0, math.min(sw.a.row, sw.b.row) - 4);
+        r1 := math.min(BOARD_ROWS - 1, math.max(sw.a.row, sw.b.row) + 4);
+        c0 := math.max(0, math.min(sw.a.col, sw.b.col) - 4);
+        c1 := math.min(BOARD_COLS - 1, math.max(sw.a.col, sw.b.col) + 4);
+
+        for row in r0..=r1 {
+            for col in c0..=c1 {
+                if !scratch.is_active_cell(col, row) continue;
+                gp := scratch.at(col, row);
+                if !gem_is_normal(gp) continue;
+                p := Cell{ col = col, row = row };
+
+                for dir in 0..2 {
+                    nc := col + (if dir == 0 then 1 else 0);
+                    nr := row + (if dir == 1 then 1 else 0);
+                    if nc > c1 or nr > r1 or !scratch.is_active_cell(nc, nr) continue;
+                    gq := scratch.at(nc, nr);
+                    if !gem_is_normal(gq) or gp == gq continue;
+                    gp_rel := (gem_is_normal(post_a_gem) and gp == post_a_gem) or (gem_is_normal(post_b_gem) and gp == post_b_gem);
+                    gq_rel := (gem_is_normal(post_a_gem) and gq == post_a_gem) or (gem_is_normal(post_b_gem) and gq == post_b_gem);
+                    if !gp_rel and !gq_rel continue;
+
+                    q := Cell{ col = nc, row = nr };
+                    swap(*scratch, p, q);
+                    forges := (gq_rel and cell_forges_special_fast(*scratch, p.col, p.row))
+                        or (gp_rel and cell_forges_special_fast(*scratch, q.col, q.row));
+                    if forges {
+                        ip := Board.idx(p.col, p.row);
+                        iq := Board.idx(q.col, q.row);
+                        mr := plan_matches(*scratch, ip, iq);
+                        if mr.spawn_count > 0 and foresight_payoff(*scratch, .swap(Swap{ a = p, b = q }), *mr) != null {
+                            swap(*scratch, p, q);
+                            if !post_ready {
+                                post = board.*;
+                                rep_t := commit_tactical_swap(*post, sw, true);
+                                if !rep_t.legal or rep_t.reshuffled return null;
+                                post_ready = true;
+                            }
+                            v := eval_action_expert(*post, .swap(Swap{ a = p, b = q }));
+                            if cur := best_val {
+                                if v > cur { best_val = v; }
+                            } else {
+                                best_val = v;
+                            }
+                            continue;
+                        }
+                    }
+                    swap(*scratch, p, q);
+                }
+            }
+        }
+    }
+
+    best_val
+}
+
+bot_choose_foresight_move :: (board: *Board, rng: *Rng) -> ?ForesightMove {
+    v1 : i64 = 0;
+    best_now := eval_best_expert_with_score(board, rng, *v1) ?? return null;
+
+    if board.foresight != null return .action(best_now);
+    if board.moves_remaining() < TACTICAL_MIN_MOVES return .action(best_now);
+    if board.twist.kind != null and objective_remaining(*board.twist) == 0 return .action(best_now);
+
+    sim1 := board.*;
+    sim1.rng = rng_seeded(EXPERT_ROLLOUT_SEEDS[0] ^ ((board.moves_made + 1) * 2654435761));
+    sim1.finale_done = true;
+    sim1.move_limit = sim1.moves_made + 1;
+    _ = commit_action(*sim1, best_now);
+    if board.twist.kind != null and objective_remaining(*sim1.twist) == 0 {
+        return .action(best_now);
+    }
+    sim1.move_limit = board.move_limit;
+    v2 : i64 = 0;
+    next_rng := rng_seeded(0x5EED2025 ^ (board.moves_made + 1));
+    _ = eval_best_expert_with_score(*sim1, *next_rng, *v2);
+    two_move_expert := math.max(0, v1 + v2);
 
     best_tac : ?Swap = null;
     best_tac_score : i64 = 0;
@@ -308,111 +360,134 @@ bot_choose_tactician_move :: (board: *Board, rng_opt: ?*Rng = null) -> ?Tacticia
                 Cell{ col = col, row = row + 1 },
             ];
             for nb in nbs {
-                if swap_kind(board, here, nb, true) != .tactical continue;
-                post := board.*;
-                swap(*post, here, nb);
-                post.moves_made += 2;
-                if !board_has_tactician_payoff(*post) continue;
-
-                cand_rng := rng_seeded(0x7AC71C1A ^ (board.moves_made * 131 + row * 17 + col * 3 + nb.col + nb.row));
-                post_score : i64 = 0;
-                best_after := eval_best_expert_with_score(*post, *cand_rng, *post_score) ?? continue;
-                if !action_is_tactician_payoff(*post, best_after) continue;
-
-                if best_tac == null or post_score > best_tac_score {
-                    best_tac = Swap{ a = here, b = nb };
-                    best_tac_score = post_score;
+                if !swap_is_tactical_candidate(board, here, nb, true) continue;
+                sw := Swap{ a = here, b = nb };
+                pv := best_post_tactical_value(board, sw) ?? continue;
+                if best_tac == null or pv > best_tac_score {
+                    best_tac = sw;
+                    best_tac_score = pv;
                 }
             }
         }
     }
 
-    if sw := best_tac { return .tactical(sw); }
+    if sw := best_tac {
+        if best_tac_score > 0 and best_tac_score * 100 >= two_move_expert * 110 {
+            return .tactical(sw);
+        }
+    }
     .action(best_now)
 }
 
-bot_play_board_tactician :: (board: *Board, bot_seed: i64) -> TacticianGameResult {
+bot_play_board :: (board: *Board, kind: BotKind, bot_seed: i64, stop_on_clear: bool = false) -> BotGameResult {
     rng := rng_seeded(bot_seed);
     moves_used : i64 = 0;
     link3_plus : i64 = 0;
     move_pts : i64 = 0;
     finale_pts : i64 = 0;
     max_link : i64 = 0;
-    tactical_swaps : i64 = 0;
+    moves_to_clear : ?i64 = null;
+    foresight_payoffs : i64 = 0;
 
     while level_status(board) == .in_progress {
-        choice := bot_choose_tactician_move(board, *rng) ?? break;
+        if stop_on_clear and moves_to_clear != null break;
         moves_before := board.moves_made;
-        match choice {
-            case .action: |act| {
-                rep := commit_action(board, act);
-                if !rep.legal break;
-                moves_used = moves_before + 1;
-                link3_plus += rep.link3_plus_score;
-                finale_pts += rep.finale_awarded;
-                move_pts += (rep.awarded - rep.finale_awarded);
-                if rep.max_link > max_link { max_link = rep.max_link; }
+        if kind == .foresight {
+            choice := bot_choose_foresight_move(board, *rng) ?? break;
+            match choice {
+                case .action: |act| {
+                    rep := commit_action(board, act);
+                    if !rep.legal break;
+                    moves_used = moves_before + 1;
+                    if moves_to_clear == null and board.twist.kind != null and rep.objective_after == 0 {
+                        moves_to_clear = moves_used;
+                    }
+                    if rep.foresight != null { foresight_payoffs += 1; }
+                    link3_plus += rep.link3_plus_score;
+                    finale_pts += rep.finale_awarded;
+                    move_pts += (rep.awarded - rep.finale_awarded);
+                    if rep.max_link > max_link { max_link = rep.max_link; }
+                }
+                case .tactical: |sw| {
+                    rep := commit_tactical_swap(board, sw, true);
+                    if !rep.legal break;
+                    moves_used = moves_before + 1;
+                }
             }
-            case .tactical: |sw| {
-                rep := commit_tactical_swap(board, sw, true);
-                if !rep.legal break;
-                moves_used = moves_before + 2;
-                tactical_swaps += 1;
+        } else {
+            act := bot_choose_action(board, kind, *rng) ?? break;
+            rep := commit_action(board, act);
+            if !rep.legal break;
+            moves_used = moves_before + 1;
+            if moves_to_clear == null and board.twist.kind != null and rep.objective_after == 0 {
+                moves_to_clear = moves_used;
             }
+            if rep.foresight != null { foresight_payoffs += 1; }
+            link3_plus += rep.link3_plus_score;
+            finale_pts += rep.finale_awarded;
+            move_pts += (rep.awarded - rep.finale_awarded);
+            if rep.max_link > max_link { max_link = rep.max_link; }
         }
     }
 
-    TacticianGameResult{
-        result = BotGameResult{
-            won = level_status(board) == .won,
-            stars = board.stars_earned(),
-            score = board.score,
-            moves_used = moves_used,
-            link3_plus_score = link3_plus,
-            move_score = move_pts,
-            finale_score = finale_pts,
-            max_link = max_link,
-        },
-        tactical_swaps_used = tactical_swaps,
+    BotGameResult{
+        won = level_status(board) == .won,
+        stars = board.stars_earned(),
+        score = board.score,
+        moves_used = moves_used,
+        link3_plus_score = link3_plus,
+        move_score = move_pts,
+        finale_score = finale_pts,
+        max_link = max_link,
+        moves_to_clear = moves_to_clear,
+        foresight_payoffs = foresight_payoffs,
     }
 }
 
-bot_play_level_tactician :: (lv: LevelSpec, bot_seed: i64) -> TacticianGameResult {
+bot_play_level :: (lv: LevelSpec, kind: BotKind, bot_seed: i64, flat: bool = false, stop_on_clear: bool = false) -> BotGameResult {
     b : Board;
     b.init_level(lv);
-    bot_play_board_tactician(*b, bot_seed)
+    b.flat_scoring = flat;
+    bot_play_board(*b, kind, bot_seed, stop_on_clear)
 }
 
-run_tactician_audit_level :: (lv_id: i64, seeds: i64) -> TacticianLevelStats {
+run_foresight_audit_level :: (lv_id: i64) -> ForesightAuditStats {
     lv := level(lv_id);
-    base_seed := TACTICIAN_CAL_SEED_SALT ^ lv_id;
-    st := TacticianLevelStats{
-        level_id = lv.id,
-        seeds = seeds,
-    };
-    if seeds <= 0 return st;
+    base_seed := CAL_SEED_SALT ^ lv_id;
+    expert_moves_sum : i64 = 0;
+    foresight_moves_sum : i64 = 0;
+    payoffs : i64 = 0;
+    all_cleared := true;
 
-    for g in 0..seeds {
+    for g in 0..AUDIT_SEEDS {
         sim := lv;
         sim.seed = base_seed + g * 997;
+        sim.moves = AUDIT_MOVE_CAP;
         bot_seed := base_seed + 200003 + g * 47;
 
-        re := bot_play_level(sim, .expert, bot_seed, false);
-        if re.won { st.expert_wins += 1; }
-        st.expert_stars_total += re.stars as i64;
+        re := bot_play_level(sim, .expert, bot_seed, false, true);
+        if mc := re.moves_to_clear {
+            expert_moves_sum += mc;
+        } else {
+            all_cleared = false;
+            expert_moves_sum += AUDIT_MOVE_CAP;
+        }
 
-        rt := bot_play_level_tactician(sim, bot_seed);
-        if rt.result.won { st.tactician_wins += 1; }
-        st.tactician_stars_total += rt.result.stars as i64;
-        st.tactical_swaps_used += rt.tactical_swaps_used;
+        rf := bot_play_level(sim, .foresight, bot_seed, false, true);
+        if mc := rf.moves_to_clear {
+            foresight_moves_sum += mc;
+        } else {
+            all_cleared = false;
+            foresight_moves_sum += AUDIT_MOVE_CAP;
+        }
+        payoffs += rf.foresight_payoffs;
     }
 
-    n := seeds as f64;
-    st.expert_win_pct = (st.expert_wins as f64) * 100.0 / n;
-    st.tactician_win_pct = (st.tactician_wins as f64) * 100.0 / n;
-    st.win_delta_pts = st.tactician_win_pct - st.expert_win_pct;
-    st.expert_mean_stars = (st.expert_stars_total as f64) / n;
-    st.tactician_mean_stars = (st.tactician_stars_total as f64) / n;
-    st.stars_delta = st.tactician_mean_stars - st.expert_mean_stars;
-    st
+    ForesightAuditStats{
+        level_id = lv.id,
+        expert_mean_x100 = (expert_moves_sum * 100 + AUDIT_SEEDS / 2) / AUDIT_SEEDS,
+        foresight_mean_x100 = (foresight_moves_sum * 100 + AUDIT_SEEDS / 2) / AUDIT_SEEDS,
+        payoffs = payoffs,
+        all_cleared = all_cleared,
+    }
 }

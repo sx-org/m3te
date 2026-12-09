@@ -1,10 +1,28 @@
 // Tactile haptics. iOS drives UIKit feedback generators; other targets are no-ops.
 
 @import "modules/std.sx";
+@import "modules/std/math.sx";
+
+HAPTIC_MIN_INTERVAL_NS : u64 : 45_000_000;
+
+HapticThrottle :: struct {
+    last_fire_ns: ?u64 = null;
+
+    reset :: (self: *HapticThrottle) {
+        self.last_fire_ns = null;
+    }
+
+    allow :: (self: *HapticThrottle, now_ns: u64) -> bool {
+        if prev := self.last_fire_ns {
+            if now_ns >= prev and now_ns - prev < HAPTIC_MIN_INTERVAL_NS return false;
+        }
+        self.last_fire_ns = now_ns;
+        true
+    }
+}
 
 inline if @host.os == .ios {
     @import "modules/ffi/objc.sx";
-    @import "modules/std/math.sx";
     @framework "UIKit";
 
     // UIImpactFeedbackStyle
@@ -19,7 +37,6 @@ inline if @host.os == .ios {
     private UI_NOTIFY_WARNING :: 1;
 
     private UIImpactFeedbackGenerator :: @ObjcClass("UIImpactFeedbackGenerator", extends = NSObject) @extern() {
-        alloc                       :: () -> *UIImpactFeedbackGenerator;
         initWithStyle               :: (self: *Self, style: i64) -> *UIImpactFeedbackGenerator;
         prepare                     :: (self: *Self);
         impactOccurred              :: (self: *Self);
@@ -27,8 +44,6 @@ inline if @host.os == .ios {
     }
 
     private UINotificationFeedbackGenerator :: @ObjcClass("UINotificationFeedbackGenerator", extends = NSObject) @extern() {
-        alloc                :: () -> *UINotificationFeedbackGenerator;
-        init                 :: (self: *Self) -> *UINotificationFeedbackGenerator;
         prepare              :: (self: *Self);
         notificationOccurred :: (self: *Self, kind: i64);
     }
@@ -39,8 +54,10 @@ inline if @host.os == .ios {
     private g_haptic_soft   : ?*UIImpactFeedbackGenerator = null;
     private g_haptic_rigid  : ?*UIImpactFeedbackGenerator = null;
     private g_haptic_notify : ?*UINotificationFeedbackGenerator = null;
+    private g_haptic_throttle : HapticThrottle = .{};
 
     private ios_fire_impact :: (slot: *?*UIImpactFeedbackGenerator, style: i64) {
+        if !g_haptic_throttle.allow(time.monoNs() as u64) return;
         gen := slot.* ?? {
             created := UIImpactFeedbackGenerator.alloc().initWithStyle(style);
             created.prepare();
@@ -52,6 +69,7 @@ inline if @host.os == .ios {
     }
 
     private ios_fire_impact_at :: (slot: *?*UIImpactFeedbackGenerator, style: i64, intensity: f32) {
+        if !g_haptic_throttle.allow(time.monoNs() as u64) return;
         gen := slot.* ?? {
             created := UIImpactFeedbackGenerator.alloc().initWithStyle(style);
             created.prepare();
@@ -111,4 +129,88 @@ haptic_medium_at :: (intensity: f32) {
 
 haptic_warning :: () {
     inline if @host.os == .ios { ios_fire_notify(UI_NOTIFY_WARNING); }
+}
+
+private HAPTIC_OPEN_TAIL_DUR_S  :f32: 0.22;
+private HAPTIC_OPEN_TAIL_STEP_S :f32: 0.055;
+private HAPTIC_CLOSE_SECOND_S   :f32: 0.070;
+
+private g_open_tail_elapsed : ?f32 = null;
+private g_open_tail_accum   : f32 = 0.0;
+private g_close_second_rem  : ?f32 = null;
+
+haptic_hinge_detent :: (omega_abs: f32) {
+    intensity := 0.30 + 0.25 * math.clamp(math.abs(omega_abs) / 4.0, 0.0 as f32, 1.0 as f32);
+    inline if @host.os == .ios { ios_fire_impact_at(*g_haptic_rigid, UI_IMPACT_RIGID, intensity); }
+    else { _ = intensity; }
+}
+
+haptic_hinge_open :: () {
+    inline if @host.os == .ios { ios_fire_impact_at(*g_haptic_medium, UI_IMPACT_MEDIUM, 0.70); }
+    g_open_tail_elapsed = 0.0;
+    g_open_tail_accum = 0.0;
+    g_close_second_rem = null;
+}
+
+haptic_hinge_close :: () {
+    inline if @host.os == .ios { ios_fire_impact_at(*g_haptic_soft, UI_IMPACT_SOFT, 0.55); }
+    g_close_second_rem = HAPTIC_CLOSE_SECOND_S;
+    g_open_tail_elapsed = null;
+    g_open_tail_accum = 0.0;
+}
+
+haptic_map_bounce :: () {
+    inline if @host.os == .ios { ios_fire_impact_at(*g_haptic_soft, UI_IMPACT_SOFT, 0.35); }
+}
+
+haptic_reset :: () {
+    g_open_tail_elapsed = null;
+    g_open_tail_accum = 0.0;
+    g_close_second_rem = null;
+    inline if @host.os == .ios {
+        g_haptic_throttle.reset();
+    }
+}
+
+haptic_shutdown :: () {
+    haptic_reset();
+    inline if @host.os == .ios {
+        if g := g_haptic_light  { g.release(); g_haptic_light = null; }
+        if g := g_haptic_medium { g.release(); g_haptic_medium = null; }
+        if g := g_haptic_heavy  { g.release(); g_haptic_heavy = null; }
+        if g := g_haptic_soft   { g.release(); g_haptic_soft = null; }
+        if g := g_haptic_rigid  { g.release(); g_haptic_rigid = null; }
+        if g := g_haptic_notify { g.release(); g_haptic_notify = null; }
+    }
+}
+
+haptic_tick :: (dt: f32) {
+    if dt <= 0.0 return;
+    if rem := g_close_second_rem {
+        next := rem - dt;
+        if next <= 0.0 {
+            g_close_second_rem = null;
+            inline if @host.os == .ios { ios_fire_impact_at(*g_haptic_soft, UI_IMPACT_SOFT, 0.25); }
+        } else {
+            g_close_second_rem = next;
+        }
+    }
+    if elapsed := g_open_tail_elapsed {
+        next_elapsed := elapsed + dt;
+        g_open_tail_accum += dt;
+        if next_elapsed >= HAPTIC_OPEN_TAIL_DUR_S {
+            g_open_tail_elapsed = null;
+            g_open_tail_accum = 0.0;
+        } else {
+            g_open_tail_elapsed = next_elapsed;
+            if g_open_tail_accum >= HAPTIC_OPEN_TAIL_STEP_S {
+                g_open_tail_accum -= HAPTIC_OPEN_TAIL_STEP_S;
+                frac := math.clamp(1.0 - next_elapsed / HAPTIC_OPEN_TAIL_DUR_S, 0.0 as f32, 1.0 as f32);
+                tail_i := 0.35 * frac;
+                if tail_i > 0.02 {
+                    inline if @host.os == .ios { ios_fire_impact_at(*g_haptic_soft, UI_IMPACT_SOFT, tail_i); }
+                }
+            }
+        }
+    }
 }

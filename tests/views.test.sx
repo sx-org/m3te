@@ -31,6 +31,10 @@
 @import "src/views/twist_view.sx";
 @import "src/views/menu.sx";
 @import "tests/helpers.sx";
+@import "modules/ui/surface.sx";
+inline if @host.os == .macos {
+    @import "modules/gpu/offscreen_metal.sx";
+}
 
 viewsTest :: scope {
     expect_irect :: (f: Frame, x: i64, y: i64, w: i64, h: i64, site: @SourceSite = @caller) -> !test.TestError {
@@ -48,6 +52,12 @@ viewsTest :: scope {
         chrome_tex = 7,
         map_w = 768,
         map_h = 3098,
+    };
+
+    // The colour of `p`: a gradient gives its first stop.
+    paint_ink :: (tree: *RenderTree, p: NodePaint) -> Color => match p {
+        case .color: |c| c;
+        case .gradient: |gi| tree.gradientStops.items[tree.gradients.items[gi].firstStop].color;
     };
 }
 
@@ -236,6 +246,7 @@ viewsTest :: scope {
     other_img_draws : i64 = 0;
     inset_shadows : i64 = 0;
     last_socket_well : ?i64 = null;
+    last_twist_underlay : ?i64 = null;
     recess_rims : i64 = 0;
     first_recess_rim : ?i64 = null;
     velvet_even : i64 = 0;
@@ -255,6 +266,15 @@ viewsTest :: scope {
 
     for node, i in tree.nodes, 0.. {
         if node.type == .fillPath and node.fillRule == .evenOdd { evenodd_shadows += 1; }
+        if node.type == .fillPath or node.type == .strokePath {
+            // The clover underlay's fill, glow and rim.
+            uc := viewsTest.paint_ink(*tree, if node.type == .fillPath then node.fill else node.stroke);
+            if (uc.r == 0x47 and uc.g == 0xD1 and uc.b == 0x8C)
+            or (uc.r == 0x9B and uc.g == 0xF2 and uc.b == 0xBA)
+            or (uc.r == 0x8C and uc.g == 0xEB and uc.b == 0xB0) {
+                last_twist_underlay = i;
+            }
+        }
         if node.type == .strokePath {
             match node.stroke {
                 case .color: |sc| {
@@ -277,7 +297,7 @@ viewsTest :: scope {
             else { other_img_draws += 1; }
         }
         if node.type == .insetShadow { inset_shadows += 1; }
-        if node.type == .rect and node.fill == .gradient
+        if (node.type == .rect or node.type == .roundedRect) and node.fill == .gradient
         and tree.gradients.items[node.fill.gradient].shape == .radial
         and node.frame.size.width > node.frame.size.height {
             radial_piece_shadows += 1;
@@ -370,6 +390,8 @@ viewsTest :: scope {
     lw := try test.expectNonNull(last_socket_well);
     frr := try test.expectNonNull(first_recess_rim);
     try test.expect(lw < frr);
+    ltu := try test.expectNonNull(last_twist_underlay);
+    try test.expect(ltu < frr);
     try test.expectEqual(white_socket_strokes, 0);
     try test.expectEqual(astrolabe_rings, 5);
     try test.expectEqual(square_special_borders, 0);
@@ -382,6 +404,82 @@ viewsTest :: scope {
     try test.expectEqual(shadows_before_own_piece, 60);
     try test.expectEqual(special_draws, 5);
     try test.expectEqual(gem_draws, 55);
+}
+
+@test("socket recess quads stay inside their sockets with radius and ring width at most half the socket") {
+    board : Board;
+    board.init_level(level(1));
+    sizes : [2]f32 = .[4.5, 96.0];
+    for cs in sizes {
+        grid := BoardLayout{ cell_size = cs, origin = Point.zero() };
+        view := BoardGridView{ board = *board, grid = grid, zone = .dewdrop_shore };
+        tree := RenderTree.init();
+        defer tree.deinit();
+        rc := RenderContext.init(*tree);
+        view.render(*rc, Frame.make(0.0, 0.0, cs * 8.0, cs * 8.0));
+
+        recess_quads : i64 = 0;
+        for node in tree.nodes {
+            if node.type != .roundedRect continue;
+            ink := viewsTest.paint_ink(*tree, if node.strokeWidth > 0.0 then node.stroke else node.fill);
+            if ink.r != SOCKET_RECESS_RIM.r or ink.g != SOCKET_RECESS_RIM.g or ink.b != SOCKET_RECESS_RIM.b continue;
+            recess_quads += 1;
+            sf := grid.cell_frame(
+                math.floor(node.frame.midX() / cs) as i64,
+                math.floor(node.frame.midY() / cs) as i64,
+            ).expand(-SOCKET_INSET);
+            try test.expect(th.frame_inside(sf, node.frame));
+            half := math.min(node.frame.size.width, node.frame.size.height) * 0.5;
+            try test.expect(node.cornerRadius <= half);
+            try test.expect(node.strokeWidth <= half);
+        }
+        try test.expectEqual(recess_quads, 128);
+    }
+}
+
+@test("socket recesses at a desktop cell size shade the top-left corner arc of each socket") {
+    inline if @host.os != .macos {
+        try test.skip("the Metal offscreen surface renders on macOS");
+    } else {
+        arena := mem.Arena.init(4 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            defer setGlobalFont(null);
+            surface := context.allocator.make(MetalOffscreen{});
+            if !surface.open(208, 208) { try test.skip("no Metal device on this host"); }
+            setGlobalFont(*surface.font);
+            s := surface as PixelSurface;
+
+            board : Board;
+            board.init_level(level(1));
+            view := BoardGridView{
+                board = *board,
+                grid = BoardLayout{ cell_size = 96.0, origin = Point{ x = 12.0, y = 12.0 } },
+                zone = .dewdrop_shore,
+            };
+            tree := RenderTree.init();
+            rc := RenderContext.init(*tree);
+            rc.addRect(Frame.make(0.0, 0.0, 208.0, 208.0), Color{ r = 24, g = 14, b = 40, a = 255 });
+            view.render(*rc, Frame.make(0.0, 0.0, 208.0, 208.0));
+            s.render(*tree);
+            pixels := s.readRgba(context.allocator);
+            try test.expectGoldenPng(pixels, s.width(), s.height(), "expected/pixels/socket-recess-corners.png", 2);
+        }
+    }
+}
+
+@test("a piece shadow emits no quad whose alpha rounds to zero") {
+    view := BoardGridView{ grid = BoardLayout{ cell_size = 100.0, origin = Point.zero() } };
+    dim := 100.0 * piece_fill_frac(.bomb);
+
+    tree := RenderTree.init();
+    defer tree.deinit();
+    rc := RenderContext.init(*tree);
+    view.draw_piece_shadow(*rc, Frame.make(50.0, 50.0, dim * 0.06, dim * 0.06), .bomb);
+    try test.expectEqual(tree.nodes.len, 0);
+
+    view.draw_piece_shadow(*rc, Frame.make(50.0, 50.0, dim * 0.10, dim * 0.10), .bomb);
+    try test.expectEqual(tree.nodes.len, 1);
 }
 
 @test("BoardBackdrop localizes levels across portrait and landscape and falls back cleanly") {

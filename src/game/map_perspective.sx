@@ -10,6 +10,9 @@ MAP_PERSP_ASPECT_LO          :f32: 0.98;
 MAP_PERSP_ASPECT_HI          :f32: 1.28;
 MAP_PERSP_SPRING_W0          :f32: 18.0;
 MAP_PERSP_SENSOR_TAU         :f32: 0.12;
+// A raw gravity reading moves the camera only once it leaves this band, in g, about the held
+// reading, so handheld jitter leaves a tilted Map still. A tilt drags the held reading at this lag.
+MAP_PERSP_SENSOR_DEADBAND    :f32: 0.004;
 MAP_PERSP_GZ_NEUTRAL         :f32: 0.42;
 MAP_PERSP_PORT_GZ_LO         :f32: 0.24;
 MAP_PERSP_PORT_GZ_HI         :f32: 0.90;
@@ -47,6 +50,22 @@ map_landscape_factor :: (w: f32, h: f32) -> f32 {
 map_portrait_tilt_factor :: (gz: f32) -> f32 =>
     persp_smoothstep(MAP_PERSP_PORT_GZ_LO, MAP_PERSP_PORT_GZ_HI, gz);
 
+// `held` moved the least distance that brings `raw` within MAP_PERSP_SENSOR_DEADBAND of it.
+private persp_deadband :: (held: f32, raw: f32) -> f32 =>
+    math.clamp(held, raw - MAP_PERSP_SENSOR_DEADBAND, raw + MAP_PERSP_SENSOR_DEADBAND);
+
+// `cur` one filter step of weight `k` toward `tgt`, and on `tgt` once within 1e-4 of it.
+private persp_approach :: (cur: f32, tgt: f32, k: f32) -> f32 {
+    next := cur + (tgt - cur) * k;
+    if math.abs(tgt - next) < 1e-4 then tgt else next
+}
+
+// The held gravity reading the sensor targets come from: `gz` and the roll component `gx`.
+MapSensorHold :: struct {
+    gz: f32;
+    gx: f32;
+}
+
 MapProjPt :: struct {
     pos: Point = .{ x = 0.0, y = 0.0 };
     k: f32 = 1.0;
@@ -70,6 +89,7 @@ MapPerspectiveState :: struct {
     sensor_pitch: f32 = 0.0;
     sensor_roll: f32 = 0.0;
     sensor_gz: f32 = 0.0;
+    hold: ?MapSensorHold = null;
     initialized: bool = false;
 
     tick :: (
@@ -97,31 +117,30 @@ MapPerspectiveState :: struct {
         tgt_pitch : f32 = 0.0;
         tgt_roll : f32 = 0.0;
         tgt_gz : f32 = 0.0;
+        hold : ?MapSensorHold = null;
         if !reduce_motion and motion.active {
-            tgt_gz = math.clamp(motion.gz, -1.0, 1.0);
+            prev := self.hold ?? MapSensorHold{ gz = motion.gz, gx = motion.g2.x };
+            held := MapSensorHold{
+                gz = persp_deadband(prev.gz, motion.gz),
+                gx = persp_deadband(prev.gx, motion.g2.x),
+            };
+            hold = held;
+            tgt_gz = math.clamp(held.gz, -1.0, 1.0);
             port_t := map_portrait_tilt_factor(tgt_gz);
             if self.landscape_sp.val > MAP_PERSP_ACTIVE_EPS {
-                tgt_pitch = math.clamp((motion.gz - MAP_PERSP_GZ_NEUTRAL) * MAP_PERSP_PITCH_GAIN, -1.0, 1.0);
+                tgt_pitch = math.clamp((held.gz - MAP_PERSP_GZ_NEUTRAL) * MAP_PERSP_PITCH_GAIN, -1.0, 1.0);
             }
             if self.landscape_sp.val > MAP_PERSP_ACTIVE_EPS or port_t > MAP_PERSP_ACTIVE_EPS {
-                tgt_roll = math.clamp(motion.g2.x * MAP_PERSP_ROLL_GAIN, -1.0, 1.0);
+                tgt_roll = math.clamp(held.gx * MAP_PERSP_ROLL_GAIN, -1.0, 1.0);
             }
         }
+        self.hold = hold;
 
         if step > 0.0 {
             k := 1.0 - math.exp(-step / MAP_PERSP_SENSOR_TAU);
-            self.sensor_pitch += (tgt_pitch - self.sensor_pitch) * k;
-            self.sensor_roll += (tgt_roll - self.sensor_roll) * k;
-            self.sensor_gz += (tgt_gz - self.sensor_gz) * k;
-            if tgt_pitch == 0.0 and math.abs(self.sensor_pitch) < 1e-4 {
-                self.sensor_pitch = 0.0;
-            }
-            if tgt_roll == 0.0 and math.abs(self.sensor_roll) < 1e-4 {
-                self.sensor_roll = 0.0;
-            }
-            if tgt_gz == 0.0 and math.abs(self.sensor_gz) < 1e-4 {
-                self.sensor_gz = 0.0;
-            }
+            self.sensor_pitch = persp_approach(self.sensor_pitch, tgt_pitch, k);
+            self.sensor_roll = persp_approach(self.sensor_roll, tgt_roll, k);
+            self.sensor_gz = persp_approach(self.sensor_gz, tgt_gz, k);
         }
     }
 

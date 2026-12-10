@@ -702,6 +702,8 @@ MapState :: struct {
     level_handoff_mask: [LEVEL_COUNT]u8 = .[ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
     pioneer_owned_by_hud: bool = false;
     shrine_on_screen: bool = true;
+    shrine_rigs: ShrineRigCache = .{};
+    draw_path: Path = .{};
     recent_level: ?i64 = null;
     // Screen-space finger ring point for pull capture inspection.
     pull_finger_marker: ?Point = null;
@@ -1111,7 +1113,7 @@ MapState :: struct {
             }
         }
 
-        if step > 0.0 {
+        if step > 0.0 and self.shrine_anim_live() {
             choir_owns_chimes := self.shrine_choir.initialized
                 and (self.shrine_choir.combo_stage > 0 or self.shrine_choir.scatter_active or self.shrine_choir.wary_timer > 0.0);
             gs := guardian_sample(clock, step, reduce_motion);
@@ -1246,6 +1248,19 @@ MapState :: struct {
             }
         }
         self.medallions.cancel_all(scale);
+    }
+
+    deinit :: (self: *MapState) {
+        self.draw_path.deinit();
+        self.globes.deinit();
+    }
+
+    // Whether the Shrine's chimes and pulses need their tick: the Shrine is on screen, it hosts Pioneer,
+    // a ceremony or off-screen choir work runs, or a pulse, beam or omen timer runs.
+    shrine_anim_live :: (self: *MapState) -> bool {
+        ceremony := self.shrine_awaken.active or self.shrine_choir.mate_ceremony_active or self.shrine_choir.victory_phase != .none;
+        self.shrine_choir.needs_map_tick(self.shrine_on_screen, self.shrine_choir.hosts_pioneer(), ceremony)
+            or self.shrine_anim.has_live_timer()
     }
 
     is_overscrolled :: (self: *MapState) -> bool {
@@ -1423,11 +1438,13 @@ MapState :: struct {
             scale_s = spec.scale_s,
             view_w = math.max(1.0, frame.size.width),
             view_h = math.max(1.0, frame.size.height),
+            reduce_motion = reduce_motion,
             landscape_t = self.persp.landscape_sp.val,
             sensor_roll = self.persp.sensor_roll,
             sensor_pitch = self.persp.sensor_pitch,
         };
-        self.shrine_on_screen = shrine_is_on_screen(*shrine_probe_cfg, cam_ptr);
+        probe_rig := self.shrine_rigs.get(*shrine_probe_cfg, cam_ptr);
+        self.shrine_on_screen = shrine_rig_is_on_screen(*probe_rig, *shrine_probe_cfg);
 
         anchors_map : [LEVEL_COUNT]Point;
         radii : [LEVEL_COUNT]f32;
@@ -1548,7 +1565,7 @@ MapState :: struct {
             mate_unlocked = mate_unl,
             hide_pioneer = self.pioneer_owned_by_hud,
         };
-        rig := shrine_compute_camera(*shrine_cfg, cam_ptr);
+        rig := self.shrine_rigs.get(*shrine_cfg, cam_ptr);
         s_eff := math.max(0.1, spec.scale_s);
         cs_map_ho := MAP_SWIFT_CELL_S * s_eff;
         self.shrine_on_screen = shrine_rig_is_on_screen(*rig, *shrine_cfg);
@@ -3965,8 +3982,10 @@ private WorldMapCanvas :: @OpenVariant(View) {
         sw_gpu := self.swift_state != null and self.swift_state.gpu_ready;
         sw_live : ?*bool = if self.swift_state != null then *self.swift_state.map_live else null;
 
-        scratch_path := Path.init();
-        defer scratch_path.deinit();
+        local_path := Path.init();
+        defer local_path.deinit();
+        scratch_path : *Path = if self.map_state != null then *self.map_state.draw_path else *local_path;
+        scratch_path.reset();
 
         if scene_alpha > 0.002 {
             prev_scene_op := rc.opacity;
@@ -3975,7 +3994,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
 
             draw_map_sun_sky(rc, plate_f, *light, mask_top, s);
             if !self.reduce_motion {
-                draw_ambient_sparkles(rc, m, b, eff_scroll_y, b.origin.y + self.safe.top + 8.0, self.clock, cam_ptr, *scratch_path);
+                draw_ambient_sparkles(rc, m, b, eff_scroll_y, b.origin.y + self.safe.top + 8.0, self.clock, cam_ptr, scratch_path);
             }
 
             cutouts_tex : u32 = if self.assets != null then self.assets.map_cutouts_tex else 0;
@@ -4085,9 +4104,11 @@ private WorldMapCanvas :: @OpenVariant(View) {
                 hide_pioneer = self.map_state != null and self.map_state.pioneer_owned_by_hud,
                 awaken_origin_screen = m15_origin,
             };
+            shrine_rigs_ptr : ?*ShrineRigCache = if self.map_state != null then *self.map_state.shrine_rigs else null;
             shrine_guardian_draw(
                 rc, *shrine_cfg, cam_ptr, shrine_anim_ptr,
                 sw_bank, self.shrine_mesh, sw_pal, sw_gpu, sw_live, shrine_awaken_ptr, shrine_choir_ptr,
+                shrine_rigs_ptr, scratch_path,
             );
 
             if use_scene_op { rc.popOpacity(prev_scene_op); }
@@ -4134,16 +4155,16 @@ private WorldMapCanvas :: @OpenVariant(View) {
 
             saga_segs : [LEVEL_COUNT - 1]SagaSegGeom;
             compute_saga_segments(*pts, *radii, *proj_pts, *proj_radii, *proj_vis, m.col_w, m.art_h, s, self.session, vis_box, cam_ptr, *saga_segs);
-            draw_saga_path(rc, *saga_segs, self.session, self.map_state, spec_eff, vis_box, self.clock, cam_ptr, *scratch_path);
+            draw_saga_path(rc, *saga_segs, self.session, self.map_state, spec_eff, vis_box, self.clock, cam_ptr, scratch_path);
 
             shore_gem_flat := Point{ x = pts[0].x - 58.0 * s, y = pts[0].y + 34.0 * s };
             if cam.active {
                 gp0 := cam.project(shore_gem_flat, 0.0);
                 if gp0.visible {
-                    draw_biome_gem(rc, .dewdrop_shore, gp0.pos, self.assets, vis_box, self.clock, 0.0, 0.0, null, gp0.k * z_scale, *scratch_path, self.reduce_motion);
+                    draw_biome_gem(rc, .dewdrop_shore, gp0.pos, self.assets, vis_box, self.clock, 0.0, 0.0, null, gp0.k * z_scale, scratch_path, self.reduce_motion);
                 }
             } else {
-                draw_biome_gem(rc, .dewdrop_shore, shore_gem_flat, self.assets, vis_box, self.clock, 0.0, 0.0, null, z_scale, *scratch_path, self.reduce_motion);
+                draw_biome_gem(rc, .dewdrop_shore, shore_gem_flat, self.assets, vis_box, self.clock, 0.0, 0.0, null, z_scale, scratch_path, self.reduce_motion);
             }
             gem_pop := if self.map_state != null
                 then map_swift_crossing_gem_pop(
@@ -4168,14 +4189,14 @@ private WorldMapCanvas :: @OpenVariant(View) {
                 if cam.active {
                     gpr := cam.project(mid, 0.0);
                     if gpr.visible {
-                        draw_biome_gem(rc, boundary_zones[k], gpr.pos, self.assets, vis_box, self.clock, (k + 1) as f32 * 1.25, gp, gm, gpr.k * z_scale, *scratch_path, self.reduce_motion);
+                        draw_biome_gem(rc, boundary_zones[k], gpr.pos, self.assets, vis_box, self.clock, (k + 1) as f32 * 1.25, gp, gm, gpr.k * z_scale, scratch_path, self.reduce_motion);
                     }
                 } else {
-                    draw_biome_gem(rc, boundary_zones[k], mid, self.assets, vis_box, self.clock, (k + 1) as f32 * 1.25, gp, gm, z_scale, *scratch_path, self.reduce_motion);
+                    draw_biome_gem(rc, boundary_zones[k], mid, self.assets, vis_box, self.clock, (k + 1) as f32 * 1.25, gp, gm, z_scale, scratch_path, self.reduce_motion);
                 }
             }
 
-            draw_saga_gate_stones(rc, *saga_segs, *proj_pts, *proj_radii, unlocked, *scratch_path);
+            draw_saga_gate_stones(rc, *saga_segs, *proj_pts, *proj_radii, unlocked, scratch_path);
 
             for i in 0..LEVEL_COUNT {
                 if !proj_vis[i] continue;
@@ -4189,9 +4210,9 @@ private WorldMapCanvas :: @OpenVariant(View) {
                     rc, lv_spec.zone, proj_pts[i], proj_radii[i],
                     locked, is_current, stars,
                     poses[i].offset, poses[i].tau,
-                    self.clock, false, *scratch_path, self.reduce_motion);
+                    self.clock, false, scratch_path, self.reduce_motion);
             }
-            draw_saga_gate_posts(rc, *saga_segs, *proj_pts, *proj_radii, *poses, unlocked, *scratch_path);
+            draw_saga_gate_posts(rc, *saga_segs, *proj_pts, *proj_radii, *poses, unlocked, scratch_path);
 
             for i in 0..LEVEL_COUNT {
                 if !proj_vis[i] continue;
@@ -4207,7 +4228,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
                         sh_dy = sgn * 5.0 * s * proj_ks[i] * fold_f;
                     }
                 }
-                draw_medallion_shadow(rc, level(i + 1).zone, proj_pts[i], proj_radii[i], poses[i].offset, poses[i].tau, sh_dx, sh_dy, *scratch_path);
+                draw_medallion_shadow(rc, level(i + 1).zone, proj_pts[i], proj_radii[i], poses[i].offset, poses[i].tau, sh_dx, sh_dy, scratch_path);
             }
 
             for i in 0..LEVEL_COUNT {
@@ -4218,7 +4239,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
                 locked := lv > unlocked;
                 draw_medallion_tethers(
                     rc, lv_spec.zone, proj_pts[i], proj_radii[i],
-                    poses[i].offset, poses[i].tau, locked, poses[i].tether_glint, *scratch_path);
+                    poses[i].offset, poses[i].tau, locked, poses[i].tether_glint, scratch_path);
             }
 
             swift_in := build_map_swift_input(*pts, *radii, s, self.clock, self.reduce_motion, self.session, self.map_state, self.guide, z_scale);
@@ -4234,7 +4255,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
                 if self.map_state != null and self.map_state.medallions.is_level_active(lv) continue;
                 sx := if i == 0 then bot_squash_sx else if i == LEVEL_COUNT - 1 then top_squash_sx else 1.0;
                 sy := if i == 0 then bot_squash_sy else if i == LEVEL_COUNT - 1 then top_squash_sy else 1.0;
-                draw_level_node(rc, lv, radii[i] * node_ks[i], poses[i], self.session, self.map_state, chrome_tex, vis_box, self.clock, s * node_ks[i], sx, sy, light.med_keyline_alpha, self.reduce_motion, *scratch_path);
+                draw_level_node(rc, lv, radii[i] * node_ks[i], poses[i], self.session, self.map_state, chrome_tex, vis_box, self.clock, s * node_ks[i], sx, sy, light.med_keyline_alpha, self.reduce_motion, scratch_path);
             }
             if self.map_state != null {
                 for i in 0..LEVEL_COUNT {
@@ -4243,13 +4264,13 @@ private WorldMapCanvas :: @OpenVariant(View) {
                     if !self.map_state.medallions.is_level_active(lv) continue;
                     sx := if i == 0 then bot_squash_sx else if i == LEVEL_COUNT - 1 then top_squash_sx else 1.0;
                     sy := if i == 0 then bot_squash_sy else if i == LEVEL_COUNT - 1 then top_squash_sy else 1.0;
-                    draw_level_node(rc, lv, radii[i] * node_ks[i], poses[i], self.session, self.map_state, chrome_tex, vis_box, self.clock, s * node_ks[i], sx, sy, light.med_keyline_alpha, self.reduce_motion, *scratch_path);
+                    draw_level_node(rc, lv, radii[i] * node_ks[i], poses[i], self.session, self.map_state, chrome_tex, vis_box, self.clock, s * node_ks[i], sx, sy, light.med_keyline_alpha, self.reduce_motion, scratch_path);
                 }
             }
             rc.scalingText = prev_scaling_text;
 
             if self.map_state != null {
-                draw_medallion_bursts(rc, *self.map_state.medallions, eff_scroll_y, vis_box, cam_ptr, *scratch_path);
+                draw_medallion_bursts(rc, *self.map_state.medallions, eff_scroll_y, vis_box, cam_ptr, scratch_path);
             }
 
             swift_fold_shift := Point.zero();

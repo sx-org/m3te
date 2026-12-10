@@ -245,18 +245,32 @@ inline match @host.os {
         }
 
         private g_android_display_listener_ref : ?*void = null;
+        private g_android_display_registered   : bool = false;
 
         // UI thread: with no handler, DisplayManager calls the listener on the looper of the caller.
         private android_listen_display :: (env: *void, ctx: *JContext, listen: bool) {
+            if listen == g_android_display_registered return;
             listener_ref := g_android_display_listener_ref ?? return;
+            if !jniPushLocalFrame(env, 8) return;
+            defer jniPopLocalFrame(env);
             push .{ jni = env } {
-                dm := (sxAndroidSystemService(ctx, "display") as *void) as *DisplayManager;
+                svc := sxAndroidSystemService(ctx, "display");
+                if jniExceptionCheck(env) {
+                    jniExceptionClear(env);
+                    return;
+                }
+                if svc == null return;
+                dm := (svc as *void) as *DisplayManager;
                 if listen {
                     dm.registerDisplayListener(listener_ref as *DisplayListener, null);
                 } else {
                     dm.unregisterDisplayListener(listener_ref as *DisplayListener);
                 }
-                jniDeleteLocalRef(env, dm as *void);
+                if jniExceptionCheck(env) {
+                    jniExceptionClear(env);
+                    return;
+                }
+                g_android_display_registered = listen;
             }
         }
 
@@ -1991,6 +2005,16 @@ private flush_deferred_shrine_clear :: () {
         g_map_state.shrine_choir.reset();
         g_map_state.swift.release_all_from_shrine();
     }
+}
+
+// The idle timer stays clear while the Map IMU is off, so the IMU starts again at the active rate.
+private sync_map_imu :: () {
+    on := gyro_map_imu_wanted(g_session.in_menu, g_back.is_active(), g_reduce_motion);
+    if !on {
+        g_gyro_idle = .{};
+        gyro_set_idle(false);
+    }
+    gyro_set_map_visible(on);
 }
 
 private apply_swipe_back_out :: (out: SwipeBackOut, root_frame: Frame, cancel_ev: ?PointerEvent = null) {
@@ -3794,6 +3818,7 @@ private frame :: () {
             haptic_reset();
             if g_back.phase != .idle {
                 apply_swipe_back_out(g_back.abort(), root_frame);
+                sync_map_imu();
             }
             g_map_state.stop_all_pointers(map_med_scale(root_frame, g_safe_insets, g_fold));
             g_drag.clear();
@@ -3970,6 +3995,7 @@ private frame :: () {
                 flush_hinge_log_if_needed(true);
                 if g_back.phase != .idle {
                     apply_swipe_back_out(g_back.abort(), root_frame);
+                    sync_map_imu();
                 }
                 g_map_state.stop_all_pointers(map_med_scale(root_frame, g_safe_insets, g_fold));
                 g_drag.clear();
@@ -4609,7 +4635,7 @@ private frame :: () {
         android_sync_back_want(!g_session.in_menu);
     }
 
-    gyro_set_map_visible(g_session.in_menu and !g_reduce_motion and !gyro_has_script());
+    sync_map_imu();
 
     if !g_back.is_active() and g_trans_dir != .idle and (clock - g_trans_t0) / math.max(0.001, g_trans_dur) >= 1.0 {
         g_trans_dir = .idle;
@@ -5487,6 +5513,10 @@ inline if @host.os == .android {
                 push .{ jni = context.jni } {
                     r := SxBackSyncRunnable.new();
                     g_android_back_runnable = jniNewGlobalRef(context.jni, r as *void);
+                }
+            }
+            if g_android_display_listener_ref == null {
+                push .{ jni = context.jni } {
                     dl := SxDisplayListener.new();
                     g_android_display_listener_ref = jniNewGlobalRef(context.jni, dl as *void);
                 }
@@ -5499,6 +5529,7 @@ inline if @host.os == .android {
             android_back_ref_unlock();
             if oa := old_a {
                 android_ui_unregister_back(context.jni, oa as *BackActivity);
+                android_listen_display(context.jni, self as *JContext, false);
                 jniDeleteGlobalRef(context.jni, oa);
             }
             if ov := old_v { jniDeleteGlobalRef(context.jni, ov); }
@@ -5532,6 +5563,8 @@ inline if @host.os == .android {
             sxAndroidPause(gAndroidPlat);
             android_listen_display(context.jni, self as *JContext, false);
             hinge_android_on_background();
+            // The render thread owns the Map state, and sets the Map visibility again on its next frame.
+            gyro_set_map_visible(false);
             gyro_on_background();
             audio_on_background();
             android_flush_save_snapshot();
@@ -5556,6 +5589,12 @@ inline if @host.os == .android {
             android_back_ref_unlock();
             if is_current {
                 android_ui_unregister_back(context.jni, self as *BackActivity);
+                android_listen_display(context.jni, self as *JContext, false);
+                if dl := g_android_display_listener_ref {
+                    jniDeleteGlobalRef(context.jni, dl);
+                    g_android_display_listener_ref = null;
+                    g_android_display_registered = false;
+                }
                 if oa := old_a { jniDeleteGlobalRef(context.jni, oa); }
                 if ov := old_v { jniDeleteGlobalRef(context.jni, ov); }
             }
@@ -7098,6 +7137,7 @@ private shutdown_globals :: () {
         g_hinge_log_path = null;
     }
     gyro_shutdown();
+    g_gyro_idle = .{};
     hinge_ios_detach();
     hinge_android_shutdown();
     g_hinge_attached_view = null;

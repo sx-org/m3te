@@ -44,6 +44,42 @@ GyroIdleTimer :: struct {
     }
 }
 
+ORIENT_WATCH_S :f32: 1.0;
+
+// The window scene takes the interface orientation of a device turn some frames after the turn.
+// The watch asks for a read of the orientation each frame until the scene shows `target`, and stops
+// after ORIENT_WATCH_S when the scene keeps its orientation (rotation lock, or an orientation that
+// the app does not support).
+OrientWatch :: struct {
+    target: ?ScreenOrient = null;
+    left_s: f32 = 0.0;
+
+    arm :: (self: *OrientWatch, target: ScreenOrient, current: ScreenOrient) {
+        if target == current {
+            self.target = null;
+            return;
+        }
+        self.target = target;
+        self.left_s = ORIENT_WATCH_S;
+    }
+
+    due :: (self: *OrientWatch, dt: f32) -> bool {
+        if self.target == null return false;
+        self.left_s -= dt;
+        if self.left_s < 0.0 {
+            self.target = null;
+            return false;
+        }
+        true
+    }
+
+    seen :: (self: *OrientWatch, current: ScreenOrient) {
+        if t := self.target {
+            if t == current { self.target = null; }
+        }
+    }
+}
+
 MotionScript :: enum {
     none;
     tilt20;
@@ -189,6 +225,10 @@ gyro_set_script_time :: (t: f32) {
 
 gyro_has_script :: () -> bool => g_script != .none;
 
+// The Map IMU runs while the Map shows, which includes a swipe-back from the Board before it commits.
+gyro_map_imu_wanted :: (on_map: bool, swiping_back: bool, reduce_motion: bool) -> bool =>
+    (on_map or swiping_back) and !reduce_motion and !gyro_has_script();
+
 gyro_sample_script_kind :: (kind: MotionScript, t: f32) -> MotionSample {
     tc := math.max(0.0, t);
     match kind {
@@ -293,6 +333,22 @@ inline if @host.os == .ios and !@host.isSimulator {
         effectiveGeometry    :: (self: *Self) -> ?*WindowSceneGeom;
     }
 
+    private UIDeviceOrientationDidChangeNotification : *NSString @extern();
+
+    private OrientDevice :: @ObjcClass("UIDevice", extends = NSObject) @extern() {
+        currentDevice                                  :: () -> *OrientDevice;
+        orientation                                    :: (self: *Self) -> i64;
+        beginGeneratingDeviceOrientationNotifications :: (self: *Self);
+        endGeneratingDeviceOrientationNotifications   :: (self: *Self);
+    }
+
+    private M3teOrientObserver :: @ObjcClass("M3teOrientObserver", extends = NSObject) @export() {
+        m3teDeviceTurned :: (self: *Self, note: *void) {
+            _ = note;
+            ios_watch_device_orient();
+        }
+    }
+
     private orient_from_raw :: (raw: i64) -> ?ScreenOrient {
         match raw {
             case 1: return .portrait;
@@ -305,7 +361,6 @@ inline if @host.os == .ios and !@host.isSimulator {
 
     private IOS_MOTION_INTERVAL_ACTIVE_S :f64: 1.0 / 60.0;
     private IOS_MOTION_INTERVAL_IDLE_S   :f64: 1.0 / 20.0;
-    private IOS_ORIENT_REFRESH_S         :f32: 1.0;
 
     private g_motion_mgr            : ?*CMMotionManager = null;
     private g_motion_running        : bool = false;
@@ -313,7 +368,8 @@ inline if @host.os == .ios and !@host.isSimulator {
     private g_map_visible           : bool = false;
     private g_idle                  : bool = false;
     private g_orient                : ScreenOrient = .portrait;
-    private g_orient_age_s          : f32 = 0.0;
+    private g_orient_watch          : OrientWatch = .{};
+    private g_orient_observer       : ?*M3teOrientObserver = null;
     private g_latest_sample         : MotionSample = .{};
     private g_ios_motion_view         : ?*void = null;
     private g_ios_motion_body_applied : bool = false;
@@ -338,6 +394,16 @@ inline if @host.os == .ios and !@host.isSimulator {
             g_ios_using_motion_body = view != null;
         } else {
             g_ios_using_motion_body = false;
+        }
+    }
+
+    // A 180 deg flip changes neither the viewport nor the safe insets on an iPad, or on an iPhone with
+    // symmetric landscape insets. UIDeviceOrientation 1 to 4 has the raw value of the UIInterfaceOrientation
+    // that the scene turns to.
+    private ios_watch_device_orient :: () {
+        gyro_ios_refresh_orient();
+        if target := orient_from_raw(OrientDevice.currentDevice().orientation()) {
+            g_orient_watch.arm(target, g_orient);
         }
     }
 
@@ -450,7 +516,10 @@ inline if @host.os == .android {
         batch_us := if g_and_rate_idle then ANDROID_SENSOR_BATCH_IDLE_US else ANDROID_SENSOR_BATCH_ACTIVE_US;
         min_us := ASensor_getMinDelay(s);
         rate := if min_us > period_us then min_us else period_us;
-        _ = ASensorEventQueue_registerSensor(q, s, rate, batch_us);
+        // A sensor with no hardware FIFO can refuse a batch latency.
+        if ASensorEventQueue_registerSensor(q, s, rate, batch_us) < 0 {
+            _ = ASensorEventQueue_registerSensor(q, s, rate, 0);
+        }
     }
 
     private android_disable_sensor :: (q: *void, s_opt: ?*void) {
@@ -579,6 +648,12 @@ gyro_init :: () {
         if g_ios_motion_view != null {
             ios_apply_motion_body(mgr, g_ios_motion_view);
         }
+        obs := M3teOrientObserver.alloc().init();
+        g_orient_observer = obs;
+        OrientDevice.currentDevice().beginGeneratingDeviceOrientationNotifications();
+        NSNotificationCenter.defaultCenter().addObserver_selector_name_object(
+            obs as *void, sel_registerName("m3teDeviceTurned:".ptr),
+            UIDeviceOrientationDidChangeNotification, null);
         gyro_sync_running();
     }
     inline if @host.os == .android {
@@ -614,6 +689,14 @@ gyro_shutdown :: () {
             (mgr as *NSObject).release();
             g_motion_mgr = null;
         }
+        if obs := g_orient_observer {
+            NSNotificationCenter.defaultCenter().removeObserver(obs as *void);
+            OrientDevice.currentDevice().endGeneratingDeviceOrientationNotifications();
+            (obs as *NSObject).release();
+            g_orient_observer = null;
+        }
+        g_orient_watch = .{};
+        g_idle = false;
         g_ios_motion_view = null;
         g_ios_motion_body_applied = false;
         g_ios_using_motion_body = false;
@@ -637,6 +720,8 @@ gyro_shutdown :: () {
         g_and_s_accel = null;
         g_and_accel_prev_ns = null;
         g_and_latest = .{};
+        g_and_idle = false;
+        g_and_rate_idle = false;
     }
 }
 
@@ -662,6 +747,8 @@ gyro_set_idle :: (idle: bool) {
         mgr.setDeviceMotionUpdateInterval(ios_motion_interval());
     } else {
         inline if @host.os == .android {
+            // Only the render thread writes g_and_idle, so it reads it with no lock.
+            if g_and_idle == idle return;
             and_gyro_lock();
             defer and_gyro_unlock();
             g_and_idle = idle;
@@ -675,7 +762,6 @@ gyro_set_idle :: (idle: bool) {
 // Reads the interface orientation of the window scene into the cache that gyro_tick maps motion with.
 gyro_ios_refresh_orient :: () {
     inline if @host.os == .ios and !@host.isSimulator {
-        g_orient_age_s = 0.0;
         if gUikitPlat == null return;
         win := gUikitPlat.window ?? return;
         scene := win.windowScene();
@@ -717,6 +803,7 @@ gyro_on_background :: () {
 gyro_on_foreground :: () {
     inline if @host.os == .ios and !@host.isSimulator {
         g_foreground = true;
+        ios_watch_device_orient();
         gyro_sync_running();
     }
     inline if @host.os == .android {
@@ -733,6 +820,10 @@ gyro_tick :: (dt: f32) {
     }
 
     inline if @host.os == .ios and !@host.isSimulator {
+        if g_orient_watch.due(dt) {
+            gyro_ios_refresh_orient();
+            g_orient_watch.seen(g_orient);
+        }
         if !g_motion_running return;
         mgr := g_motion_mgr ?? return;
         motion := mgr.deviceMotion() ?? {
@@ -740,15 +831,7 @@ gyro_tick :: (dt: f32) {
             return;
         };
 
-        eff_orient : ScreenOrient = .portrait;
-        if !g_ios_using_motion_body {
-            // A 180 deg flip on an iPad with no notch changes neither the viewport nor the safe insets.
-            g_orient_age_s += dt;
-            if g_orient_age_s >= IOS_ORIENT_REFRESH_S {
-                gyro_ios_refresh_orient();
-            }
-            eff_orient = g_orient;
-        }
+        eff_orient : ScreenOrient = if g_ios_using_motion_body then .portrait else g_orient;
 
         g := motion.gravity();
         u := motion.userAcceleration();

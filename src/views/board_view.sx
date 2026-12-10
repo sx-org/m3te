@@ -32,6 +32,7 @@
 @import "src/game/map_zoom.sx";
 @import "src/game/sparrow_handoff.sx";
 @import "src/game/overdraw.sx";
+@import "src/game/convex_fills.sx";
 @import "src/platform/hinge.sx";
 @import "foresight_view.sx";
 @import "twist_view.sx";
@@ -469,47 +470,16 @@ private draw_sharp_glint :: (
     scratch: ?*Path = null,
 ) {
     if r_px <= 0.5 or color.a == 0 return;
-    local_p := Path.init();
-    defer local_p.deinit();
-    p : *Path = scratch ?? *local_p;
-    p.reset();
-
+    c := Point{ x = cx, y = cy };
     a0 := if align_major then rot else rot - math.PI * 0.5;
     w := r_px * waist_frac;
-    c := r_px * cross_frac;
-    radii : [8]f32 = .[
-        r_px, w,
-        c,    w,
-        r_px, w,
-        c,    w,
-    ];
-    for i in 0..8 {
-        ang := a0 + (i as f32) * (math.PI * 0.25);
-        px := cx + math.cos(ang) * radii[i];
-        py := cy + math.sin(ang) * radii[i];
-        if i == 0 { p.moveTo(px, py); } else { p.lineTo(px, py); }
-    }
-    p.close();
-    rc.addFill(p, color);
+    x := r_px * cross_frac;
+    fill_star_kites(rc, scratch, c, star_ring(c, .[ r_px, w, x, w, r_px, w, x, w ], a0), color);
 
     if eight_ray {
-        p.reset();
-        a1 := a0 + math.PI * 0.25;
         w2 := r_px * waist_frac * 0.75;
-        r2 : [8]f32 = .[
-            r_px * 0.68, w2,
-            r_px * 0.52, w2,
-            r_px * 0.68, w2,
-            r_px * 0.52, w2,
-        ];
-        for i in 0..8 {
-            ang := a1 + (i as f32) * (math.PI * 0.25);
-            px := cx + math.cos(ang) * r2[i];
-            py := cy + math.sin(ang) * r2[i];
-            if i == 0 { p.moveTo(px, py); } else { p.lineTo(px, py); }
-        }
-        p.close();
-        rc.addFill(p, color);
+        fill_star_kites(rc, scratch, c,
+            star_ring(c, .[ r_px * 0.68, w2, r_px * 0.52, w2, r_px * 0.68, w2, r_px * 0.52, w2 ], a0 + math.PI * 0.25), color);
     }
 }
 
@@ -4648,8 +4618,18 @@ BoardGridView :: @OpenVariant(View) {
                 StrokeStyle{ width = math.max(0.75, w), cap = .round });
         }
 
-        if self.fx.rings.len > 0 {
-            ctx.pushClip(lay.grid_frame().expand(cs * 0.25), BOARD_FRAME_RADIUS);
+        ring_box : ?Frame = null;
+        for *r in self.fx.rings {
+            if fx_ring_alpha(r) <= 0.005 continue;
+            // A nightbloom ring swells to 1.06 of its radius.
+            reach := 1.06 * fx_ring_radius(r) * cs + math.min(0.05 * cs, math.max(0.8, fx_ring_width(r) * cs));
+            rp := lay.grid_pt(r.x, r.y);
+            rf := Frame.make(rp.x - reach, rp.y - reach, 2.0 * reach, 2.0 * reach);
+            ring_box = if b := ring_box { b.union(rf) } else { rf };
+        }
+        if rb := ring_box {
+            ring_clip := lay.grid_frame().expand(cs * 0.25);
+            ctx.pushClip(ring_clip, clip_corner_radius(ring_clip, BOARD_FRAME_RADIUS, rb));
             for *r in self.fx.rings {
                 a := fx_ring_alpha(r);
                 if a <= 0.005 continue;
@@ -4697,35 +4677,56 @@ BoardGridView :: @OpenVariant(View) {
             ctx.popClip();
         }
 
-        spark_w := math.max(0.9, FX_SPARK_WIDTH_CS * cs);
-        for *sp in self.fx.sparks {
-            a := spark_alpha(sp);
-            if a <= 0.005 continue;
-            spd := math.hypot(sp.vx, sp.vy);
-            if spd < 0.01 continue;
-            len := math.max(2.0, spark_length_cs(sp) * cs);
-            ux := sp.vx / spd;
-            uy := sp.vy / spd;
-            hp := lay.grid_pt(sp.x, sp.y);
-            hx := hp.x;
-            hy := hp.y;
-            path.reset();
-            path.moveTo(hx, hy);
-            path.lineTo(hx - ux * len, hy - uy * len);
-            ctx.addStroke(path, sp.color.withAlpha(clamp_u8(a * 255.0)),
-                StrokeStyle{ width = spark_w, cap = .round });
+        if self.fx.sparks.len > 0 {
+            // Sparks of one colour whose alpha rounds up to one of 16 steps stroke as one path.
+            spark_w := math.max(0.9, FX_SPARK_WIDTH_CS * cs);
+            spark_next : [FX_MAX_SPARKS]?i64;
+            bkt_col : [FX_MAX_SPARKS]Color = ---;
+            bkt_head : [FX_MAX_SPARKS]?i64;
+            n_bkts : i64 = 0;
+            for *sp, i in self.fx.sparks, 0.. {
+                a := spark_alpha(sp);
+                if a <= 0.005 or math.hypot(sp.vx, sp.vy) < 0.01 continue;
+                col := sp.color.withAlpha(clamp_u8(math.min(1.0, math.ceil(a * 16.0) / 16.0) * 255.0));
+                b : ?i64 = null;
+                for k in 0..n_bkts {
+                    if bkt_col[k] == col {
+                        b = k;
+                        break;
+                    }
+                }
+                bk := b ?? n_bkts;
+                if bk == n_bkts {
+                    bkt_col[bk] = col;
+                    n_bkts += 1;
+                }
+                spark_next[i] = bkt_head[bk];
+                bkt_head[bk] = i;
+            }
+            for k in 0..n_bkts {
+                path.reset();
+                cur := bkt_head[k];
+                while i := cur {
+                    sp := self.fx.sparks.items[i];
+                    spd := math.hypot(sp.vx, sp.vy);
+                    len := math.max(2.0, spark_length_cs(*sp) * cs);
+                    hp := lay.grid_pt(sp.x, sp.y);
+                    path.moveTo(hp.x, hp.y);
+                    path.lineTo(hp.x - sp.vx / spd * len, hp.y - sp.vy / spd * len);
+                    cur = spark_next[i];
+                }
+                ctx.addStroke(path, bkt_col[k], StrokeStyle{ width = spark_w, cap = .round });
+            }
         }
 
         if self.fx.shards.len > 0 {
-            ShardTri :: struct { x0: f32; y0: f32; x1: f32; y1: f32; x2: f32; y2: f32; col: Color; }
             ShardQuad :: struct { x0: f32; y0: f32; x1: f32; y1: f32; x2: f32; y2: f32; x3: f32; y3: f32; col: Color; }
-            tris : [FX_MAX_SHARDS * 2]ShardTri = ---;
-            n_tris : i64 = 0;
             rims : [FX_MAX_SHARDS]ShardQuad = ---;
             n_rims : i64 = 0;
             sq_rims : [FX_MAX_SHARDS]ShardQuad = ---;
             n_sq_rims : i64 = 0;
 
+            // Each shard fills as convex polygons of its own: a square as one rectangle, a sliver as its two halves.
             for *s in self.fx.shards {
                 a := shard_alpha(s);
                 if a <= 0.005 continue;
@@ -4737,7 +4738,7 @@ BoardGridView :: @OpenVariant(View) {
                 sa := math.sin(s.angle);
                 px := -sa;
                 py := ca;
-                // Quantize alpha to 1/16 ceiling steps so fading shards stay batched and visible.
+                // Quantize alpha to 1/16 ceiling steps so fading shards stay visible.
                 qa := math.min(1.0, math.ceil(a * 16.0) / 16.0);
                 au8 := clamp_u8(qa * 255.0);
 
@@ -4749,12 +4750,10 @@ BoardGridView :: @OpenVariant(View) {
                     p1x := sx - ca * hl + px * hw; p1y := sy - sa * hl + py * hw;
                     p2x := sx - ca * hl - px * hw; p2y := sy - sa * hl - py * hw;
                     p3x := sx + ca * hl - px * hw; p3y := sy + sa * hl - py * hw;
-                    if n_tris + 2 <= FX_MAX_SHARDS * 2 {
-                        tris[n_tris] = .{ x0 = p0x, y0 = p0y, x1 = p1x, y1 = p1y, x2 = p2x, y2 = p2y, col = fill_c };
-                        n_tris += 1;
-                        tris[n_tris] = .{ x0 = p0x, y0 = p0y, x1 = p2x, y1 = p2y, x2 = p3x, y2 = p3y, col = fill_c };
-                        n_tris += 1;
-                    }
+                    rect : [4]Point = .[
+                        Point{ x = p0x, y = p0y }, Point{ x = p1x, y = p1y }, Point{ x = p2x, y = p2y }, Point{ x = p3x, y = p3y },
+                    ];
+                    fill_polygon(ctx, path, rect[..], fill_c);
                     if n_sq_rims < FX_MAX_SHARDS {
                         sq_rims[n_sq_rims] = .{
                             x0 = p0x, y0 = p0y, x1 = p1x, y1 = p1y, x2 = p2x, y2 = p2y, x3 = p3x, y3 = p3y,
@@ -4767,95 +4766,21 @@ BoardGridView :: @OpenVariant(View) {
 
                 len := s.len_cs * cs;
                 hw := 0.5 * len * s.width_ratio * math.max(0.12, math.abs(tc));
-                tip_x := sx + ca * (len * 0.58);
-                tip_y := sy + sa * (len * 0.58);
-                tail_x := sx - ca * (len * 0.42);
-                tail_y := sy - sa * (len * 0.42);
-                lx := sx + px * hw;
-                ly := sy + py * hw;
-                rx := sx - px * hw;
-                ry := sy - py * hw;
+                tip := Point{ x = sx + ca * (len * 0.58), y = sy + sa * (len * 0.58) };
+                tail := Point{ x = sx - ca * (len * 0.42), y = sy - sa * (len * 0.42) };
+                l := Point{ x = sx + px * hw, y = sy + py * hw };
+                r := Point{ x = sx - px * hw, y = sy - py * hw };
 
-                left_col := (if tc >= 0.0 then s.light_col else s.deep_col).withAlpha(au8);
-                right_col := (if tc >= 0.0 then s.deep_col else s.light_col).withAlpha(au8);
-
-                if n_tris + 2 <= FX_MAX_SHARDS * 2 {
-                    tris[n_tris] = .{ x0 = tip_x, y0 = tip_y, x1 = lx, y1 = ly, x2 = tail_x, y2 = tail_y, col = left_col };
-                    n_tris += 1;
-                    tris[n_tris] = .{ x0 = tip_x, y0 = tip_y, x1 = tail_x, y1 = tail_y, x2 = rx, y2 = ry, col = right_col };
-                    n_tris += 1;
-                }
+                left_half : [3]Point = .[ tip, l, tail ];
+                right_half : [3]Point = .[ tip, tail, r ];
+                fill_polygon(ctx, path, left_half[..], (if tc >= 0.0 then s.light_col else s.deep_col).withAlpha(au8));
+                fill_polygon(ctx, path, right_half[..], (if tc >= 0.0 then s.deep_col else s.light_col).withAlpha(au8));
                 if s.rim_gold and n_rims < FX_MAX_SHARDS {
                     rims[n_rims] = .{
-                        x0 = tip_x, y0 = tip_y, x1 = lx, y1 = ly, x2 = tail_x, y2 = tail_y, x3 = rx, y3 = ry,
+                        x0 = tip.x, y0 = tip.y, x1 = l.x, y1 = l.y, x2 = tail.x, y2 = tail.y, x3 = r.x, y3 = r.y,
                         col = FX_GOLD_MID.withAlpha(clamp_u8(qa * 235.0)),
                     };
                     n_rims += 1;
-                }
-            }
-
-            // Bucket shards by quantized color via open-addressed hash table so grouping stays O(N).
-            SHARD_BKT_CAP :: 256;
-            SHARD_BKT_MASK :: SHARD_BKT_CAP - 1;
-            bkt_col : [SHARD_BKT_CAP]Color = ---;
-            bkt_head : [SHARD_BKT_CAP]?i64;
-            bkt_order : [SHARD_BKT_CAP]i64 = ---;
-            tri_next : [FX_MAX_SHARDS * 2]?i64;
-            n_bkts : i64 = 0;
-
-            for i in 0..n_tris {
-                c := tris[i].col;
-                h := ((((c.r as u64) * 73856093) ^ ((c.g as u64) * 19349663) ^ ((c.b as u64) * 83492791) ^ ((c.a as u64) * 2654435761)) & (SHARD_BKT_MASK as u64)) as i64;
-                slot := h;
-                found := false;
-                for _ in 0..SHARD_BKT_CAP {
-                    if bkt_head[slot] == null {
-                        bkt_col[slot] = c;
-                        bkt_head[slot] = i;
-                        bkt_order[n_bkts] = slot;
-                        n_bkts += 1;
-                        found = true;
-                        break;
-                    }
-                    if bkt_col[slot] == c {
-                        tri_next[i] = bkt_head[slot];
-                        bkt_head[slot] = i;
-                        found = true;
-                        break;
-                    }
-                    slot = (slot + 1) & SHARD_BKT_MASK;
-                }
-                if !found {
-                    path.reset();
-                    path.moveTo(tris[i].x0, tris[i].y0);
-                    path.lineTo(tris[i].x1, tris[i].y1);
-                    path.lineTo(tris[i].x2, tris[i].y2);
-                    path.close();
-                    ctx.addFill(path, c);
-                }
-            }
-            // Chunk each color bucket so Tessellator.fill stays fast on golden high-link combos without extra GPU draw calls.
-            SHARD_PATH_CHUNK :: 24;
-            for bi in 0..n_bkts {
-                slot := bkt_order[bi];
-                path.reset();
-                chunk_n : i64 = 0;
-                cur := bkt_head[slot];
-                while idx := cur {
-                    path.moveTo(tris[idx].x0, tris[idx].y0);
-                    path.lineTo(tris[idx].x1, tris[idx].y1);
-                    path.lineTo(tris[idx].x2, tris[idx].y2);
-                    path.close();
-                    chunk_n += 1;
-                    cur = tri_next[idx];
-                    if chunk_n >= SHARD_PATH_CHUNK {
-                        ctx.addFill(path, bkt_col[slot]);
-                        path.reset();
-                        chunk_n = 0;
-                    }
-                }
-                if chunk_n > 0 {
-                    ctx.addFill(path, bkt_col[slot]);
                 }
             }
 

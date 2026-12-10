@@ -14,6 +14,9 @@ inline if @host.os == .macos {
 offscreen :: scope {
     // A frame of an offscreen GPU, drawn at the DPI scale of its renderer.
     GpuFrame :: interface {
+        // The GPU API the frame draws with.
+        name :: (self: *Self) -> string;
+        pixel_width :: (self: *Self) -> i64;
         renderer :: (self: *Self) -> *UIRenderer;
         gpu :: (self: *Self) -> GPU;
         // Draws `tree` into the frame and reads it back, top row first.
@@ -38,6 +41,8 @@ offscreen :: scope {
     }
 
     impl GpuFrame for Gles3Frame {
+        name :: (self: *Gles3Frame) -> string => "GLES3";
+        pixel_width :: (self: *Gles3Frame) -> i64 => self.w as i64;
         renderer :: (self: *Gles3Frame) -> *UIRenderer => *self.ui;
         gpu :: (self: *Gles3Frame) -> GPU => self.host.gpu as GPU;
         draw :: (self: *Gles3Frame, tree: *RenderTree) -> ?[]u8 {
@@ -70,17 +75,93 @@ offscreen :: scope {
         out
     }
 
-    // The largest step of one colour channel between the frames `a` and
-    // `b`. Alpha is left out: on Metal an `.alpha` draw blends alpha as
-    // a·a + dst·(1−a), so the alpha of a live frame falls under each
-    // translucent draw, and the screen does not show it.
-    max_colour_step :: (a: []u8, b: []u8) -> i64 {
-        worst : i64 = 0;
-        for i in 0..a.len {
-            if i % 4 == 3 continue;
-            worst = math.max(worst, math.abs((a[i] as i64) - (b[i] as i64)));
+    Rgb :: struct {
+        r: u8;
+        g: u8;
+        b: u8;
+    }
+
+    // A pixel `x` across and `y` down, and its colour in two frames.
+    PixelStep :: struct {
+        x: i64;
+        y: i64;
+        a: Rgb;
+        b: Rgb;
+    }
+
+    // The pixels whose colour steps past a tolerance between two frames,
+    // and the box they span.
+    PixelsOver :: struct {
+        count: i64;
+        min_x: i64;
+        min_y: i64;
+        max_x: i64;
+        max_y: i64;
+    }
+
+    // How frame `b` differs from frame `a` in its colour channels. Alpha is
+    // left out: on Metal an `.alpha` draw blends alpha as a·a + dst·(1−a),
+    // so the alpha of a live frame falls under each translucent draw, and
+    // the screen does not show it.
+    ColourDiff :: struct {
+        // The largest step of one colour channel, and the first pixel that
+        // steps by it. Null when the frames match.
+        worst: i64 = 0;
+        at: ?PixelStep = null;
+        over: ?PixelsOver = null;
+
+        describe :: (self: ColourDiff) -> string {
+            p := self.at ?? return "the frames match";
+            spread := "no pixel steps past the tolerance";
+            if o := self.over {
+                spread = format("{} pixels step past the tolerance, from ({}, {}) to ({}, {})", o.count, o.min_x, o.min_y, o.max_x, o.max_y);
+            }
+            format("largest step {} at ({}, {}), rgb {} {} {} against {} {} {}; {}",
+                self.worst, p.x, p.y, p.a.r, p.a.g, p.a.b, p.b.r, p.b.g, p.b.b, spread)
         }
-        worst
+    }
+
+    // How frame `b` differs from frame `a`, both `w` pixels wide, the
+    // pixels that step past `tolerance` counted.
+    colour_diff :: (a: []u8, b: []u8, w: i64, tolerance: i64) -> ColourDiff {
+        out := ColourDiff{};
+        for px in 0..a.len / 4 {
+            i := px * 4;
+            step : i64 = 0;
+            for k in 0..3 { step = math.max(step, math.abs((a[i + k] as i64) - (b[i + k] as i64))); }
+            if step == 0 continue;
+            x := px % w;
+            y := px / w;
+            if step > out.worst {
+                out.worst = step;
+                out.at = PixelStep{
+                    x = x, y = y,
+                    a = Rgb{ r = a[i], g = a[i + 1], b = a[i + 2] },
+                    b = Rgb{ r = b[i], g = b[i + 1], b = b[i + 2] },
+                };
+            }
+            if step <= tolerance continue;
+            if o := out.over {
+                out.over = PixelsOver{
+                    count = o.count + 1,
+                    min_x = math.min(o.min_x, x),
+                    min_y = math.min(o.min_y, y),
+                    max_x = math.max(o.max_x, x),
+                    max_y = math.max(o.max_y, y),
+                };
+            } else {
+                out.over = PixelsOver{ count = 1, min_x = x, min_y = y, max_x = x, max_y = y };
+            }
+        }
+        out
+    }
+
+    // How frame `b` differs from frame `a`, both drawn by `o`, when a
+    // colour channel steps past `tolerance`. Otherwise null.
+    mismatch :: (o: GpuFrame, a: []u8, b: []u8, tolerance: i64) -> ?string {
+        d := colour_diff(a, b, o.pixel_width(), tolerance);
+        if d.worst <= tolerance return null;
+        format("{}: {}", o.name(), d.describe())
     }
 }
 
@@ -90,6 +171,8 @@ inline if @host.os == .macos {
     }
 
     impl offscreen.GpuFrame for MetalFrame {
+        name :: (self: *MetalFrame) -> string => "Metal";
+        pixel_width :: (self: *MetalFrame) -> i64 => self.surface.w as i64;
         renderer :: (self: *MetalFrame) -> *UIRenderer => *self.surface.renderer;
         gpu :: (self: *MetalFrame) -> GPU => self.surface.gpu as GPU;
         draw :: (self: *MetalFrame, tree: *RenderTree) -> ?[]u8 {

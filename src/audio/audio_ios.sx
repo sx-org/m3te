@@ -1,6 +1,7 @@
 // CoreAudio RemoteIO output unit backend for iOS over the shared mixer.
 //
-// Runs a single stereo Int16 output callback at the hardware sample rate (~20 ms IO buffer),
+// Runs a single stereo Int16 output callback at the hardware sample rate (a 20 ms IO buffer on the
+// Board, 2048 frames at 48 kHz on the Map),
 // keeping the real-time thread completely lock-free, allocation-free, and ObjC-free.
 
 @import "modules/std.sx";
@@ -89,14 +90,16 @@ private AU_SCOPE_GLOBAL           :u32: 0;
 private AU_SCOPE_INPUT            :u32: 1;
 
 private IOS_PREFERRED_RATE        :f64: 48000.0;
-private IOS_PREFERRED_IO_DUR_S    :f64: 0.020;
+private IOS_IO_DUR_LOW_S          :f64: 0.020;
+private IOS_IO_DUR_AMBIENT_S      :f64: 2048.0 / IOS_PREFERRED_RATE;
 private IOS_CHANNELS              :: 2;
 private IOS_MAX_FRAMES_SLICE      :u32: 4096;
 
-private g_ios_au_unit    : ?*void = null;
-private g_ios_au_rate    : i32 = 48000;
-private g_ios_au_idle    : bool = false; // the unit does not run in foreground, and the next wake starts it
-private g_ios_au_muted   : atomic.Atomic(i64) = .{ value = 0 };
+private g_ios_au_unit      : ?*void = null;
+private g_ios_au_rate      : i32 = 48000;
+private g_ios_au_idle      : bool = false; // the unit does not run in foreground, and the next wake starts it
+private g_ios_au_muted     : atomic.Atomic(i64) = .{ value = 0 };
+private g_ios_low_latency  : bool = false; // the IO buffer mode that the session asks for
 
 private ios_au_render_cb :: (
     ref_con: ?*void,
@@ -131,13 +134,16 @@ private ios_au_render_cb :: (
     0
 }
 
+private ios_io_buffer_duration :: (low_latency: bool) -> f64 =>
+    if low_latency then IOS_IO_DUR_LOW_S else IOS_IO_DUR_AMBIENT_S;
+
 private ios_audio_session_activate :: () -> i32 {
     pool := objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     sess := IosAudioSession.sharedInstance();
     _ = sess.setCategory_error(AVAudioSessionCategoryAmbient, null);
     _ = sess.setPreferredSampleRate_error(IOS_PREFERRED_RATE, null);
-    _ = sess.setPreferredIOBufferDuration_error(IOS_PREFERRED_IO_DUR_S, null);
+    _ = sess.setPreferredIOBufferDuration_error(ios_io_buffer_duration(g_ios_low_latency), null);
     _ = sess.setActive_error(1, null);
     ios_audio_session_rate()
 }
@@ -245,9 +251,10 @@ private ios_au_run :: (rate: i32) -> bool {
     ios_au_open_unit(ios_audio_session_activate()) and ios_au_start()
 }
 
-ios_audio_init :: () -> bool {
+ios_audio_init :: (low_latency: bool) -> bool {
     ios_audio_shutdown();
     if !mixer_load_bank() return false;
+    g_ios_low_latency = low_latency;
     rate := ios_audio_session_activate();
     if !ios_au_open_unit(rate) or !ios_au_start() {
         ios_au_close_unit();
@@ -272,13 +279,23 @@ ios_audio_pause :: () {
 }
 
 // The unit starts again unless it was idle-paused before the background; `wake` ends that idle pause.
-ios_audio_resume :: (wake: bool) {
+ios_audio_resume :: (wake: bool, low_latency: bool) {
+    g_ios_low_latency = low_latency;
     rate := ios_audio_session_activate();
     if g_ios_au_idle and !wake {
         if g_ios_au_unit == null or rate != g_ios_au_rate { _ = ios_au_open_unit(rate); }
         return;
     }
     g_ios_au_idle = !ios_au_run(rate);
+}
+
+ios_audio_low_latency :: () -> bool => g_ios_low_latency;
+
+ios_audio_set_low_latency :: (on: bool) {
+    g_ios_low_latency = on;
+    pool := objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    _ = IosAudioSession.sharedInstance().setPreferredIOBufferDuration_error(ios_io_buffer_duration(on), null);
 }
 
 // The session stays active, so a wake only starts the unit and the audio route does not pop.

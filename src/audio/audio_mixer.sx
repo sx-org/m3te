@@ -491,6 +491,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     private g_sfx_on             : atomic.Atomic(i64) = .{ value = 1 };
     private g_clear_voices       : atomic.Atomic(i64) = .{ value = 0 };
     private g_mixer_silent_frames : atomic.Atomic(i64) = .{ value = 0 };
+    private g_mixer_sfx_quiet     : atomic.Atomic(bool) = .{ value = true };
 
     private reset_limiter_for_rate :: (rate: i64) {
         mem.zero(g_lim_buf_l[..]);
@@ -731,6 +732,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         for *ep in g_pcm_bus_epoch { ep.store(0, .relaxed); }
         g_clear_voices.store(0, .relaxed);
         g_mixer_silent_frames.store(0, .relaxed);
+        g_mixer_sfx_quiet.store(true, .relaxed);
         g_music_duck_q16.store(65536, .relaxed);
         g_sfx_vol_q16.store(65536, .relaxed);
         g_music_vol_q16.store(65536, .relaxed);
@@ -820,6 +822,14 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     // Frames of exact digital silence mixed since the last audible or draining mix, queued sound, or reset.
     mixer_silent_frames :: () -> i64 => g_mixer_silent_frames.load(.acquire);
     mixer_reset_silence :: ()        => g_mixer_silent_frames.store(0, .release);
+
+    // No SFX voice, fade, PCM clip, cord stretch or page breath sounded in the last mix, and no cue
+    // or PCM clip waits in a queue. The music does not count. The queues are read first: a mix
+    // clears the flag before it takes a queued sound.
+    mixer_sfx_quiet :: () -> bool =>
+        g_cue_tail.load(.acquire) == g_cue_head.load(.acquire)
+        and g_pcm_tail.load(.acquire) == g_pcm_head.load(.acquire)
+        and g_mixer_sfx_quiet.load(.acquire);
 
     // The loop the last mix_into with frames to mix took. Audio callback only.
     mixer_last_loop :: () -> ?MixerLoop => g_mix_loop;
@@ -1285,6 +1295,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         }
         head := g_cue_head.load(.acquire);
         tail := g_cue_tail.load(.relaxed);
+        if tail != head { g_mixer_sfx_quiet.store(false, .release); }
         if !sfx_on {
             while tail != head {
                 cmd := g_cue_q[tail];
@@ -1310,6 +1321,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
 
         pcm_head := g_pcm_head.load(.acquire);
         pcm_tail := g_pcm_tail.load(.relaxed);
+        if pcm_tail != pcm_head { g_mixer_sfx_quiet.store(false, .release); }
         bus_ep : [3]i64 = .[
             g_pcm_bus_epoch[0].load(.acquire),
             g_pcm_bus_epoch[1].load(.acquire),
@@ -1448,15 +1460,17 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         for fv, fi in g_fade_voices, 0.. {
             if fv.active { act_fades[act_fades_n] = fi; act_fades_n += 1; }
         }
-
-        music_active := has_music and (music_gain > 0.0 or target_music_gain > 0.0);
-        if !music_active
-            and act_pcm_n == 0
+        sfx_quiet := act_pcm_n == 0
             and act_pcm_fade_n == 0
             and act_voices_n == 0
             and act_fades_n == 0
             and !cord_active
-            and !breath_active
+            and !breath_active;
+        g_mixer_sfx_quiet.store(sfx_quiet, .release);
+
+        music_active := has_music and (music_gain > 0.0 or target_music_gain > 0.0);
+        if !music_active
+            and sfx_quiet
             and lim_silent_frames >= la
             and lim_cut <= 0.0001
         {
@@ -1485,12 +1499,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         // means that no frame in the lookahead window moves the limiter, so each output sample
         // is a delayed bus sample.
         if music_active
-            and act_pcm_n == 0
-            and act_pcm_fade_n == 0
-            and act_voices_n == 0
-            and act_fades_n == 0
-            and !cord_active
-            and !breath_active
+            and sfx_quiet
             and steady_track
             and duck_cut == 0.0
             and lim_cut == 0.0

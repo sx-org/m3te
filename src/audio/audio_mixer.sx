@@ -296,11 +296,18 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         }
     }
 
-    // The host clock of the render calls and of the song time queries: the
-    // clock of CoreAudio's host time on Apple, and CLOCK_MONOTONIC else.
+    // CLOCK_UPTIME_RAW counts the ticks of CoreAudio's host time.
+    private DARWIN_CLOCK_UPTIME_RAW :i32: 8;
+    private POSIX_CLOCK_MONOTONIC   :i32: 1;
+
+    // The host clock of the render calls and of the song time queries.
     audio_now_ns :: () -> u64 {
         ts : c.Timespec = .{};
-        inline if @host.os == .macos or @host.os == .ios { c.clock_gettime(8, *ts); } else { c.clock_gettime(1, *ts); }
+        inline if @host.os == .macos or @host.os == .ios {
+            _ = c.clock_gettime(DARWIN_CLOCK_UPTIME_RAW, *ts);
+        } else {
+            _ = c.clock_gettime(POSIX_CLOCK_MONOTONIC, *ts);
+        }
         (ts.sec * 1000000000 + ts.nsec) as u64
     }
 
@@ -326,10 +333,10 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         .{ path = "assets/audio/map-upbeat-g-major-flow.qoa" },
     ];
 
-    MUSIC_XFADE_MS    :f64: 3000.0;
+    MUSIC_XFADE_MS      :f64: 3000.0;
     MUSIC_FIRST_FADE_MS :f64: 600.0;
-    MUSIC_PREROLL_MS  :f64: 80.0;
-    MIXER_RATE        :i32: 48000;
+    MUSIC_PREROLL_MS    :f64: 80.0;
+    MIXER_RATE          :i32: 48000;
 
     // The world hush: interactive strings and stones on the instrument bus
     // cut the music by 12 dB from 250 Hz to 2 kHz and by 9 dB in all bands.
@@ -558,6 +565,9 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     private g_sfx_vol      : f32 = 1.0;
     private g_music_vol    : f32 = 1.0;
     private g_music_duck   : f32 = 1.0;
+    // The bus gains that the mixer has.
+    private g_bus_music    : f32 = 1.0;
+    private g_bus_sfx      : f32 = 1.0;
     private g_output_rate  : atomic.Atomic(i64) = .{ value = MIXER_RATE as i64 };
     private g_music_on     : bool = false;
     private g_sfx_on       : bool = true;
@@ -678,6 +688,8 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         g_sfx_vol = 1.0;
         g_music_vol = 1.0;
         g_music_duck = 1.0;
+        g_bus_music = 1.0;
+        g_bus_sfx = 1.0;
         g_output_rate.store(MIXER_RATE as i64, .relaxed);
         g_music_on = false;
         g_sfx_on = true;
@@ -745,8 +757,10 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         if rate <= 0 return;
         r := math.clamp(rate as i64, 8000, 192000);
         g_output_rate.store(r, .release);
-        if m := g_mixer { m.setOutputRate(r as i32) catch {};
-        sent(); }
+        if m := g_mixer {
+            m.setOutputRate(r as i32) catch {};
+            sent();
+        }
     }
 
     mixer_output_rate :: () -> i64 => g_output_rate.load(.acquire);
@@ -791,7 +805,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         g_music_on = on;
         if m := g_mixer {
             m.setBusEnabled(mixer.music, on, MUSIC_ON_MS) catch {};
-        sent();
+            sent();
         }
         if on { music_sync(); }
     }
@@ -840,15 +854,25 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         if math.isFinite(v) then math.clamp(v, lo, hi) else fallback;
 
     // A gain moves over a ramp once the mixer renders, and at once before.
+    // Only a gain that changed goes to the mixer, so that a game thread that
+    // sets the same duck each frame does not fill the command ring while
+    // the stream pauses.
     private apply_bus_gains :: () {
         m := g_mixer ?? return;
         ramp := if g_mixed.load(.acquire) == 0 then 0.0 else 1.0;
         music := MUSIC_GAIN * g_music_vol * g_music_duck;
         sfx := if g_sfx_on then g_sfx_vol else 0.0;
-        m.setBusGain(mixer.music, music, 30.0 * ramp) catch {};
-        m.setBusGain(mixer.sfx, sfx, 10.0 * ramp) catch {};
-        m.setBusGain(mixer.instrument, sfx, 10.0 * ramp) catch {};
-        sent();
+        if g_bus_music != music {
+            g_bus_music = music;
+            m.setBusGain(mixer.music, music, 30.0 * ramp) catch {};
+            sent();
+        }
+        if g_bus_sfx != sfx {
+            g_bus_sfx = sfx;
+            m.setBusGain(mixer.sfx, sfx, 10.0 * ramp) catch {};
+            m.setBusGain(mixer.instrument, sfx, 10.0 * ramp) catch {};
+            sent();
+        }
     }
 
     mixer_set_music_duck :: (duck_linear: f32) {

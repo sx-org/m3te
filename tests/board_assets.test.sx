@@ -1,12 +1,19 @@
 @import "modules/std.sx";
+@import "modules/std/mem.sx";
 @import "modules/std/test.sx";
 @import "modules/gpu/types.sx";
 @import "modules/gpu/api.sx";
+@import "modules/gpu/offscreen_gles3.sx";
+inline if @host.os == .macos {
+    @import "modules/gpu/offscreen_metal.sx";
+}
 @import "modules/ui/types.sx";
 @import "modules/ui/path.sx";
 @import "modules/ui/render.sx";
 @import "modules/ui/glyph_cache.sx";
 @import "modules/ui/font.sx";
+@import "modules/ui/renderer.sx";
+@import "modules/ui/surface.sx";
 @import "modules/ui/fluent/identity.sx";
 @import "vendors/kb_text_shape/kb_text_shape.sx";
 @import "src/game/levels.sx";
@@ -99,6 +106,120 @@ boardAssetsTest :: scope {
         drawIndexedInstanced :: (self: *MipRecordingGpu, indexOffset: i32, indexCount: i32, instanceCount: i32) {}
         drawSkinned :: (self: *MipRecordingGpu, indexOffset: i32, indexCount: i32) {}
     }
+
+    // world_map.jpg drawn 4 times smaller than its 2688 × 3098 texels.
+    PARITY_W :i32: 672;
+    PARITY_H :i32: 775;
+    // The 256 texels of the chrome bezel cell drawn 2.6 times smaller.
+    BEZEL_SIDE :f32: 98.0;
+
+    ParityScene :: enum {
+        panorama;
+        bezels;
+    }
+
+    // An offscreen target of a GPU backend that draws a frame as the app draws it.
+    Offscreen :: interface {
+        gpu :: (self: *Self) -> GPU;
+        // The top-down RGBA of the frame that `tree` draws, from context.allocator. Null when no frame draws.
+        draw :: (self: *Self, tree: *RenderTree) -> ?[]u8;
+    }
+
+    // A UI renderer on an ANGLE GLES3 context, the backend of the Android build.
+    Gles3Parity :: struct {
+        host: Gles3Offscreen = .{};
+        renderer: UIRenderer = .{};
+
+        open :: (self: *Gles3Parity, eglPath: string) -> bool {
+            if !self.host.open(eglPath, PARITY_W, PARITY_H) return false;
+            self.renderer.gpu = self.host.gpu as GPU;
+            self.renderer.init();
+            self.renderer.makeGles3Shaders()
+        }
+    }
+
+    impl Offscreen for Gles3Parity {
+        gpu :: (self: *Gles3Parity) -> GPU => self.host.gpu as GPU;
+        draw :: (self: *Gles3Parity, tree: *RenderTree) -> ?[]u8 {
+            if !self.host.gpu.beginFrame(ClearColor.black()) return null;
+            self.renderer.begin(PARITY_W as f32, PARITY_H as f32, 0);
+            self.renderer.process(tree);
+            self.renderer.flush();
+            self.host.gpu.endFrame(0.0);
+            self.host.gpu.readOffscreen()
+        }
+    }
+
+    add_scene :: (tree: *RenderTree, scene: ParityScene, tex: u32) {
+        rc := RenderContext.init(tree);
+        full := Frame.make(0.0, 0.0, PARITY_W as f32, PARITY_H as f32);
+        if scene == .panorama {
+            rc.addImage(full, tex);
+            return;
+        }
+        rc.addRect(full, Color{ r = 128, g = 120, b = 150, a = 255 });
+        y : f32 = 0.0;
+        while y + BEZEL_SIDE <= full.size.height {
+            x : f32 = 0.0;
+            while x + BEZEL_SIDE <= full.size.width {
+                rc.addImageUv(Frame.make(x, y, BEZEL_SIDE, BEZEL_SIDE), tex, chrome_uv_min(.bezel), chrome_uv_max(.bezel));
+                x += BEZEL_SIDE;
+            }
+            y += BEZEL_SIDE;
+        }
+    }
+
+    mean_rgb :: (px: []u8) -> [3]f32 {
+        sum : [3]f64 = .[0.0, 0.0, 0.0];
+        n := px.len / 4;
+        for i in 0..n {
+            for c in 0..3 { sum[c] += px[i * 4 + c] as f64; }
+        }
+        .[(sum[0] / (n as f64)) as f32, (sum[1] / (n as f64)) as f32, (sum[2] / (n as f64)) as f32]
+    }
+
+    // A single-level texture aliases at this minification and moves single pixels far, so only the means compare.
+    expect_same_means :: (o: Offscreen, scene: ParityScene, one: u32, mip: u32) -> ! {
+        one_tree := RenderTree.init();
+        add_scene(*one_tree, scene, one);
+        one_px := o.draw(*one_tree) ?? { try test.fail("the single-level frame does not draw"); return; };
+        mip_tree := RenderTree.init();
+        add_scene(*mip_tree, scene, mip);
+        mip_px := o.draw(*mip_tree) ?? { try test.fail("the mip chain frame does not draw"); return; };
+        a := mean_rgb(one_px);
+        b := mean_rgb(mip_px);
+        for c in 0..3 {
+            try test.expectApproxEqual(b[c], a[c], 1.0 as f32);
+        }
+    }
+
+    expect_parity :: (o: Offscreen) -> ! {
+        gpu := o.gpu();
+        map_one := load_texture("assets/map/world_map.jpg", gpu, .{ moody_grade = true }) ?? { try test.fail("world_map.jpg does not load"); return; };
+        map_mip := load_texture("assets/map/world_map.jpg", gpu, .{ moody_grade = true, mipmapped = true }) ?? { try test.fail("world_map.jpg does not load"); return; };
+        chrome_one := load_texture("assets/ui/chrome.png", gpu) ?? { try test.fail("chrome.png does not load"); return; };
+        chrome_mip := load_texture("assets/ui/chrome.png", gpu, .{ mipmapped = true }) ?? { try test.fail("chrome.png does not load"); return; };
+        try expect_same_means(o, .panorama, map_one, map_mip);
+        try expect_same_means(o, .bezels, chrome_one, chrome_mip);
+    }
+}
+
+inline if @host.os == .macos {
+    // The Metal backend of the macOS and iOS builds.
+    MetalParity :: struct {
+        surface: *MetalOffscreen;
+    }
+
+    impl boardAssetsTest.Offscreen for MetalParity {
+        gpu :: (self: *MetalParity) -> GPU => self.surface.gpu as GPU;
+        draw :: (self: *MetalParity, tree: *RenderTree) -> ?[]u8 {
+            s := self.surface as PixelSurface;
+            s.render(tree);
+            px := mem.alloc(context.allocator, u8, (boardAssetsTest.PARITY_W as i64) * (boardAssetsTest.PARITY_H as i64) * 4);
+            if !self.surface.gpu.readOffscreen(px.ptr) return null;
+            px
+        }
+    }
 }
 
 @test("BoardAssets.load gives the Map panoramas, the blur backdrop and the chrome atlas a mip chain, and the sprite atlases one level") {
@@ -118,5 +239,29 @@ boardAssetsTest :: scope {
     for tex in single {
         try test.expect(tex != 0);
         try test.expect(!gpu.has_mips(tex));
+    }
+}
+
+@test("drawn smaller, the mip chains of the Map panorama and the chrome atlas keep the mean colours of their single-level textures") {
+    arena := mem.Arena.init(4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        backends : i64 = 0;
+        inline if @host.os == .macos {
+            surface := context.allocator.make(MetalOffscreen{});
+            if surface.open(boardAssetsTest.PARITY_W, boardAssetsTest.PARITY_H) {
+                metal := MetalParity{ surface = surface };
+                try boardAssetsTest.expect_parity(metal as boardAssetsTest.Offscreen);
+                backends += 1;
+            }
+        }
+        if egl := angleEglPath() {
+            gles3 := context.allocator.make(boardAssetsTest.Gles3Parity{});
+            if gles3.open(egl) {
+                try boardAssetsTest.expect_parity(gles3 as boardAssetsTest.Offscreen);
+                backends += 1;
+            }
+        }
+        if backends == 0 { try test.skip("no Metal device and no ANGLE GLES3 on this host"); }
     }
 }

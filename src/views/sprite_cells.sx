@@ -1,0 +1,234 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/map.sx";
+@import "modules/gpu/api.sx";
+@import "modules/gpu/types.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/renderer.sx";
+@import "src/game/levels.sx";
+@import "src/game/globes.sx";
+
+// The cells of SpriteCells: one a Map level, one an audio globe, then the
+// Board's Map back button, zone seal and move beads.
+sprite_cell_level :: (lv: i64) -> i64 => lv - 1;
+sprite_cell_globe :: (idx: i64) -> i64 => LEVEL_COUNT + idx;
+SPRITE_CELL_BACK  :: LEVEL_COUNT + GLOBE_COUNT;
+SPRITE_CELL_SEAL  :: SPRITE_CELL_BACK + 1;
+SPRITE_CELL_BEADS :: SPRITE_CELL_SEAL + 1;
+SPRITE_CELL_COUNT :: SPRITE_CELL_BEADS + 1;
+
+SpriteCellTarget :: struct {
+    gpu: GPU;
+    rt: RenderTargetHandle;
+    w: i32;
+    h: i32;
+}
+
+// What a cell's target or tree holds: the caller's scene key, the pixel
+// size of the cell and the pixels of a point.
+private SpriteCellKey :: struct {
+    scene: u64;
+    half_w: i32;
+    half_h: i32;
+    dpi: f32;
+}
+
+// A scene drawn about the centre of a box `half_w * 2` × `half_h * 2`
+// pixels.
+SpriteCell :: struct {
+    target: ?SpriteCellTarget = null;
+    // What the target holds.
+    baked: ?u64 = null;
+    // What `tree` holds for the next bake.
+    pending: ?u64 = null;
+    // What the last frame asked the cell to show. A scene records only when
+    // two frames in a row ask for it.
+    seen: ?u64 = null;
+    // The key `recording` records `tree` as.
+    wanted: ?u64 = null;
+    half_w: i32 = 0;
+    half_h: i32 = 0;
+    dpi: f32 = 1.0;
+    // The frame asked for the cell.
+    used: bool = false;
+    tree: RenderTree = RenderTree.init();
+
+    // The size in points of the box the scene draws in.
+    size :: (self: *SpriteCell) -> Size => Size{
+        width = (self.half_w * 2) as f32 / self.dpi,
+        height = (self.half_h * 2) as f32 / self.dpi,
+    };
+}
+
+// The scene a cell records: `rc` draws into the cell's tree, and the scene
+// draws about `center`, in the points of the cell's box.
+SpriteCellRecording :: struct {
+    rc: RenderContext;
+    center: Point;
+}
+
+// Small render targets, each holding one scene at the pixels of a point of
+// the frame. The frame draws a baked cell as one quad. A cell records its
+// scene when two frames in a row ask for the same key, bakes it before the
+// next frame, and shows the target from then on until the key changes. A
+// cell no frame asked for lets its target go.
+SpriteCells :: struct {
+    // Null when the renderer draws with no GPU backend: every scene then
+    // draws live.
+    gpu: ?GPU = null;
+    // The pixels of a point the frame draws at.
+    frame_dpi: f32 = 1.0;
+    cells: [SPRITE_CELL_COUNT]SpriteCell = ---;
+
+    init :: (gpu: ?GPU) -> SpriteCells {
+        out := SpriteCells{ gpu = gpu };
+        for i in 0..SPRITE_CELL_COUNT { out.cells[i] = SpriteCell{}; }
+        out
+    }
+
+    // The target of cell `slot` when it holds the scene `scene`, which
+    // draws within `extent` points of its centre each way. Otherwise null,
+    // and the frame draws the scene live.
+    show :: (self: *SpriteCells, slot: i64, scene: u64, extent: Size) -> ?RenderTargetHandle {
+        c : *SpriteCell = *self.cells[slot];
+        c.used = true;
+        c.wanted = null;
+        if self.gpu == null return null;
+        dpi := self.frame_dpi;
+        half_w := math.ceil(extent.width * dpi) as i32;
+        half_h := math.ceil(extent.height * dpi) as i32;
+        if half_w <= 0 or half_h <= 0 return null;
+        key := mapHashKey(SpriteCellKey{ scene = scene, half_w = half_w, half_h = half_h, dpi = dpi });
+        if t := c.target {
+            if b := c.baked {
+                if b == key return t.rt;
+            }
+        }
+        if p := c.pending {
+            if p == key return null;
+        }
+        if s := c.seen {
+            if s == key {
+                c.wanted = key;
+                c.half_w = half_w;
+                c.half_h = half_h;
+                c.dpi = dpi;
+            }
+        }
+        c.seen = key;
+        null
+    }
+
+    // Keeps cell `slot` for a frame that draws its scene live a while, as
+    // a passing glint does.
+    hold :: (self: *SpriteCells, slot: i64) {
+        self.cells[slot].used = true;
+    }
+
+    // The recording of the scene `show` asked cell `slot` for this frame,
+    // or null when the cell records nothing.
+    recording :: (self: *SpriteCells, slot: i64) -> ?SpriteCellRecording {
+        c : *SpriteCell = *self.cells[slot];
+        key := c.wanted ?? return null;
+        c.wanted = null;
+        c.pending = key;
+        c.tree.clear();
+        sz := c.size();
+        SpriteCellRecording{
+            rc = RenderContext.init(*c.tree),
+            center = Point{ x = sz.width * 0.5, y = sz.height * 0.5 },
+        }
+    }
+
+    // The frame of cell `slot` centred on `center`, its corners on the
+    // pixel grid of the frame.
+    place :: (self: *SpriteCells, slot: i64, center: Point) -> Frame {
+        c : *SpriteCell = *self.cells[slot];
+        sz := c.size();
+        dpi := self.frame_dpi;
+        x := math.round((center.x - sz.width * 0.5) * dpi) / dpi;
+        y := math.round((center.y - sz.height * 0.5) * dpi) / dpi;
+        Frame.make(x, y, sz.width, sz.height)
+    }
+
+    // The baked cell `slot` centred on `center`.
+    draw :: (self: *SpriteCells, rc: *RenderContext, slot: i64, rt: RenderTargetHandle, center: Point) {
+        rc.addRenderTargetImage(self.place(slot, center), rt);
+    }
+
+    // Draws each recorded scene into its cell's target, and lets go of the
+    // targets of the cells no frame asked for since the last bake. It draws
+    // outside the frame: before `beginFrame`. When the GPU makes no target,
+    // the scene stays recorded for the next bake. When the renderer opens
+    // no pass on a target, the cells let every target go and draw live
+    // from then on.
+    bake :: (self: *SpriteCells, renderer: *UIRenderer) {
+        for i in 0..SPRITE_CELL_COUNT {
+            c : *SpriteCell = *self.cells[i];
+            if !c.used {
+                self.release_cell(i);
+                continue;
+            }
+            c.used = false;
+            c.wanted = null;
+            key := c.pending ?? continue;
+            gpu := self.gpu ?? continue;
+            rt := self.target_sized(i, gpu, c.half_w * 2, c.half_h * 2) ?? continue;
+            c.pending = null;
+            sz := c.size();
+            if renderer.renderToTarget(rt, sz.width, sz.height, c.dpi, *c.tree) {
+                c.baked = key;
+                c.tree.clear();
+            } else {
+                self.release_all();
+                self.gpu = null;
+                return;
+            }
+        }
+    }
+
+    target_sized :: (self: *SpriteCells, slot: i64, gpu: GPU, w: i32, h: i32) -> ?RenderTargetHandle {
+        c : *SpriteCell = *self.cells[slot];
+        if t := c.target {
+            if t.w == w and t.h == h return t.rt;
+            t.gpu.destroyRenderTarget(t.rt);
+            c.target = null;
+            c.baked = null;
+        }
+        rt := gpu.createRenderTarget(w, h, .rgba8, .none) ?? return null;
+        c.target = SpriteCellTarget{ gpu = gpu, rt = rt, w = w, h = h };
+        rt
+    }
+
+    release_cell :: (self: *SpriteCells, slot: i64) {
+        c : *SpriteCell = *self.cells[slot];
+        if t := c.target { t.gpu.destroyRenderTarget(t.rt); }
+        c.target = null;
+        c.baked = null;
+        c.pending = null;
+        c.seen = null;
+        c.wanted = null;
+        c.used = false;
+        c.tree.clear();
+    }
+
+    // Lets go of every target, as a resize does.
+    release_all :: (self: *SpriteCells) {
+        for i in 0..SPRITE_CELL_COUNT { self.release_cell(i); }
+    }
+
+    // The targets the cells hold.
+    live_targets :: (self: *SpriteCells) -> i64 {
+        n : i64 = 0;
+        for i in 0..SPRITE_CELL_COUNT {
+            if self.cells[i].target != null { n += 1; }
+        }
+        n
+    }
+
+    deinit :: (self: *SpriteCells) {
+        self.release_all();
+        for i in 0..SPRITE_CELL_COUNT { self.cells[i].tree.deinit(); }
+    }
+}

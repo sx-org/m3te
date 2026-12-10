@@ -30,6 +30,7 @@
 @import "src/game/shrine_guardian.sx";
 @import "src/game/guide.sx";
 @import "src/game/layout_tier.sx";
+@import "src/game/map_pan.sx";
 @import "src/platform/hinge.sx";
 @import "src/save/save.sx";
 @import "src/audio/audio.sx";
@@ -472,7 +473,7 @@ map_dispatch_medallion_up_note :: (
 ) -> ?MapNoteDispatch {
     note := map_note_for_up_outcome(outcome, unlocked_level, *map_state.medallions) ?? return null;
     spec := map_state.resolve_layout(frame, safe, fold, reduce_motion);
-    m := map_metrics_for_spec(spec, frame);
+    m := map_metrics_for_spec(spec, frame, map_state.pan.x);
     med_pos := node_screen_pos(note.level_idx + 1, m, frame, map_state.scroll_y);
     is_guitar := note.instrument == .guitar;
     dance := map_state.swift.on_musical_note(note.level_idx, is_guitar, med_pos, clock, reduce_motion);
@@ -653,6 +654,10 @@ MapTransitionState :: struct {
 MapState :: struct {
     scroll_y: f32 = 0.0;
     scroll_vel: f32 = 0.0;
+    // The horizontal axis of the 2D pan: `pan.x` is the scroll_x of the map.
+    pan: MapPanRail = .{};
+    follow: MapNoteFollow = .{};
+    drag_last_x: f32 = 0.0;
     bounce_edge: ?BounceEdge = null;
     overscroll_stretch_band: f32 = MAP_OVERSCROLL_STRETCH_BAND;
     dragging: bool = false;
@@ -709,6 +714,18 @@ MapState :: struct {
     recent_level: ?i64 = null;
     // Screen-space finger ring point for pull capture inspection.
     pull_finger_marker: ?Point = null;
+
+    scroll :: (self: *MapState) -> Point => Point{ x = self.pan.x, y = self.scroll_y };
+
+    // Eases the 2D pan toward the view that centers stone `lv`.
+    follow_level :: (self: *MapState, lv: i64, frame: Frame, safe: EdgeInsets = .{}, fold: FoldInfo = .{}) {
+        spec := self.resolve_layout(frame, safe, fold);
+        m := map_metrics_for_spec(spec, frame, self.pan.x);
+        n := level_map_norm(lv);
+        self.auto_scroll_target = null;
+        self.auto_scroll_level = null;
+        self.follow.on_note(Point{ x = (n.x - 0.5) * m.col_w, y = focus_scroll_for_metrics(lv, m, frame) });
+    }
 
     camera_for :: (self: *MapState, frame: Frame, m: *MapMetrics) -> MapCamera =>
         self.persp.camera(m.plate_x, m.plate_w, frame.size.height, frame.origin.y, m.pano_x, m.pano_w);
@@ -803,7 +820,7 @@ MapState :: struct {
         session: *Session = null,
     ) {
         spec := self.resolve_layout(frame, safe, fold);
-        m := map_metrics_for_spec(spec, frame);
+        m := map_metrics_for_spec(spec, frame, self.pan.x);
         self.last_max_scroll = m.max_scroll;
         self.last_safe_h = math.max(1.0, spec.safe_rect.size.height);
         self.scroll_metrics_valid = true;
@@ -852,7 +869,7 @@ MapState :: struct {
         self.trans.update(frame, safe, fold, step, reduce_motion);
         self.sync_layout_cache();
         spec := self.trans.disp_spec;
-        m := map_metrics_for_spec(spec, frame);
+        m := map_metrics_for_spec(spec, frame, self.pan.x);
         if self.scroll_metrics_valid {
             metrics_changed := math.abs(m.art_h - self.last_scroll_art_h) > 0.01
                 or math.abs(m.top_pad - self.last_scroll_top_pad) > 0.01
@@ -1126,12 +1143,35 @@ MapState :: struct {
         if self.unlock_anim_level != null and !self.unlock_anim_pending and clock - self.unlock_anim_since > UNLOCK_ANIM_DUR {
             self.unlock_anim_level = null;
         }
+        self.tick_pan(step, frame, m);
+    }
+
+    tick_pan :: (self: *MapState, step: f32, frame: Frame, m: MapMetrics) {
+        self.pan.room = map_pan_room(m.plate_w, m.pano_w);
+        if self.follow.target != null and !self.dragging {
+            next := self.follow.step(self.scroll(), step);
+            self.pan.x = math.clamp(next.x, -self.pan.room, self.pan.room);
+            self.pan.vel = 0.0;
+            if self.auto_scroll_target == null {
+                self.scroll_y = math.clamp(next.y, 0.0, m.max_scroll);
+                self.scroll_vel = 0.0;
+            }
+            return;
+        }
+        art_h := math.max(1.0, m.art_h);
+        v0 := (self.scroll_y - m.top_pad) / art_h;
+        v1 := (self.scroll_y + frame.size.height - m.top_pad) / art_h;
+        self.pan.tick(step, map_river_x_norm(v0, v1) * m.col_w, map_pan_slack(m.plate_w));
     }
 
     on_pointer_down :: (self: *MapState, pointer: u64, y: f32, x: f32 = 0.0) {
         if self.dragging return;
         self.pointer = pointer;
         self.dragging = true;
+        self.pan.dragging = true;
+        self.pan.vel = 0.0;
+        self.follow.target = null;
+        self.drag_last_x = x;
         self.drag_last_y = y;
         self.drag_start_x = x;
         self.drag_start_y = y;
@@ -1148,9 +1188,13 @@ MapState :: struct {
 
     on_pointer_move :: (self: *MapState, pointer: u64, y: f32, dt: f32, x: f32 = 0.0) {
         if !self.dragging or self.pointer != pointer return;
+        dx := x - self.drag_last_x;
         dy := y - self.drag_last_y;
+        self.drag_last_x = x;
         self.drag_last_y = y;
-        self.drag_moved += math.abs(dy);
+        self.drag_moved += math.hypot(dx, dy);
+        self.pan.apply(-dx);
+        inst_vx := math.clamp(-dx / math.max(dt, 0.004), -MAP_BOUNCE_VEL_CLAMP, MAP_BOUNCE_VEL_CLAMP);
         d_xy := math.hypot(x - self.drag_start_x, y - self.drag_start_y);
         if d_xy > self.drag_max_disp { self.drag_max_disp = d_xy; }
         prev_y := self.scroll_y;
@@ -1163,10 +1207,12 @@ MapState :: struct {
             else math.clamp(-dy / math.max(dt, 0.004), -MAP_BOUNCE_VEL_CLAMP, MAP_BOUNCE_VEL_CLAMP);
         if !self.drag_vel_seeded {
             self.scroll_vel = inst_vel;
+            self.pan.vel = inst_vx;
             self.drag_vel_seeded = true;
         } else {
             v_alpha := 1.0 - math.exp(-math.clamp(dt, 0.004 as f32, 0.1 as f32) / 0.028);
             self.scroll_vel = math.lerp(self.scroll_vel, inst_vel, v_alpha);
+            self.pan.vel = math.lerp(self.pan.vel, inst_vx, v_alpha);
         }
     }
 
@@ -1176,30 +1222,41 @@ MapState :: struct {
         if !self.dragging or self.pointer != pointer return false;
         was_scroll := self.drag_moved > DRAG_TAP_SLOP;
         self.dragging = false;
+        self.pan.dragging = false;
         self.pointer = null;
-        if !was_scroll { self.scroll_vel = 0.0; }
+        if !was_scroll {
+            self.scroll_vel = 0.0;
+            self.pan.vel = 0.0;
+        }
         was_scroll
     }
 
     on_pointer_cancel :: (self: *MapState, pointer: u64) {
         if self.pointer != pointer return;
         self.dragging = false;
+        self.pan.dragging = false;
         self.pointer = null;
         self.drag_moved = 0.0;
         self.drag_max_disp = 0.0;
         self.drag_vel_seeded = false;
         self.scroll_vel = 0.0;
+        self.pan.vel = 0.0;
     }
 
-    // Takes over a pointer from medallion press handoff and applies `total_dy` with zero jump.
+    // Takes over a pointer from a stone flick and applies its travel `total` with zero jump.
     map_scroll_to_medallion_handoff :: (
-        self: *MapState, pointer: u64, screen_y: f32, total_dy: f32, dt: f32, press_elapsed: f32 = 0.0,
+        self: *MapState, pointer: u64, screen: Point, total: Point, dt: f32, press_elapsed: f32 = 0.0,
     ) {
         if self.dragging and self.pointer != pointer return;
+        total_dy := total.y;
         self.pointer = pointer;
         self.dragging = true;
-        self.drag_last_y = screen_y;
-        self.drag_moved = math.max(DRAG_TAP_SLOP + 1.0, math.abs(total_dy));
+        self.pan.dragging = true;
+        self.follow.target = null;
+        self.pan.apply(-total.x);
+        self.drag_last_x = screen.x;
+        self.drag_last_y = screen.y;
+        self.drag_moved = math.max(DRAG_TAP_SLOP + 1.0, math.hypot(total.x, total_dy));
         self.drag_max_disp = self.drag_moved;
         self.bounce_edge = null;
         self.auto_scroll_target = null;
@@ -1221,8 +1278,10 @@ MapState :: struct {
     }
 
     // Stops fling velocity and tracks `pointer` purely as a scroll gesture.
-    on_catch_scroll_down :: (self: *MapState, pointer: u64, screen_y: f32) {
+    on_catch_scroll_down :: (self: *MapState, pointer: u64, screen: Point) {
         self.scroll_vel = 0.0;
+        self.pan.vel = 0.0;
+        self.follow.target = null;
         self.drag_vel_seeded = false;
         self.bounce_edge = null;
         self.auto_scroll_target = null;
@@ -1232,13 +1291,16 @@ MapState :: struct {
         if self.dragging return;
         self.pointer = pointer;
         self.dragging = true;
-        self.drag_last_y = screen_y;
+        self.pan.dragging = true;
+        self.drag_last_x = screen.x;
+        self.drag_last_y = screen.y;
         self.drag_moved = DRAG_TAP_SLOP + 1.0;
     }
 
     // Cancels active map, globe, and medallion pointer state on background or transition.
     stop_all_pointers :: (self: *MapState, scale: f32 = 1.0) {
         self.dragging = false;
+        self.pan.dragging = false;
         self.pointer = null;
         self.drag_moved = 0.0;
         self.drag_max_disp = 0.0;
@@ -1284,6 +1346,8 @@ MapState :: struct {
             and self.fold_clear_target == null
             and !self.is_overscrolled()
             and math.abs(self.scroll_vel) < 1.0
+            and self.pan.settled()
+            and self.follow.target == null
             and self.unlock_anim_level == null
             and self.star_improve == null
             and !self.arrival_active
@@ -1302,22 +1366,27 @@ MapState :: struct {
     // that settles slowly are calm.
     moves_fast :: (self: *MapState) -> bool {
         if self.dragging or self.globes.moves_fast() or self.medallions.is_animating() return true;
-        if math.abs(self.scroll_vel) > MAP_FAST_SCROLL_VEL or self.is_overscrolled() return true;
+        if math.abs(self.scroll_vel) > MAP_FAST_SCROLL_VEL or math.abs(self.pan.vel) > MAP_FAST_SCROLL_VEL or self.is_overscrolled() return true;
         if self.auto_scroll_target != null or self.fold_clear_target != null return true;
         if self.unlock_anim_level != null or self.star_improve != null or self.arrival_active or self.trans.transitioning return true;
         if self.shrine_awaken.active return true;
         self.shrine_on_screen and self.shrine_choir.in_battle_or_ceremony()
     }
 
-    on_wheel :: (self: *MapState, dy: f32, frame: Frame, safe: EdgeInsets = .{}, fold: FoldInfo = .{}) {
-        if self.dragging or dy == 0.0 return;
+    // A wheel or trackpad step of `delta_lines` pans the map in both axes.
+    on_wheel :: (self: *MapState, delta_lines: Point, frame: Frame, safe: EdgeInsets = .{}, fold: FoldInfo = .{}) {
+        if self.dragging or (delta_lines.x == 0.0 and delta_lines.y == 0.0) return;
+        self.follow.target = null;
+        self.pan.apply(-delta_lines.x * WHEEL_SCROLL_STEP);
+        dy := delta_lines.y;
+        if dy == 0.0 return;
         self.auto_scroll_target = null;
         self.auto_scroll_level = null;
         self.bounce_edge = null;
         self.fold_clear_target = null;
         self.fold_clear_vel = 0.0;
         spec := self.resolve_layout(frame, safe, fold);
-        m := map_metrics_for_spec(spec, frame);
+        m := map_metrics_for_spec(spec, frame, self.pan.x);
         self.last_max_scroll = m.max_scroll;
         self.last_safe_h = math.max(1.0, spec.safe_rect.size.height);
         delta := -dy * WHEEL_SCROLL_STEP;
@@ -1429,7 +1498,7 @@ MapState :: struct {
         pre_cam: ?*MapCamera = null,
     ) -> MapSwiftEvents {
         spec := if ps := pre_spec { ps.* } else { self.resolve_layout(frame, safe, fold, reduce_motion) };
-        m := if pm := pre_m { pm.* } else { map_metrics_for_spec(spec, frame) };
+        m := if pm := pre_m { pm.* } else { map_metrics_for_spec(spec, frame, self.pan.x) };
         cam := if pc := pre_cam { pc.* } else { self.camera_for(frame, *m) };
         cam_ptr : ?*MapCamera = if cam.active then *cam else null;
         shrine_probe_cfg := ShrineDrawConfig{
@@ -1539,7 +1608,7 @@ MapState :: struct {
         detailed_telem: bool = false,
     ) -> bool {
         spec := if ps := pre_spec { ps.* } else { self.resolve_layout(frame, safe, fold, reduce_motion) };
-        m := if pm := pre_m { pm.* } else { map_metrics_for_spec(spec, frame) };
+        m := if pm := pre_m { pm.* } else { map_metrics_for_spec(spec, frame, self.pan.x) };
         cam := if pc := pre_cam { pc.* } else { self.camera_for(frame, *m) };
         cam_ptr : ?*MapCamera = if cam.active then *cam else null;
         shrine_lit := session != null and session.all_cleared() and self.shrine_awaken.lit;
@@ -1979,7 +2048,7 @@ map_pioneer_live_screen_snapshot :: (
 ) -> PioneerScreenSnapshot {
     if map_state == null or frame.size.width <= 0.0 or frame.size.height <= 0.0 return .{};
     spec := map_state.resolve_layout(frame, safe, fold, reduce_motion);
-    m := map_metrics_for_spec(spec, frame);
+    m := map_metrics_for_spec(spec, frame, map_state.pan.x);
     s := spec.scale_s;
     cam := map_state.camera_for(frame, *m);
     cam_ptr : ?*MapCamera = if cam.active then *cam else null;
@@ -2027,7 +2096,7 @@ map_pioneer_live_screen_snapshot :: (
 
     anchors_map : [LEVEL_COUNT]Point;
     radii : [LEVEL_COUNT]f32;
-    map_node_anchors_for_spec(spec, frame, *anchors_map, *radii, session);
+    map_node_anchors_for_metrics(m, frame, *anchors_map, *radii, session);
     pts : [LEVEL_COUNT]Point;
     for i in 0..LEVEL_COUNT {
         pts[i] = Point{ x = anchors_map[i].x, y = anchors_map[i].y - map_state.scroll_y };
@@ -2055,13 +2124,13 @@ map_level_sparrows_screen_snapshots :: (
     for k in 0..3 { out_snaps.*[k] = .{}; }
     if map_state == null or count <= 0 or frame.size.width <= 0.0 or frame.size.height <= 0.0 return;
     spec := map_state.resolve_layout(frame, safe, fold, reduce_motion);
-    m := map_metrics_for_spec(spec, frame);
+    m := map_metrics_for_spec(spec, frame, map_state.pan.x);
     s := spec.scale_s;
     cam := map_state.camera_for(frame, *m);
     cam_ptr : ?*MapCamera = if cam.active then *cam else null;
     anchors_map : [LEVEL_COUNT]Point;
     radii : [LEVEL_COUNT]f32;
-    map_node_anchors_for_spec(spec, frame, *anchors_map, *radii, session);
+    map_node_anchors_for_metrics(m, frame, *anchors_map, *radii, session);
     pts : [LEVEL_COUNT]Point;
     for i in 0..LEVEL_COUNT {
         pts[i] = Point{ x = anchors_map[i].x, y = anchors_map[i].y - map_state.scroll_y };
@@ -2092,7 +2161,7 @@ map_pioneer_return_screen_target :: (
         return Point{ x = frame.midX(), y = frame.midY() };
     }
     spec := if ps := pre_spec { ps.* } else { map_state.resolve_layout(frame, safe, fold, reduce_motion) };
-    m := if pm := pre_m { pm.* } else { map_metrics_for_spec(spec, frame) };
+    m := if pm := pre_m { pm.* } else { map_metrics_for_spec(spec, frame, map_state.pan.x) };
     s := spec.scale_s;
     cam := if pc := pre_cam { pc.* } else { map_state.camera_for(frame, *m) };
     cam_ptr : ?*MapCamera = if cam.active then *cam else null;
@@ -2163,11 +2232,12 @@ MapMetrics :: struct {
     max_scroll: f32;
 }
 
-map_metrics_for_spec :: (spec: MapLayoutSpec, frame: Frame) -> MapMetrics {
+// `scroll_x` pans the map art and its nodes left by that many points.
+map_metrics_for_spec :: (spec: MapLayoutSpec, frame: Frame, scroll_x: f32) -> MapMetrics {
     plate_x := frame.origin.x + spec.plate_rect.origin.x;
     plate_w := spec.plate_rect.size.width;
     s := spec.scale_s;
-    path_cx := frame.origin.x + spec.plate_safe_cx;
+    path_cx := frame.origin.x + spec.plate_safe_cx - scroll_x;
     // Center 768px portrait trail corridor keeps exact 1:1 proportions across portrait, fold, and landscape;
     // the 2688px panorama (3.5x trail width) expands organically into wide viewports with zero horizontal stretch.
     trail_w := 402.0 * s * MAP_PORTRAIT_ZOOM;
@@ -2193,8 +2263,8 @@ map_metrics_for_spec :: (spec: MapLayoutSpec, frame: Frame) -> MapMetrics {
     }
 }
 
-private map_metrics :: (frame: Frame, safe: EdgeInsets = .{}, fold: FoldInfo = .{}) -> MapMetrics =>
-    map_metrics_for_spec(solve_map_layout(frame.size.width, frame.size.height, safe, fold), frame);
+private map_metrics :: (frame: Frame, scroll_x: f32, safe: EdgeInsets = .{}, fold: FoldInfo = .{}) -> MapMetrics =>
+    map_metrics_for_spec(solve_map_layout(frame.size.width, frame.size.height, safe, fold), frame, scroll_x);
 
 map_med_scale :: (frame: Frame, safe: EdgeInsets = .{}, fold: FoldInfo = .{}) -> f32 {
     if frame.size.width <= 0.0 or frame.size.height <= 0.0 return 1.0;
@@ -2381,16 +2451,18 @@ map_node_anchors_for_metrics :: (
 map_node_anchors_for_spec :: (
     spec: MapLayoutSpec,
     frame: Frame,
+    scroll_x: f32,
     out_anchors: *[LEVEL_COUNT]Point,
     out_radii: *[LEVEL_COUNT]f32,
     session: *Session = null,
 ) {
-    m := map_metrics_for_spec(spec, frame);
+    m := map_metrics_for_spec(spec, frame, scroll_x);
     map_node_anchors_for_metrics(m, frame, out_anchors, out_radii, session);
 }
 
 map_node_anchors_map :: (
     frame: Frame,
+    scroll_x: f32,
     out_anchors: *[LEVEL_COUNT]Point,
     out_radii: *[LEVEL_COUNT]f32,
     session: *Session = null,
@@ -2398,18 +2470,18 @@ map_node_anchors_map :: (
     fold: FoldInfo = .{},
 ) {
     spec := solve_map_layout(frame.size.width, frame.size.height, safe, fold);
-    map_node_anchors_for_spec(spec, frame, out_anchors, out_radii, session);
+    map_node_anchors_for_spec(spec, frame, scroll_x, out_anchors, out_radii, session);
 }
 
 map_level_node_screen_pos :: (
     lv: i64,
     frame: Frame,
-    scroll_y: f32,
+    scroll: Point,
     safe: EdgeInsets = .{},
     fold: FoldInfo = .{},
 ) -> Point {
-    m := map_metrics(frame, safe, fold);
-    node_screen_pos(lv, m, frame, scroll_y)
+    m := map_metrics(frame, scroll.x, safe, fold);
+    node_screen_pos(lv, m, frame, scroll.y)
 }
 
 map_compute_family_targets :: (
@@ -2432,7 +2504,7 @@ map_compute_family_targets :: (
     spec := if map_state != null
         then map_state.resolve_layout(frame, safe, fold, reduce_motion)
         else solve_map_layout(frame.size.width, frame.size.height, safe, fold);
-    m := map_metrics_for_spec(spec, frame);
+    m := map_metrics_for_spec(spec, frame, (if map_state != null then map_state.pan.x else 0.0));
     s := spec.scale_s;
     scroll_y := if map_state != null then map_state.scroll_y else 0.0;
     cam := if map_state != null then map_state.camera_for(frame, *m) else MapCamera{};
@@ -2443,7 +2515,7 @@ map_compute_family_targets :: (
 
     anchors_map : [LEVEL_COUNT]Point;
     radii : [LEVEL_COUNT]f32;
-    map_node_anchors_for_spec(spec, frame, *anchors_map, *radii, session);
+    map_node_anchors_for_metrics(m, frame, *anchors_map, *radii, session);
     pts : [LEVEL_COUNT]Point;
     for i in 0..LEVEL_COUNT {
         pts[i] = Point{ x = anchors_map[i].x, y = anchors_map[i].y - scroll_y };
@@ -2454,6 +2526,34 @@ map_compute_family_targets :: (
     fallback_sw := MapSwift{};
     sw_ptr := if map_state != null then *map_state.swift else *fallback_sw;
     map_swift_family_targets_for_input(sw_ptr, *swift_in, cam_ptr, out, *light)
+}
+
+// The river's mean offset from the trail center, in trail widths, over the map heights `v0..v1`.
+map_river_x_norm :: (v0: f32, v1: f32) -> f32 {
+    samples :: 8;
+    sum : f32 = 0.0;
+    for i in 0..samples {
+        v := math.lerp(v0, v1, ((i as f32) + 0.5) / (samples as f32));
+        sum += map_river_x_at(v);
+    }
+    sum / (samples as f32)
+}
+
+// The river's offset from the trail center at map height `v`, along the stones.
+map_river_x_at :: (v: f32) -> f32 {
+    first := MAP_NODE_NORMS[0];
+    last := MAP_NODE_NORMS[LEVEL_COUNT - 1];
+    if v >= first.y return first.x - 0.5;
+    if v <= last.y return last.x - 0.5;
+    for i in 0..(LEVEL_COUNT - 1) {
+        a := MAP_NODE_NORMS[i];
+        b := MAP_NODE_NORMS[i + 1];
+        if v <= a.y and v >= b.y {
+            t := (a.y - v) / math.max(1e-4, a.y - b.y);
+            return math.lerp(a.x, b.x, t) - 0.5;
+        }
+    }
+    0.0
 }
 
 private focus_scroll_for_metrics :: (level_id: i64, m: MapMetrics, frame: Frame) -> f32 {
@@ -3699,7 +3799,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
         if b.size.width <= 0.0 or b.size.height <= 0.0 return;
 
         spec := self.spec;
-        m_base := map_metrics_for_spec(spec, b);
+        m_base := map_metrics_for_spec(spec, b, (if self.map_state != null then self.map_state.pan.x else 0.0));
         plate_f := Frame.make(b.origin.x + spec.plate_rect.origin.x, b.origin.y, spec.plate_rect.size.width, b.size.height);
 
         zoom_active := false;
@@ -4654,7 +4754,7 @@ build_menu :: (
     }
 
     scroll_y := if map_state != null then map_state.scroll_y else 0.0;
-    m := map_metrics_for_spec(layout_spec, frame);
+    m := map_metrics_for_spec(layout_spec, frame, (if map_state != null then map_state.pan.x else 0.0));
     globes_ptr : *GlobeSim = null;
     if map_state != null { globes_ptr = *map_state.globes; }
 

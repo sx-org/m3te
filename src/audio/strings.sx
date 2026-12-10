@@ -1,0 +1,441 @@
+// A bank of plucked strings (Karplus-Strong waveguides) that renders inside
+// the audio callback as one synth voice of the std mixer.
+//
+// The control thread sends plucks and rests into a lock-free ring, and
+// `render` takes them at the start of its call. A string is keyed by
+// `(wire, note)`: a pluck of a key that sounds excites the same string
+// again, and a rest of the key damps it.
+//
+// The bank counts the frames that it rendered. It starts at mix frame 0 on
+// a bus that the mixer never pauses, so its count is the mix frame, and an
+// event can name the mix frame at which it starts.
+
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/audio/mixer.sx";
+
+STRING_VOICES :: 16;
+// One period of E2 fits up to an output rate of 84 kHz.
+STRING_RING :: 1024;
+private STRING_RING_MASK :: STRING_RING - 1;
+private STRING_EVENTS    :: 256;
+private STRING_PENDING   :: 64;
+
+private STRING_SEED_MIX   :u64: 0x6A09E667F3BCC909;
+private STRING_ATTACK_S   :f64: 0.0015;
+private STRING_DAMP_TAU_S :f64: 0.035;
+private STRING_DC_CUT_HZ  :f64: 18.0;
+private STRING_END_LEVEL  :f32: 0.00005;
+// The share of a sounding string's vibration that a new pluck of it keeps.
+private STRING_REPLUCK_KEEP :f32: 0.35;
+private STRING_OUT_GAIN   :f64: 0.16;
+
+StringKey :: struct {
+    wire: i64;
+    note: i64;
+}
+
+// When an event starts: a number of frames after the start of the render
+// call that takes it, or a mix frame. Each may have a fraction.
+StringTime :: enum {
+    after: f64;
+    at: f64;
+}
+
+StringPluck :: struct {
+    key: StringKey;
+    hz: f64;
+    // 0 is the softest pluck and 1 the hardest.
+    velocity: f32 = 0.75;
+    pan: f32 = 0.0;
+    time: StringTime = .after{ 0.0 };
+}
+
+private StringRest :: struct {
+    key: StringKey;
+    time: StringTime;
+}
+
+private StringEvent :: enum {
+    pluck: StringPluck;
+    rest: StringRest;
+    // Damps every string.
+    silence;
+}
+
+private Pending :: struct {
+    event: StringEvent;
+    at: f64;
+}
+
+// A peaking band of the body of the instrument (RBJ Audio EQ Cookbook).
+private BodyBand :: struct {
+    b0: f64 = 1.0;
+    b1: f64 = 0.0;
+    b2: f64 = 0.0;
+    a1: f64 = 0.0;
+    a2: f64 = 0.0;
+    z1: f64 = 0.0;
+    z2: f64 = 0.0;
+
+    init :: (hz: f64, q: f64, db: f64, rate: f64) -> BodyBand {
+        w := math.TAU * hz / rate;
+        a := math.pow(10.0, db / 40.0);
+        alpha := math.sin(w) / (2.0 * q);
+        a0 := 1.0 + alpha / a;
+        return .{
+            b0 = (1.0 + alpha * a) / a0,
+            b1 = -2.0 * math.cos(w) / a0,
+            b2 = (1.0 - alpha * a) / a0,
+            a1 = -2.0 * math.cos(w) / a0,
+            a2 = (1.0 - alpha / a) / a0,
+        };
+    }
+
+    step :: (self: *BodyBand, x: f64) -> f64 {
+        y := self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        return y;
+    }
+}
+
+private StringVoice :: struct {
+    key: StringKey = .{ wire = 0, note = 0 };
+    active: bool = false;
+    hz: f64 = 0.0;
+    ring: [STRING_RING]f32 = ---;
+    wr: i64 = 0;
+    // The loop: `m` frames of delay, a two-tap low-pass of weight `lp_b`
+    // and a first-order all-pass of coefficient `ap_c` for the fraction.
+    m: i64 = 2;
+    lp_b: f32 = 0.5;
+    ap_c: f32 = 0.0;
+    loop_gain: f32 = 0.99;
+    ap_x1: f32 = 0.0;
+    ap_y1: f32 = 0.0;
+    body1: BodyBand = .{};
+    body2: BodyBand = .{};
+    dc_x1: f64 = 0.0;
+    dc_y1: f64 = 0.0;
+    dc_r: f64 = 0.999;
+    attack: i64 = 0;
+    attack_frames: i64 = 1;
+    // The output lags the string by `frac` of a frame.
+    frac: f32 = 0.0;
+    prev: f32 = 0.0;
+    gain_l: f32 = 1.0;
+    gain_r: f32 = 1.0;
+    level: f32 = 0.0;
+    damped: bool = false;
+}
+
+StringBank :: struct {
+    events: mixer.Ring(StringEvent);
+    voices: []StringVoice;
+    pending: []Pending;
+    pending_count: i64 = 0;
+    // The noise and then the shape of a pluck.
+    excitation: []f64;
+    alloc: Allocator;
+    rate: i32 = 48000;
+    // The frames that the bank rendered: the mix frame of its next frame.
+    frame: u64 = 0;
+    sounding: atomic.Atomic(i64) = .{ value = 0 };
+    waiting: atomic.Atomic(i64) = .{ value = 0 };
+    dropped: atomic.Atomic(i64) = .{ value = 0 };
+
+    init :: () -> StringBank {
+        alloc := context.allocator;
+        bank := StringBank{
+            events = mixer.Ring(StringEvent).init(STRING_EVENTS),
+            voices = alloc.alloc(StringVoice, STRING_VOICES),
+            pending = alloc.alloc(Pending, STRING_PENDING),
+            excitation = alloc.alloc(f64, 2 * STRING_RING),
+            alloc = alloc,
+        };
+        for i in 0..STRING_VOICES { bank.voices[i] = StringVoice{}; }
+        return bank;
+    }
+
+    deinit :: (self: *StringBank) {
+        self.events.deinit();
+        self.alloc.free(self.voices);
+        self.alloc.free(self.pending);
+        self.alloc.free(self.excitation);
+    }
+
+    // Only the control thread calls the functions below, up to `take`.
+
+    // False when the event ring is full.
+    pluck :: (self: *StringBank, p: StringPluck) -> bool => self.events.push(.pluck{ ..p });
+
+    rest :: (self: *StringBank, key: StringKey, time: StringTime = .after{ 0.0 }) -> bool =>
+        self.events.push(.rest{ key = key, time = time });
+
+    silence :: (self: *StringBank) -> bool => self.events.push(.silence);
+
+    // Plucks `keys[k]` at `hz[k]`, `k * spacing` frames after the first.
+    strum :: (self: *StringBank, keys: []StringKey, hz: []f64, spacing: f64, velocity: f32 = 0.75, pan: f32 = 0.0) -> bool {
+        for k in 0..keys.len {
+            if !self.pluck(.{ key = keys[k], hz = hz[k], velocity = velocity, pan = pan, time = .after{ k as f64 * spacing } }) { return false; }
+        }
+        return true;
+    }
+
+    // The strings that sounded at the end of the last render call.
+    voices_sounding :: (self: *StringBank) -> i64 => self.sounding.load(.relaxed);
+
+    // The plucks and rests that waited for a later frame at the end of the
+    // last render call.
+    events_waiting :: (self: *StringBank) -> i64 => self.waiting.load(.relaxed);
+
+    // The plucks and rests that found no room among the waiting events.
+    events_dropped :: (self: *StringBank) -> i64 => self.dropped.load(.relaxed);
+
+    // Only the audio thread calls the functions below.
+
+    take :: (self: *StringBank) {
+        while true {
+            e := self.events.pop() ?? return;
+            t : StringTime = match e {
+                case .pluck: |p| p.time;
+                case .rest: |r| r.time;
+                case .silence: .after{ 0.0 };
+            };
+            at := match t {
+                case .after: |f| self.frame as f64 + (if f > 0.0 then f else 0.0);
+                case .at: |f| f;
+            };
+            if self.pending_count == self.pending.len {
+                self.dropped.fetchAdd(1, .relaxed);
+                continue;
+            }
+            self.pending[self.pending_count] = Pending{ event = e, at = at };
+            self.pending_count += 1;
+        }
+    }
+
+    // Fires each waiting event that starts at or before block frame `i`.
+    // Gives the block frame of the next event, or `n`.
+    fire :: (self: *StringBank, i: i64, n: i64) -> i64 {
+        next := n;
+        k : i64 = 0;
+        while k < self.pending_count {
+            p := self.pending[k];
+            local := p.at - self.frame as f64;
+            whole := math.floor(local) as i64;
+            if whole <= i {
+                frac := if whole == i then (local - whole as f64) as f32 else 0.0;
+                match p.event {
+                    case .pluck: |e| self.start(e, frac);
+                    case .rest: |e| self.damp(e.key);
+                    case .silence: {
+                        for vi in 0..self.voices.len {
+                            if self.voices[vi].active { self.damp_voice((*self.voices[vi]) as *StringVoice); }
+                        }
+                    }
+                }
+                self.pending_count -= 1;
+                self.pending[k] = self.pending[self.pending_count];
+                continue;
+            }
+            if whole < next { next = whole; }
+            k += 1;
+        }
+        return next;
+    }
+
+    find :: (self: *StringBank, key: StringKey) -> ?i64 {
+        for i in 0..self.voices.len {
+            v := self.voices[i];
+            if v.active and v.key.wire == key.wire and v.key.note == key.note { return i; }
+        }
+        return null;
+    }
+
+    damp :: (self: *StringBank, key: StringKey) {
+        i := self.find(key) ?? return;
+        self.damp_voice((*self.voices[i]) as *StringVoice);
+    }
+
+    damp_voice :: (self: *StringBank, v: *StringVoice) {
+        v.damped = true;
+        v.lp_b = 0.5;
+        v.loop_gain = math.exp(-1.0 / (v.hz * STRING_DAMP_TAU_S)) as f32;
+    }
+
+    start :: (self: *StringBank, p: StringPluck, frac: f32) {
+        if !(p.hz > 0.0) { return; }
+        index := self.find(p.key) ?? self.free_voice();
+        v := (*self.voices[index]) as *StringVoice;
+        keep := if v.active and v.key.wire == p.key.wire and v.key.note == p.key.note then STRING_REPLUCK_KEEP else 0.0;
+        if keep == 0.0 {
+            v.* = StringVoice{};
+            v.key = p.key;
+        }
+        self.tune(v, p.hz, p.velocity);
+        self.excite(v, p.hz, p.velocity, keep);
+        v.active = true;
+        v.damped = false;
+        v.frac = frac;
+        v.attack = 0;
+        g := mixer.panGains(p.pan);
+        dyn := 0.22 + 0.78 * math.pow(math.clamp(p.velocity as f64, 0.0, 1.0), 0.85);
+        v.gain_l = (g.l as f64 * STRING_OUT_GAIN * dyn) as f32;
+        v.gain_r = (g.r as f64 * STRING_OUT_GAIN * dyn) as f32;
+    }
+
+    // A free voice, or the quietest voice.
+    free_voice :: (self: *StringBank) -> i64 {
+        quiet : i64 = 0;
+        for i in 0..self.voices.len {
+            if !self.voices[i].active { return i; }
+            if self.voices[i].level < self.voices[quiet].level { quiet = i; }
+        }
+        return quiet;
+    }
+
+    // The loop of a string of `hz`: its delay, low-pass and all-pass add up
+    // to one period at `hz`.
+    tune :: (self: *StringBank, v: *StringVoice, hz: f64, velocity: f32) {
+        sr := self.rate as f64;
+        pull := math.clamp(velocity as f64, 0.0, 1.0);
+        w0 := math.TAU * hz / sr;
+        lp_b := 0.54 - 0.28 * pull;
+        delay_lp := math.atan2(lp_b * math.sin(w0), (1.0 - lp_b) + lp_b * math.cos(w0)) / w0;
+        d := math.clamp(sr / hz - delay_lp, 2.2, (STRING_RING - 4) as f64);
+        // The fraction stays in [0.2, 1.2), so that the all-pass pole stays
+        // at or below 0.67.
+        m := math.max(2 as i64, math.floor(d - 0.2) as i64);
+        delta := d - m as f64;
+        denom := math.sin(0.5 * (1.0 + delta) * w0);
+        ap_c := if math.abs(denom) > 1e-12 then math.sin(0.5 * (1.0 - delta) * w0) / denom else (1.0 - delta) / (1.0 + delta);
+        tau := (0.36 + 0.30 * pull) * math.pow(392.0 / math.clamp(hz, 120.0, 1600.0), 0.28);
+        lp_mag := math.sqrt(math.max(0.01, 1.0 - 2.0 * lp_b * (1.0 - lp_b) * (1.0 - math.cos(w0))));
+        v.hz = hz;
+        v.m = m;
+        v.lp_b = lp_b as f32;
+        v.ap_c = math.clamp(ap_c, -0.85, 0.85) as f32;
+        v.loop_gain = math.clamp(math.exp(-1.0 / (hz * tau)) / lp_mag, 0.982, 0.9988) as f32;
+        v.body1 = BodyBand.init(215.0, 2.6, 1.8, sr);
+        v.body2 = BodyBand.init(440.0, 2.2, 1.5, sr);
+        v.dc_r = math.clamp(1.0 - math.TAU * STRING_DC_CUT_HZ / sr, 0.9, 0.9999);
+        v.attack_frames = math.max(1 as i64, math.round(STRING_ATTACK_S * sr) as i64);
+    }
+
+    // Puts a pluck into the `m` frames that the loop reads next: a
+    // triangle at the pick point and comb-filtered noise, of RMS 1, on top
+    // of `keep` of what the string holds.
+    excite :: (self: *StringBank, v: *StringVoice, hz: f64, velocity: f32, keep: f32) {
+        sr := self.rate as f64;
+        pull := math.clamp(velocity as f64, 0.0, 1.0);
+        m := v.m;
+        exc := self.excitation[0..STRING_RING];
+        shape := self.excitation[STRING_RING..];
+        rng := (math.round(hz * 100.0) as u64) ^ STRING_SEED_MIX;
+        cut := math.min(1200.0 + 5800.0 * pull, 0.45 * sr);
+        alpha := 1.0 - math.exp(-math.TAU * cut / sr);
+        lp : f64 = 0.0;
+        for _ in 0..16 { lp += alpha * (noise(*rng) - lp); }
+        for i in 0..m {
+            lp += alpha * (noise(*rng) - lp);
+            exc[i] = lp;
+        }
+        pick := math.clamp(math.round((0.34 - 0.18 * pull) * m as f64) as i64, 1, m - 1);
+        mix := 0.30 + 0.45 * pull;
+        mean : f64 = 0.0;
+        for i in 0..m {
+            comb := exc[i] - exc[(i + m - pick) % m];
+            tri := (if i < pick then i as f64 / pick as f64 else (m - i) as f64 / (m - pick) as f64) - 0.5;
+            shape[i] = tri + mix * comb;
+            mean += shape[i];
+        }
+        mean /= m as f64;
+        sq : f64 = 0.0;
+        for i in 0..m {
+            shape[i] -= mean;
+            sq += shape[i] * shape[i];
+        }
+        rms := math.sqrt(sq / m as f64);
+        scale := if rms > 0.0 then 1.0 / rms else 0.0;
+        // The loop's first step reads the frame before the pluck.
+        if keep == 0.0 {
+            mem.zero(v.ring[..]);
+            v.wr = m;
+        }
+        for i in 0..m {
+            at := (v.wr - m + i) & STRING_RING_MASK;
+            old := if keep == 0.0 then 0.0 else v.ring[at] * keep;
+            v.ring[at] = old + (shape[i] * scale) as f32;
+        }
+    }
+
+    // Adds frames `from` up to `to` of each sounding string into `out`.
+    voice_frames :: (self: *StringBank, out: []f32, from: i64, to: i64) {
+        for vi in 0..self.voices.len {
+            v := (*self.voices[vi]) as *StringVoice;
+            if !v.active { continue; }
+            m := v.m;
+            b := v.lp_b;
+            g := v.loop_gain;
+            c := v.ap_c;
+            for i in from..to {
+                x_cur := v.ring[(v.wr - m) & STRING_RING_MASK];
+                x_prev := v.ring[(v.wr - m - 1) & STRING_RING_MASK];
+                lp := g * ((1.0 - b) * x_cur + b * x_prev);
+                ap := c * (lp - v.ap_y1) + v.ap_x1;
+                v.ap_x1 = lp;
+                v.ap_y1 = ap;
+                v.ring[v.wr & STRING_RING_MASK] = ap;
+                v.wr += 1;
+                y := v.body2.step(v.body1.step(ap as f64));
+                if v.attack < v.attack_frames {
+                    y *= 0.5 * (1.0 - math.cos(math.PI * v.attack as f64 / v.attack_frames as f64));
+                    v.attack += 1;
+                }
+                d := y - v.dc_x1 + v.dc_r * v.dc_y1;
+                v.dc_x1 = y;
+                v.dc_y1 = d;
+                s := d as f32;
+                o := s + (v.prev - s) * v.frac;
+                v.prev = s;
+                out[2 * i] += o * v.gain_l;
+                out[2 * i + 1] += o * v.gain_r;
+                a := if o < 0.0 then -o else o;
+                v.level = if a > v.level then a else v.level * 0.9995;
+            }
+            if v.attack >= v.attack_frames and v.level < STRING_END_LEVEL { v.active = false; }
+        }
+    }
+}
+
+impl mixer.Synth for StringBank {
+    render :: (self: *StringBank, out: []f32, rate: i32) -> bool {
+        self.rate = rate;
+        self.take();
+        n := out.len / 2;
+        i : i64 = 0;
+        while i < n {
+            next := self.fire(i, n);
+            self.voice_frames(out, i, next);
+            i = next;
+        }
+        self.frame += n as u64;
+        count : i64 = 0;
+        for k in 0..self.voices.len { if self.voices[k].active { count += 1; } }
+        self.sounding.store(count, .relaxed);
+        self.waiting.store(self.pending_count, .relaxed);
+        return true;
+    }
+}
+
+private noise :: (state: *u64) -> f64 {
+    s, _ := math.addOverflow(state.*, 0x9E3779B97F4A7C15 as u64);
+    state.* = s;
+    z1, _ := math.mulOverflow(s ^ (s >> 30), 0xBF58476D1CE4E5B9 as u64);
+    z2, _ := math.mulOverflow(z1 ^ (z1 >> 27), 0x94D049BB133111EB as u64);
+    z := z2 ^ (z2 >> 31);
+    return ((z >> 11) as f64) * (1.0 / 9007199254740992.0) * 2.0 - 1.0;
+}

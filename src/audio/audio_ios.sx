@@ -22,6 +22,7 @@ private IosAudioSession :: @ObjcClass("AVAudioSession", extends = NSObject) @ext
     setPreferredIOBufferDuration_error :: (self: *Self, duration: f64, outError: ?*void) -> BOOL;
     setActive_error                    :: (self: *Self, active: BOOL, outError: ?*void) -> BOOL;
     sampleRate                         :: (self: *Self) -> f64;
+    outputLatency                      :: (self: *Self) -> f64;
 }
 
 private IosAudioComponentDesc :: struct {
@@ -55,10 +56,16 @@ private IosAudioBufferList :: struct {
     buffers: [1]IosAudioBuffer;
 }
 
+// The head of CoreAudio's AudioTimeStamp.
+private IosTimeStamp :: struct {
+    sample_time: f64;
+    host_time: u64;
+}
+
 private IosAURenderCb :: (
     ref_con: ?*void,
     action_flags: *u32,
-    time_stamp: *void,
+    time_stamp: *IosTimeStamp,
     bus: u32,
     num_frames: u32,
     data: *IosAudioBufferList,
@@ -90,7 +97,7 @@ private AU_SCOPE_GLOBAL           :u32: 0;
 private AU_SCOPE_INPUT            :u32: 1;
 
 private IOS_PREFERRED_RATE        :f64: 48000.0;
-private IOS_IO_DUR_LOW_S          :f64: 0.020;
+private IOS_IO_DUR_LOW_S          :f64: 256.0 / IOS_PREFERRED_RATE;
 private IOS_IO_DUR_AMBIENT_S      :f64: 2048.0 / IOS_PREFERRED_RATE;
 private IOS_CHANNELS              :: 2;
 private IOS_MAX_FRAMES_SLICE      :u32: 4096;
@@ -101,17 +108,25 @@ private g_ios_au_idle      : bool = false; // the unit does not run in foregroun
 private g_ios_au_muted     : atomic.Atomic(i64) = .{ value = 0 };
 private g_ios_low_latency  : bool = false; // the IO buffer mode that the session asks for
 
+private MachTimebase :: struct {
+    numer: u32;
+    denom: u32;
+}
+
+private mach_timebase_info :: (info: *MachTimebase) -> i32 @extern();
+
+private g_ios_timebase : MachTimebase = .{ numer = 1, denom = 1 };
+
 private ios_au_render_cb :: (
     ref_con: ?*void,
     action_flags: *u32,
-    time_stamp: *void,
+    time_stamp: *IosTimeStamp,
     bus: u32,
     num_frames: u32,
     data: *IosAudioBufferList,
 ) -> i32 @abi(.c) {
     _ = ref_con;
     _ = action_flags;
-    _ = time_stamp;
     _ = bus;
     if data == null or data.count == 0 or num_frames == 0 return 0;
     buf := data.buffers[0];
@@ -130,7 +145,10 @@ private ios_au_render_cb :: (
         mem.zero(out);
         return 0;
     }
-    mix_into(out, frames, ch);
+    // The host time of the time stamp is the time at which the first frame
+    // of the buffer leaves the unit.
+    host := time_stamp.host_time * g_ios_timebase.numer as u64 / g_ios_timebase.denom as u64;
+    mix_into(out, frames, ch, host);
     0
 }
 
@@ -146,6 +164,14 @@ private ios_audio_session_activate :: () -> i32 {
     _ = sess.setPreferredIOBufferDuration_error(ios_io_buffer_duration(g_ios_low_latency), null);
     _ = sess.setActive_error(1, null);
     ios_audio_session_rate()
+}
+
+// The hardware output latency after the unit.
+private ios_audio_set_output_latency :: () {
+    pool := objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    lat := IosAudioSession.sharedInstance().outputLatency();
+    if lat >= 0.0 and lat < 1.0 { mixer_set_output_latency((lat * 1000000000.0) as u64); }
 }
 
 private ios_audio_session_rate :: () -> i32 {
@@ -227,12 +253,14 @@ private ios_au_open_unit :: (rate: i32) -> bool {
 private ios_au_start :: () -> bool {
     u := g_ios_au_unit ?? return false;
     mixer_set_output_rate(g_ios_au_rate);
+    ios_audio_set_output_latency();
     g_ios_au_muted.store(0, .release);
     if AudioOutputUnitStart(u) != 0 {
         g_ios_au_muted.store(1, .release);
         mx_log("[sx] audio: RemoteIO start failed");
         return false;
     }
+    mixer_refill_resume();
     true
 }
 
@@ -241,6 +269,7 @@ private ios_au_stop :: () {
     if u := g_ios_au_unit {
         _ = AudioOutputUnitStop(u);
     }
+    mixer_refill_pause();
 }
 
 // After an interruption the session can be inactive, and a start then fails, so the second
@@ -253,7 +282,8 @@ private ios_au_run :: (rate: i32) -> bool {
 
 ios_audio_init :: (low_latency: bool) -> bool {
     ios_audio_shutdown();
-    if !mixer_load_bank() return false;
+    if !mixer_load_bank(.worker) return false;
+    _ = mach_timebase_info(*g_ios_timebase);
     g_ios_low_latency = low_latency;
     rate := ios_audio_session_activate();
     if !ios_au_open_unit(rate) or !ios_au_start() {
@@ -296,6 +326,7 @@ ios_audio_set_low_latency :: (on: bool) {
     pool := objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     _ = IosAudioSession.sharedInstance().setPreferredIOBufferDuration_error(ios_io_buffer_duration(on), null);
+    ios_audio_set_output_latency();
 }
 
 // The session stays active, so a wake only starts the unit and the audio route does not pop.

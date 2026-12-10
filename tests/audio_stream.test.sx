@@ -1,0 +1,543 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/test.sx";
+@import "modules/std/audio/mixer.sx";
+@import "modules/std/audio/qoa.sx";
+@import "src/audio/audio.sx";
+@import "src/audio/audio_mixer.sx";
+@import "src/audio/strings.sx";
+
+private RATE :: 48000;
+private BLOCK :: 512;
+
+// A stereo QOA stage track of `frames` frames at 48 kHz: a sine of
+// `left_hz` on the left and one of `right_hz` on the right, at `amp`.
+private stage_track :: (left_hz: f64, right_hz: f64, amp: f64, frames: i64) -> string {
+    pcm := context.allocator.alloc(i16, frames * 2);
+    defer context.allocator.free(pcm);
+    for i in 0..frames {
+        t := i as f64 / RATE as f64;
+        pcm[2 * i] = (amp * math.sin(math.TAU * left_hz * t) * 32767.0) as i16;
+        pcm[2 * i + 1] = (amp * math.sin(math.TAU * right_hz * t) * 32767.0) as i16;
+    }
+    return qoa.encode(pcm, 2, RATE) catch { @panic("no QOA stream"); };
+}
+
+// Renders `frames` frames into `out` in blocks, with the game thread's tick
+// before each block.
+private render :: (out: []f32, frames: i64) {
+    done : i64 = 0;
+    while done < frames {
+        n := math.min(BLOCK, frames - done);
+        mixer_tick();
+        mix_into_f32(out[done * 2 .. (done + n) * 2], n, 2, 0);
+        done += n;
+    }
+}
+
+// The amplitude of the `hz` component of channel `ch` of interleaved
+// stereo `buf` over frames `start` up to `start + n`.
+private tone :: (buf: []f32, ch: i64, start: i64, n: i64, hz: f64) -> f64 {
+    w := math.TAU * hz / RATE as f64;
+    coeff := 2.0 * math.cos(w);
+    s1 : f64 = 0.0;
+    s2 : f64 = 0.0;
+    for i in 0..n {
+        s0 := buf[2 * (start + i) + ch] as f64 + coeff * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    power := s1 * s1 + s2 * s2 - coeff * s1 * s2;
+    return 2.0 * math.sqrt(math.max(power, 0.0)) / n as f64;
+}
+
+private rms :: (buf: []f32, ch: i64, start: i64, n: i64) -> f64 {
+    sum : f64 = 0.0;
+    for i in 0..n {
+        x := buf[2 * (start + i) + ch] as f64;
+        sum += x * x;
+    }
+    return math.sqrt(sum / n as f64);
+}
+
+private start_music :: () -> !test.TestError {
+    try test.expect(mixer_load_bank(.pump));
+    mixer_set_output_rate(RATE);
+    mixer_set_sfx_on(true);
+    mixer_set_music_volume(1.0);
+}
+
+@test("the 6 stage tracks stream in stereo, each from its own QOA stream") {
+    try start_music();
+    defer mixer_unload_bank();
+    tracks : [MUSIC_TRACK_COUNT]string = ---;
+    for k in 0..MUSIC_TRACK_COUNT {
+        tracks[k] = stage_track(300.0 + 100.0 * k as f64, 1500.0 + 200.0 * k as f64, 0.5, RATE);
+        mixer_set_stage_bytes(k as MusicTrack, tracks[k], null);
+    }
+    defer for k in 0..MUSIC_TRACK_COUNT { context.allocator.free(tracks[k]); };
+    out := context.allocator.alloc(f32, 2 * 4 * RATE);
+    defer context.allocator.free(out);
+
+    mixer_set_music_on(true);
+    for k in 0..MUSIC_TRACK_COUNT {
+        stage := k as MusicTrack;
+        mixer_set_music_track(stage);
+        try test.expect(mixer_music_lead() == stage);
+        render(out, 4 * RATE);
+        at := 4 * RATE - 9600;
+        left := 300.0 + 100.0 * k as f64;
+        right := 1500.0 + 200.0 * k as f64;
+        try test.expect(tone(out, 0, at, 9600, left) > 0.1);
+        try test.expect(tone(out, 1, at, 9600, right) > 0.1);
+        try test.expect(tone(out, 0, at, 9600, right) < 0.002);
+        try test.expect(tone(out, 1, at, 9600, left) < 0.002);
+        t := try test.expectNonNull(mixer_song_time(0));
+        try test.expectEqual(t.track, (k + 1) as u64);
+    }
+}
+
+@test("a stage change crossfades on the next downbeat with equal power") {
+    try start_music();
+    defer mixer_unload_bank();
+    // At 120 bpm in 4/4 a bar is 96000 frames.
+    tempo := mixer.Tempo{ bpm = 120.0 };
+    a := stage_track(200.0, 200.0, 0.5, RATE);
+    defer context.allocator.free(a);
+    b := stage_track(2000.0, 2000.0, 0.5, RATE);
+    defer context.allocator.free(b);
+    mixer_set_stage_bytes(.stage1, a, tempo);
+    mixer_set_stage_bytes(.stage2, b, tempo);
+    total := 96000 + 144000 + 24000;
+    out := context.allocator.alloc(f32, 2 * total);
+    defer context.allocator.free(out);
+
+    mixer_set_music_on(true);
+    render(out, 60000);
+    mixer_set_music_track(.stage2);
+    render(out[2 * 60000 ..], total - 60000);
+
+    // Stage 2 is silent up to the downbeat and sounds after it.
+    try test.expect(tone(out, 0, 96000 - 4800, 4800, 2000.0) < 0.0005);
+    try test.expect(tone(out, 0, 96000 + 9600, 4800, 2000.0) > 0.003);
+    // The power of the two tracks holds over the 3 s crossfade.
+    before := rms(out, 0, 96000 - 9600, 9600);
+    for w in 0..30 {
+        level := rms(out, 0, 96000 + w * 4800, 2400);
+        try test.expect(level > before * 0.84 and level < before * 1.19);
+    }
+    // After the crossfade stage 1 is gone.
+    try test.expect(tone(out, 0, total - 9600, 9600, 200.0) < 0.0005);
+}
+
+@test("a stage that plays again resumes 80 ms before the bar where it stopped") {
+    try start_music();
+    defer mixer_unload_bank();
+    tempo := mixer.Tempo{ bpm = 120.0 };
+    a := stage_track(200.0, 200.0, 0.5, RATE);
+    defer context.allocator.free(a);
+    b := stage_track(2000.0, 2000.0, 0.5, RATE);
+    defer context.allocator.free(b);
+    mixer_set_stage_bytes(.stage1, a, tempo);
+    mixer_set_stage_bytes(.stage2, b, tempo);
+    out := context.allocator.alloc(f32, 2 * 200000);
+    defer context.allocator.free(out);
+
+    mixer_set_music_on(true);
+    render(out, 150000);
+    // The crossfade to stage 2 starts on the downbeat at 192000, and stage
+    // 1 stops 144000 frames later, at song frame 336000.
+    mixer_set_music_track(.stage2);
+    render(out, 200000);
+    render(out, 200000);
+    mixer_set_music_track(.stage1);
+    render(out, BLOCK);
+    render(out, BLOCK);
+    t := try test.expectNonNull(mixer_song_time(0));
+    try test.expectEqual(t.track, 1);
+    // The bar of 336000 starts at 288000, and 80 ms is 3840 frames.
+    try test.expectEqual(t.frame, 284160.0);
+}
+
+@test("interactive strings hush the music by 12 dB more in the mid band than in the 9 dB broadband cut") {
+    try start_music();
+    defer mixer_unload_bank();
+    music := stage_track(1000.0, 100.0, 0.5, RATE);
+    defer context.allocator.free(music);
+    mixer_set_stage_bytes(.stage1, music, null);
+    out := context.allocator.alloc(f32, 2 * 3 * RATE);
+    defer context.allocator.free(out);
+
+    mixer_set_music_on(true);
+    render(out, RATE);
+    mid := tone(out, 0, RATE - 9600, 9600, 1000.0);
+    low := tone(out, 1, RATE - 9600, 9600, 100.0);
+    try test.expect(mixer_duck_depth() < 0.001);
+
+    for k in 0..10 {
+        try test.expect(mixer_pluck_string(.{ wire = k, note = 0 }, 440.0, 1.0));
+        render(out[2 * k * 4800 ..], 4800);
+    }
+    try test.expect(mixer_duck_depth() > 0.99);
+    hushed_mid := tone(out, 0, 48000 - 9600, 9600, 1000.0);
+    hushed_low := tone(out, 1, 48000 - 9600, 9600, 100.0);
+    mid_db := 20.0 * math.log10(hushed_mid / mid);
+    low_db := 20.0 * math.log10(hushed_low / low);
+    try test.expect(mid_db < -18.0 and mid_db > -23.0);
+    try test.expect(low_db < -9.0 and low_db > -13.0);
+
+    // The release of 0.9 s a time constant brings the music back.
+    for k in 0..10 { _ = mixer_rest_string(.{ wire = k, note = 0 }); }
+    render(out, 3 * RATE);
+    try test.expect(mixer_duck_depth() < 0.5);
+    render(out, 3 * RATE);
+    try test.expect(mixer_duck_depth() < 0.05);
+    try test.expect(tone(out, 0, 3 * RATE - 9600, 9600, 1000.0) > mid * 0.89);
+}
+
+// The frequency of the strongest period of mono `x` near `hz`: the peak of
+// the autocorrelation between 0.9 and 1.1 periods, refined by a parabola.
+private pitch :: (x: []f64, hz: f64) -> f64 {
+    period := RATE as f64 / hz;
+    lo := math.floor(period * 0.9) as i64;
+    hi := math.ceil(period * 1.1) as i64;
+    n := x.len - hi - 1;
+    corr := context.allocator.alloc(f64, hi + 2);
+    defer context.allocator.free(corr);
+    best := lo;
+    for lag in lo - 1 .. hi + 2 {
+        sum : f64 = 0.0;
+        for i in 0..n { sum += x[i] * x[i + lag]; }
+        corr[lag] = sum;
+    }
+    for lag in lo..hi + 1 {
+        if corr[lag] > corr[best] { best = lag; }
+    }
+    a := corr[best - 1];
+    b := corr[best];
+    c := corr[best + 1];
+    shift := 0.5 * (a - c) / (a - 2.0 * b + c);
+    return RATE as f64 / (best as f64 + shift);
+}
+
+// Renders `frames` frames of `bank` at 48 kHz into a zeroed stereo buffer.
+private bank_render :: (bank: *StringBank, frames: i64) -> []f32 {
+    out := context.allocator.alloc(f32, 2 * frames);
+    for i in 0..out.len { out[i] = 0.0; }
+    _ = bank.render(out, RATE);
+    return out;
+}
+
+@test("a string holds the concert pitch of its river note within 2 cents from E2 up") {
+    notes : [6]i64 : .[ 0, 3, 7, 10, 14, 21 ];
+    for note in notes {
+        hz := river_note_hz(note);
+        bank := StringBank.init();
+        defer bank.deinit();
+        try test.expect(bank.pluck(.{ key = .{ wire = 0, note = note }, hz = hz }));
+        out := bank_render(*bank, RATE);
+        defer context.allocator.free(out);
+        mono := context.allocator.alloc(f64, 24000);
+        defer context.allocator.free(mono);
+        for i in 0..mono.len { mono[i] = out[2 * (4800 + i)] as f64; }
+        got := pitch(mono, hz);
+        cents := 1200.0 * math.log2(got / hz);
+        try test.expect(math.abs(cents) < 2.0);
+    }
+}
+
+@test("river notes are the A minor scale at concert pitch from E2") {
+    try test.expect(math.abs(river_note_hz(0) - 82.40689) < 0.0001);
+    try test.expect(math.abs(river_note_hz(3) - 110.0) < 0.000001);
+    try test.expect(math.abs(river_note_hz(17) - 440.0) < 0.000001);
+    minor : [7]i64 : .[ 9, 11, 0, 2, 4, 5, 7 ];
+    for note in 0..28 {
+        midi := math.round(69.0 + 12.0 * math.log2(river_note_hz(note) / 440.0)) as i64;
+        in_key := false;
+        for pc in minor { if midi % 12 == pc { in_key = true; } }
+        try test.expect(in_key);
+    }
+}
+
+@test("a pluck of a sounding key excites the same string, and a rest damps it") {
+    bank := StringBank.init();
+    defer bank.deinit();
+    key := StringKey{ wire = 3, note = 7 };
+    hz := river_note_hz(7);
+    try test.expect(bank.pluck(.{ key = key, hz = hz }));
+    a := bank_render(*bank, 4800);
+    context.allocator.free(a);
+    try test.expectEqual(bank.voices_sounding(), 1);
+    try test.expect(bank.pluck(.{ key = key, hz = hz }));
+    b := bank_render(*bank, 4800);
+    context.allocator.free(b);
+    try test.expectEqual(bank.voices_sounding(), 1);
+    try test.expect(bank.pluck(.{ key = .{ wire = 4, note = 7 }, hz = hz }));
+    c := bank_render(*bank, 4800);
+    context.allocator.free(c);
+    try test.expectEqual(bank.voices_sounding(), 2);
+
+    free := StringBank.init();
+    defer free.deinit();
+    rested := StringBank.init();
+    defer rested.deinit();
+    for s in .[ *free, *rested ] {
+        try test.expect(s.pluck(.{ key = key, hz = hz }));
+        context.allocator.free(bank_render(s, 4800));
+    }
+    try test.expect(rested.rest(key));
+    ring := bank_render(*free, 9600);
+    defer context.allocator.free(ring);
+    damped := bank_render(*rested, 9600);
+    defer context.allocator.free(damped);
+    try test.expect(rms(damped, 0, 7200, 2400) < rms(ring, 0, 7200, 2400) * 0.01);
+    context.allocator.free(bank_render(*rested, 24000));
+    try test.expectEqual(rested.voices_sounding(), 0);
+}
+
+// Fills the stack under the caller's frame with NaN.
+private poison_stack :: () -> f32 {
+    junk : [16384]f32 = ---;
+    zero : f32 = 0.0;
+    for i in 0..junk.len { junk[i] = zero / zero; }
+    return junk[junk.len - 1];
+}
+
+@test("a fresh string starts from rest whatever the memory under its voice held") {
+    bank := StringBank.init();
+    defer bank.deinit();
+    out := context.allocator.alloc(f32, 2 * 4800);
+    defer context.allocator.free(out);
+    for i in 0..out.len { out[i] = 0.0; }
+    try test.expect(bank.pluck(.{ key = .{ wire = 0, note = 7 }, hz = river_note_hz(7) }));
+    _ = poison_stack();
+    _ = bank.render(out, RATE);
+    for x in out { try test.expect(math.isFinite(x)); }
+    try test.expectEqual(bank.voices_sounding(), 1);
+}
+
+@test("a strum starts each string at its fractional frame") {
+    keys : [3]StringKey = .[ .{ wire = 0, note = 10 }, .{ wire = 1, note = 12 }, .{ wire = 2, note = 14 } ];
+    hz : [3]f64 = .[ river_note_hz(10), river_note_hz(12), river_note_hz(14) ];
+    strum := StringBank.init();
+    defer strum.deinit();
+    try test.expect(strum.strum(keys[..], hz[..], 10.25));
+    mixed := bank_render(*strum, 4800);
+    defer context.allocator.free(mixed);
+
+    // Each string alone, and at no offset: the strum is their sum, each
+    // delayed by its offset with linear interpolation of the fraction.
+    offsets : [3]f64 = .[ 0.0, 10.25, 20.5 ];
+    sum := context.allocator.alloc(f32, 2 * 4800);
+    defer context.allocator.free(sum);
+    for i in 0..sum.len { sum[i] = 0.0; }
+    for k in 0..3 {
+        alone := StringBank.init();
+        defer alone.deinit();
+        try test.expect(alone.pluck(.{ key = keys[k], hz = hz[k] }));
+        ref := bank_render(*alone, 4800);
+        defer context.allocator.free(ref);
+        whole := math.floor(offsets[k]) as i64;
+        f := (offsets[k] - whole as f64) as f32;
+        for j in 0..4800 - whole {
+            cur := ref[2 * j];
+            prev := if j > 0 then ref[2 * (j - 1)] else 0.0;
+            sum[2 * (whole + j)] += cur + (prev - cur) * f;
+        }
+    }
+    for i in 0..4800 { try test.expect(math.abs(mixed[2 * i] - sum[2 * i]) < 0.00001); }
+}
+
+@test("the song time grows monotonically and lags by the output latency") {
+    try start_music();
+    defer mixer_unload_bank();
+    music := stage_track(200.0, 200.0, 0.5, RATE);
+    defer context.allocator.free(music);
+    mixer_set_stage_bytes(.stage1, music, null);
+    mixer_set_music_on(true);
+    out := context.allocator.alloc(f32, 2 * BLOCK);
+    defer context.allocator.free(out);
+    mixer_set_output_latency(20000000);
+
+    base : u64 = 5000000000;
+    period := BLOCK as u64 * 1000000000 / RATE as u64;
+    last : f64 = 0.0;
+    for k in 0..200 {
+        // Callbacks come early and late by up to 2 ms.
+        jitter := ((k * 7919) % 5) as u64 * 1000000;
+        host := base + k as u64 * period + jitter;
+        mixer_tick();
+        mix_into_f32(out, BLOCK, 2, host);
+        for q in 0..4 {
+            t := try test.expectNonNull(mixer_song_time(host + q as u64 * period / 4));
+            try test.expect(t.frame >= last);
+            last = t.frame;
+        }
+    }
+    // A query of the time at which the last block plays, plus the latency,
+    // gives the song frame of the start of that block.
+    host := base + 200 * period;
+    mixer_tick();
+    mix_into_f32(out, BLOCK, 2, host);
+    p := try test.expectNonNull(mixer_song_time(host + 20000000));
+    try test.expect(math.abs(p.frame - 200.0 * BLOCK as f64) < 1.0);
+}
+
+@test("a stone pull snaps to the next eighth of the bar, and a live pluck does not wait") {
+    try start_music();
+    defer mixer_unload_bank();
+    music := stage_track(200.0, 200.0, 0.5, RATE);
+    defer context.allocator.free(music);
+    mixer_set_stage_bytes(.stage1, music, mixer.Tempo{ bpm = 120.0 });
+    out := context.allocator.alloc(f32, 2 * 20000);
+    defer context.allocator.free(out);
+    try test.expect(mixer_grid_frame(8) == null);
+    mixer_set_music_on(true);
+    render(out, 20000);
+    render(out, BLOCK);
+    // An eighth of a 96000-frame bar is 12000 frames.
+    grid := try test.expectNonNull(mixer_grid_frame(8));
+    try test.expectEqual(grid, 24000.0);
+    try test.expect(math.abs(mixer_frames_until_ms(grid) as f64 - (24000.0 - (20000 + BLOCK) as f64) * 1000.0 / RATE as f64) < 0.0001);
+
+    try test.expect(mixer_pluck_string(.{ wire = 0, note = 14 }, river_note_hz(14), 1.0, 0.0, .at{ grid }));
+    render(out, 24000 - 20000 - BLOCK);
+    try test.expectEqual(mixer_strings_sounding(), 0);
+    render(out, BLOCK);
+    try test.expectEqual(mixer_strings_sounding(), 1);
+    try test.expect(mixer_pluck_string(.{ wire = 1, note = 15 }, river_note_hz(15), 1.0));
+    render(out, BLOCK);
+    try test.expectEqual(mixer_strings_sounding(), 2);
+}
+
+@test("a stone pull snaps to the first grid point at or after the frame that takes it, with output latency") {
+    try start_music();
+    defer mixer_unload_bank();
+    music := stage_track(200.0, 200.0, 0.5, RATE);
+    defer context.allocator.free(music);
+    mixer_set_stage_bytes(.stage1, music, mixer.Tempo{ bpm = 120.0 });
+    mixer_set_output_latency(40000000);
+    mixer_set_music_on(true);
+    out := context.allocator.alloc(f32, 2 * BLOCK);
+    defer context.allocator.free(out);
+    period := (BLOCK * 1000000000 / RATE) as u64;
+    base : u64 = 5000000000;
+    step := 12000.0;
+    done : i64 = 0;
+    for k in 0..400 {
+        host := base + k as u64 * period;
+        mixer_tick();
+        mix_into_f32(out, BLOCK, 2, host);
+        done += BLOCK;
+        grid := try test.expectNonNull(mixer_grid_frame(8));
+        // The latest mix frame at which a render call takes a command sent
+        // now.
+        take := (done + BLOCK) as f64;
+        try test.expect(grid >= take);
+        try test.expect(grid < take + step);
+        try test.expectEqual(grid, math.floor(grid / step) * step);
+    }
+}
+
+// One second of a sine of `hz` at 44.1 kHz, of amplitude 0.5.
+private pcm_tone :: (hz: f64) -> []f32 {
+    pcm := context.allocator.alloc(f32, 44100);
+    for i in 0..pcm.len { pcm[i] = (0.5 * math.sin(math.TAU * hz * i as f64 / 44100.0)) as f32; }
+    return pcm;
+}
+
+@test("a PCM clip stops with a fade on its own bus, and its buffer frees once its voice ends") {
+    try start_music();
+    defer mixer_unload_bank();
+    shrine := pcm_tone(1000.0);
+    defer context.allocator.free(shrine);
+    melodic := pcm_tone(3000.0);
+    defer context.allocator.free(melodic);
+    out := context.allocator.alloc(f32, 2 * 9600);
+    defer context.allocator.free(out);
+
+    try test.expect(mixer_play_pcm_ex(shrine, 1.0, 0.0, .shrine));
+    try test.expect(mixer_play_pcm_ex(melodic, 1.0, 0.0, .melodic));
+    render(out, 4800);
+    try test.expectEqual(mixer_active_pcm_voices(), 2);
+    mixer_stop_pcm_bus(.shrine);
+    render(out, 9600);
+    try test.expect(tone(out, 0, 4800, 4800, 1000.0) < 0.001);
+    try test.expect(tone(out, 0, 4800, 4800, 3000.0) > 0.4);
+    try test.expectEqual(mixer_active_pcm_voices(), 1);
+    for _ in 0..5 { render(out, 9600); }
+    try test.expectEqual(mixer_active_pcm_voices(), 0);
+}
+
+@test("a cue keeps its voice limit, and a stop fades out every voice of it") {
+    try start_music();
+    defer mixer_unload_bank();
+    out := context.allocator.alloc(f32, 2 * BLOCK);
+    defer context.allocator.free(out);
+    for _ in 0..3 {
+        mixer_play_cue_scaled(.disco);
+        render(out, BLOCK);
+    }
+    try test.expectEqual(mixer_active_voice_count(.disco), cue_max_voices(.disco));
+    try test.expect(!mixer_sfx_quiet());
+    mixer_stop_cue(.disco);
+    try test.expectEqual(mixer_active_voice_count(.disco), 0);
+    render(out, BLOCK);
+    try test.expect(mixer_sfx_quiet());
+}
+
+@test("the refill worker stops while the output stream pauses and runs again when it resumes") {
+    try test.expect(mixer_load_bank(.worker));
+    defer mixer_unload_bank();
+    try test.expect(mixer_refill_running());
+    mixer_refill_pause();
+    try test.expect(!mixer_refill_running());
+    mixer_refill_resume();
+    try test.expect(mixer_refill_running());
+
+    // The game thread's tick refills a pump bank.
+    try test.expect(mixer_load_bank(.pump));
+    mixer_refill_resume();
+    try test.expect(!mixer_refill_running());
+}
+
+@test("a pluck that waits for its mix frame keeps the SFX from being quiet until its string ends") {
+    try start_music();
+    defer mixer_unload_bank();
+    out := context.allocator.alloc(f32, 2 * BLOCK);
+    defer context.allocator.free(out);
+    render(out, BLOCK);
+    try test.expect(mixer_sfx_quiet());
+
+    key := StringKey{ wire = 0, note = 7 };
+    try test.expect(mixer_pluck_string(key, river_note_hz(7), 0.75, 0.0, .at{ 40000.0 }));
+    try test.expect(!mixer_sfx_quiet());
+    done : i64 = BLOCK;
+    while done + BLOCK <= 40000 {
+        render(out, BLOCK);
+        done += BLOCK;
+        try test.expectEqual(mixer_strings_sounding(), 0);
+        try test.expect(!mixer_sfx_quiet());
+    }
+    render(out, BLOCK);
+    try test.expectEqual(mixer_strings_sounding(), 1);
+    try test.expect(!mixer_sfx_quiet());
+
+    try test.expect(mixer_rest_string(key));
+    for _ in 0..100 { render(out, BLOCK); }
+    try test.expectEqual(mixer_strings_sounding(), 0);
+    try test.expect(mixer_sfx_quiet());
+}
+
+@test("the music stage changes only once the map position passes a stage border by the margin") {
+    tracker := MusicStageTracker{};
+    try test.expectEqual(tracker.update(0.5), .stage1);
+    try test.expectEqual(tracker.update(1.1), .stage1);
+    try test.expectEqual(tracker.update(1.2), .stage2);
+    try test.expectEqual(tracker.update(0.9), .stage2);
+    try test.expectEqual(tracker.update(0.8), .stage1);
+    try test.expectEqual(tracker.update(9.0), .stage6);
+    try test.expectEqual(music_stage_for_progress(1, false), .stage1);
+    try test.expectEqual(music_stage_for_progress(15, false), .stage5);
+    try test.expectEqual(music_stage_for_progress(15, true), .stage6);
+}

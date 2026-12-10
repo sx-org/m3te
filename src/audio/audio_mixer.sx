@@ -1,9 +1,13 @@
-// Shared audio cue table and software SFX/BGM mixer (Android, macOS, wasm).
+// The game's audio over the std mixer (modules/std/audio/mixer.sx): the cue
+// bank, synthesized clips, the string bank, the 6 map stage tracks, the
+// world hush and the song clock.
 //
-// Threading: the game thread only pushes cue IDs into the SPSC ring; the
-// platform audio callback is the sole owner of Voice state and the BGM cursor.
+// The game thread calls the `mixer_*` functions, and the platform audio
+// callback calls `mix_into`. The std mixer takes the game thread's commands
+// at the start of each render call.
 
 @import "modules/std.sx";
+@import "modules/std/math.sx";
 @import "synth.sx";
 
 AudioCue :: enum {
@@ -79,13 +83,43 @@ impl Default for AudioCue {
     default :: (self: *AudioCue) { self.* = .swap; }
 }
 
+// The music of the 6 map stages.
 MusicTrack :: enum {
-    atmosphere;
-    upbeat;
+    stage1;
+    stage2;
+    stage3;
+    stage4;
+    stage5;
+    stage6;
 }
 
 impl Default for MusicTrack {
-    default :: (self: *MusicTrack) { self.* = .atmosphere; }
+    default :: (self: *MusicTrack) { self.* = .stage1; }
+}
+
+MUSIC_TRACK_COUNT :: @typeInfo(MusicTrack).enum.fields.len;
+
+// The stage of the furthest unlocked level `frontier`, from 1: 3 levels a
+// stage over the 5 biomes, and the sixth stage once every level is cleared.
+music_stage_for_progress :: (frontier: i64, all_cleared: bool) -> MusicTrack {
+    if all_cleared return .stage6;
+    math.clamp((frontier - 1) / 3, 0 as i64, 4 as i64) as MusicTrack
+}
+
+// The stage of a position on the map, in stage widths from the start of
+// stage 1. The stage changes only once the position passes a border by
+// `margin`.
+MusicStageTracker :: struct {
+    stage: MusicTrack = .stage1;
+    margin: f32 = 0.15;
+
+    update :: (self: *MusicStageTracker, position: f32) -> MusicTrack {
+        cur := self.stage as i64;
+        if position < cur as f32 - self.margin or position >= (cur + 1) as f32 + self.margin {
+            self.stage = math.clamp(math.floor(position) as i64, 0 as i64, MUSIC_TRACK_COUNT - 1) as MusicTrack;
+        }
+        self.stage
+    }
 }
 
 AUDIO_CUE_COUNT :: @typeInfo(AudioCue).enum.fields.len;
@@ -173,12 +207,6 @@ impl Default for PcmBus {
     default :: (self: *PcmBus) { self.* = .melodic; }
 }
 
-MixerLoop :: enum {
-    silent;
-    bgm_only;
-    full;
-}
-
 cue_max_voices :: (cue: AudioCue) -> i64 => match cue {
     case .cadence_v:       1;
     case .cadence_i:       1;
@@ -237,7 +265,10 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     @import "modules/std/atomic.sx";
     @import "modules/std/endian.sx";
     @import "modules/std/math.sx";
-    @import "qoa.sx";
+    @import "modules/std/audio/mixer.sx";
+    @import "modules/std/audio/qoa.sx";
+    @import "modules/std/c.sx";
+    @import "strings.sx";
     inline if @host.os == .ios {
         @import "modules/ffi/objc.sx";
     }
@@ -265,10 +296,99 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         }
     }
 
-    private AudioClip :: struct {
-        raw:  []u8 = .[];
-        pcm:  []i16 = .[];
-        rate: i64 = MIXER_BASE_RATE;
+    // CLOCK_UPTIME_RAW counts the ticks of CoreAudio's host time.
+    private DARWIN_CLOCK_UPTIME_RAW :i32: 8;
+    private POSIX_CLOCK_MONOTONIC   :i32: 1;
+
+    // The host clock of the render calls and of the song time queries.
+    audio_now_ns :: () -> u64 {
+        ts : c.Timespec = .{};
+        inline if @host.os == .macos or @host.os == .ios {
+            _ = c.clock_gettime(DARWIN_CLOCK_UPTIME_RAW, *ts);
+        } else {
+            _ = c.clock_gettime(POSIX_CLOCK_MONOTONIC, *ts);
+        }
+        (ts.sec * 1000000000 + ts.nsec) as u64
+    }
+
+    // Who refills the stream rings: a worker thread, or `mixer_tick` on the
+    // game thread.
+    MixerRefill :: enum {
+        worker;
+        pump;
+    }
+
+    // A map stage's track and its beat grid.
+    MusicStage :: struct {
+        path: string;
+        tempo: ?mixer.Tempo = null;
+    }
+
+    MUSIC_STAGES : [MUSIC_TRACK_COUNT]MusicStage : .[
+        .{ path = "assets/audio/map-g-major-atmosphere.qoa" },
+        .{ path = "assets/audio/map-g-major-atmosphere.qoa" },
+        .{ path = "assets/audio/map-g-major-atmosphere.qoa" },
+        .{ path = "assets/audio/map-g-major-atmosphere.qoa" },
+        .{ path = "assets/audio/map-g-major-atmosphere.qoa" },
+        .{ path = "assets/audio/map-upbeat-g-major-flow.qoa" },
+    ];
+
+    MUSIC_XFADE_MS      :f64: 3000.0;
+    MUSIC_FIRST_FADE_MS :f64: 600.0;
+    MUSIC_PREROLL_MS    :f64: 80.0;
+    MIXER_RATE          :i32: 48000;
+
+    // The world hush: interactive strings and stones on the instrument bus
+    // cut the music by 12 dB from 250 Hz to 2 kHz and by 9 dB in all bands.
+    WORLD_HUSH : mixer.Duck : .{
+        source = mixer.instrument,
+        target = mixer.music,
+        attackMs = 25.0,
+        releaseMs = 900.0,
+        threshold = 0.08,
+        depthDb = -9.0,
+        midCutDb = -12.0,
+        // The geometric center of 250 Hz and 2 kHz, with the Q of that band.
+        midHz = 707.1,
+        midQ = 0.404,
+    };
+
+    private SFX_GAIN        :f32: 0.55;
+    private MUSIC_GAIN      :f32: 0.28;
+    private CUE_VOICES      :: 48;
+    private PCM_POOL_SLOTS  :: 28;
+    private PCM_SLOT_CAP    :: 132300;
+    private PCM_RATE        :i32: 44100;
+    private PCM_FADE_MS     :f64: 4.0;
+    private CUE_IDS         :: 8;
+    private MUSIC_FEEDS     :: 2;
+    private MUSIC_SLOTS     :: 3;
+    private MUSIC_ON_MS     :f64: 300.0;
+    // The string bank, the cord and the breath.
+    private SYNTH_VOICES    :: 3;
+    // The period of the refill worker. `endWorker` waits for the worker's
+    // sleep to end on the thread that pauses the output stream.
+    private REFILL_MS       :: 10;
+
+    // The WAV bytes of a cue and the clip over them.
+    private CueClip :: struct {
+        raw: []u8;
+        clip: mixer.Clip;
+    }
+
+    // A voice of a cue, and the mix frame at which it stops sounding: the
+    // std mixer plays it from `start`, the next render call or later, to the
+    // end of its clip or of its fade.
+    private CueVoice :: struct {
+        id: u64;
+        start: u64;
+        end: ?u64 = null;
+        stopping: bool = false;
+    }
+
+    private CueSlot :: struct {
+        slot: i64;
+        voice: CueVoice;
     }
 
     private WavInfo :: struct {
@@ -276,345 +396,172 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         rate: i64;
     }
 
-    private Voice :: struct {
-        active:       bool;
-        clip:         AudioCue = .swap;
-        pos_q16:      u64;
-        step_q16:     u64 = 65536;
-        delay_frames: i64;
-        start_frame:  i64;
-        atk_rem:      i64;
-        atk_total:    i64;
-        gain:         f32 = 1.0;
-        gain_l:       f32 = 1.0;
-        gain_r:       f32 = 1.0;
-        loop:         bool;
-    }
-
-    private FadeVoice :: struct {
-        active:     bool;
-        clip:       AudioCue = .swap;
-        pos_q16:    u64;
-        step_q16:   u64 = 65536;
-        gain:       f32;
-        gain_l:     f32;
-        gain_r:     f32;
-        fade_rem:   i64;
-        fade_total: i64;
-        loop:       bool;
-    }
-
-    private CueCmdKind :: enum {
-        play;
-        stop;
-        set_loop;
-    }
-
-    private CueCmd :: struct {
-        kind:     CueCmdKind = .play;
-        cue:      AudioCue = .swap;
-        gain:     f32 = 1.0;
-        pan:      f32 = 0.0;
-        delay_ms: f32 = 0.0;
-        fade_ms:  ?f32 = null;
-        loop:     bool = false;
-    }
-
-    private PCM_SLOT_FREE    :: 0;
-    private PCM_SLOT_QUEUED  :: 1;
-    private PCM_SLOT_PLAYING :: 2;
-
-    private PcmSlot :: struct {
-        buf:       []i16 = .[];
-        len:       i64;
-        gain_l:    f32 = 1.0;
-        gain_r:    f32 = 1.0;
-        bus:       PcmBus = .melodic;
-        bus_epoch: i64 = 0;
-        delay_ms:  f32 = 0.0;
-        state:     atomic.Atomic(i64) = .{ value = PCM_SLOT_FREE };
-    }
-
+    // The clip voice that reads a pool buffer from mix frame `start` up to
+    // `end`.
     private PcmVoice :: struct {
-        active:       bool;
-        slot:         i64;
-        pos_q16:      u64;
-        start_seq:    i64;
-        atk_rem:      i64;
-        atk_total:    i64;
-        delay_frames: i64;
+        id: u64;
+        start: u64;
+        end: u64;
+        stopping: bool = false;
+        bus: PcmBus;
     }
 
-    private TACTILE_DENSITY_LUT : [32]f32 : .[
-        1.0000000, 1.0000000, 1.0000000, 0.8944272, 0.8164966, 0.7559289, 0.7071068, 0.6666667,
-        0.6324555, 0.6030227, 0.5773503, 0.5547002, 0.5345225, 0.5163978, 0.5000000, 0.4850713,
-        0.4714045, 0.4588315, 0.4472136, 0.4364358, 0.4264014, 0.4170288, 0.4082483, 0.4000000,
-        0.3922323, 0.3849002, 0.3779645, 0.3713907, 0.3651484, 0.3592106, 0.3535534, 0.3481553,
-    ];
-
-    private MEL_DENSITY_LUT : [16]f32 : .[
-        1.0000000, 1.0000000, 1.0000000, 0.8770580, 0.7905694, 0.7254763, 0.6741999, 0.6324555,
-        0.5976143, 0.5679618, 0.5423261, 0.5198752, 0.5000000, 0.4822428, 0.4662524, 0.4517540,
-    ];
-
-    private PcmFadeVoice :: struct {
-        active:     bool;
-        slot:       i64;
-        pos_q16:    u64;
-        fade_rem:   i64;
-        fade_total: i64;
+    // A buffer of the pool of synthesized mono clips at 44.1 kHz.
+    private PcmSlot :: struct {
+        samples: []f32 = .[];
+        voice: ?PcmVoice = null;
     }
 
-    private MUSIC_TRACK_COUNT :: 2;
-    private MUSIC_XFADE_SEC   :f64: 0.6;
-    private MUSIC_TRACK_PATHS : [MUSIC_TRACK_COUNT]string : .[
-        "assets/audio/map-g-major-atmosphere.qoa",
-        "assets/audio/map-upbeat-g-major-flow.qoa",
-    ];
+    // The rubber-band cord: a G-major harmonic voice that follows the
+    // cord's tension.
+    private CordVoice :: struct {
+        state: CordStretchSynth = .{};
+        coeffs: CordStretchCoeffs = ---;
+        rate: i32 = 0;
+        hp_y: f32 = 0.0;
+        hp_alpha: f32 = 0.0;
+        pan: f32 = 0.0;
+        sounding: atomic.Atomic(u32) = .{ value = 0 };
+    }
 
-    private MAX_VOICES            :: 24;
-    private FADE_VOICES           :: 12;
-    private CUE_RING              :: 128;
-    private PCM_POOL_SLOTS        :: 28;
-    private PCM_FADE_VOICES       :: 12;
-    private PCM_RING_CAP          :: 32;
-    private PCM_SLOT_CAP          :: 132300;
-    private PCM_SHRINE_MAX_VOICES :: 6;
-    private PCM_FOLEY_MAX_VOICES  :: 3;
-    private BREATH_CHUNK_CAP      :: 256;
-    // Power-of-two capacity; sliding-window deque holds la + 1 entries (la <= 254).
-    private LIMITER_MAX_LOOKAHEAD :: 256;
-    private LIMITER_DQ_MASK       :: LIMITER_MAX_LOOKAHEAD - 1;
-    private SFX_GAIN              :f32: 0.55;
-    private MUSIC_GAIN            :f32: 0.28;
-    private FULL_SCALE            :f32: 32767.0;
-    private LIMITER_CEILING       :f32: 0.89 * FULL_SCALE;
-    private SAFETY_KNEE           :f32: 0.95 * FULL_SCALE;
-    private SAFETY_HEADROOM       :f32: (0.992 - 0.95) * FULL_SCALE;
-    private MIXER_BASE_RATE       :i64: 44100;
-    private MAX_ONSET_DELAY_MS    :i64: 110;
-    private VOICE_FADE_MS         :i64: 5;
-    private PCM_FADE_MS           :i64: 4;
-    private SHRINE_STEAL_FADE_MS  :i64: 18;
-    private FOLEY_STEAL_FADE_MS   :i64: 10;
-    private LIMITER_LOOKAHEAD_MS  :i64: 2;
+    impl mixer.Synth for CordVoice {
+        render :: (self: *CordVoice, out: []f32, rate: i32) -> bool {
+            if rate != self.rate {
+                self.rate = rate;
+                self.coeffs = cord_stretch_coeffs(rate as i64);
+                self.hp_alpha = (1.0 - math.exp(-math.TAU * 135.0 / rate as f64)) as f32;
+            }
+            t := (g_cord_tension_q16.load(.acquire) as f32) / 65536.0;
+            v := (g_cord_vel_q16.load(.acquire) as f32) / 65536.0;
+            g := (g_cord_gain_q16.load(.acquire) as f32) / 65536.0;
+            want_pan := (g_cord_pan_q16.load(.acquire) as f32) / 65536.0;
+            active := (t > 0.005 and g > 0.0001) or self.state.cur_gain > 0.00002;
+            self.sounding.store(if active then 1 else 0, .relaxed);
+            if !active {
+                self.hp_y = 0.0;
+                self.pan = want_pan;
+                return true;
+            }
+            n := out.len / 2;
+            for i in 0..n {
+                raw := synth_cord_stretch_sample(*self.state, t, v, g, self.coeffs);
+                self.hp_y += (raw - self.hp_y) * self.hp_alpha;
+                clean := raw - self.hp_y;
+                self.pan += (want_pan - self.pan) * 0.002;
+                pg := synth_pan_gains(self.pan);
+                out[2 * i] += clean * pg.left;
+                out[2 * i + 1] += clean * pg.right;
+            }
+            return true;
+        }
+    }
 
-    private g_clips                : [AUDIO_CUE_COUNT]AudioClip;
-    private g_cue_loop             : [AUDIO_CUE_COUNT]bool;
-    private g_voices               : [MAX_VOICES]Voice;
-    private g_fade_voices          : [FADE_VOICES]FadeVoice;
-    private g_mix_frame            : i64 = 0;
-    private g_mixer_sfx_was_on     : bool = true;
-    private g_cue_last_start_frame : [AUDIO_CUE_COUNT]?i64;
-    // A smoothed gain that rests at unity is held as its cut below 1.0 (gain = 1.0 - cut).
-    private g_density_cut          : f32 = 0.0;
-    private g_pcm_density_cut      : f32 = 0.0;
-    private g_duck_cut             : f32 = 0.0;
-    private g_yield_cut            : f32 = 0.0;
-    private g_mus_lp_y             : f32 = 0.0;
-    private g_cord_lp_y            : f32 = 0.0;
+    // The page breath: filtered air that follows the page's turn.
+    private BreathVoice :: struct {
+        filter: PageBreathFilter = .{};
+        chunk: [256]f32 = ---;
+        sounding: atomic.Atomic(u32) = .{ value = 0 };
+    }
 
-    private g_lim_buf_l            : [LIMITER_MAX_LOOKAHEAD]f32;
-    private g_lim_buf_r            : [LIMITER_MAX_LOOKAHEAD]f32;
-    private g_lim_pos              : i64 = 0;
-    private g_lim_delay            : i64 = 88;
-    private g_lim_rate             : i64 = MIXER_BASE_RATE;
-    private g_lim_rate_ready       : bool = false;
-    private g_lim_silent_frames    : i64 = LIMITER_MAX_LOOKAHEAD;
-    private g_density_alpha        : f32 = 0.0;
-    private g_duck_atk_alpha       : f32 = 0.0;
-    private g_duck_rel_alpha       : f32 = 0.0;
-    private g_yield_atk_alpha      : f32 = 0.0;
-    private g_yield_rel_alpha      : f32 = 0.0;
-    private g_mus_hp_alpha         : f32 = 0.0;
-    private g_cord_hp_alpha        : f32 = 0.0;
-    private g_lim_atk_alpha        : f32 = 0.0;
-    private g_lim_rel_alpha        : f32 = 0.0;
-    private g_cord_coeffs          : CordStretchCoeffs = .{};
-    private g_lim_cut              : f32 = 0.0;
-    // The BGM-only loop puts frames into the delay line but not into the lookahead deque.
-    // Each of those frames peaks at or below LIMITER_CEILING, and the limiter acts only on
-    // a window peak above it, so the deque can leave them out.
-    private g_lim_dq_val           : [LIMITER_MAX_LOOKAHEAD]f32;
-    private g_lim_dq_seq           : [LIMITER_MAX_LOOKAHEAD]i64;
-    private g_lim_dq_head          : i64 = 0;
-    private g_lim_dq_tail          : i64 = 0;
-    private g_lim_seq              : i64 = 0;
-    private g_mix_loop             : ?MixerLoop = null;
+    impl mixer.Synth for BreathVoice {
+        render :: (self: *BreathVoice, out: []f32, rate: i32) -> bool {
+            theta := (g_breath_theta_q16.load(.acquire) as f32) / 65536.0;
+            omega := (g_breath_omega_q16.load(.acquire) as f32) / 65536.0;
+            active := omega > 0.001 or self.filter.env > 0.00001;
+            self.sounding.store(if active then 1 else 0, .relaxed);
+            if !active return true;
+            n := out.len / 2;
+            done : i64 = 0;
+            while done < n {
+                k := math.min(n - done, self.chunk.len);
+                _ = synth_render_page_breath_chunk(theta, omega, *self.filter, rate as i64, self.chunk[0..k]);
+                for i in 0..k {
+                    out[2 * (done + i)] += self.chunk[i];
+                    out[2 * (done + i) + 1] += self.chunk[i];
+                }
+                done += k;
+            }
+            return true;
+        }
+    }
 
-    private g_cue_q           : [CUE_RING]CueCmd;
-    private g_cue_head        : atomic.Atomic(i64) = .{ value = 0 };
-    private g_cue_tail        : atomic.Atomic(i64) = .{ value = 0 };
-    private g_cue_stop_queued : [AUDIO_CUE_COUNT]bool; // game thread only
+    // A QOA track that starts again at its first frame when it ends. A
+    // seek past the end lands where the loop is at that frame.
+    private LoopSource :: struct {
+        decoder: *qoa.Decoder;
+        frames: u64;
+    }
 
-    private g_pcm_pool        : [PCM_POOL_SLOTS]PcmSlot;
-    private g_pcm_voices      : [PCM_MAX_VOICES]PcmVoice;
-    private g_pcm_fade_voices : [PCM_FADE_VOICES]PcmFadeVoice;
-    private g_pcm_seq         : i64 = 0;
-    private g_pcm_q           : [PCM_RING_CAP]i64;
-    private g_pcm_head        : atomic.Atomic(i64) = .{ value = 0 };
-    private g_pcm_tail        : atomic.Atomic(i64) = .{ value = 0 };
-    private g_pcm_bus_epoch   : [3]atomic.Atomic(i64) = .[
-        .{ value = 0 },
-        .{ value = 0 },
-        .{ value = 0 },
-    ];
+    impl mixer.StreamSource for LoopSource {
+        readFrames :: (self: *LoopSource, out: []f32) -> (?@int(63, .signed), !mixer.SourceError) {
+            if n := self.decoder.read(out) catch { raise .Read; } { return n; }
+            self.decoder.seek(0) catch { raise .Seek; };
+            return self.decoder.read(out) catch { raise .Read; };
+        }
+        seek :: (self: *LoopSource, frame: u64) -> !mixer.SourceError {
+            self.decoder.seek(frame % self.frames) catch { raise .Seek; };
+        }
+        sampleRate :: (self: *LoopSource) -> i32 => self.decoder.rate;
+        channels :: (self: *LoopSource) -> i32 => self.decoder.channels;
+    }
+
+    // The bytes and the decoder that one stream slot reads.
+    private Feed :: struct {
+        bytes: string;
+        owned: bool;
+        decoder: qoa.Decoder;
+        source: LoopSource;
+    }
+
+    private g_mixer        : ?*mixer.Mixer = null;
+    // A worker thread refills the stream rings while the output stream
+    // runs; else `mixer_tick` refills them.
+    private g_worker       : atomic.Atomic(bool) = .{ value = false };
+    // The mixer reads a clip by pointer while a voice of it plays, so each
+    // loaded clip has its own allocation.
+    private g_clips        : [AUDIO_CUE_COUNT]?*CueClip;
+    private g_cue_loop     : [AUDIO_CUE_COUNT]bool;
+    private g_cue_voices   : [AUDIO_CUE_COUNT][CUE_IDS]?CueVoice;
+    private g_pcm          : [PCM_POOL_SLOTS]PcmSlot;
+    // The clip over each pool buffer, set when the buffer plays.
+    private g_pcm_clips    : [PCM_POOL_SLOTS]mixer.Clip = ---;
+    private g_cord         : CordVoice = .{};
+    private g_breath       : BreathVoice = .{};
+    private g_strings      : StringBank = ---;
+    // A stream slot reads its feed's source by pointer, so each open feed
+    // has its own allocation.
+    private g_feeds        : [MUSIC_SLOTS][MUSIC_FEEDS]?*Feed;
+    private g_feed_next    : [MUSIC_SLOTS]i64;
+    // Borrowed stage bytes that take the place of a stage's asset.
+    private g_stage_bytes  : [MUSIC_TRACK_COUNT]?string;
+    private g_stage_tempo  : [MUSIC_TRACK_COUNT]?mixer.Tempo;
+    private g_music_lead   : ?MusicTrack = null;
+    private g_music_want   : atomic.Atomic(i64) = .{ value = 0 };
+
+    // The frames that the render entry mixed, the frames of its longest
+    // call, and the commands that the last finished render call took.
+    private g_mixed        : atomic.Atomic(u64) = .{ value = 0 };
+    private g_render_max   : atomic.Atomic(u64) = .{ value = 0 };
+    private g_wake_mixed   : atomic.Atomic(u64) = .{ value = 0 };
+    private g_sent         : atomic.Atomic(u64) = .{ value = 0 };
+    private g_taken        : atomic.Atomic(u64) = .{ value = 0 };
 
     private g_breath_theta_q16 : atomic.Atomic(i64) = .{ value = 0 };
     private g_breath_omega_q16 : atomic.Atomic(i64) = .{ value = 0 };
-    private g_breath_filter    : PageBreathFilter;
-    private g_breath_scratch   : [BREATH_CHUNK_CAP]f32;
-
     private g_cord_tension_q16 : atomic.Atomic(i64) = .{ value = 0 };
     private g_cord_vel_q16     : atomic.Atomic(i64) = .{ value = 0 };
     private g_cord_gain_q16    : atomic.Atomic(i64) = .{ value = 65536 };
     private g_cord_pan_q16     : atomic.Atomic(i64) = .{ value = 0 };
-    private g_cord_pan_cur     : f32 = 0.0;
-    private g_cord_voice       : CordStretchSynth = .{};
 
-    private g_sfx_vol_q16      : atomic.Atomic(i64) = .{ value = 65536 };
-    private g_music_vol_q16    : atomic.Atomic(i64) = .{ value = 65536 };
-    private g_sfx_vol_cur      : f32 = 1.0;
-
-    private g_music_tracks       : [MUSIC_TRACK_COUNT]AudioClip;
-    private g_music_phases       : [MUSIC_TRACK_COUNT]u64; // 16.16 fixed-point frame cursors
-    private g_music_source_rates : [MUSIC_TRACK_COUNT]atomic.Atomic(i64) = .[
-        .{ value = MIXER_BASE_RATE },
-        .{ value = MIXER_BASE_RATE },
-    ];
-    private g_music_track_want   : atomic.Atomic(i64) = .{ value = 0 };
-    private g_music_track_w      : [MUSIC_TRACK_COUNT]f32 = .[ 1.0, 0.0 ];
-    private g_music_gain         : f32 = 0.0;
-    private g_output_rate        : atomic.Atomic(i64) = .{ value = MIXER_BASE_RATE };
-    private g_music_duck_q16     : atomic.Atomic(i64) = .{ value = 65536 };
-    private g_music_on           : atomic.Atomic(i64) = .{ value = 0 };
-    private g_sfx_on             : atomic.Atomic(i64) = .{ value = 1 };
-    private g_clear_voices       : atomic.Atomic(i64) = .{ value = 0 };
-    private g_mixer_silent_frames : atomic.Atomic(i64) = .{ value = 0 };
-    private g_mixer_sfx_quiet     : atomic.Atomic(bool) = .{ value = true };
-
-    private reset_limiter_for_rate :: (rate: i64) {
-        mem.zero(g_lim_buf_l[..]);
-        mem.zero(g_lim_buf_r[..]);
-        mem.zero(g_lim_dq_val[..]);
-        mem.zero(g_lim_dq_seq[..]);
-        g_lim_pos = 0;
-        g_lim_delay = math.clamp((rate * LIMITER_LOOKAHEAD_MS) / 1000, 1, LIMITER_MAX_LOOKAHEAD - 2);
-        g_lim_rate = rate;
-        g_lim_rate_ready = true;
-        g_lim_silent_frames = g_lim_delay;
-        rf := math.max(rate, 1) as f64;
-        g_density_alpha = (1.0 - math.exp(-1.0 / (0.010 * rf))) as f32;
-        g_duck_atk_alpha = (1.0 - math.exp(-1.0 / (0.025 * rf))) as f32;
-        g_duck_rel_alpha = (1.0 - math.exp(-1.0 / (0.380 * rf))) as f32;
-        g_yield_atk_alpha = (1.0 - math.exp(-1.0 / (0.020 * rf))) as f32;
-        g_yield_rel_alpha = (1.0 - math.exp(-1.0 / (0.180 * rf))) as f32;
-        g_mus_hp_alpha = (1.0 - math.exp(-math.TAU * 175.0 / rf)) as f32;
-        g_cord_hp_alpha = (1.0 - math.exp(-math.TAU * 135.0 / rf)) as f32;
-        g_lim_atk_alpha = (1.0 - math.exp(-1.0 / (0.0004 * rf))) as f32;
-        g_lim_rel_alpha = (1.0 - math.exp(-1.0 / (0.095 * rf))) as f32;
-        g_cord_coeffs = cord_stretch_coeffs(rate);
-        g_lim_cut = 0.0;
-        g_mus_lp_y = 0.0;
-        g_cord_lp_y = 0.0;
-        g_lim_dq_head = 0;
-        g_lim_dq_tail = 0;
-        g_lim_seq = 0;
-    }
-
-    // An f32 gain under 1.0 moves in steps of 2^-24, so a one-pole release toward 1.0 stops
-    // where its step rounds to nothing (0.99946 for the 380 ms duck release at 48 kHz).
-    // A cut decays on, and a cut that leaves the gain at exactly 1.0 lands on 0.0.
-    private settle_cut :: (cut: f32, target: f32, alpha: f32) -> f32 {
-        next := cut + (target - cut) * alpha;
-        if 1.0 - next == 1.0 then 0.0 else next
-    }
-
-    private clear_onset_history :: () {
-        for *f in g_cue_last_start_frame { f.* = null; }
-    }
-
-    // Priority tiers: 3 = Hero, 2 = Combo, 1 = Burst, 0 = UI/Ambient.
-    private cue_priority :: (cue: AudioCue) -> i64 => match cue {
-        case .win:             3;
-        case .lose:            3;
-        case .disco:           3;
-        case .unlock:          3;
-        case .star1:           3;
-        case .star2:           3;
-        case .star3:           3;
-        case .cadence_v:       3;
-        case .cadence_i:       3;
-        case .foresight_bloom: 3;
-        case .summit_chord:    3;
-        case .finale_arp:      3;
-        case .seal_ignite:     3;
-        case .ladder1:         2;
-        case .ladder2:         2;
-        case .ladder3:         2;
-        case .ladder4:         2;
-        case .ladder5:         2;
-        case .ladder6:         2;
-        case .ladder7:         2;
-        case .ladder8:         2;
-        case .ladder9:         2;
-        case .ladder10:        2;
-        case .ladder11:        2;
-        case .ladder12:        2;
-        case .foresight_hum:   2;
-        case .special_create:  2;
-        case .bomb:            1;
-        case .rocket:          1;
-        case .seeker:          1;
-        case .match:           1;
-        case .ricochet1:       1;
-        case .ricochet2:       1;
-        case .ricochet3:       1;
-        case .ricochet4:       1;
-        case .ricochet5:       1;
-        case .dew_tick:        1;
-        case .dew_drop:        1;
-        case .clover_pluck:    1;
-        case .clover_breath:   1;
-        case .quartz_light:    1;
-        case .geode_crack1:    1;
-        case .geode_crack2:    1;
-        case .geode_crack3:    1;
-        case .geode_erupt:     1;
-        case .socket_g3:       1;
-        case .socket_d4:       1;
-        case .socket_b4:       1;
-        case .socket_g5:       1;
-        case .socket_d6:       1;
-        case .starline_weld:   1;
-        else:                  0;
-    };
-
-    private cue_min_gap_frames :: (cue: AudioCue, out_rate: i64) -> i64 => match cue {
-        case .globe_edge:     (out_rate * 65) / 1000;
-        case .med_pluck:      (out_rate * 42) / 1000;
-        case .globe_clink:    (out_rate * 38) / 1000;
-        case .ui_tap:         (out_rate * 30) / 1000;
-        case .select:         (out_rate * 30) / 1000;
-        case .bomb:           (out_rate * 381) / 10000;
-        case .rocket:         (out_rate * 381) / 10000;
-        case .seeker:         (out_rate * 381) / 10000;
-        case .special_create: (out_rate * 381) / 10000;
-        case .ladder1:        (out_rate * 381) / 10000;
-        case .ladder2:        (out_rate * 381) / 10000;
-        case .ladder3:        (out_rate * 381) / 10000;
-        case .ladder4:        (out_rate * 381) / 10000;
-        case .ladder5:        (out_rate * 381) / 10000;
-        case .ladder6:        (out_rate * 381) / 10000;
-        case .ladder7:        (out_rate * 381) / 10000;
-        case .ladder8:        (out_rate * 381) / 10000;
-        case .ladder9:        (out_rate * 381) / 10000;
-        case .ladder10:       (out_rate * 381) / 10000;
-        case .ladder11:       (out_rate * 381) / 10000;
-        case .ladder12:       (out_rate * 381) / 10000;
-        case .disco:          (out_rate * 381) / 10000;
-        else:                 (out_rate * 20) / 1000;
-    };
+    private g_sfx_vol      : f32 = 1.0;
+    private g_music_vol    : f32 = 1.0;
+    private g_music_duck   : f32 = 1.0;
+    // The bus gains that the mixer has.
+    private g_bus_music    : f32 = 1.0;
+    private g_bus_sfx      : f32 = 1.0;
+    private g_output_rate  : atomic.Atomic(i64) = .{ value = MIXER_RATE as i64 };
+    private g_music_on     : bool = false;
+    private g_sfx_on       : bool = true;
 
     // Walks RIFF WAVE chunks past the 12-byte header to read mono 16-bit PCM and sample rate.
     private wav_pcm :: (data: []u8) -> ?WavInfo {
@@ -645,26 +592,32 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         WavInfo{ pcm = pcm, rate = rate }
     }
 
-    private calc_step_q16 :: (src_rate: i64, out_rate: i64) -> u64 {
-        sr := (if src_rate > 0 then src_rate else MIXER_BASE_RATE) as u64;
-        or_u := (if out_rate > 0 then out_rate else MIXER_BASE_RATE) as u64;
-        step := ((sr << 16) + or_u - 1) / or_u;
-        if step == 0 then 1 else step
+    private free_clip :: (cue: AudioCue) {
+        c := g_clips[cue] ?? return;
+        context.allocator.free(c.raw);
+        context.allocator.free(c);
+        g_clips[cue] = null;
+    }
+
+    private set_clip :: (cue: AudioCue, raw: []u8, info: WavInfo) {
+        free_clip(cue);
+        g_clips[cue] = context.allocator.make(CueClip{
+            raw = raw,
+            clip = .{ pcm = .int16{ info.pcm }, channels = 1, rate = info.rate as i32, maxVoices = cue_max_voices(cue) },
+        });
     }
 
     private load_clip :: (cue: AudioCue) -> bool {
         data := assets.read(AUDIO_CUES[cue].asset_path) ?? return false;
-        // Keeps raw WAV bytes owned by the clip; pcm slices directly into raw.
         info := wav_pcm(data) ?? {
             context.allocator.free(data);
             return false;
         };
-        g_clips[cue].raw = data;
-        g_clips[cue].pcm = info.pcm;
-        g_clips[cue].rate = info.rate;
+        set_clip(cue, data, info);
         true
     }
 
+    // Takes the place of a cue's clip while no voice of the cue plays.
     mixer_load_wav_bytes :: (cue: AudioCue, wav_bytes: []u8) -> bool {
         owned := context.allocator.clone(wav_bytes);
         if owned.ptr == null return false;
@@ -672,115 +625,85 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
             context.allocator.free(owned);
             return false;
         };
-        if g_clips[cue].raw.len > 0 {
-            context.allocator.free(g_clips[cue].raw);
-        }
-        g_clips[cue].raw = owned;
-        g_clips[cue].pcm = info.pcm;
-        g_clips[cue].rate = info.rate;
+        set_clip(cue, owned, info);
         true
     }
 
-    mixer_clip_rate :: (cue: AudioCue) -> ?i64 =>
-        if g_clips[cue].pcm.len > 0 then g_clips[cue].rate else null;
-
-    private load_music_track :: (idx: i64) -> bool {
-        data := assets.read(MUSIC_TRACK_PATHS[idx]) ?? return false;
-        defer context.allocator.free(data);
-        decoded := qoa_decode(data) ?? return false;
-        if decoded.samples.len <= 0 or decoded.channels != 1 {
-            decoded.deinit();
-            return false;
-        }
-        g_music_tracks[idx].pcm = decoded.samples;
-        g_music_phases[idx] = 0;
-        src_rate := if decoded.sample_rate > 0 then (decoded.sample_rate as i64) else MIXER_BASE_RATE;
-        g_music_source_rates[idx].store(src_rate, .release);
-        true
+    mixer_clip_rate :: (cue: AudioCue) -> ?i64 {
+        c := g_clips[cue] ?? return null;
+        c.clip.rate as i64
     }
 
-    private load_music :: () -> bool {
-        ok0 := load_music_track(0);
-        ok1 := load_music_track(1);
-        ok0 or ok1
+    // Counts a command sent to the mixer, so that `mixer_sfx_quiet` waits
+    // for the render call that takes it.
+    private sent :: () { g_sent.fetchAdd(1, .release); }
+
+    // The latest mix frame at which a render call takes a command sent now:
+    // a render call that runs while the command is sent leaves it to the
+    // next call.
+    private take_frame :: () -> u64 => g_mixed.load(.acquire) + g_render_max.load(.acquire);
+
+    private free_feed :: (f: *Feed) {
+        f.decoder.deinit();
+        if f.owned { context.allocator.free(f.bytes); }
+        context.allocator.free(f);
+    }
+
+    private close_feed :: (s: i64, k: i64) {
+        f := g_feeds[s][k] ?? return;
+        free_feed(f);
+        g_feeds[s][k] = null;
     }
 
     mixer_unload_bank :: () {
-        mem.zero(g_voices[..]);
-        mem.zero(g_fade_voices[..]);
+        if m := g_mixer {
+            m.deinit();
+            g_mixer = null;
+            g_strings.deinit();
+            for *s in g_pcm { context.allocator.free(s.samples); }
+        }
+        for s in 0..MUSIC_SLOTS {
+            for k in 0..MUSIC_FEEDS { close_feed(s, k); }
+            g_feed_next[s] = 0;
+        }
+        for *s in g_pcm { s.* = PcmSlot{}; }
+        for c in 0..AUDIO_CUE_COUNT {
+            free_clip(c as AudioCue);
+            for k in 0..CUE_IDS { g_cue_voices[c][k] = null; }
+        }
         mem.zero(g_cue_loop[..]);
-        mem.zero(g_pcm_voices[..]);
-        mem.zero(g_pcm_fade_voices[..]);
-        g_pcm_seq = 0;
-        g_mix_frame = 0;
-        g_mixer_sfx_was_on = true;
-        clear_onset_history();
-        g_density_cut = 0.0;
-        g_pcm_density_cut = 0.0;
-        g_duck_cut = 0.0;
-        g_yield_cut = 0.0;
-        g_mus_lp_y = 0.0;
-        g_cord_lp_y = 0.0;
-        g_mix_loop = null;
-        g_output_rate.store(MIXER_BASE_RATE, .relaxed);
-        reset_limiter_for_rate(MIXER_BASE_RATE);
-        g_cue_head.store(0, .relaxed);
-        g_cue_tail.store(0, .relaxed);
-        mem.zero(g_cue_stop_queued[..]);
-        g_pcm_head.store(0, .relaxed);
-        g_pcm_tail.store(0, .relaxed);
-        for *ep in g_pcm_bus_epoch { ep.store(0, .relaxed); }
-        g_clear_voices.store(0, .relaxed);
-        g_mixer_silent_frames.store(0, .relaxed);
-        g_mixer_sfx_quiet.store(true, .relaxed);
-        g_music_duck_q16.store(65536, .relaxed);
-        g_sfx_vol_q16.store(65536, .relaxed);
-        g_music_vol_q16.store(65536, .relaxed);
-        g_sfx_vol_cur = 1.0;
+        for t in 0..MUSIC_TRACK_COUNT {
+            g_stage_bytes[t] = null;
+            g_stage_tempo[t] = null;
+        }
+        g_cord = CordVoice{};
+        g_breath = BreathVoice{};
+        g_music_lead = null;
+        g_music_want.store(0, .relaxed);
+        g_worker.store(false, .relaxed);
+        g_mixed.store(0, .relaxed);
+        g_render_max.store(0, .relaxed);
+        g_wake_mixed.store(0, .relaxed);
+        g_sent.store(0, .relaxed);
+        g_taken.store(0, .relaxed);
+        g_breath_theta_q16.store(0, .relaxed);
+        g_breath_omega_q16.store(0, .relaxed);
         g_cord_tension_q16.store(0, .relaxed);
         g_cord_vel_q16.store(0, .relaxed);
         g_cord_gain_q16.store(65536, .relaxed);
         g_cord_pan_q16.store(0, .relaxed);
-        g_cord_pan_cur = 0.0;
-        g_cord_voice = CordStretchSynth{};
-        g_breath_theta_q16.store(0, .relaxed);
-        g_breath_omega_q16.store(0, .relaxed);
-        g_breath_filter = PageBreathFilter{};
-        for *s in g_pcm_pool {
-            if s.buf.len > 0 {
-                context.allocator.free(s.buf);
-                s.buf = .[];
-            }
-            s.len = 0;
-            s.bus_epoch = 0;
-            s.delay_ms = 0.0;
-            s.state.store(PCM_SLOT_FREE, .relaxed);
-        }
-        for *c in g_clips {
-            if c.raw.len > 0 {
-                context.allocator.free(c.raw);
-                c.raw = .[];
-            }
-            c.pcm = .[];
-            c.rate = MIXER_BASE_RATE;
-        }
-        for t in 0..MUSIC_TRACK_COUNT {
-            if g_music_tracks[t].pcm.len > 0 {
-                context.allocator.free(g_music_tracks[t].pcm);
-                g_music_tracks[t].pcm = .[];
-            }
-            g_music_tracks[t].raw = .[];
-            g_music_phases[t] = 0;
-            g_music_source_rates[t].store(MIXER_BASE_RATE, .relaxed);
-        }
-        g_music_track_want.store(0, .relaxed);
-        g_music_track_w = .[ 1.0, 0.0 ];
-        g_music_gain = 0.0;
+        g_sfx_vol = 1.0;
+        g_music_vol = 1.0;
+        g_music_duck = 1.0;
+        g_bus_music = 1.0;
+        g_bus_sfx = 1.0;
+        g_output_rate.store(MIXER_RATE as i64, .relaxed);
+        g_music_on = false;
+        g_sfx_on = true;
     }
 
-    mixer_load_bank :: () -> bool {
+    mixer_load_bank :: (refill: MixerRefill) -> bool {
         mixer_unload_bank();
-
         n : i64 = 0;
         for i in 0..AUDIO_CUE_COUNT {
             if load_clip(i as AudioCue) { n += 1; }
@@ -790,115 +713,411 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
             mx_log("[sx] audio: bank load failed");
             return false;
         }
-        for *s in g_pcm_pool {
-            buf := context.allocator.alloc(i16, PCM_SLOT_CAP);
-            if buf.ptr != null {
-                s.buf = buf;
-            }
-            s.len = 0;
-            s.bus_epoch = 0;
-            s.delay_ms = 0.0;
-            s.state.store(PCM_SLOT_FREE, .relaxed);
+        m := mixer.Mixer.init(.{
+            rate = MIXER_RATE,
+            buses = 3,
+            streams = MUSIC_SLOTS,
+            voices = CUE_VOICES + PCM_POOL_SLOTS,
+            synths = SYNTH_VOICES,
+            commands = 512,
+            readAheadMs = 300,
+            preRollMs = MUSIC_PREROLL_MS,
+        }) catch {
+            mixer_unload_bank();
+            mx_log("[sx] audio: mixer init failed");
+            return false;
+        };
+        g_mixer = m;
+        g_strings = StringBank.init();
+        for *s in g_pcm { s.samples = context.allocator.alloc(f32, PCM_SLOT_CAP); }
+        // The string bank starts at mix frame 0, so its frame count is the
+        // mix frame: the instrument bus never pauses.
+        _ = m.playSynth(g_strings, mixer.instrument, 1.0, 0) catch { 0; };
+        _ = m.playSynth(g_cord, mixer.sfx, 1.0, 0) catch { 0; };
+        _ = m.playSynth(g_breath, mixer.sfx, 1.0, 0) catch { 0; };
+        m.setDucking(WORLD_HUSH) catch {};
+        m.setBusEnabled(mixer.music, false, 0.0) catch {};
+        apply_bus_gains();
+        if refill == .worker {
+            g_worker.store(true, .release);
+            mixer_refill_resume();
         }
         mx_log("[sx] audio: bank loaded");
-        if load_music() {
-            mx_log("[sx] audio: music loaded");
-        } else {
-            mx_log("[sx] audio: music load failed (BGM silent)");
-        }
         true
     }
 
+    // The output stream stops: the worker stops until the stream runs again.
+    mixer_refill_pause :: () {
+        m := g_mixer ?? return;
+        if g_worker.load(.acquire) { m.endWorker(); }
+    }
+
+    // The output stream runs. A worker that cannot start leaves the refill
+    // to `mixer_tick`.
+    mixer_refill_resume :: () {
+        m := g_mixer ?? return;
+        if !g_worker.load(.acquire) return;
+        m.startWorker(REFILL_MS) catch {
+            g_worker.store(false, .release);
+            mx_log("[sx] audio: refill worker start failed");
+        };
+    }
+
+    // Takes `bytes` and `tempo` for `track` in place of its asset. The bytes
+    // stay alive and unchanged until the bank unloads.
+    mixer_set_stage_bytes :: (track: MusicTrack, bytes: string, tempo: ?mixer.Tempo) {
+        g_stage_bytes[track] = bytes;
+        g_stage_tempo[track] = tempo;
+    }
+
+    private stage_tempo :: (track: MusicTrack) -> ?mixer.Tempo {
+        if g_stage_bytes[track] != null { return g_stage_tempo[track]; }
+        return MUSIC_STAGES[track].tempo;
+    }
+
+    // The first stage that streams the same asset as `track`: stages of one
+    // asset are one track to the mixer, so a change between them keeps the
+    // music where it is.
+    private stage_source :: (track: MusicTrack) -> MusicTrack {
+        if g_stage_bytes[track] != null return track;
+        for k in 0..MUSIC_TRACK_COUNT {
+            if g_stage_bytes[k] == null and MUSIC_STAGES[k].path == MUSIC_STAGES[track].path return k as MusicTrack;
+        }
+        track
+    }
+
+    private track_id :: (track: MusicTrack) -> u64 => (stage_source(track) as u64) + 1;
+
     mixer_set_output_rate :: (rate: i32) {
         if rate <= 0 return;
-        g_output_rate.store(math.clamp(rate as i64, 8000, 192000), .release);
+        r := math.clamp(rate as i64, 8000, 192000);
+        g_output_rate.store(r, .release);
+        if m := g_mixer {
+            m.setOutputRate(r as i32) catch {};
+            sent();
+        }
     }
 
-    mixer_output_rate :: () -> i64 {
-        r := g_output_rate.load(.acquire);
-        if r > 0 then r else MIXER_BASE_RATE
+    mixer_output_rate :: () -> i64 => g_output_rate.load(.acquire);
+
+    // The output delay after the host time that a backend gives a render call.
+    mixer_set_output_latency :: (ns: u64) {
+        if m := g_mixer { m.setOutputLatency(ns); }
     }
 
-    // Frames of exact digital silence mixed since the last audible or draining mix, queued sound, or reset.
-    mixer_silent_frames :: () -> i64 => g_mixer_silent_frames.load(.acquire);
-    mixer_reset_silence :: ()        => g_mixer_silent_frames.store(0, .release);
+    // The silent frames at the end of the output since the last reset.
+    mixer_silent_frames :: () -> i64 {
+        m := g_mixer ?? return 0;
+        since := (g_mixed.load(.acquire) - g_wake_mixed.load(.acquire)) as i64;
+        silent := m.silentFrames() as i64;
+        if silent < since then silent else since
+    }
 
-    // No SFX voice, fade, PCM clip, cord stretch or page breath sounded in the last mix, and no cue
-    // or PCM clip waits in a queue. The music does not count. The queues are read first: a mix
-    // clears the flag before it takes a queued sound.
-    mixer_sfx_quiet :: () -> bool =>
-        g_cue_tail.load(.acquire) == g_cue_head.load(.acquire)
-        and g_pcm_tail.load(.acquire) == g_pcm_head.load(.acquire)
-        and g_mixer_sfx_quiet.load(.acquire);
+    mixer_reset_silence :: () => g_wake_mixed.store(g_mixed.load(.acquire), .release);
 
-    // The loop the last mix_into with frames to mix took. Audio callback only.
-    mixer_last_loop :: () -> ?MixerLoop => g_mix_loop;
+    // No cue, clip, string, cord or breath sounded or waited to sound at the
+    // end of the last render call, and that call took every command sent
+    // before it. The music does not count.
+    mixer_sfx_quiet :: () -> bool {
+        m := g_mixer ?? return true;
+        if g_taken.load(.acquire) != g_sent.load(.acquire) return false;
+        if m.voicesPlaying() != 0 return false;
+        if g_strings.voices_sounding() != 0 or g_strings.events_waiting() != 0 return false;
+        g_cord.sounding.load(.relaxed) == 0 and g_breath.sounding.load(.relaxed) == 0
+    }
 
-    mixer_set_sfx_on   :: (on: bool) => g_sfx_on.store(if on then 1 else 0, .release);
-    mixer_set_music_on :: (on: bool) => g_music_on.store(if on then 1 else 0, .release);
-    mixer_clear_voices :: ()         => g_clear_voices.store(1, .release);
+    mixer_set_sfx_on :: (on: bool) {
+        g_sfx_on = on;
+        if !on { mixer_clear_voices(); }
+        apply_bus_gains();
+    }
 
+    mixer_set_music_on :: (on: bool) {
+        if on == g_music_on return;
+        g_music_on = on;
+        if m := g_mixer {
+            m.setBusEnabled(mixer.music, on, MUSIC_ON_MS) catch {};
+            sent();
+        }
+        if on { music_sync(); }
+    }
+
+    // Stops each cue voice, clip and string.
+    mixer_clear_voices :: () {
+        m := g_mixer ?? return;
+        for c in 0..AUDIO_CUE_COUNT { stop_cue_ids(m, c as AudioCue, 5.0); }
+        mixer_stop_pcm();
+        if g_strings.silence() { sent(); }
+    }
+
+    // The voice of `cue` in slot `k`, while it sounds at mix frame `now`.
+    private cue_voice :: (cue: AudioCue, k: i64, now: u64) -> ?CueVoice {
+        v := g_cue_voices[cue][k] ?? return null;
+        if end := v.end {
+            if end <= now return null;
+        }
+        v
+    }
+
+    // The voices of `cue` that play at the start of the next render call
+    // and do not fade out.
     mixer_active_voice_count :: (cue: AudioCue) -> i64 {
+        now := g_mixed.load(.acquire);
         n : i64 = 0;
-        for v in g_voices {
-            if v.active and v.clip == cue { n += 1; }
+        for k in 0..CUE_IDS {
+            v := cue_voice(cue, k, now) ?? continue;
+            if !v.stopping { n += 1; }
         }
         n
     }
 
     mixer_total_active_voices :: () -> i64 {
         n : i64 = 0;
-        for v in g_voices {
-            if v.active { n += 1; }
-        }
+        for c in 0..AUDIO_CUE_COUNT { n += mixer_active_voice_count(c as AudioCue); }
         n
     }
 
+    // The voice of pool buffer `s`, while it reads the buffer at mix frame
+    // `now` or later.
+    private pcm_voice :: (s: PcmSlot, now: u64) -> ?PcmVoice {
+        v := s.voice ?? return null;
+        if v.end <= now return null;
+        v
+    }
+
+    // The pool buffers that a clip voice reads at the start of the next
+    // render call or later.
     mixer_active_pcm_voices :: () -> i64 {
+        now := g_mixed.load(.acquire);
         n : i64 = 0;
-        for v in g_pcm_voices {
-            if v.active { n += 1; }
+        for *s in g_pcm {
+            if pcm_voice(s.*, now) != null { n += 1; }
         }
         n
     }
 
-    private mixer_finite_clamp :: (v: f32, lo: f32, hi: f32, fallback: f32) -> f32 =>
+    private finite_clamp :: (v: f32, lo: f32, hi: f32, fallback: f32) -> f32 =>
         if math.isFinite(v) then math.clamp(v, lo, hi) else fallback;
 
-    mixer_set_music_duck :: (duck_linear: f32) {
-        clamped := mixer_finite_clamp(duck_linear, 0.0 as f32, 1.0 as f32, 1.0 as f32);
-        g_music_duck_q16.store(math.round((clamped as f64) * 65536.0) as i64, .release);
+    // A gain moves over a ramp once the mixer renders, and at once before.
+    // Only a gain that changed goes to the mixer, so that a game thread that
+    // sets the same duck each frame does not fill the command ring while
+    // the stream pauses.
+    private apply_bus_gains :: () {
+        m := g_mixer ?? return;
+        ramp := if g_mixed.load(.acquire) == 0 then 0.0 else 1.0;
+        music := MUSIC_GAIN * g_music_vol * g_music_duck;
+        sfx := if g_sfx_on then g_sfx_vol else 0.0;
+        if g_bus_music != music {
+            g_bus_music = music;
+            m.setBusGain(mixer.music, music, 30.0 * ramp) catch {};
+            sent();
+        }
+        if g_bus_sfx != sfx {
+            g_bus_sfx = sfx;
+            m.setBusGain(mixer.sfx, sfx, 10.0 * ramp) catch {};
+            m.setBusGain(mixer.instrument, sfx, 10.0 * ramp) catch {};
+            sent();
+        }
     }
 
-    mixer_music_duck :: () -> f32 => (g_music_duck_q16.load(.acquire) as f32) / 65536.0;
+    mixer_set_music_duck :: (duck_linear: f32) {
+        g_music_duck = finite_clamp(duck_linear, 0.0, 1.0, 1.0);
+        apply_bus_gains();
+    }
+
+    mixer_music_duck :: () -> f32 => g_music_duck;
 
     mixer_set_sfx_volume :: (vol: f32) {
-        clamped := mixer_finite_clamp(vol, 0.0 as f32, 1.0 as f32, 0.0 as f32);
-        g_sfx_vol_q16.store(math.round((clamped as f64) * 65536.0) as i64, .release);
+        g_sfx_vol = finite_clamp(vol, 0.0, 1.0, 0.0);
+        apply_bus_gains();
     }
 
     mixer_set_music_volume :: (vol: f32) {
-        clamped := mixer_finite_clamp(vol, 0.0 as f32, 1.0 as f32, 0.0 as f32);
-        g_music_vol_q16.store(math.round((clamped as f64) * 65536.0) as i64, .release);
+        g_music_vol = finite_clamp(vol, 0.0, 1.0, 0.0);
+        apply_bus_gains();
     }
 
-    mixer_sfx_volume   :: () -> f32 => (g_sfx_vol_q16.load(.acquire) as f32) / 65536.0;
-    mixer_music_volume :: () -> f32 => (g_music_vol_q16.load(.acquire) as f32) / 65536.0;
+    mixer_sfx_volume   :: () -> f32 => g_sfx_vol;
+    mixer_music_volume :: () -> f32 => g_music_vol;
 
-    mixer_set_music_track :: (track: MusicTrack) {
-        g_music_track_want.store(track as i64, .release);
+    private fade_end :: (from: u64, fade_ms: f64) -> u64 =>
+        from + math.ceil(fade_ms * g_output_rate.load(.acquire) as f64 / 1000.0) as u64;
+
+    private stop_cue_ids :: (m: *mixer.Mixer, cue: AudioCue, fade_ms: f64) {
+        now := g_mixed.load(.acquire);
+        for k in 0..CUE_IDS {
+            v := cue_voice(cue, k, now) ?? continue;
+            m.stopVoice(v.id, fade_ms) catch {};
+            sent();
+            from := if v.start > now then v.start else now;
+            stop := fade_end(from, fade_ms);
+            if e := v.end {
+                if e < stop { stop = e; }
+            }
+            v.end = stop;
+            v.stopping = true;
+            g_cue_voices[cue][k] = v;
+        }
     }
 
-    mixer_music_track :: () -> MusicTrack {
-        raw := g_music_track_want.load(.acquire);
-        if raw == (MusicTrack.upbeat as i64) then .upbeat else .atmosphere
+    private play_cue :: (cue: AudioCue, gain: f32, pan: f32, delay_ms: f32) {
+        m := g_mixer ?? return;
+        if !g_sfx_on return;
+        c := g_clips[cue] ?? return;
+        now := g_mixed.load(.acquire);
+        rate := g_output_rate.load(.acquire) as f64;
+        start := now;
+        at : ?u64 = null;
+        d := finite_clamp(delay_ms, 0.0, 60000.0, 0.0);
+        if d > 0.0 {
+            start = now + ((d as f64) * rate / 1000.0) as u64;
+            at = start;
+        }
+        clip := *c.clip;
+        play := mixer.Play{
+            bus = mixer.sfx,
+            gain = SFX_GAIN * finite_clamp(gain, 0.0, 4.0, 0.0),
+            pan = finite_clamp(pan, -1.0, 1.0, 0.0),
+            loop = g_cue_loop[cue],
+            at = at,
+        };
+        id := m.playClip(clip, play) catch { return; };
+        sent();
+        // A voice past the clip's limit takes the place of the oldest voice
+        // of the clip, which fades out over 5 ms. The new voice takes a free
+        // slot, else the slot of the oldest voice.
+        free : ?i64 = null;
+        oldest : i64 = 0;
+        victim : ?CueSlot = null;
+        count : i64 = 0;
+        for k in 0..CUE_IDS {
+            v := cue_voice(cue, k, now) ?? {
+                free = k;
+                continue;
+            };
+            if o := cue_voice(cue, oldest, now) {
+                if v.id < o.id { oldest = k; }
+            } else {
+                oldest = k;
+            }
+            if v.stopping continue;
+            count += 1;
+            if vs := victim {
+                if v.id < vs.voice.id { victim = CueSlot{ slot = k, voice = v }; }
+            } else {
+                victim = CueSlot{ slot = k, voice = v };
+            }
+        }
+        if count >= clip.maxVoices {
+            if vs := victim {
+                v := vs.voice;
+                v.end = fade_end(now, 5.0);
+                v.stopping = true;
+                g_cue_voices[cue][vs.slot] = v;
+            }
+        }
+        slot := free ?? oldest;
+        frames := (clip.frames() as f64 * rate / clip.rate as f64) as u64;
+        g_cue_voices[cue][slot] = CueVoice{
+            id = id,
+            start = start,
+            end = if play.loop then null else start + frames,
+        };
     }
+
+    mixer_play_cue_scaled :: (cue: AudioCue, gain: f32 = 1.0, pan: f32 = 0.0) => play_cue(cue, gain, pan, 0.0);
+
+    mixer_play_cue_at :: (cue: AudioCue, gain: f32 = 1.0, pan: f32 = 0.0, delay_ms: f32 = 0.0) =>
+        play_cue(cue, gain, pan, delay_ms);
+
+    mixer_stop_cue :: (cue: AudioCue) {
+        m := g_mixer ?? return;
+        stop_cue_ids(m, cue, 5.0);
+    }
+
+    mixer_stop_cue_faded :: (cue: AudioCue, fade_ms: f32) {
+        m := g_mixer ?? return;
+        stop_cue_ids(m, cue, finite_clamp(fade_ms, 0.0, 60000.0, 0.0) as f64);
+    }
+
+    // Sets whether the next voices of `cue` loop.
+    mixer_set_cue_loop :: (cue: AudioCue, on: bool) { g_cue_loop[cue] = on; }
+
+    // Plays mono float PCM at 44.1 kHz with pan, bus and onset delay, from a
+    // copy in a free pool buffer.
+    mixer_play_pcm_ex :: (samples: []f32, gain: f32 = 1.0, pan: f32 = 0.0, bus: PcmBus = .melodic, delay_ms: f32 = 0.0) -> bool {
+        m := g_mixer ?? return false;
+        if !g_sfx_on or samples.len < 1 return false;
+        now := g_mixed.load(.acquire);
+        free : ?i64 = null;
+        for i in 0..PCM_POOL_SLOTS {
+            if pcm_voice(g_pcm[i], now) == null {
+                free = i;
+                break;
+            }
+        }
+        i := free ?? return false;
+        s := (*g_pcm[i]) as *PcmSlot;
+        n := math.min(samples.len, s.samples.len);
+        for k in 0..n { s.samples[k] = if math.isFinite(samples[k]) then samples[k] else 0.0; }
+        rate := g_output_rate.load(.acquire) as f64;
+        at : ?u64 = null;
+        d := finite_clamp(delay_ms, 0.0, 10000.0, 0.0);
+        if d > 0.0 { at = now + ((d as f64) * rate / 1000.0) as u64; }
+        g_pcm_clips[i] = mixer.Clip{ pcm = .float{ s.samples[0..n] }, channels = 1, rate = PCM_RATE, maxVoices = 1 };
+        play := mixer.Play{
+            bus = if bus == .melodic then mixer.instrument else mixer.sfx,
+            gain = finite_clamp(gain, 0.0, 2.0, 1.0),
+            pan = finite_clamp(pan, -1.0, 1.0, 0.0),
+            at = at,
+        };
+        id := m.playClip(*g_pcm_clips[i], play) catch { return false; };
+        sent();
+        start := take_frame();
+        if a := at {
+            if a > start { start = a; }
+        }
+        // The voice steps through the clip in floats, and can take one frame
+        // more than the clip's length at the output rate.
+        frames := math.ceil(n as f64 * rate / PCM_RATE as f64) as u64 + 1;
+        s.voice = PcmVoice{ id = id, start = start, end = start + frames, bus = bus };
+        mixer_reset_silence();
+        true
+    }
+
+    mixer_play_pcm :: (samples: []f32) -> bool => mixer_play_pcm_ex(samples, 1.0, 0.0, .melodic, 0.0);
+
+    // Fades out each clip voice of the pool, or those of `bus`.
+    private stop_pcm :: (bus: ?PcmBus) {
+        m := g_mixer ?? return;
+        now := g_mixed.load(.acquire);
+        for *s in g_pcm {
+            v := pcm_voice(s.*, now) ?? continue;
+            if v.stopping continue;
+            if b := bus {
+                if v.bus != b continue;
+            }
+            m.stopVoice(v.id, PCM_FADE_MS) catch { continue; };
+            sent();
+            from := take_frame();
+            if v.start > from { from = v.start; }
+            stop := fade_end(from, PCM_FADE_MS);
+            if stop < v.end { v.end = stop; }
+            v.stopping = true;
+            s.voice = v;
+        }
+    }
+
+    mixer_stop_pcm :: () => stop_pcm(null);
+
+    mixer_stop_pcm_bus :: (bus: PcmBus) => stop_pcm(bus);
 
     mixer_set_cord_stretch :: (tension: f32, pull_vel: f32, gain_scale: f32 = 1.0, pan: f32 = 0.0) {
-        t := mixer_finite_clamp(tension, 0.0 as f32, 1.0 as f32, 0.0 as f32);
-        v := mixer_finite_clamp(math.abs(pull_vel), 0.0 as f32, 1.0 as f32, 0.0 as f32);
-        g := mixer_finite_clamp(gain_scale, 0.0 as f32, 1.0 as f32, 0.0 as f32);
-        p := mixer_finite_clamp(pan, -1.0 as f32, 1.0 as f32, 0.0 as f32);
+        t := finite_clamp(tension, 0.0, 1.0, 0.0);
+        v := finite_clamp(math.abs(pull_vel), 0.0, 1.0, 0.0);
+        g := finite_clamp(gain_scale, 0.0, 1.0, 0.0);
+        p := finite_clamp(pan, -1.0, 1.0, 0.0);
         g_cord_tension_q16.store(math.round((t as f64) * 65536.0) as i64, .release);
         g_cord_vel_q16.store(math.round((v as f64) * 65536.0) as i64, .release);
         g_cord_gain_q16.store(math.round((g as f64) * 65536.0) as i64, .release);
@@ -906,1048 +1125,228 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     }
 
     mixer_set_page_breath :: (theta: f32, omega_abs: f32) {
-        t_c := mixer_finite_clamp(theta, 0.0 as f32, math.PI as f32, 0.0 as f32);
-        w_c := mixer_finite_clamp(math.abs(omega_abs), 0.0 as f32, 12.0 as f32, 0.0 as f32);
-        t_q := math.round((t_c as f64) * 65536.0) as i64;
-        w_q := math.round((w_c as f64) * 65536.0) as i64;
-        g_breath_theta_q16.store(t_q, .release);
-        g_breath_omega_q16.store(w_q, .release);
+        t := finite_clamp(theta, 0.0, math.PI as f32, 0.0);
+        w := finite_clamp(math.abs(omega_abs), 0.0, 12.0, 0.0);
+        g_breath_theta_q16.store(math.round((t as f64) * 65536.0) as i64, .release);
+        g_breath_omega_q16.store(math.round((w as f64) * 65536.0) as i64, .release);
     }
 
-    // Lock-free SPSC submission of synthesized mono float PCM at MIXER_BASE_RATE with pan, bus, and onset delay.
-    mixer_play_pcm_ex :: (samples: []f32, gain: f32 = 1.0, pan: f32 = 0.0, bus: PcmBus = .melodic, delay_ms: f32 = 0.0) -> bool {
-        if g_sfx_on.load(.acquire) == 0 or samples.len <= 0 return false;
-        free_slot : ?i64 = null;
-        for i in 0..PCM_POOL_SLOTS {
-            if g_pcm_pool[i].buf.len > 0 and g_pcm_pool[i].state.load(.acquire) == PCM_SLOT_FREE {
-                free_slot = i;
+    // Plucks the string of `key` at `hz`, at once or at `time`.
+    mixer_pluck_string :: (key: StringKey, hz: f64, velocity: f32 = 0.75, pan: f32 = 0.0, time: StringTime = .after{ 0.0 }) -> bool {
+        if g_mixer == null or !g_sfx_on return false;
+        ok := g_strings.pluck(.{ key = key, hz = hz, velocity = velocity, pan = finite_clamp(pan, -1.0, 1.0, 0.0), time = time });
+        if ok {
+            sent();
+            mixer_reset_silence();
+        }
+        ok
+    }
+
+    // Plucks `keys[k]` at `hz[k]` at once, each `spacing_ms` after the one
+    // before; the spacing may hold a fraction of a frame.
+    mixer_strum_strings :: (keys: []StringKey, hz: []f64, spacing_ms: f64, velocity: f32 = 0.75, pan: f32 = 0.0) -> bool {
+        if g_mixer == null or !g_sfx_on return false;
+        spacing := spacing_ms * g_output_rate.load(.acquire) as f64 / 1000.0;
+        ok := g_strings.strum(keys, hz, spacing, velocity, finite_clamp(pan, -1.0, 1.0, 0.0));
+        // A strum that finds the ring full still sent its first plucks.
+        sent();
+        if ok { mixer_reset_silence(); }
+        ok
+    }
+
+    // A finger rests on the string of `key` and damps it.
+    mixer_rest_string :: (key: StringKey) -> bool {
+        if g_mixer == null return false;
+        ok := g_strings.rest(key);
+        if ok { sent(); }
+        ok
+    }
+
+    mixer_strings_sounding :: () -> i64 {
+        if g_mixer == null return 0;
+        g_strings.voices_sounding()
+    }
+
+    mixer_set_music_track :: (track: MusicTrack) {
+        g_music_want.store(track as i64, .release);
+        music_sync();
+    }
+
+    mixer_music_track :: () -> MusicTrack => g_music_want.load(.acquire) as MusicTrack;
+
+    // The track that leads the music, once it started.
+    mixer_music_lead :: () -> ?MusicTrack => g_music_lead;
+
+    // The feed of `track`: its bytes and a decoder over them.
+    private open_feed :: (track: MusicTrack) -> ?*Feed {
+        bytes : string = "";
+        owned := false;
+        if b := g_stage_bytes[track] {
+            bytes = b;
+        } else {
+            data := assets.read(MUSIC_STAGES[track].path) ?? return null;
+            bytes = data;
+            owned = true;
+        }
+        decoder := qoa.Decoder.init(bytes) catch {
+            if owned { context.allocator.free(bytes); }
+            return null;
+        };
+        f := context.allocator.create(Feed);
+        f.bytes = bytes;
+        f.owned = owned;
+        f.decoder = decoder;
+        frames := f.decoder.length() catch {
+            free_feed(f);
+            return null;
+        };
+        // A track of no frames cannot loop.
+        if frames == 0 {
+            free_feed(f);
+            return null;
+        }
+        f.source = LoopSource{ decoder = *f.decoder, frames = frames };
+        f
+    }
+
+    // The frame at which `track` starts again: the start of the bar of its
+    // resume frame, less the pre-roll.
+    private resume_start :: (m: *mixer.Mixer, track: MusicTrack, rate: i32) -> mixer.Start {
+        r := m.resumeFrame(track_id(track)) ?? return .begin;
+        from := r as f64;
+        if tempo := stage_tempo(track) {
+            bar := rate as f64 * 60.0 / tempo.bpm * tempo.beatsPerBar as f64;
+            down := tempo.downbeat as f64;
+            if from > down { from = down + math.floor((from - down) / bar) * bar; }
+        }
+        from -= MUSIC_PREROLL_MS * rate as f64 / 1000.0;
+        return .frame{ if from > 0.0 then from as u64 else 0 };
+    }
+
+    // Starts the wanted track in a free stream slot: a crossfade on the
+    // next bar from the lead, or a fade-in. A track that finds no free slot
+    // waits for the next sync.
+    private music_sync :: () {
+        m := g_mixer ?? return;
+        if !g_music_on return;
+        want := g_music_want.load(.acquire) as MusicTrack;
+        if lead := g_music_lead {
+            if track_id(lead) == track_id(want) {
+                g_music_lead = want;
+                return;
+            }
+        }
+        slot : ?i64 = null;
+        for s in 0..MUSIC_SLOTS {
+            if m.isIdle(s) {
+                slot = s;
                 break;
             }
         }
-        slot_idx := free_slot ?? return false;
-        head := g_pcm_head.load(.relaxed);
-        next := (head + 1) % PCM_RING_CAP;
-        if next == g_pcm_tail.load(.acquire) return false;
-
-        n := math.min(samples.len, g_pcm_pool[slot_idx].buf.len);
-        for i in 0..n {
-            s := if math.isFinite(samples[i]) then samples[i] else 0.0;
-            scaled := math.clamp(s * FULL_SCALE, i16.min as f32, i16.max as f32);
-            g_pcm_pool[slot_idx].buf[i] = scaled as i16;
-        }
-        g_cl := mixer_finite_clamp(gain, 0.0 as f32, 2.0 as f32, 1.0 as f32);
-        pg := synth_pan_gains(mixer_finite_clamp(pan, -1.0 as f32, 1.0 as f32, 0.0 as f32));
-        g_pcm_pool[slot_idx].len = n;
-        g_pcm_pool[slot_idx].gain_l = g_cl * pg.left;
-        g_pcm_pool[slot_idx].gain_r = g_cl * pg.right;
-        g_pcm_pool[slot_idx].bus = bus;
-        g_pcm_pool[slot_idx].bus_epoch = g_pcm_bus_epoch[bus as i64].load(.relaxed);
-        g_pcm_pool[slot_idx].delay_ms = mixer_finite_clamp(delay_ms, 0.0 as f32, 10000.0 as f32, 0.0 as f32);
-        g_pcm_pool[slot_idx].state.store(PCM_SLOT_QUEUED, .release);
-        g_pcm_q[head] = slot_idx;
-        g_pcm_head.store(next, .release);
-        mixer_reset_silence();
-        true
-    }
-
-    mixer_play_pcm :: (samples: []f32) -> bool => mixer_play_pcm_ex(samples, 1.0, 0.0, .melodic, 0.0);
-
-    mixer_stop_pcm :: () {
-        for *ep in g_pcm_bus_epoch { _ = ep.fetchAdd(1, .acqRel); }
-    }
-
-    mixer_stop_pcm_bus :: (bus: PcmBus) {
-        _ = g_pcm_bus_epoch[bus as i64].fetchAdd(1, .acqRel);
-    }
-
-    private retire_voice_to_fade :: (v: *Voice, fade_frames: i64) {
-        if !v.active return;
-        pcm := g_clips[v.clip].pcm;
-        idx := (v.pos_q16 >> 16) as i64;
-        if v.delay_frames == 0 and v.pos_q16 > 0 and idx < pcm.len and fade_frames > 1 {
-            slot_opt : ?i64 = null;
-            quiet_slot : i64 = 0;
-            quiet_rem := g_fade_voices[0].fade_rem;
-            for fv, i in g_fade_voices, 0.. {
-                if !fv.active { slot_opt = i; break; }
-                if fv.fade_rem < quiet_rem {
-                    quiet_rem = fv.fade_rem;
-                    quiet_slot = i;
-                }
-            }
-            slot := slot_opt ?? quiet_slot;
-            g_fade_voices[slot] = .{
-                active     = true,
-                clip       = v.clip,
-                pos_q16    = v.pos_q16,
-                step_q16   = v.step_q16,
-                gain       = v.gain,
-                gain_l     = v.gain_l,
-                gain_r     = v.gain_r,
-                fade_rem   = fade_frames,
-                fade_total = fade_frames,
-                loop       = v.loop,
-            };
-        }
-        v.active = false;
-    }
-
-    private accent_voice :: (v: *Voice) {
-        if v.gain <= 0.0 return;
-        cap := math.max(v.gain, SFX_GAIN * 1.25);
-        new_g := math.min(v.gain * 1.12, cap);
-        ratio := new_g / v.gain;
-        v.gain = new_g;
-        v.gain_l *= ratio;
-        v.gain_r *= ratio;
-    }
-
-    private apply_cue_cmd :: (cmd: CueCmd, out_rate: i64, fade_frames: i64) {
-        match cmd.kind {
-            case .set_loop: {
-                g_cue_loop[cmd.cue] = cmd.loop;
-                for *v in g_voices {
-                    if v.active and v.clip == cmd.cue { v.loop = cmd.loop; }
-                }
-                return;
-            }
-            case .stop: {
-                stop_fade := fade_frames;
-                if fms_raw := cmd.fade_ms {
-                    fms := mixer_finite_clamp(fms_raw, 0.0 as f32, 60000.0 as f32, 0.0 as f32);
-                    stop_fade = if fms <= 0.0
-                        then 1
-                        else math.max(math.round((fms as f64) * (out_rate as f64) / 1000.0) as i64, 2);
-                }
-                for *v in g_voices {
-                    if v.active and v.clip == cmd.cue {
-                        retire_voice_to_fade(v, stop_fade);
-                    }
-                }
-                g_cue_last_start_frame[cmd.cue] = null;
-                return;
-            }
-            case .play: {}
-        }
-
-        if g_clips[cmd.cue].pcm.len == 0 return;
-
-        delay_ms := mixer_finite_clamp(cmd.delay_ms, 0.0 as f32, 60000.0 as f32, 0.0 as f32);
-        req_delay := if delay_ms > 0.0
-            then math.max(math.round((delay_ms as f64) * (out_rate as f64) / 1000.0) as i64, 0)
-            else 0;
-        req_frame := g_mix_frame + req_delay;
-        target_frame := req_frame;
-        if delay_ms <= 0.0 {
-            min_gap := cue_min_gap_frames(cmd.cue, out_rate);
-            if last := g_cue_last_start_frame[cmd.cue] {
-                earliest := last + min_gap;
-                if earliest > target_frame { target_frame = earliest; }
-            }
-        }
-        delay := target_frame - g_mix_frame;
-        stagger := target_frame - req_frame;
-        max_delay := (out_rate * MAX_ONSET_DELAY_MS) / 1000;
-
-        same_count : i64 = 0;
-        oldest_same : ?i64 = null;
-        oldest_same_start : i64 = 0;
-        latest_same_delayed : ?i64 = null;
-        latest_same_delayed_start : i64 = 0;
-        latest_same_any : ?i64 = null;
-        latest_same_any_start : i64 = 0;
-
-        for v, i in g_voices, 0.. {
-            if !v.active or v.clip != cmd.cue continue;
-            same_count += 1;
-            if oldest_same == null or v.start_frame < oldest_same_start {
-                oldest_same = i;
-                oldest_same_start = v.start_frame;
-            }
-            if latest_same_any == null or v.start_frame >= latest_same_any_start {
-                latest_same_any = i;
-                latest_same_any_start = v.start_frame;
-            }
-            if v.delay_frames > 0 {
-                if latest_same_delayed == null or v.start_frame >= latest_same_delayed_start {
-                    latest_same_delayed = i;
-                    latest_same_delayed_start = v.start_frame;
-                }
-            }
-        }
-
-        cue_cap := cue_max_voices(cmd.cue);
-        same_unplayed_full := false;
-        if same_count >= cue_cap {
-            if os := oldest_same {
-                if g_voices[os].pos_q16 == 0 { same_unplayed_full = true; }
-            }
-        }
-        if stagger > max_delay or same_unplayed_full {
-            if target_idx := latest_same_delayed {
-                accent_voice(*g_voices[target_idx]);
-            }
+        s := slot ?? return;
+        k := g_feed_next[s];
+        close_feed(s, k);
+        f := open_feed(want) ?? {
+            mx_log("[sx] audio: music stage load failed");
+            g_music_lead = want;
             return;
-        }
-
-        slot_opt : ?i64 = null;
-        stole_same := false;
-        if same_count >= cue_cap {
-            slot_opt = oldest_same;
-            stole_same = true;
-        } else {
-            free : ?i64 = null;
-            for v, i in g_voices, 0.. {
-                if !v.active { free = i; break; }
-            }
-            if f := free {
-                slot_opt = f;
-            } else {
-                new_prio := cue_priority(cmd.cue);
-                victim : ?i64 = null;
-                victim_prio : i64 = 0;
-                victim_start : i64 = 0;
-                for v, i in g_voices, 0.. {
-                    vp := cue_priority(v.clip);
-                    if vp > new_prio continue;
-                    if victim == null or vp < victim_prio or (vp == victim_prio and v.start_frame < victim_start) {
-                        victim = i;
-                        victim_prio = vp;
-                        victim_start = v.start_frame;
-                    }
-                }
-                slot_opt = victim;
-            }
-        }
-
-        slot := slot_opt ?? return;
-        if g_voices[slot].active {
-            retire_voice_to_fade(*g_voices[slot], fade_frames);
-        }
-
-        existing_same := if stole_same then same_count - 1 else same_count;
-        taper : f32 = 1.0 / (1.0 + 0.14 * (existing_same as f32));
-        g := mixer_finite_clamp(cmd.gain, 0.0 as f32, 4.0 as f32, 0.0 as f32) * taper;
-        pg := synth_pan_gains(mixer_finite_clamp(cmd.pan, -1.0 as f32, 1.0 as f32, 0.0 as f32));
-        v_step := calc_step_q16(g_clips[cmd.cue].rate, out_rate);
-        atk_n := math.max((out_rate * 1) / 1000, 16);
-        g_voices[slot] = .{
-            active       = true,
-            clip         = cmd.cue,
-            pos_q16      = 0,
-            step_q16     = v_step,
-            delay_frames = delay,
-            start_frame  = target_frame,
-            atk_rem      = atk_n,
-            atk_total    = atk_n,
-            gain         = SFX_GAIN * g,
-            gain_l       = SFX_GAIN * g * pg.left,
-            gain_r       = SFX_GAIN * g * pg.right,
-            loop         = g_cue_loop[cmd.cue],
         };
-        if prev := g_cue_last_start_frame[cmd.cue] {
-            if target_frame > prev { g_cue_last_start_frame[cmd.cue] = target_frame; }
-        } else {
-            g_cue_last_start_frame[cmd.cue] = target_frame;
-        }
-    }
-
-    // Fail-safe guard active only above 0.95 FS; bounded below 0.992 FS to prevent i16 clipping.
-    private safety_guard :: (x: f32) -> f32 {
-        ax := math.abs(x);
-        if ax <= SAFETY_KNEE return x;
-        excess := ax - SAFETY_KNEE;
-        mag := SAFETY_KNEE + (SAFETY_HEADROOM * excess) / (SAFETY_HEADROOM + excess);
-        if x < 0.0 then -mag else mag
-    }
-
-    private sample_pcm :: (pcm: []i16, pos_q16: u64, native_rate: bool, loop: bool = false) -> f32 {
-        idx0 := (pos_q16 >> 16) as i64;
-        if native_rate return pcm[idx0] as f32;
-        s0 := pcm[idx0] as f32;
-        s1 : f32 = if idx0 + 1 < pcm.len
-            then (pcm[idx0 + 1] as f32)
-            else (if loop then (pcm[0] as f32) else 0.0);
-        frac := ((pos_q16 & 0xFFFF) as f32) * (1.0 / 65536.0);
-        s0 + (s1 - s0) * frac
-    }
-
-    private retire_pcm_voice_to_fade :: (v: *PcmVoice, fade_frames: i64) {
-        if !v.active return;
-        si := v.slot;
-        plen := g_pcm_pool[si].len;
-        idx := (v.pos_q16 >> 16) as i64;
-        if v.delay_frames == 0 and v.pos_q16 > 0 and idx < plen and fade_frames > 1 {
-            slot_opt : ?i64 = null;
-            quiet_slot : i64 = 0;
-            quiet_rem := g_pcm_fade_voices[0].fade_rem;
-            for fv, i in g_pcm_fade_voices, 0.. {
-                if !fv.active { slot_opt = i; break; }
-                if fv.fade_rem < quiet_rem {
-                    quiet_rem = fv.fade_rem;
-                    quiet_slot = i;
-                }
-            }
-            slot := slot_opt ?? quiet_slot;
-            if g_pcm_fade_voices[slot].active {
-                g_pcm_pool[g_pcm_fade_voices[slot].slot].state.store(PCM_SLOT_FREE, .release);
-            }
-            g_pcm_fade_voices[slot] = .{
-                active     = true,
-                slot       = si,
-                pos_q16    = v.pos_q16,
-                fade_rem   = fade_frames,
-                fade_total = fade_frames,
-            };
-        } else {
-            g_pcm_pool[si].state.store(PCM_SLOT_FREE, .release);
-        }
-        v.delay_frames = 0;
-        v.active = false;
-    }
-
-    private activate_pcm_slot :: (slot_idx: i64, pcm_fade_frames: i64, out_rate: i64) {
-        bus := g_pcm_pool[slot_idx].bus;
-        if bus == .shrine or bus == .foley {
-            bus_cap := if bus == .shrine then PCM_SHRINE_MAX_VOICES else PCM_FOLEY_MAX_VOICES;
-            bus_fade := math.max((out_rate * (if bus == .shrine then SHRINE_STEAL_FADE_MS else FOLEY_STEAL_FADE_MS)) / 1000, pcm_fade_frames);
-            bus_n : i64 = 0;
-            oldest_snd : ?i64 = null;
-            oldest_snd_seq : i64 = 0;
-            oldest_any : ?i64 = null;
-            oldest_any_seq : i64 = 0;
-            for v, i in g_pcm_voices, 0.. {
-                if !v.active or g_pcm_pool[v.slot].bus != bus continue;
-                bus_n += 1;
-                if oldest_any == null or v.start_seq < oldest_any_seq {
-                    oldest_any = i;
-                    oldest_any_seq = v.start_seq;
-                }
-                if v.delay_frames == 0 and (oldest_snd == null or v.start_seq < oldest_snd_seq) {
-                    oldest_snd = i;
-                    oldest_snd_seq = v.start_seq;
-                }
-            }
-            if bus_n >= bus_cap {
-                victim : ?i64 = if oldest_snd != null then oldest_snd else oldest_any;
-                if oi := victim {
-                    retire_pcm_voice_to_fade(*g_pcm_voices[oi], bus_fade);
-                }
-            }
-        }
-
-        free_v : ?i64 = null;
-        oldest_snd : ?i64 = null;
-        oldest_snd_seq : i64 = 0;
-        oldest_any : i64 = 0;
-        oldest_any_seq := g_pcm_voices[0].start_seq;
-        for v, i in g_pcm_voices, 0.. {
-            if !v.active { free_v = i; break; }
-            if v.start_seq < oldest_any_seq {
-                oldest_any_seq = v.start_seq;
-                oldest_any = i;
-            }
-            if v.delay_frames == 0 and (oldest_snd == null or v.start_seq < oldest_snd_seq) {
-                oldest_snd = i;
-                oldest_snd_seq = v.start_seq;
-            }
-        }
-        vi := free_v ?? {
-            steal_i := oldest_snd ?? oldest_any;
-            retire_pcm_voice_to_fade(*g_pcm_voices[steal_i], pcm_fade_frames);
-            steal_i
-        };
-        g_pcm_pool[slot_idx].state.store(PCM_SLOT_PLAYING, .release);
-        g_pcm_seq += 1;
-        atk_n := math.max((out_rate * 15) / 10000, 16);
-        dms := mixer_finite_clamp(g_pcm_pool[slot_idx].delay_ms, 0.0 as f32, 10000.0 as f32, 0.0 as f32);
-        delay_frames := if dms > 0.0
-            then math.max(math.round((dms as f64) * (out_rate as f64) / 1000.0) as i64, 0)
-            else 0;
-        g_pcm_voices[vi] = .{
-            active       = true,
-            slot         = slot_idx,
-            pos_q16      = 0,
-            start_seq    = g_pcm_seq,
-            atk_rem      = atk_n,
-            atk_total    = atk_n,
-            delay_frames = delay_frames,
-        };
-    }
-
-    // Drains the SPSC cue ring and mixes BGM + active voices into `out`. Audio callback only.
-    mix_into :: (out: []i16, frames: i64, ch: i64) {
-        out_rate := g_output_rate.load(.acquire);
-        if out_rate <= 0 { out_rate = MIXER_BASE_RATE; }
-        if !g_lim_rate_ready or out_rate != g_lim_rate {
-            reset_limiter_for_rate(out_rate);
-        }
-        fade_frames := math.max((out_rate * VOICE_FADE_MS) / 1000, 2);
-        pcm_fade_frames := math.max((out_rate * PCM_FADE_MS) / 1000, 2);
-
-        clear_all := g_clear_voices.swap(0, .acqRel) != 0;
-        sfx_on := g_sfx_on.load(.acquire) != 0;
-
-        if clear_all {
-            for *v in g_voices { retire_voice_to_fade(v, fade_frames); }
-            clear_onset_history();
-            g_music_gain = 0.0;
-        }
-        head := g_cue_head.load(.acquire);
-        tail := g_cue_tail.load(.relaxed);
-        if tail != head { g_mixer_sfx_quiet.store(false, .release); }
-        if !sfx_on {
-            while tail != head {
-                cmd := g_cue_q[tail];
-                if cmd.kind == .set_loop {
-                    g_cue_loop[cmd.cue] = cmd.loop;
-                }
-                tail = (tail + 1) % CUE_RING;
-            }
-            g_cue_tail.store(tail, .release);
-            if g_mixer_sfx_was_on {
-                for *v in g_voices { retire_voice_to_fade(v, fade_frames); }
-                clear_onset_history();
-                g_mixer_sfx_was_on = false;
-            }
-        } else {
-            g_mixer_sfx_was_on = true;
-            while tail != head {
-                apply_cue_cmd(g_cue_q[tail], out_rate, fade_frames);
-                tail = (tail + 1) % CUE_RING;
-            }
-            g_cue_tail.store(tail, .release);
-        }
-
-        pcm_head := g_pcm_head.load(.acquire);
-        pcm_tail := g_pcm_tail.load(.relaxed);
-        if pcm_tail != pcm_head { g_mixer_sfx_quiet.store(false, .release); }
-        bus_ep : [3]i64 = .[
-            g_pcm_bus_epoch[0].load(.acquire),
-            g_pcm_bus_epoch[1].load(.acquire),
-            g_pcm_bus_epoch[2].load(.acquire),
-        ];
-        if !sfx_on {
-            for *v in g_pcm_voices { retire_pcm_voice_to_fade(v, pcm_fade_frames); }
-            while pcm_tail != pcm_head {
-                slot_i := g_pcm_q[pcm_tail];
-                g_pcm_pool[slot_i].state.store(PCM_SLOT_FREE, .release);
-                pcm_tail = (pcm_tail + 1) % PCM_RING_CAP;
-            }
-            g_pcm_tail.store(pcm_tail, .release);
-        } else {
-            for *v in g_pcm_voices {
-                if !v.active continue;
-                if g_pcm_pool[v.slot].bus_epoch < bus_ep[g_pcm_pool[v.slot].bus as i64] {
-                    retire_pcm_voice_to_fade(v, pcm_fade_frames);
-                }
-            }
-            while pcm_tail != pcm_head {
-                slot_i := g_pcm_q[pcm_tail];
-                if g_pcm_pool[slot_i].bus_epoch < bus_ep[g_pcm_pool[slot_i].bus as i64] {
-                    g_pcm_pool[slot_i].state.store(PCM_SLOT_FREE, .release);
-                } else {
-                    activate_pcm_slot(slot_i, pcm_fade_frames, out_rate);
-                }
-                pcm_tail = (pcm_tail + 1) % PCM_RING_CAP;
-            }
-            g_pcm_tail.store(pcm_tail, .release);
-        }
-
-        if frames <= 0 or ch <= 0 return;
-
-        out_rate_u := out_rate as u64;
-        out_rate_f := out_rate as f64;
-        pcm_step_q16 := calc_step_q16(MIXER_BASE_RATE, out_rate);
-        pcm_native := pcm_step_q16 == 65536;
-
-        want_track := math.clamp(g_music_track_want.load(.acquire), 0, MUSIC_TRACK_COUNT - 1);
-        if g_music_tracks[want_track].pcm.len == 0 {
-            for t in 0..MUSIC_TRACK_COUNT {
-                if g_music_tracks[t].pcm.len > 0 {
-                    want_track = t;
-                    break;
-                }
-            }
-        }
-        has_music := g_music_tracks[0].pcm.len > 0 or g_music_tracks[1].pcm.len > 0;
-        duck := (g_music_duck_q16.load(.acquire) as f32) / 65536.0;
-        music_vol := (g_music_vol_q16.load(.acquire) as f32) / 65536.0;
-        target_music_gain : f32 = if g_music_on.load(.acquire) != 0 and has_music
-            then MUSIC_GAIN * duck * music_vol
-            else 0.0;
-        music_phases : [MUSIC_TRACK_COUNT]u64;
-        music_steps  : [MUSIC_TRACK_COUNT]u64;
-        music_limits : [MUSIC_TRACK_COUNT]u64;
-        track_w      : [MUSIC_TRACK_COUNT]f32;
-        for t in 0..MUSIC_TRACK_COUNT {
-            music_phases[t] = g_music_phases[t];
-            sr_t := g_music_source_rates[t].load(.acquire) as u64;
-            st_t := ((sr_t << 16) + (out_rate_u >> 1)) / out_rate_u;
-            music_steps[t] = if st_t == 0 then 1 else st_t;
-            music_limits[t] = (g_music_tracks[t].pcm.len as u64) << 16;
-            track_w[t] = g_music_track_w[t];
-        }
-        music_gain := g_music_gain;
-        if music_gain <= 0.0 {
-            for t in 0..MUSIC_TRACK_COUNT {
-                track_w[t] = if t == want_track then 1.0 else 0.0;
-            }
-        }
-        music_ramp_step := MUSIC_GAIN / (fade_frames as f32);
-        music_xfade_step := (1.0 / (MUSIC_XFADE_SEC * out_rate_f)) as f32;
-
-        target_sfx_vol := (g_sfx_vol_q16.load(.acquire) as f32) / 65536.0;
-        sfx_vol := if g_mix_frame == 0 then target_sfx_vol else g_sfx_vol_cur;
-        sfx_vol_step := 1.0 / (fade_frames as f32);
-
-        cord_target_t := if sfx_on then (g_cord_tension_q16.load(.acquire) as f32) / 65536.0 else 0.0;
-        cord_target_v := if sfx_on then (g_cord_vel_q16.load(.acquire) as f32) / 65536.0 else 0.0;
-        cord_gain_sc  := if sfx_on then (g_cord_gain_q16.load(.acquire) as f32) / 65536.0 else 0.0;
-        cord_target_pan := (g_cord_pan_q16.load(.acquire) as f32) / 65536.0;
-        cord_pan      := g_cord_pan_cur;
-        cord_state    := g_cord_voice;
-        cord_active   := (cord_target_t > 0.005 and cord_gain_sc > 0.0001) or cord_state.cur_gain > 0.00002;
-        cord_coeffs   := g_cord_coeffs;
-
-        b_theta := (g_breath_theta_q16.load(.acquire) as f32) / 65536.0;
-        b_omega : f32 = if sfx_on then (g_breath_omega_q16.load(.acquire) as f32) / 65536.0 else 0.0;
-        breath_active := b_omega > 0.001 or g_breath_filter.env > 0.00001;
-        breath_pos : i64 = 0;
-        breath_len : i64 = 0;
-
-        density_alpha := g_density_alpha;
-        duck_atk_alpha := g_duck_atk_alpha;
-        duck_rel_alpha := g_duck_rel_alpha;
-        yield_atk_alpha := g_yield_atk_alpha;
-        yield_rel_alpha := g_yield_rel_alpha;
-        mus_hp_alpha := g_mus_hp_alpha;
-        cord_hp_alpha := g_cord_hp_alpha;
-        lim_atk_alpha := g_lim_atk_alpha;
-        lim_rel_alpha := g_lim_rel_alpha;
-
-        density_cut := g_density_cut;
-        pcm_density_cut := g_pcm_density_cut;
-        duck_cut := g_duck_cut;
-        yield_cut := g_yield_cut;
-        mus_lp_y := g_mus_lp_y;
-        cord_lp_y := g_cord_lp_y;
-        la := g_lim_delay;
-        lim_pos := g_lim_pos;
-        lim_cut := g_lim_cut;
-        dq_head := g_lim_dq_head;
-        dq_tail := g_lim_dq_tail;
-        lim_seq := g_lim_seq;
-        lim_silent_frames := g_lim_silent_frames;
-
-        act_pcm : [PCM_MAX_VOICES]i64 = ---;
-        act_pcm_n : i64 = 0;
-        for pv, vi in g_pcm_voices, 0.. {
-            if pv.active { act_pcm[act_pcm_n] = vi; act_pcm_n += 1; }
-        }
-        act_pcm_fade : [PCM_FADE_VOICES]i64 = ---;
-        act_pcm_fade_n : i64 = 0;
-        for pfv, fi in g_pcm_fade_voices, 0.. {
-            if pfv.active { act_pcm_fade[act_pcm_fade_n] = fi; act_pcm_fade_n += 1; }
-        }
-        act_voices : [MAX_VOICES]i64 = ---;
-        act_voices_n : i64 = 0;
-        for v, vi in g_voices, 0.. {
-            if v.active { act_voices[act_voices_n] = vi; act_voices_n += 1; }
-        }
-        act_fades : [FADE_VOICES]i64 = ---;
-        act_fades_n : i64 = 0;
-        for fv, fi in g_fade_voices, 0.. {
-            if fv.active { act_fades[act_fades_n] = fi; act_fades_n += 1; }
-        }
-        sfx_quiet := act_pcm_n == 0
-            and act_pcm_fade_n == 0
-            and act_voices_n == 0
-            and act_fades_n == 0
-            and !cord_active
-            and !breath_active;
-        g_mixer_sfx_quiet.store(sfx_quiet, .release);
-
-        music_active := has_music and (music_gain > 0.0 or target_music_gain > 0.0);
-        if !music_active
-            and sfx_quiet
-            and lim_silent_frames >= la
-            and lim_cut <= 0.0001
-        {
-            mem.zero(out[0..frames * ch]);
-            _ = g_mixer_silent_frames.fetchAdd(frames, .release);
-            g_mix_frame += frames;
-            g_sfx_vol_cur = target_sfx_vol;
-            g_density_cut = 0.0;
-            g_pcm_density_cut = 0.0;
-            g_duck_cut = 0.0;
-            g_yield_cut = 0.0;
-            g_mus_lp_y = 0.0;
-            g_cord_lp_y = 0.0;
-            g_cord_pan_cur = cord_target_pan;
-            g_lim_cut = 0.0;
-            g_mix_loop = .silent;
+        start := resume_start(m, want, f.decoder.rate);
+        track := mixer.Track{ id = track_id(want), bus = mixer.music, tempo = stage_tempo(want) };
+        m.load(s, f.source, track, start) catch {
+            mx_log("[sx] audio: music stage load failed");
+            free_feed(f);
+            g_music_lead = want;
             return;
+        };
+        g_feeds[s][k] = f;
+        // The slot no longer reads its other feed.
+        close_feed(s, 1 - k);
+        g_feed_next[s] = 1 - k;
+        if g_music_lead == null {
+            m.play(s, MUSIC_FIRST_FADE_MS) catch {};
+        } else {
+            m.crossfade(s, MUSIC_XFADE_MS, .bar, mixer.Sweep{}) catch {};
         }
+        sent();
+        g_music_lead = want;
+    }
 
-        steady_track := true;
-        for t in 0..MUSIC_TRACK_COUNT {
-            if track_w[t] != (if t == want_track then 1.0 else 0.0) { steady_track = false; }
-        }
-        // With the duck, density and yield gains at unity, the bus is the music alone, at most
-        // MUSIC_GAIN * FULL_SCALE, below LIMITER_CEILING and SAFETY_KNEE. A limiter cut of 0.0
-        // means that no frame in the lookahead window moves the limiter, so each output sample
-        // is a delayed bus sample.
-        if music_active
-            and sfx_quiet
-            and steady_track
-            and duck_cut == 0.0
-            and lim_cut == 0.0
-            and density_cut == 0.0
-            and pcm_density_cut == 0.0
-            and yield_cut == 0.0
-            and sfx_vol == target_sfx_vol
-        {
-            tpcm := g_music_tracks[want_track].pcm;
-            ph := music_phases[want_track];
-            step := music_steps[want_track];
-            limit := music_limits[want_track];
-            for i in 0..frames {
-                if music_gain < target_music_gain {
-                    music_gain = math.min(music_gain + music_ramp_step, target_music_gain);
-                } else if music_gain > target_music_gain {
-                    music_gain = math.max(music_gain - music_ramp_step, target_music_gain);
-                }
-                idx0 := (ph >> 16) as i64;
-                idx1 := if idx0 + 1 >= tpcm.len then 0 else idx0 + 1;
-                frac := (ph & 0xFFFF) as i64;
-                s0 := tpcm[idx0] as i64;
-                s1 := tpcm[idx1] as i64;
-                mus := ((s0 + (((s1 - s0) * frac) >> 16)) as f32) * music_gain;
-                ph += step;
-                while ph >= limit { ph -= limit; }
-                mus_lp_y += (mus - mus_lp_y) * mus_hp_alpha;
+    // A worker thread refills the stream rings now.
+    mixer_refill_running :: () -> bool {
+        m := g_mixer ?? return false;
+        m.worker != null
+    }
 
-                if math.abs(mus) <= 1e-6 {
-                    if lim_silent_frames < la { lim_silent_frames += 1; }
-                } else {
-                    lim_silent_frames = 0;
-                }
-                del_l := g_lim_buf_l[lim_pos];
-                del_r := g_lim_buf_r[lim_pos];
-                g_lim_buf_l[lim_pos] = mus;
-                g_lim_buf_r[lim_pos] = mus;
-                lim_pos += 1;
-                if lim_pos >= la { lim_pos = 0; }
+    // The game thread's tick: refills the stream rings when no worker does,
+    // and starts a wanted track that waits for a slot.
+    mixer_tick :: () {
+        m := g_mixer ?? return;
+        if !g_worker.load(.acquire) { m.pump() catch {}; }
+        music_sync();
+    }
 
-                if ch == 1 {
-                    out[i] = del_l as i16;
-                } else {
-                    base := i * ch;
-                    out[base]     = del_l as i16;
-                    out[base + 1] = del_r as i16;
-                    if ch > 2 {
-                        mid := (0.5 * (del_l + del_r)) as i16;
-                        for c in 2..ch {
-                            out[base + c] = mid;
-                        }
-                    }
-                }
-            }
+    // The song time of the lead track at host time `now_ns`.
+    mixer_song_time :: (now_ns: u64) -> ?mixer.SongTime {
+        m := g_mixer ?? return null;
+        m.extrapolateSongTime(now_ns)
+    }
 
-            g_mixer_silent_frames.store(0, .release);
-            g_mix_frame += frames;
-            g_music_phases[want_track] = ph;
-            for t in 0..MUSIC_TRACK_COUNT { g_music_track_w[t] = track_w[t]; }
-            g_music_gain = music_gain;
-            g_sfx_vol_cur = sfx_vol;
-            g_cord_pan_cur = cord_target_pan;
-            g_mus_lp_y = mus_lp_y;
-            g_cord_lp_y = 0.0;
-            g_lim_pos = lim_pos;
-            g_lim_seq = lim_seq + frames;
-            g_lim_silent_frames = lim_silent_frames;
-            g_mix_loop = .bgm_only;
+    mixer_duck_depth :: () -> f32 {
+        m := g_mixer ?? return 0.0;
+        m.duckDepth()
+    }
+
+    // The mix frame of the next point of the song's grid of `division`
+    // notes a bar, at or after `take_frame`: a voice sent now for that frame
+    // starts on it. Null while no track with a tempo leads.
+    mixer_grid_frame :: (division: i64) -> ?f64 {
+        m := g_mixer ?? return null;
+        lead := g_music_lead ?? return null;
+        tempo := stage_tempo(lead) ?? return null;
+        p := m.position() ?? return null;
+        // The position comes first: `take_frame` is then at or after its
+        // mix frame.
+        ratio := g_output_rate.load(.acquire) as f64 / p.rate as f64;
+        from := p.songFrame as f64 + (take_frame() as f64 - p.mixFrame as f64) / ratio;
+        step := p.rate as f64 * 60.0 / tempo.bpm * tempo.beatsPerBar as f64 / division as f64;
+        down := tempo.downbeat as f64;
+        grid := down + math.ceil((from - down) / step) * step;
+        return p.mixFrame as f64 + (grid - p.songFrame as f64) * ratio;
+    }
+
+    // The milliseconds from the next render call to mix frame `at`.
+    mixer_frames_until_ms :: (at: f64) -> f32 {
+        ahead := at - g_mixed.load(.acquire) as f64;
+        if ahead <= 0.0 return 0.0;
+        (ahead * 1000.0 / g_output_rate.load(.acquire) as f64) as f32
+    }
+
+    // The render entry of the platform callbacks: `host_ns` is the host
+    // time at which the first frame plays. The commands sent before the
+    // render call count as taken once the call has published the voices
+    // that they started.
+    mix_into :: (out: []i16, frames: i64, ch: i64, host_ns: u64 = 0) {
+        m := g_mixer ?? {
+            for i in 0..frames * ch { out[i] = 0; }
             return;
-        }
-
-        cord_cpg := synth_pan_gains(cord_pan);
-        for i in 0..frames {
-            mus : f32 = 0.0;
-            if music_active {
-                if music_gain < target_music_gain {
-                    music_gain = math.min(music_gain + music_ramp_step, target_music_gain);
-                } else if music_gain > target_music_gain {
-                    music_gain = math.max(music_gain - music_ramp_step, target_music_gain);
-                }
-                mus_mix : f32 = 0.0;
-                for t in 0..MUSIC_TRACK_COUNT {
-                    target_w : f32 = if t == want_track then 1.0 else 0.0;
-                    if track_w[t] < target_w {
-                        track_w[t] = math.min(track_w[t] + music_xfade_step, target_w);
-                    } else if track_w[t] > target_w {
-                        track_w[t] = math.max(track_w[t] - music_xfade_step, target_w);
-                    }
-                    if track_w[t] > 0.0 and g_music_tracks[t].pcm.len > 0 {
-                        tpcm := g_music_tracks[t].pcm;
-                        ph := music_phases[t];
-                        idx0 := (ph >> 16) as i64;
-                        idx1 := if idx0 + 1 >= tpcm.len then 0 else idx0 + 1;
-                        frac := (ph & 0xFFFF) as i64;
-                        s0 := tpcm[idx0] as i64;
-                        s1 := tpcm[idx1] as i64;
-                        interp := s0 + (((s1 - s0) * frac) >> 16);
-                        mus_mix += (interp as f32) * track_w[t];
-                        ph += music_steps[t];
-                        while ph >= music_limits[t] { ph -= music_limits[t]; }
-                        music_phases[t] = ph;
-                    }
-                }
-                mus = mus_mix * music_gain;
-            }
-
-            mel_l : f32 = 0.0;
-            mel_r : f32 = 0.0;
-            foley_l : f32 = 0.0;
-            foley_r : f32 = 0.0;
-            n_mel : i64 = 0;
-            n_shrine : i64 = 0;
-            n_foley : i64 = 0;
-            for ai in 0..act_pcm_n {
-                pv : *PcmVoice = *g_pcm_voices[act_pcm[ai]];
-                if !pv.active continue;
-                if pv.delay_frames > 0 {
-                    pv.delay_frames -= 1;
-                    continue;
-                }
-                si := pv.slot;
-                sl : *PcmSlot = *g_pcm_pool[si];
-                plen := sl.len;
-                pidx := (pv.pos_q16 >> 16) as i64;
-                if pidx < plen {
-                    sm := sample_pcm(sl.buf[0..plen], pv.pos_q16, pcm_native);
-                    if pv.atk_rem > 0 {
-                        pv.atk_rem -= 1;
-                        u := 1.0 - (pv.atk_rem as f32) / (pv.atk_total as f32);
-                        sm *= u * u * (3.0 - 2.0 * u);
-                    }
-                    if sl.bus == .foley {
-                        foley_l += sm * sl.gain_l;
-                        foley_r += sm * sl.gain_r;
-                        n_foley += 1;
-                    } else {
-                        mel_l += sm * sl.gain_l;
-                        mel_r += sm * sl.gain_r;
-                        n_mel += 1;
-                        if sl.bus == .shrine { n_shrine += 1; }
-                    }
-                    pv.pos_q16 += pcm_step_q16;
-                    if (pv.pos_q16 >> 16) as i64 >= plen {
-                        pv.active = false;
-                        sl.state.store(PCM_SLOT_FREE, .release);
-                    }
-                } else {
-                    pv.active = false;
-                    sl.state.store(PCM_SLOT_FREE, .release);
-                }
-            }
-            for ai in 0..act_pcm_fade_n {
-                pfv : *PcmFadeVoice = *g_pcm_fade_voices[act_pcm_fade[ai]];
-                if !pfv.active continue;
-                si := pfv.slot;
-                sl : *PcmSlot = *g_pcm_pool[si];
-                plen := sl.len;
-                pidx := (pfv.pos_q16 >> 16) as i64;
-                if pidx >= plen or pfv.fade_rem <= 1 {
-                    pfv.active = false;
-                    sl.state.store(PCM_SLOT_FREE, .release);
-                    continue;
-                }
-                pfv.fade_rem -= 1;
-                u := (pfv.fade_rem as f32) / (pfv.fade_total as f32);
-                env := u * u * (3.0 - 2.0 * u);
-                sm := sample_pcm(sl.buf[0..plen], pfv.pos_q16, pcm_native) * env;
-                if sl.bus == .foley {
-                    foley_l += sm * sl.gain_l;
-                    foley_r += sm * sl.gain_r;
-                } else {
-                    mel_l += sm * sl.gain_l;
-                    mel_r += sm * sl.gain_r;
-                }
-                pfv.pos_q16 += pcm_step_q16;
-                if (pfv.pos_q16 >> 16) as i64 >= plen or pfv.fade_rem <= 1 {
-                    pfv.active = false;
-                    sl.state.store(PCM_SLOT_FREE, .release);
-                }
-            }
-            if breath_active {
-                if breath_pos >= breath_len {
-                    chunk := math.min(frames - i, BREATH_CHUNK_CAP);
-                    breath_len = synth_render_page_breath_chunk(
-                        b_theta,
-                        b_omega,
-                        *g_breath_filter,
-                        out_rate,
-                        g_breath_scratch[0..chunk],
-                    );
-                    breath_pos = 0;
-                }
-                if breath_pos < breath_len {
-                    bm := g_breath_scratch[breath_pos] * FULL_SCALE;
-                    foley_l += bm;
-                    foley_r += bm;
-                    breath_pos += 1;
-                }
-            }
-
-            sfx_l : f32 = 0.0;
-            sfx_r : f32 = 0.0;
-            n_sfx : i64 = 0;
-            for ai in 0..act_voices_n {
-                v : *Voice = *g_voices[act_voices[ai]];
-                if !v.active continue;
-                if v.delay_frames > 0 {
-                    v.delay_frames -= 1;
-                    continue;
-                }
-                pcm := g_clips[v.clip].pcm;
-                idx := (v.pos_q16 >> 16) as i64;
-                if idx < pcm.len {
-                    s := sample_pcm(pcm, v.pos_q16, v.step_q16 == 65536, v.loop);
-                    if v.atk_rem > 0 {
-                        v.atk_rem -= 1;
-                        u := 1.0 - (v.atk_rem as f32) / (v.atk_total as f32);
-                        s *= u * u * (3.0 - 2.0 * u);
-                    }
-                    if ch == 1 {
-                        sfx_l += s * v.gain;
-                    } else {
-                        sfx_l += s * v.gain_l;
-                        sfx_r += s * v.gain_r;
-                    }
-                    n_sfx += 1;
-                    v.pos_q16 += v.step_q16;
-                    if (v.pos_q16 >> 16) as i64 >= pcm.len {
-                        if v.loop {
-                            lim := (pcm.len as u64) << 16;
-                            while v.pos_q16 >= lim { v.pos_q16 -= lim; }
-                        } else {
-                            v.active = false;
-                        }
-                    }
-                } else {
-                    v.active = false;
-                }
-            }
-
-            for ai in 0..act_fades_n {
-                fv : *FadeVoice = *g_fade_voices[act_fades[ai]];
-                if !fv.active continue;
-                pcm := g_clips[fv.clip].pcm;
-                idx := (fv.pos_q16 >> 16) as i64;
-                if idx >= pcm.len or fv.fade_rem <= 1 {
-                    fv.active = false;
-                    continue;
-                }
-                fv.fade_rem -= 1;
-                u := (fv.fade_rem as f32) / (fv.fade_total as f32);
-                env := u * u * (3.0 - 2.0 * u);
-                s := sample_pcm(pcm, fv.pos_q16, fv.step_q16 == 65536, fv.loop) * env;
-                if ch == 1 {
-                    sfx_l += s * fv.gain;
-                } else {
-                    sfx_l += s * fv.gain_l;
-                    sfx_r += s * fv.gain_r;
-                }
-                fv.pos_q16 += fv.step_q16;
-                if (fv.pos_q16 >> 16) as i64 >= pcm.len {
-                    if fv.loop {
-                        lim := (pcm.len as u64) << 16;
-                        while fv.pos_q16 >= lim { fv.pos_q16 -= lim; }
-                    } else {
-                        fv.active = false;
-                    }
-                }
-                if fv.fade_rem <= 1 {
-                    fv.active = false;
-                }
-            }
-
-            n_tactile := n_sfx + n_foley + (if cord_active then 1 else 0);
-            target_density_cut : f32 = 1.0 - TACTILE_DENSITY_LUT[math.clamp(n_tactile, 0 as i64, 31 as i64)];
-            density_cut = settle_cut(density_cut, target_density_cut, density_alpha);
-
-            target_pcm_density_cut : f32 = 1.0 - MEL_DENSITY_LUT[math.clamp(n_mel, 0 as i64, 15 as i64)];
-            pcm_density_cut = settle_cut(pcm_density_cut, target_pcm_density_cut, density_alpha);
-
-            // Automatic musical sidechain ducking + low-mid carve on Music Bed so melodies & foley sit in clarity.
-            target_duck_cut : f32 = 0.0;
-            if n_mel >= 3 {
-                target_duck_cut = 0.42;
-            } else if n_mel >= 1 {
-                target_duck_cut = if n_shrine > 0 then 0.34 else 0.26;
-            } else if cord_active or n_tactile >= 3 {
-                target_duck_cut = 0.20;
-            }
-            duck_a := if target_duck_cut > duck_cut then duck_atk_alpha else duck_rel_alpha;
-            duck_cut = settle_cut(duck_cut, target_duck_cut, duck_a);
-
-            target_yield_cut : f32 = if n_shrine > 0 then 0.20 else 0.0;
-            yield_a := if target_yield_cut > yield_cut then yield_atk_alpha else yield_rel_alpha;
-            yield_cut = settle_cut(yield_cut, target_yield_cut, yield_a);
-
-            mus_out : f32 = 0.0;
-            if music_active {
-                mus_ducked := mus * (1.0 - duck_cut);
-                mus_lp_y += (mus_ducked - mus_lp_y) * mus_hp_alpha;
-                carve := math.clamp(duck_cut / 0.42, 0.0 as f32, 1.0 as f32);
-                mus_out = mus_ducked - 0.42 * carve * mus_lp_y;
-            } else {
-                mus_lp_y = 0.0;
-            }
-
-            if sfx_vol < target_sfx_vol {
-                sfx_vol = math.min(sfx_vol + sfx_vol_step, target_sfx_vol);
-            } else if sfx_vol > target_sfx_vol {
-                sfx_vol = math.max(sfx_vol - sfx_vol_step, target_sfx_vol);
-            }
-
-            cord_l : f32 = 0.0;
-            cord_r : f32 = 0.0;
-            if cord_active {
-                cord_raw := synth_cord_stretch_sample(*cord_state, cord_target_t, cord_target_v, cord_gain_sc, cord_coeffs) * FULL_SCALE;
-                cord_lp_y += (cord_raw - cord_lp_y) * cord_hp_alpha;
-                cord_clean := cord_raw - cord_lp_y;
-                cord_pan += (cord_target_pan - cord_pan) * density_alpha;
-                if (i & 31) == 0 {
-                    cord_cpg = synth_pan_gains(cord_pan);
-                }
-                cord_l = cord_clean * cord_cpg.left;
-                cord_r = cord_clean * cord_cpg.right;
-            } else {
-                cord_lp_y = 0.0;
-                cord_pan = cord_target_pan;
-            }
-
-            pcm_density_gain := 1.0 - pcm_density_cut;
-            density_gain := 1.0 - density_cut;
-            tactile_yield := 1.0 - yield_cut;
-            bus_l := mus_out + (mel_l * pcm_density_gain + (foley_l + sfx_l * density_gain + cord_l) * tactile_yield) * sfx_vol;
-            bus_r := if ch == 1
-                then bus_l
-                else mus_out + (mel_r * pcm_density_gain + (foley_r + sfx_r * density_gain + cord_r) * tactile_yield) * sfx_vol;
-
-            in_peak := math.max(math.abs(bus_l), math.abs(bus_r));
-            if in_peak <= 1e-6 {
-                if lim_silent_frames < la { lim_silent_frames += 1; }
-            } else {
-                lim_silent_frames = 0;
-            }
-            del_l := g_lim_buf_l[lim_pos];
-            del_r := g_lim_buf_r[lim_pos];
-            g_lim_buf_l[lim_pos] = bus_l;
-            g_lim_buf_r[lim_pos] = bus_r;
-            lim_pos += 1;
-            if lim_pos >= la { lim_pos = 0; }
-
-            min_seq := lim_seq - la;
-            while dq_head != dq_tail and g_lim_dq_seq[dq_head] < min_seq {
-                dq_head = (dq_head + 1) & LIMITER_DQ_MASK;
-            }
-            while dq_head != dq_tail {
-                back := (dq_tail + LIMITER_DQ_MASK) & LIMITER_DQ_MASK;
-                if g_lim_dq_val[back] <= in_peak {
-                    dq_tail = back;
-                } else {
-                    break;
-                }
-            }
-            g_lim_dq_val[dq_tail] = in_peak;
-            g_lim_dq_seq[dq_tail] = lim_seq;
-            dq_tail = (dq_tail + 1) & LIMITER_DQ_MASK;
-            lim_seq += 1;
-
-            win_peak := g_lim_dq_val[dq_head];
-            target_lim_cut : f32 = if win_peak > LIMITER_CEILING then 1.0 - LIMITER_CEILING / win_peak else 0.0;
-            lim_a := if target_lim_cut > lim_cut then lim_atk_alpha else lim_rel_alpha;
-            lim_cut = settle_cut(lim_cut, target_lim_cut, lim_a);
-            lim_gain := 1.0 - lim_cut;
-
-            out_l := safety_guard(del_l * lim_gain);
-            out_r := safety_guard(del_r * lim_gain);
-            if ch == 1 {
-                out[i] = math.clamp(out_l, i16.min as f32, i16.max as f32) as i16;
-            } else {
-                base := i * ch;
-                out[base]     = math.clamp(out_l, i16.min as f32, i16.max as f32) as i16;
-                out[base + 1] = math.clamp(out_r, i16.min as f32, i16.max as f32) as i16;
-                if ch > 2 {
-                    mid := math.clamp(0.5 * (out_l + out_r), i16.min as f32, i16.max as f32) as i16;
-                    for c in 2..ch {
-                        out[base + c] = mid;
-                    }
-                }
-            }
-        }
-
-        g_mixer_silent_frames.store(0, .release);
-        g_mix_frame += frames;
-        for t in 0..MUSIC_TRACK_COUNT {
-            g_music_phases[t] = music_phases[t];
-            g_music_track_w[t] = track_w[t];
-        }
-        g_music_gain = music_gain;
-        g_sfx_vol_cur = sfx_vol;
-        g_cord_voice = cord_state;
-        g_cord_pan_cur = cord_pan;
-        g_density_cut = density_cut;
-        g_pcm_density_cut = pcm_density_cut;
-        g_duck_cut = duck_cut;
-        g_yield_cut = yield_cut;
-        g_mus_lp_y = mus_lp_y;
-        g_cord_lp_y = cord_lp_y;
-        g_lim_pos = lim_pos;
-        g_lim_cut = lim_cut;
-        g_lim_dq_head = dq_head;
-        g_lim_dq_tail = dq_tail;
-        g_lim_seq = lim_seq;
-        g_lim_silent_frames = lim_silent_frames;
-        g_mix_loop = .full;
+        };
+        taken := g_sent.load(.acquire);
+        if frames as u64 > g_render_max.load(.relaxed) { g_render_max.store(frames as u64, .release); }
+        m.mixIntoI16(out, frames, ch, host_ns);
+        g_mixed.fetchAdd(frames as u64, .release);
+        g_taken.store(taken, .release);
     }
 
-    private enqueue_cmd :: (cmd: CueCmd) -> bool {
-        head := g_cue_head.load(.relaxed);
-        next := (head + 1) % CUE_RING;
-        if next == g_cue_tail.load(.acquire) return false;
-        g_cue_q[head] = cmd;
-        g_cue_head.store(next, .release);
-        true
-    }
-
-    // After a stop, a cue has no voice until a play of it is queued, so a second stop does nothing.
-    // Skipping it keeps the ring from filling while an idle stream does not drain it.
-    private enqueue_stop :: (cue: AudioCue, fade_ms: ?f32) {
-        if g_cue_stop_queued[cue] return;
-        if enqueue_cmd(.{ kind = .stop, cue = cue, fade_ms = fade_ms }) { g_cue_stop_queued[cue] = true; }
-    }
-
-    // Lock-free SPSC enqueue from the game thread; drops the cue if the ring is full.
-    mixer_play_cue_scaled :: (cue: AudioCue, gain: f32 = 1.0, pan: f32 = 0.0) {
-        mixer_play_cue_at(cue, gain, pan, 0.0);
-    }
-
-    mixer_stop_cue :: (cue: AudioCue) => enqueue_stop(cue, null);
-
-    mixer_play_cue_at :: (cue: AudioCue, gain: f32 = 1.0, pan: f32 = 0.0, delay_ms: f32 = 0.0) {
-        if g_sfx_on.load(.acquire) == 0 return;
-        if !enqueue_cmd(.{ kind = .play, cue = cue, gain = gain, pan = pan, delay_ms = math.max(delay_ms, 0.0 as f32) }) return;
-        g_cue_stop_queued[cue] = false;
-        mixer_reset_silence();
-    }
-
-    mixer_stop_cue_faded :: (cue: AudioCue, fade_ms: f32) => enqueue_stop(cue, math.max(fade_ms, 0.0 as f32));
-
-    mixer_set_cue_loop :: (cue: AudioCue, on: bool) {
-        _ = enqueue_cmd(.{ kind = .set_loop, cue = cue, loop = on });
+    mix_into_f32 :: (out: []f32, frames: i64, ch: i64, host_ns: u64 = 0) {
+        m := g_mixer ?? {
+            for i in 0..frames * ch { out[i] = 0.0; }
+            return;
+        };
+        taken := g_sent.load(.acquire);
+        if frames as u64 > g_render_max.load(.relaxed) { g_render_max.store(frames as u64, .release); }
+        m.mixIntoF32(out, frames, ch, host_ns);
+        g_mixed.fetchAdd(frames as u64, .release);
+        g_taken.store(taken, .release);
     }
 }

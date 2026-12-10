@@ -7,6 +7,7 @@
 @import "modules/ui/types.sx";
 @import "modules/ui/path.sx";
 @import "modules/ui/render.sx";
+@import "modules/ui/renderer.sx";
 @import "modules/ui/font.sx";
 @import "modules/ui/paragraph.sx";
 @import "modules/ui/fluent/view.sx";
@@ -288,6 +289,27 @@ private frac01 :: (x: f32) -> f32 {
 }
 
 private clamp_u8 :: (v: f32) -> u8 => math.clamp(v, 0.0, 255.0) as u8;
+
+// The corner radius of a socket of cells `cs` wide, or null for cells too
+// small to show one. A radius past half the socket pinches the rounded-box
+// SDF.
+private board_socket_radius :: (cs: f32) -> ?f32 {
+    if cs - SOCKET_INSET * 2.0 <= 1.0 return null;
+    math.min(cs * SOCKET_RADIUS_FRAC, (cs - SOCKET_INSET * 2.0) * 0.5)
+}
+
+// The offset a rumble shakes the board by.
+private board_rumble_px :: (rumble: *RumbleState, reduce_motion: bool) -> Point =>
+    if rumble != null then rumble.offset(reduce_motion) else Point.zero();
+
+// What a BoardGridView draws. The plate is the velvet tray, its shadow and
+// its rims, the socket wells and the socket recesses: what holds still
+// while the board plays.
+BoardGridLayers :: enum {
+    all;
+    plate;
+    over_plate;
+}
 
 // The recess of the socket `sf`, lit from the top left: a crisp dark rim
 // inside its edge and a wider soft bevel, darkest at the top-left corner.
@@ -2128,6 +2150,190 @@ BoardBackdrop :: @OpenVariant(View) {
     }
 }
 
+private board_layout_eq :: (a: BoardLayout, b: BoardLayout) -> bool =>
+    a.cell_size == b.cell_size and a.origin == b.origin and a.seam_orient == b.seam_orient
+    and a.seam_width == b.seam_width and a.seam_x == b.seam_x and a.seam_y == b.seam_y
+    and a.frame_pad == b.frame_pad;
+
+// What a baked Board plate shows: a screen `size` points wide and tall at
+// `dpi` pixels a point, and what its backdrop, tray and sockets draw from.
+BoardPlateKey :: struct {
+    size: Size;
+    pixel_w: i32;
+    pixel_h: i32;
+    dpi: f32;
+    level: i64;
+    zone: Zone;
+    focus: Point;
+    safe: EdgeInsets;
+    fold: FoldInfo;
+    grid: BoardLayout;
+    active: u64;
+    map_tex: u32;
+    map_blur_tex: u32;
+
+    eq :: (self: *BoardPlateKey, o: BoardPlateKey) -> bool =>
+        self.size == o.size and self.pixel_w == o.pixel_w and self.pixel_h == o.pixel_h
+        and self.dpi == o.dpi and self.level == o.level and self.zone == o.zone
+        and self.focus == o.focus and edge_insets_eq(self.safe, o.safe)
+        and fold_info_eq(self.fold, o.fold) and board_layout_eq(self.grid, o.grid)
+        and self.active == o.active and self.map_tex == o.map_tex
+        and self.map_blur_tex == o.map_blur_tex;
+}
+
+// The Board plate of a screen `size` points wide and tall, in the
+// coordinates of the screen's top left: the settled backdrop of `level`,
+// and the tray and the sockets of `board` laid out by `grid`.
+BoardPlateScene :: struct {
+    assets: *BoardAssets = null;
+    board: *Board = null;
+    level: i64 = 1;
+    zone: Zone = .dewdrop_shore;
+    focus: Point = .{};
+    safe: EdgeInsets = .{};
+    fold: FoldInfo = .{};
+    size: Size = .{};
+    grid: BoardLayout = .{};
+
+    key :: (self: *BoardPlateScene, dpi: f32) -> BoardPlateKey => BoardPlateKey{
+        size = self.size,
+        pixel_w = math.round(self.size.width * dpi) as i32,
+        pixel_h = math.round(self.size.height * dpi) as i32,
+        dpi = dpi,
+        level = self.level,
+        zone = self.zone,
+        focus = self.focus,
+        safe = self.safe,
+        fold = self.fold,
+        grid = self.grid,
+        active = board_active_mask(self.board),
+        map_tex = if self.assets != null then self.assets.map_tex else 0,
+        map_blur_tex = if self.assets != null then self.assets.map_blur_tex else 0,
+    };
+
+    draw :: (self: *BoardPlateScene, rc: *RenderContext) {
+        frame := Frame{ origin = Point.zero(), size = self.size };
+        backdrop := BoardBackdrop{
+            assets = self.assets,
+            level = self.level,
+            focus = self.focus,
+            safe = self.safe,
+            fold = self.fold,
+            viewport = frame,
+        };
+        backdrop.render(rc, frame);
+        tray := BoardGridView{ board = self.board, grid = self.grid, zone = self.zone, layers = .plate };
+        tray.render(rc, frame);
+    }
+}
+
+BoardPlateTarget :: struct {
+    gpu: GPU;
+    rt: RenderTargetHandle;
+    w: i32;
+    h: i32;
+}
+
+// The Board plate baked into one RGBA8 render target at the pixel size of
+// the screen, which the Board screen draws as one quad while the plate
+// holds still.
+BoardPlate :: struct {
+    // Null when the renderer draws with no GPU backend: the plate then
+    // draws live.
+    gpu: ?GPU = null;
+    // The pixels of a point the frame draws at.
+    frame_dpi: f32 = 1.0;
+    target: ?BoardPlateTarget = null;
+    // What the target holds.
+    baked: ?BoardPlateKey = null;
+    // What `tree` holds for the next `bake` to draw into the target.
+    pending: ?BoardPlateKey = null;
+    tree: RenderTree = RenderTree.init();
+
+    // The target that shows the plate of `scene`. When the target holds
+    // another plate, `scene` is recorded for the next `bake`. Null with no
+    // GPU, for a screen of no pixels, or when the GPU makes no target.
+    show :: (self: *BoardPlate, scene: *BoardPlateScene) -> ?RenderTargetHandle {
+        gpu := self.gpu ?? return null;
+        key := scene.key(self.frame_dpi);
+        if key.pixel_w <= 0 or key.pixel_h <= 0 return null;
+        rt := self.target_sized(gpu, key.pixel_w, key.pixel_h) ?? return null;
+        if !self.holds(key) {
+            self.tree.clear();
+            rc := RenderContext.init(*self.tree);
+            scene.draw(*rc);
+            self.pending = key;
+        }
+        rt
+    }
+
+    holds :: (self: *BoardPlate, key: BoardPlateKey) -> bool {
+        if p := self.pending { return p.eq(key); }
+        if b := self.baked { return b.eq(key); }
+        false
+    }
+
+    target_sized :: (self: *BoardPlate, gpu: GPU, w: i32, h: i32) -> ?RenderTargetHandle {
+        if t := self.target {
+            if t.w == w and t.h == h return t.rt;
+            self.release();
+        }
+        rt := gpu.createRenderTarget(w, h, .rgba8, .none) ?? return null;
+        self.target = BoardPlateTarget{ gpu = gpu, rt = rt, w = w, h = h };
+        rt
+    }
+
+    // Draws the scene `show` recorded into the target. It draws outside
+    // the frame: before `beginFrame`. When the renderer opens no pass on
+    // the target, the plate lets the target go and draws live from then on.
+    bake :: (self: *BoardPlate, renderer: *UIRenderer) {
+        key := self.pending ?? return;
+        t := self.target ?? return;
+        self.pending = null;
+        if renderer.renderToTarget(t.rt, key.size.width, key.size.height, key.dpi, *self.tree) {
+            self.baked = key;
+        } else {
+            self.release();
+            self.gpu = null;
+        }
+        self.tree.clear();
+    }
+
+    release :: (self: *BoardPlate) {
+        if t := self.target { t.gpu.destroyRenderTarget(t.rt); }
+        self.target = null;
+        self.baked = null;
+        self.pending = null;
+    }
+
+    deinit :: (self: *BoardPlate) {
+        self.release();
+        self.tree.deinit();
+    }
+}
+
+// The baked Board plate `target` over the frame at `alpha`.
+BoardPlateView :: @OpenVariant(View) {
+    target: RenderTargetHandle;
+    alpha: f32 = 1.0;
+
+    fit :: (self: *BoardPlateView, proposal: ProposedSize) -> Size =>
+        Size{ width = proposal.width ?? 0.0, height = proposal.height ?? 0.0 };
+
+    layout :: (self: *BoardPlateView, bounds: Frame) {}
+
+    render :: (self: *BoardPlateView, rc: *RenderContext, frame: Frame) {
+        if self.alpha >= 0.999 {
+            rc.addRenderTargetImage(frame, self.target);
+            return;
+        }
+        prev_op := rc.opacity;
+        rc.pushOpacity(self.alpha);
+        rc.addRenderTargetImage(frame, self.target);
+        rc.popOpacity(prev_op);
+    }
+}
+
 private GridEdge :: struct {
     x0: i64;
     y0: i64;
@@ -2686,6 +2892,7 @@ BoardGridView :: @OpenVariant(View) {
     hinge: ?*HingeState = null;
     reduce_motion: bool = false;
     render_alpha: f32 = 1.0;
+    layers: BoardGridLayers = .all;
 
     fit :: (self: *BoardGridView, proposal: ProposedSize) -> Size =>
         Size{ width = proposal.width ?? 0.0, height = proposal.height ?? 0.0 };
@@ -4929,7 +5136,7 @@ BoardGridView :: @OpenVariant(View) {
         }
     }
 
-    draw_rect_velvet_tray :: (self: *BoardGridView, rc: *RenderContext, container: Frame, velvet: LinearGradient, scratch: *Path) {
+    draw_rect_velvet_tray :: (self: *BoardGridView, rc: *RenderContext, container: Frame, velvet: LinearGradient) {
         rc.addShadow(container, BOARD_FRAME_RADIUS, Shadow{
             offset = .{ x = 0.0, y = 7.0 },
             blur = 22.0,
@@ -4940,13 +5147,6 @@ BoardGridView :: @OpenVariant(View) {
         rc.addStrokedRect(container.expand(0.55), COLOR_TRANSPARENT, BOARD_BRONZE_LIP, 3.0, BOARD_FRAME_RADIUS + 0.55);
         rc.addStrokedRect(container, COLOR_TRANSPARENT, BOARD_GOLD_BEVEL, 1.9, BOARD_FRAME_RADIUS);
         rc.addStrokedRect(container.expand(-2.4), COLOR_TRANSPARENT, BOARD_PEARL_GLEAM, 0.9, BOARD_FRAME_RADIUS - 2.4);
-        if self.fx != null {
-            if bgt := self.fx.arch.bezel_gleam_t() {
-                bpts : [BEZEL_POLY_MAX]Point = ---;
-                npts := fill_rounded_rect_bezel_pts(*bpts, container.expand(-0.95), BOARD_FRAME_RADIUS - 0.95);
-                draw_bezel_gleam_polyline(rc, bpts[0..npts], bgt, scratch);
-            }
-        }
     }
 
     draw_contour_velvet_tray :: (
@@ -4983,15 +5183,6 @@ BoardGridView :: @OpenVariant(View) {
         scratch.reset();
         append_cached_contour(scratch, *geom.inner, ox, oy);
         rc.addStroke(scratch, BOARD_PEARL_GLEAM, StrokeStyle{ width = 0.9, cap = .round, join = .round });
-
-        if self.fx != null {
-            if bgt := self.fx.arch.bezel_gleam_t() {
-                bpts : [BEZEL_POLY_MAX]Point = ---;
-                npts := fill_contour_bezel_pts(*bpts, geom.corners[0..geom.corner_count], disp,
-                    pad - 0.95, BOARD_FRAME_RADIUS - 0.95, BOARD_FRAME_RADIUS * 0.55 + 0.95, tm, true);
-                draw_bezel_gleam_polyline(rc, bpts[0..npts], bgt, scratch);
-            }
-        }
     }
 
     draw_board_velvet_frame :: (self: *BoardGridView, rc: *RenderContext, disp: BoardLayout, scratch: *Path) {
@@ -5000,10 +5191,49 @@ BoardGridView :: @OpenVariant(View) {
         pad := disp.frame_pad;
 
         if board_all_active(self.board) {
-            self.draw_rect_velvet_tray(rc, disp.grid_frame().expand(pad), velvet, scratch);
+            self.draw_rect_velvet_tray(rc, disp.grid_frame().expand(pad), velvet);
         } else {
             self.draw_contour_velvet_tray(rc, disp, velvet, pad, 0, BOARD_COLS, 0, BOARD_ROWS,
                 TrayPadMask{ origin = disp.origin }, scratch);
+        }
+    }
+
+    // The gleam that runs around the tray's bezel while the score arch
+    // sends one.
+    draw_bezel_gleam :: (self: *BoardGridView, rc: *RenderContext, disp: BoardLayout, scratch: *Path) {
+        if self.fx == null return;
+        bgt := self.fx.arch.bezel_gleam_t() ?? return;
+        pad := disp.frame_pad;
+        bpts : [BEZEL_POLY_MAX]Point = ---;
+        npts : i64 = 0;
+        if board_all_active(self.board) {
+            npts = fill_rounded_rect_bezel_pts(*bpts, disp.grid_frame().expand(pad).expand(-0.95), BOARD_FRAME_RADIUS - 0.95);
+        } else {
+            geom := contour_geom_get(self.board, 0, BOARD_COLS, 0, BOARD_ROWS, null, null, disp.cell_size, pad, true);
+            if geom.corner_count == 0 return;
+            npts = fill_contour_bezel_pts(*bpts, geom.corners[0..geom.corner_count], disp,
+                pad - 0.95, BOARD_FRAME_RADIUS - 0.95, BOARD_FRAME_RADIUS * 0.55 + 0.95, TrayPadMask{ origin = disp.origin }, true);
+        }
+        draw_bezel_gleam_polyline(rc, bpts[0..npts], bgt, scratch);
+    }
+
+    draw_socket_wells :: (self: *BoardGridView, rc: *RenderContext, disp: BoardLayout, sr: f32) {
+        for row in 0..BOARD_ROWS {
+            for col in 0..BOARD_COLS {
+                if self.board != null and !self.board.is_active_cell(col, row) continue;
+                sf := disp.cell_frame(col, row).expand(-SOCKET_INSET);
+                well := if (col + row) % 2 == 0 then SOCKET_WELL_EVEN else SOCKET_WELL_ODD;
+                rc.addRoundedRect(sf, well, sr);
+            }
+        }
+    }
+
+    draw_socket_recesses :: (self: *BoardGridView, rc: *RenderContext, disp: BoardLayout, sr: f32) {
+        for row in 0..BOARD_ROWS {
+            for col in 0..BOARD_COLS {
+                if self.board != null and !self.board.is_active_cell(col, row) continue;
+                draw_socket_recess(rc, disp.cell_frame(col, row).expand(-SOCKET_INSET), sr);
+            }
         }
     }
 
@@ -5021,11 +5251,18 @@ BoardGridView :: @OpenVariant(View) {
         scratch.reset();
 
         clock := if self.motion != null then self.motion.clock else 0.0;
-        cs := self.grid.cell_size;
-        rumble_px := if self.rumble != null then self.rumble.offset(self.reduce_motion) else Point.zero();
+        rumble_px := board_rumble_px(self.rumble, self.reduce_motion);
         disp := self.grid.shifted(rumble_px);
 
-        self.draw_board_velvet_frame(rc, disp, scratch);
+        if self.layers != .over_plate { self.draw_board_velvet_frame(rc, disp, scratch); }
+        if self.layers == .plate {
+            if sr := board_socket_radius(disp.cell_size) {
+                self.draw_socket_wells(rc, disp, sr);
+                self.draw_socket_recesses(rc, disp, sr);
+            }
+            return;
+        }
+        self.draw_bezel_gleam(rc, disp, scratch);
 
         eval_tw : TwistField;
         tw_trans := TwistEvalTransition{};
@@ -5075,29 +5312,16 @@ BoardGridView :: @OpenVariant(View) {
             }
         }
 
-        // Socket wells, then twist underlays, then the socket recesses over both.
-        if cs - SOCKET_INSET * 2.0 > 1.0 {
-            // A radius past half the socket pinches the rounded-box SDF.
-            sr := math.min(cs * SOCKET_RADIUS_FRAC, (cs - SOCKET_INSET * 2.0) * 0.5);
-            for row in 0..BOARD_ROWS {
-                for col in 0..BOARD_COLS {
-                    if self.board != null and !self.board.is_active_cell(col, row) continue;
-                    sf := disp.cell_frame(col, row).expand(-SOCKET_INSET);
-                    well := if (col + row) % 2 == 0 then SOCKET_WELL_EVEN else SOCKET_WELL_ODD;
-                    rc.addRoundedRect(sf, well, sr);
-                }
-            }
+        // Socket wells, then twist underlays, then the socket recesses over
+        // both. Over the plate, the underlays lie over the recesses.
+        if sr := board_socket_radius(disp.cell_size) {
+            if self.layers == .all { self.draw_socket_wells(rc, disp, sr); }
             if self.board != null {
                 if tw := active_tw {
                     draw_twist_underlays(rc, disp, self.board, tw, active_trans, scratch);
                 }
             }
-            for row in 0..BOARD_ROWS {
-                for col in 0..BOARD_COLS {
-                    if self.board != null and !self.board.is_active_cell(col, row) continue;
-                    draw_socket_recess(rc, disp.cell_frame(col, row).expand(-SOCKET_INSET), sr);
-                }
-            }
+            if self.layers == .all { self.draw_socket_recesses(rc, disp, sr); }
         }
 
         if tw := active_tw {
@@ -6985,6 +7209,7 @@ build_board_screen :: (
     reduce_motion: bool = false, trans: ?*BoardTransitionState = null,
     zoom: ?ZoomFrame = null,
     hud_flock: ?*BoardHudFlock = null,
+    plate: ?*BoardPlate = null,
 ) -> View {
     clock := if motion != null then motion.clock else 0.0;
     spec : BoardLayoutSpec;
@@ -7082,16 +7307,58 @@ build_board_screen :: (
     hud_prev_alpha := prev_alpha * hud_alpha;
     hud_fade_out_alpha := hud_out_alpha * hud_alpha;
 
+    focus := Point{ x = spec.board_rect.midX(), y = spec.board_rect.midY() };
+    plate_rt : ?RenderTargetHandle = null;
+    if p := plate {
+        rumble_px := board_rumble_px(rumble, reduce_motion);
+        layout_still := if tr := trans { !tr.transitioning or tr.crossfade_active } else { true };
+        if zoom == null and layout_still and rumble_px.x == 0.0 and rumble_px.y == 0.0 {
+            to_local := Point{ x = -frame.origin.x, y = -frame.origin.y };
+            scene := BoardPlateScene{
+                assets = assets,
+                board = board,
+                level = session.level,
+                zone = lv.zone,
+                focus = focus.add(to_local),
+                safe = safe,
+                fold = fold,
+                size = frame.size,
+                grid = grid_lay.shifted(to_local),
+            };
+            plate_rt = p.show(*scene);
+        }
+    }
+    grid_layers : BoardGridLayers = if plate_rt != null then .over_plate else .all;
+
     zstack(ALIGN_TOP_LEADING) {
-        at(BoardBackdrop{
-            assets = assets,
-            level = session.level,
-            focus = Point{ x = spec.board_rect.midX(), y = spec.board_rect.midY() },
-            zoom = zoom,
-            safe = safe,
-            fold = fold,
-            viewport = frame,
-        }, frame);
+        if rt := plate_rt {
+            // The plate of the layout faded out draws live under the
+            // baked one fading in: the two cross-dissolve.
+            if crossfading and grid_cur_alpha < 0.996 {
+                at(BoardBackdrop{
+                    assets = assets,
+                    level = session.level,
+                    focus = focus,
+                    safe = safe,
+                    fold = fold,
+                    viewport = frame,
+                }, frame);
+                BoardGridView{ board = board, grid = prev_grid_lay, zone = lv.zone, layers = .plate };
+                at(BoardPlateView{ target = rt, alpha = grid_cur_alpha }, frame);
+            } else {
+                at(BoardPlateView{ target = rt }, frame);
+            }
+        } else {
+            at(BoardBackdrop{
+                assets = assets,
+                level = session.level,
+                focus = focus,
+                zoom = zoom,
+                safe = safe,
+                fold = fold,
+                viewport = frame,
+            }, frame);
+        }
         if crossfading and grid_prev_alpha > 0.004 {
             BoardGridView{
                 board = board, assets = assets, sel = sel, drag = drag,
@@ -7099,6 +7366,7 @@ build_board_screen :: (
                 tactical = tactical, guide = guide,
                 grid = prev_grid_lay, zone = lv.zone,
                 hinge = hinge, reduce_motion = reduce_motion, render_alpha = grid_prev_alpha,
+                layers = grid_layers,
             };
         }
         if grid_cur_alpha > 0.004 {
@@ -7108,6 +7376,7 @@ build_board_screen :: (
                 tactical = tactical, guide = guide,
                 grid = grid_lay, zone = lv.zone,
                 hinge = hinge, reduce_motion = reduce_motion, render_alpha = grid_cur_alpha,
+                layers = grid_layers,
             };
         }
         if crossfading and grid_prev_alpha > 0.004 {

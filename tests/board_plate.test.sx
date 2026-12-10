@@ -127,19 +127,61 @@ boardPlateTest :: scope {
         grid = BoardLayout{ cell_size = 44.0, origin = Point{ x = 19.0, y = 244.0 } },
     };
 
-    // The plate of `scene` shown and baked.
+    // The target the plate of `scene` shows once it is baked.
     show_baked :: (plate: *BoardPlate, renderer: *UIRenderer, scene: BoardPlateScene) -> ?RenderTargetHandle {
         s := scene;
-        rt := plate.show(*s);
+        _ = plate.show(*s);
         plate.bake(renderer);
-        rt
+        plate.show(*s)
     }
 
-    // Draws `tree` into a frame of `w` × `h` pixels of an offscreen GPU and
-    // reads it back, top row first.
+    // A Board screen of a level at its start.
+    BoardScreen :: struct {
+        board: Board;
+        anim: BoardAnim;
+        fx: BoardFx;
+        assets: BoardAssets = .{};
+        session: Session = .{};
+        sel: BoardSelection = .{};
+        motion: GemMotion = .{ clock = 0.05 };
+        orient: OrientAnim = .{};
+
+        start :: (self: *BoardScreen, lv: i64) {
+            self.session.start(save_defaults());
+            self.session.level = lv;
+            self.board.init_level(level(lv));
+            self.anim.init();
+            self.fx.arch.reset(0, self.board.target_2, self.board.target_3, self.board.twist.total);
+        }
+
+        // Records the screen over `vp` into `tree`, its plate from `plate`.
+        build :: (self: *BoardScreen, tree: *RenderTree, vp: Frame, plate: ?*BoardPlate) {
+            rc := RenderContext.init(tree);
+            v := build_board_screen(
+                *self.board, *self.assets, *self.sel, *self.anim, *self.fx, *self.motion, *self.orient,
+                EdgeInsets.zero(), *self.session, false, 60.0, vp, false,
+                null, null, null, null, null, null, null, null,
+                .{}, null, 0.0, 0.0, false, null, null, null, plate,
+            );
+            v.layout(vp);
+            v.render(*rc, vp);
+        }
+    }
+
+    // The nodes of `tree` that draw the target `rt`.
+    target_images :: (tree: *RenderTree, rt: RenderTargetHandle) -> i64 {
+        n : i64 = 0;
+        for node in tree.nodes {
+            if t := node.target { if t == rt { n += 1; } }
+        }
+        n
+    }
+
+    // A frame of an offscreen GPU, drawn at the DPI scale of its renderer.
     Offscreen :: interface {
         renderer :: (self: *Self) -> *UIRenderer;
         gpu :: (self: *Self) -> GPU;
+        // Draws `tree` into the frame and reads it back, top row first.
         draw :: (self: *Self, tree: *RenderTree) -> ?[]u8;
     }
 
@@ -149,12 +191,13 @@ boardPlateTest :: scope {
         w: i32 = 0;
         h: i32 = 0;
 
-        open :: (self: *Gles3Frame, eglPath: string, w: i32, h: i32) -> bool {
+        open :: (self: *Gles3Frame, eglPath: string, w: i32, h: i32, dpi: f32) -> bool {
             self.w = w;
             self.h = h;
             if !self.host.open(eglPath, w, h) return false;
             self.ui.gpu = self.host.gpu as GPU;
             self.ui.init();
+            self.ui.dpiScale = dpi;
             self.ui.makeGles3Shaders()
         }
     }
@@ -164,12 +207,32 @@ boardPlateTest :: scope {
         gpu :: (self: *Gles3Frame) -> GPU => self.host.gpu as GPU;
         draw :: (self: *Gles3Frame, tree: *RenderTree) -> ?[]u8 {
             if !self.host.gpu.beginFrame(ClearColor.black()) return null;
-            self.ui.begin(self.w as f32, self.h as f32, 0);
+            k := self.ui.dpiScale;
+            self.ui.begin(self.w as f32 / k, self.h as f32 / k, 0);
             self.ui.process(tree);
             self.ui.flush();
             self.host.gpu.endFrame(0.0);
             self.host.gpu.readOffscreen()
         }
+    }
+
+    // The offscreen frames of `w` × `h` pixels at `dpi` pixels a point that
+    // this host draws: Metal on macOS, and GLES3 where the Android SDK
+    // holds ANGLE.
+    offscreens :: (w: i32, h: i32, dpi: f32) -> List(Offscreen) {
+        out : List(Offscreen) = .{};
+        inline if @host.os == .macos {
+            surface := context.allocator.make(MetalOffscreen{});
+            if surface.open(w, h) {
+                surface.renderer.dpiScale = dpi;
+                out.append(context.allocator.make(MetalFrame{ surface = surface }) as Offscreen);
+            }
+        }
+        if egl := angleEglPath() {
+            gles3 := context.allocator.make(Gles3Frame{});
+            if gles3.open(egl, w, h, dpi) { out.append(gles3 as Offscreen); }
+        }
+        out
     }
 
     // The largest step of one colour channel between the frames `a` and
@@ -187,37 +250,43 @@ boardPlateTest :: scope {
 
     PARITY_W :i32: 200;
     PARITY_H :i32: 320;
+    PARITY_GROUND :: Color{ r = 40, g = 90, b = 160, a = 255 };
 
-    // The plate of a level whose tray follows the contour of its active
-    // cells, drawn live and drawn as its baked target, differ in colour by
-    // no more than the rounding of the target's premultiplied colour.
-    expect_baked_as_live :: (o: Offscreen) -> ! {
-        board : Board;
-        board.init_level(level(6));
-        scene := BoardPlateScene{
-            board = *board,
-            level = 6,
-            zone = level(6).zone,
-            focus = Point{ x = 100.0, y = 170.0 },
-            size = Size{ width = PARITY_W as f32, height = PARITY_H as f32 },
-            grid = BoardLayout{ cell_size = 22.0, origin = Point{ x = 12.0, y = 82.0 } },
-        };
+    // A plate of the parity frame, the grid laid out on it.
+    parity_scene :: (lv: i64) -> BoardPlateScene => BoardPlateScene{
+        level = lv,
+        zone = level(lv).zone,
+        focus = Point{ x = 100.0, y = 170.0 },
+        size = Size{ width = PARITY_W as f32, height = PARITY_H as f32 },
+        grid = BoardLayout{ cell_size = 22.0, origin = Point{ x = 12.0, y = 82.0 } },
+    };
+
+    // The plate of `scene` drawn live and drawn as its baked target, both
+    // at `alpha` over an opaque ground, differ in colour by no more than
+    // the rounding of the target's premultiplied colour. The live plate
+    // fades as one layer under a mask.
+    expect_baked_as_live :: (o: Offscreen, scene: BoardPlateScene, alpha: f32) -> ! {
+        frame := Frame{ origin = Point.zero(), size = scene.size };
+        fades := alpha < 1.0;
+        s := scene;
 
         live := RenderTree.init();
         live_rc := RenderContext.init(*live);
-        scene.draw(*live_rc);
+        live_rc.addRect(frame, PARITY_GROUND);
+        if fades { live_rc.pushMask(frame, Color{ r = 255, g = 255, b = 255, a = math.round(alpha * 255.0) as u8 }); }
+        s.draw(*live_rc);
+        if fades { live_rc.popMask(); }
         live_px := o.draw(*live) ?? { try test.fail("the live plate does not draw"); return; };
 
-        plate := BoardPlate{ gpu = o.gpu() };
+        plate := BoardPlate{ gpu = o.gpu(), frame_dpi = o.renderer().dpiScale };
         defer plate.deinit();
-        rt := plate.show(*scene) ?? { try test.fail("the GPU makes no plate target"); return; };
-        plate.bake(o.renderer());
-        try test.expect(plate.baked != null);
+        rt := show_baked(*plate, o.renderer(), scene) ?? { try test.fail("the plate does not bake"); return; };
 
         shown := RenderTree.init();
         shown_rc := RenderContext.init(*shown);
-        view := BoardPlateView{ target = rt };
-        view.render(*shown_rc, Frame.make(0.0, 0.0, PARITY_W as f32, PARITY_H as f32));
+        shown_rc.addRect(frame, PARITY_GROUND);
+        view := BoardPlateView{ target = rt, alpha = alpha };
+        view.render(*shown_rc, frame);
         shown_px := o.draw(*shown) ?? { try test.fail("the baked plate does not draw"); return; };
 
         try test.expect(max_colour_step(live_px, shown_px) <= 3);
@@ -233,10 +302,16 @@ inline if @host.os == .macos {
         renderer :: (self: *MetalFrame) -> *UIRenderer => *self.surface.renderer;
         gpu :: (self: *MetalFrame) -> GPU => self.surface.gpu as GPU;
         draw :: (self: *MetalFrame, tree: *RenderTree) -> ?[]u8 {
-            s := self.surface as PixelSurface;
-            s.render(tree);
-            px := mem.alloc(context.allocator, u8, (boardPlateTest.PARITY_W as i64) * (boardPlateTest.PARITY_H as i64) * 4);
-            if !self.surface.gpu.readOffscreen(px.ptr) return null;
+            o := self.surface;
+            if !o.gpu.beginFrame(ClearColor.black()) return null;
+            k := o.renderer.dpiScale;
+            o.renderer.begin(o.w as f32 / k, o.h as f32 / k, o.font.textureId());
+            o.renderer.process(tree);
+            o.font.uploadAtlasToGpu();
+            o.renderer.flush();
+            o.gpu.endFrame(0.0);
+            px := mem.alloc(context.allocator, u8, (o.w as i64) * (o.h as i64) * 4);
+            if !o.gpu.readOffscreen(px.ptr) return null;
             px
         }
     }
@@ -401,26 +476,51 @@ inline if @host.os == .macos {
     }
 }
 
-@test("a Board plate baked on the GPU draws as the same layers drawn live") {
+@test("a Board plate of a contour tray baked on the GPU draws as the same layers drawn live") {
     arena := mem.Arena.init(8 * 1024 * 1024);
     defer arena.deinit();
     push .{ allocator = arena } {
-        backends : i64 = 0;
-        inline if @host.os == .macos {
-            surface := context.allocator.make(MetalOffscreen{});
-            if surface.open(boardPlateTest.PARITY_W, boardPlateTest.PARITY_H) {
-                metal := MetalFrame{ surface = surface };
-                try boardPlateTest.expect_baked_as_live(metal as boardPlateTest.Offscreen);
-                backends += 1;
-            }
+        frames := boardPlateTest.offscreens(boardPlateTest.PARITY_W, boardPlateTest.PARITY_H, 1.0);
+        if frames.len == 0 { try test.skip("no Metal device and no ANGLE GLES3 on this host"); }
+        for o in frames {
+            board : Board;
+            board.init_level(level(6));
+            scene := boardPlateTest.parity_scene(6);
+            scene.board = *board;
+            try boardPlateTest.expect_baked_as_live(o, scene, 1.0);
         }
-        if egl := angleEglPath() {
-            gles3 := context.allocator.make(boardPlateTest.Gles3Frame{});
-            if gles3.open(egl, boardPlateTest.PARITY_W, boardPlateTest.PARITY_H) {
-                try boardPlateTest.expect_baked_as_live(gles3 as boardPlateTest.Offscreen);
-                backends += 1;
-            }
+    }
+}
+
+@test("the Board screen of a twist level draws the same with its baked plate as live") {
+    arena := mem.Arena.init(16 * 1024 * 1024);
+    defer arena.deinit();
+    ident := Identity.init(arena);
+    push .{ allocator = arena, fluentUi = *ident } {
+        frames := boardPlateTest.offscreens(390, 844, 1.0);
+        if frames.len == 0 { try test.skip("no Metal device and no ANGLE GLES3 on this host"); }
+        vp := Frame.make(0.0, 0.0, 390.0, 844.0);
+        for o in frames {
+            screen := context.allocator.make(boardPlateTest.BoardScreen{});
+            screen.start(1);
+            try test.expect(screen.board.twist.kind != null);
+
+            live := RenderTree.init();
+            screen.build(*live, vp, null);
+            live_px := o.draw(*live) ?? { try test.fail("the live screen does not draw"); return; };
+
+            plate := BoardPlate{ gpu = o.gpu() };
+            defer plate.deinit();
+            recorded := RenderTree.init();
+            screen.build(*recorded, vp, *plate);
+            plate.bake(o.renderer());
+            shown := RenderTree.init();
+            screen.build(*shown, vp, *plate);
+            held := plate.target ?? { try test.fail("the plate does not bake"); return; };
+            try test.expectEqual(boardPlateTest.target_images(*shown, held.rt), 1);
+            shown_px := o.draw(*shown) ?? { try test.fail("the screen with the plate does not draw"); return; };
+
+            try test.expect(boardPlateTest.max_colour_step(live_px, shown_px) <= 3);
         }
-        if backends == 0 { try test.skip("no Metal device and no ANGLE GLES3 on this host"); }
     }
 }

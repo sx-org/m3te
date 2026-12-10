@@ -2399,6 +2399,7 @@ private g_contour_geom_tick  : u64 = 0;
 
 board_view_reset_caches :: () {
     g_settled_zoom_cache.valid = false;
+    for i in 0..SCORE_WIRE_CACHE_SLOTS { g_score_wire_cache[i].valid = false; }
     g_contour_topo_tick = 0;
     g_contour_geom_tick = 0;
     for i in 0..CONTOUR_GEOM_CACHE_SLOTS {
@@ -5838,25 +5839,120 @@ private build_arch_segment_path :: (
     s0: f32, s1: f32, lift_y: f32 = 0.0,
 ) {
     if s1 <= s0 + 0.0005 return;
-    if arch_string_is_still(state) and lift_y == 0.0 {
-        if s0 <= 0.0005 and s1 >= 0.9995 {
-            p.moveTo(arch.p0.x, arch.p0.y);
-            p.quadTo(arch.ctrl.x, arch.ctrl.y, arch.p2.x, arch.p2.y);
-            return;
+    if lift_y == 0.0 and !arch_string_has_vibration(state) {
+        if !arch_string_sags(state) {
+            if s0 <= 0.0005 and s1 >= 0.9995 {
+                p.moveTo(arch.p0.x, arch.p0.y);
+                p.quadTo(arch.ctrl.x, arch.ctrl.y, arch.p2.x, arch.p2.y);
+                return;
+            }
+            if s0 <= 0.0005 {
+                q0 := Point{ x = math.lerp(arch.p0.x, arch.ctrl.x, s1), y = math.lerp(arch.p0.y, arch.ctrl.y, s1) };
+                tip := quad_point(arch.p0, arch.ctrl, arch.p2, s1);
+                p.moveTo(arch.p0.x, arch.p0.y);
+                p.quadTo(q0.x, q0.y, tip.x, tip.y);
+                return;
+            }
         }
-        if s0 <= 0.0005 {
-            q0 := Point{ x = math.lerp(arch.p0.x, arch.ctrl.x, s1), y = math.lerp(arch.p0.y, arch.ctrl.y, s1) };
-            tip := quad_point(arch.p0, arch.ctrl, arch.p2, s1);
-            p.moveTo(arch.p0.x, arch.p0.y);
-            p.quadTo(q0.x, q0.y, tip.x, tip.y);
-            return;
-        }
+        add_polyline(p, score_wire_polyline(arch, state, null, s0, s1));
+        return;
     }
-    segs :: 24;
+    segs :: SCORE_WIRE_SEGS;
     for k in 0..(segs + 1) {
         s := math.lerp(s0, s1, (k as f32) / (segs as f32));
         pt := arch_sample_pt(arch, state, s);
         if k == 0 { p.moveTo(pt.x, pt.y - lift_y); } else { p.lineTo(pt.x, pt.y - lift_y); }
+    }
+}
+
+SCORE_WIRE_SEGS :: 24;
+private SCORE_WIRE_CACHE_SLOTS :: 8;
+
+// The polyline of a wire span that no string mode moves, keyed by its arch, span and bird sag.
+// `outward` is null for the horizontal arch, whose sag bends y, and holds the side the thread bends
+// toward in x for the vertical one.
+private ScoreWireEntry :: struct {
+    valid: bool = false;
+    last_use: u64 = 0;
+    p0: Point = .{};
+    ctrl: Point = .{};
+    p2: Point = .{};
+    outward: ?f32 = null;
+    s0: f32 = 0.0;
+    s1: f32 = 0.0;
+    sag_s: [4]?f32 = .[ null, null, null, null ];
+    sag_amp: [4]f32 = .[ 0.0, 0.0, 0.0, 0.0 ];
+    pts: [SCORE_WIRE_SEGS + 1]Point;
+
+    matches :: (self: *ScoreWireEntry, arch: ScoreArch, state: *ArchPulseState, outward: ?f32, s0: f32, s1: f32) -> bool {
+        if !self.valid or self.s0 != s0 or self.s1 != s1 return false;
+        if self.p0.x != arch.p0.x or self.p0.y != arch.p0.y return false;
+        if self.ctrl.x != arch.ctrl.x or self.ctrl.y != arch.ctrl.y return false;
+        if self.p2.x != arch.p2.x or self.p2.y != arch.p2.y return false;
+        if !opt_f32_eq(self.outward, outward) return false;
+        for j in 0..4 {
+            if !opt_f32_eq(self.sag_s[j], state.bird_sag_s[j]) or self.sag_amp[j] != state.bird_sag_amp[j] return false;
+        }
+        true
+    }
+}
+
+private opt_f32_eq :: (a: ?f32, b: ?f32) -> bool {
+    if x := a {
+        if y := b { return x == y; }
+        return false;
+    }
+    b == null
+}
+
+private g_score_wire_cache : [SCORE_WIRE_CACHE_SLOTS]ScoreWireEntry;
+private g_score_wire_tick  : u64 = 0;
+
+// The points of the wire span [s0, s1] bent by the perched birds' sag alone, from the cache while the
+// arch, the span and the sag stay the same.
+score_wire_polyline :: (arch: ScoreArch, state: *ArchPulseState, outward: ?f32, s0: f32, s1: f32) -> []Point {
+    g_score_wire_tick += 1;
+    for i in 0..SCORE_WIRE_CACHE_SLOTS {
+        e : *ScoreWireEntry = *g_score_wire_cache[i];
+        if e.matches(arch, state, outward, s0, s1) {
+            e.last_use = g_score_wire_tick;
+            return e.pts[..];
+        }
+    }
+    slot : i64 = 0;
+    for i in 0..SCORE_WIRE_CACHE_SLOTS {
+        if !g_score_wire_cache[i].valid {
+            slot = i;
+            break;
+        }
+        if g_score_wire_cache[i].last_use < g_score_wire_cache[slot].last_use { slot = i; }
+    }
+    e : *ScoreWireEntry = *g_score_wire_cache[slot];
+    e.* = ScoreWireEntry{
+        valid = true,
+        last_use = g_score_wire_tick,
+        p0 = arch.p0,
+        ctrl = arch.ctrl,
+        p2 = arch.p2,
+        outward = outward,
+        s0 = s0,
+        s1 = s1,
+        sag_s = state.bird_sag_s,
+        sag_amp = state.bird_sag_amp,
+    };
+    for k in 0..(SCORE_WIRE_SEGS + 1) {
+        s := math.lerp(s0, s1, (k as f32) / (SCORE_WIRE_SEGS as f32));
+        pt := quad_point(arch.p0, arch.ctrl, arch.p2, math.clamp(s, 0.0, 1.0));
+        sag := arch_sag_offset(state, s);
+        if o := outward { pt.x += o * sag; } else { pt.y += sag; }
+        e.pts[k] = pt;
+    }
+    e.pts[..]
+}
+
+private add_polyline :: (p: *Path, pts: []Point) {
+    for k in 0..pts.len {
+        if k == 0 { p.moveTo(pts[k].x, pts[k].y); } else { p.lineTo(pts[k].x, pts[k].y); }
     }
 }
 
@@ -6134,21 +6230,25 @@ private build_varch_segment_path :: (
     outward: f32, s0: f32, s1: f32, lift_x: f32 = 0.0,
 ) {
     if s1 <= s0 + 0.0005 return;
-    if arch_string_is_still(state) and lift_x == 0.0 {
-        if s0 <= 0.0005 and s1 >= 0.9995 {
-            p.moveTo(arch.p0.x, arch.p0.y);
-            p.quadTo(arch.ctrl.x, arch.ctrl.y, arch.p2.x, arch.p2.y);
-            return;
+    if lift_x == 0.0 and !arch_string_has_vibration(state) {
+        if !arch_string_sags(state) {
+            if s0 <= 0.0005 and s1 >= 0.9995 {
+                p.moveTo(arch.p0.x, arch.p0.y);
+                p.quadTo(arch.ctrl.x, arch.ctrl.y, arch.p2.x, arch.p2.y);
+                return;
+            }
+            if s0 <= 0.0005 {
+                q0 := Point{ x = math.lerp(arch.p0.x, arch.ctrl.x, s1), y = math.lerp(arch.p0.y, arch.ctrl.y, s1) };
+                tip := quad_point(arch.p0, arch.ctrl, arch.p2, s1);
+                p.moveTo(arch.p0.x, arch.p0.y);
+                p.quadTo(q0.x, q0.y, tip.x, tip.y);
+                return;
+            }
         }
-        if s0 <= 0.0005 {
-            q0 := Point{ x = math.lerp(arch.p0.x, arch.ctrl.x, s1), y = math.lerp(arch.p0.y, arch.ctrl.y, s1) };
-            tip := quad_point(arch.p0, arch.ctrl, arch.p2, s1);
-            p.moveTo(arch.p0.x, arch.p0.y);
-            p.quadTo(q0.x, q0.y, tip.x, tip.y);
-            return;
-        }
+        add_polyline(p, score_wire_polyline(arch, state, outward, s0, s1));
+        return;
     }
-    segs :: 24;
+    segs :: SCORE_WIRE_SEGS;
     for k in 0..(segs + 1) {
         s := math.lerp(s0, s1, (k as f32) / (segs as f32));
         pt := varch_sample_pt(arch, state, outward, s);

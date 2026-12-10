@@ -214,6 +214,64 @@ gyro_map_android_motion :: (
         -lin_z * inv_g)
 }
 
+// The iOS IMU source and its last sample. A change of source keeps the last sample until the new
+// sensor reads.
+ImuFeed :: struct {
+    source: ImuSource = .off;
+    // The motion manager has a motion body, so a fused reading comes in the view frame.
+    body_set: bool = false;
+    orient: ScreenOrient = .portrait;
+    split: GravitySplit = .{};
+    raw_g: ?math.Vec3 = null;
+    latest: MotionSample = .{};
+
+    switch_to :: (self: *ImuFeed, source: ImuSource) {
+        from := self.source;
+        self.source = source;
+        match source {
+            case .off: {
+                self.latest = .{};
+                self.raw_g = null;
+            }
+            case .accel: {
+                self.split = .{};
+                // The accelerometer reads in the device frame, and a motion body gives fused gravity in the view frame.
+                if from == .fusion and !self.body_set {
+                    if g := self.raw_g { self.split.seed(g); }
+                }
+            }
+            case .fusion: {}
+        }
+    }
+
+    put_fused :: (self: *ImuFeed, gravity: math.Vec3, user_accel: math.Vec3, rotation: math.Vec3) {
+        self.raw_g = gravity;
+        orient : ScreenOrient = if self.body_set then .portrait else self.orient;
+        self.latest = gyro_map_motion(
+            gravity.x, gravity.y,
+            user_accel.x, user_accel.y,
+            rotation.x, rotation.y, rotation.z,
+            orient,
+            gravity.z, user_accel.z);
+    }
+
+    // `acc` is gravity plus user acceleration, in the fused device frame.
+    put_accel :: (self: *ImuFeed, acc: math.Vec3, t_s: f64) {
+        parts := self.split.step(acc, t_s);
+        self.raw_g = parts.gravity;
+        self.latest = gyro_map_motion(
+            parts.gravity.x, parts.gravity.y,
+            parts.linear.x, parts.linear.y,
+            0.0, 0.0, 0.0,
+            self.orient,
+            parts.gravity.z, parts.linear.z);
+    }
+
+    sample :: (self: *ImuFeed) -> MotionSample => self.latest;
+
+    using_motion_body :: (self: *ImuFeed) -> bool => self.body_set and self.source == .fusion;
+}
+
 gyro_orient_from_android_rotation :: (rot: i32) -> ScreenOrient => match rot {
     case 0: .portrait;
     case 1: .landscape_top_left;
@@ -371,6 +429,8 @@ inline if @host.os == .ios and !@host.isSimulator {
         x: f64;
         y: f64;
         z: f64;
+
+        vec3 :: (self: CMVec3) -> math.Vec3 => math.Vec3{ x = self.x as f32, y = self.y as f32, z = self.z as f32 };
     }
 
     private CMLogItem :: @ObjcClass("CMLogItem", extends = NSObject) @extern() {
@@ -443,24 +503,19 @@ inline if @host.os == .ios and !@host.isSimulator {
     private IOS_ACCEL_INTERVAL_S  :f64: 1.0 / 20.0;
 
     private g_motion_mgr            : ?*CMMotionManager = null;
-    private g_source                : ImuSource = .off;
+    private g_imu                   : ImuFeed = .{};
     private g_foreground            : bool = true;
     private g_map_visible           : bool = false;
     private g_idle                  : bool = false;
-    private g_orient                : ScreenOrient = .portrait;
     private g_orient_watch          : OrientWatch = .{};
     private g_orient_observer       : ?*M3teOrientObserver = null;
     private g_orient_notes          : bool = false;
-    private g_latest_sample         : MotionSample = .{};
     private g_poll                  : ImuPoll = .{};
-    private g_split                 : GravitySplit = .{};
     // A sample that is not newer than the last one read from its sensor was read already.
     private g_fusion_t_s            : ?f64 = null;
     private g_accel_t_s             : ?f64 = null;
-    private g_ios_raw_g             : ?math.Vec3 = null;
     private g_ios_motion_view         : ?*void = null;
     private g_ios_motion_body_applied : bool = false;
-    private g_ios_using_motion_body   : bool = false;
     private g_ios_sel_set_body      : ?*void = null;
     private g_ios_sel_eff_geom      : ?*void = null;
 
@@ -470,14 +525,14 @@ inline if @host.os == .ios and !@host.isSimulator {
             g_ios_sel_set_body = sel_registerName("setDeviceMotionBody:".ptr);
         }
         sel_b := g_ios_sel_set_body ?? {
-            g_ios_using_motion_body = false;
+            g_imu.body_set = false;
             return;
         };
         if (mgr as *NSObject).respondsToSelector(sel_b) != 0 {
             ((mgr as *void) as *CMMotionManagerBodyExt).setDeviceMotionBody(view);
-            g_ios_using_motion_body = view != null;
+            g_imu.body_set = view != null;
         } else {
-            g_ios_using_motion_body = false;
+            g_imu.body_set = false;
         }
     }
 
@@ -487,7 +542,7 @@ inline if @host.os == .ios and !@host.isSimulator {
     private ios_watch_device_orient :: () {
         gyro_ios_refresh_orient();
         if target := orient_from_raw(OrientDevice.currentDevice().orientation()) {
-            g_orient_watch.arm(target, g_orient);
+            g_orient_watch.arm(target, g_imu.orient);
         }
     }
 
@@ -510,12 +565,11 @@ inline if @host.os == .ios and !@host.isSimulator {
     }
 
     private ios_stop_source :: (mgr: *CMMotionManager) {
-        match g_source {
+        match g_imu.source {
             case .fusion: mgr.stopDeviceMotionUpdates();
             case .accel:  mgr.stopAccelerometerUpdates();
             case .off: {}
         }
-        g_source = .off;
     }
 
     private ios_sync_imu :: () {
@@ -523,36 +577,28 @@ inline if @host.os == .ios and !@host.isSimulator {
         want := gyro_imu_source(g_foreground, g_map_visible, g_idle);
         // Only IMU samples use the cached orientation, so its notifications run while the IMU runs.
         ios_sync_orient_notes(want != .off);
-        if want == g_source return;
-        from := g_source;
+        if want == g_imu.source return;
         ios_stop_source(mgr);
         g_poll = .{};
+        started : ImuSource = .off;
         match want {
             case .off: {}
             case .fusion: {
                 if mgr.isDeviceMotionAvailable() != 0 {
                     mgr.setDeviceMotionUpdateInterval(IOS_FUSION_INTERVAL_S);
                     mgr.startDeviceMotionUpdates();
-                    g_source = .fusion;
+                    started = .fusion;
                 }
             }
             case .accel: {
                 if mgr.isAccelerometerAvailable() != 0 {
-                    g_split = .{};
-                    // The accelerometer reads in the device frame, and a motion body gives fused gravity in the view frame.
-                    if from == .fusion and !g_ios_using_motion_body {
-                        if g := g_ios_raw_g { g_split.seed(g); }
-                    }
                     mgr.setAccelerometerUpdateInterval(IOS_ACCEL_INTERVAL_S);
                     mgr.startAccelerometerUpdates();
-                    g_source = .accel;
+                    started = .accel;
                 }
             }
         }
-        if g_source == .off {
-            g_latest_sample = .{};
-            g_ios_raw_g = null;
-        }
+        g_imu.switch_to(started);
     }
 
     private ios_read_fusion :: (mgr: *CMMotionManager, dt: f32) {
@@ -564,17 +610,7 @@ inline if @host.os == .ios and !@host.isSimulator {
         }
         g_fusion_t_s = t;
         g_poll.read(IOS_FUSION_INTERVAL_S as f32);
-        g := motion.gravity();
-        u := motion.userAcceleration();
-        r := motion.rotationRate();
-        g_ios_raw_g = math.Vec3{ x = g.x as f32, y = g.y as f32, z = g.z as f32 };
-        eff_orient : ScreenOrient = if g_ios_using_motion_body then .portrait else g_orient;
-        g_latest_sample = gyro_map_motion(
-            g.x as f32, g.y as f32,
-            u.x as f32, u.y as f32,
-            r.x as f32, r.y as f32, r.z as f32,
-            eff_orient,
-            g.z as f32, u.z as f32);
+        g_imu.put_fused(motion.gravity().vec3(), motion.userAcceleration().vec3(), motion.rotationRate().vec3());
     }
 
     // CMAccelerometerData.acceleration is gravity plus user acceleration, in the CMDeviceMotion device frame.
@@ -587,15 +623,7 @@ inline if @host.os == .ios and !@host.isSimulator {
         }
         g_accel_t_s = t;
         g_poll.read(IOS_ACCEL_INTERVAL_S as f32);
-        a := data.acceleration();
-        parts := g_split.step(math.Vec3{ x = a.x as f32, y = a.y as f32, z = a.z as f32 }, t);
-        g_ios_raw_g = parts.gravity;
-        g_latest_sample = gyro_map_motion(
-            parts.gravity.x, parts.gravity.y,
-            parts.linear.x, parts.linear.y,
-            0.0, 0.0, 0.0,
-            g_orient,
-            parts.gravity.z, parts.linear.z);
+        g_imu.put_accel(data.acceleration().vec3(), t);
     }
 }
 
@@ -781,7 +809,7 @@ gyro_ios_attach_view :: (view: ?*void) {
 
 gyro_current_orient :: () -> ScreenOrient {
     inline if @host.os == .ios and !@host.isSimulator {
-        return g_orient;
+        return g_imu.orient;
     }
     inline if @host.os == .android {
         return gyro_orient_from_android_rotation(g_and_rot.load(.acquire) as i32);
@@ -792,14 +820,14 @@ gyro_current_orient :: () -> ScreenOrient {
 // A motion body applies to fused samples only: accelerometer samples stay in the device frame.
 gyro_ios_using_motion_body :: () -> bool {
     inline if @host.os == .ios and !@host.isSimulator {
-        return g_ios_using_motion_body and g_source == .fusion;
+        return g_imu.using_motion_body();
     }
     false
 }
 
 gyro_ios_raw_gravity :: () -> ?math.Vec3 {
     inline if @host.os == .ios and !@host.isSimulator {
-        return g_ios_raw_g;
+        return g_imu.raw_g;
     }
     null
 }
@@ -842,7 +870,7 @@ gyro_shutdown :: () {
         }
         if mgr := g_motion_mgr {
             ios_stop_source(mgr);
-            if g_ios_using_motion_body {
+            if g_imu.body_set {
                 ios_apply_motion_body(mgr, null);
             }
             (mgr as *NSObject).release();
@@ -851,9 +879,8 @@ gyro_shutdown :: () {
         g_idle = false;
         g_ios_motion_view = null;
         g_ios_motion_body_applied = false;
-        g_ios_using_motion_body = false;
-        g_latest_sample = .{};
-        g_ios_raw_g = null;
+        g_imu.body_set = false;
+        g_imu.switch_to(.off);
     }
     inline if @host.os == .android {
         and_gyro_lock();
@@ -930,7 +957,7 @@ gyro_ios_refresh_orient :: () {
             raw_o = so.interfaceOrientation();
         }
         if o := orient_from_raw(raw_o) {
-            g_orient = o;
+            g_imu.orient = o;
         }
     }
 }
@@ -969,10 +996,10 @@ gyro_tick :: (dt: f32) {
     inline if @host.os == .ios and !@host.isSimulator {
         if g_orient_watch.due(dt) {
             gyro_ios_refresh_orient();
-            g_orient_watch.seen(g_orient);
+            g_orient_watch.seen(g_imu.orient);
         }
         mgr := g_motion_mgr ?? return;
-        match g_source {
+        match g_imu.source {
             case .off: {}
             case .fusion: ios_read_fusion(mgr, dt);
             case .accel:  ios_read_accel(mgr, dt);
@@ -1030,7 +1057,7 @@ gyro_sample :: (reduce_motion: bool = false) -> MotionSample {
     }
     if reduce_motion return .{};
     inline if @host.os == .ios and !@host.isSimulator {
-        if g_source != .off return g_latest_sample;
+        if g_imu.source != .off return g_imu.sample();
     }
     inline if @host.os == .android {
         and_gyro_lock();

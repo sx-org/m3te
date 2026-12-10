@@ -275,7 +275,7 @@ def track_beats(onset: np.ndarray, period: float) -> list[int]:
     gaps = np.arange(far, near - 1, -1)
     penalty = -DP_TIGHTNESS * np.log(gaps / period) ** 2
     score = onset.astype(np.float64).copy()
-    back = np.full(n, -1)
+    back: list[int | None] = [None] * n
     for t in range(near, n):
         lo = t - far
         cand_gap = gaps
@@ -287,12 +287,12 @@ def track_beats(onset: np.ndarray, period: float) -> list[int]:
         prev = score[t - cand_gap] + cand_pen
         j = int(np.argmax(prev))
         score[t] = onset[t] + prev[j]
-        back[t] = t - cand_gap[j]
+        back[t] = int(t - cand_gap[j])
     tail = max(0, n - int(math.ceil(period)))
     t = tail + int(np.argmax(score[tail:]))
     beats = [t]
-    while back[t] >= 0:
-        t = back[t]
+    while (p := back[t]) is not None:
+        t = p
         beats.append(t)
     beats.reverse()
     return beats

@@ -75,6 +75,14 @@ offscreen :: scope {
         out
     }
 
+    // How many pixels a baked cell may draw unlike the live frame. A cell draws
+    // its scene at other coordinates, and a rect with no antialiasing, or
+    // a stroke whose triangles fold over at a join, takes a pixel only when
+    // its edge passes the pixel's centre. A rounding error can move such an
+    // edge past the centres of a row of pixels, and each of them takes a
+    // colour the other frame shows next to it.
+    EDGE_PIXELS :: 64;
+
     Rgb :: struct {
         r: u8;
         g: u8;
@@ -97,6 +105,25 @@ offscreen :: scope {
         min_y: i64;
         max_x: i64;
         max_y: i64;
+
+        with :: (self: ?PixelsOver, x: i64, y: i64) -> PixelsOver {
+            o := self ?? return PixelsOver{ count = 1, min_x = x, min_y = y, max_x = x, max_y = y };
+            PixelsOver{
+                count = o.count + 1,
+                min_x = math.min(o.min_x, x),
+                min_y = math.min(o.min_y, y),
+                max_x = math.max(o.max_x, x),
+                max_y = math.max(o.max_y, y),
+            }
+        }
+    }
+
+    // The pixels past a tolerance whose colour in neither frame lies within
+    // the tolerance of the colours of the other frame at the pixel and the
+    // 8 around it, and the first of them.
+    Strays :: struct {
+        pixels: PixelsOver;
+        first: PixelStep;
     }
 
     // How frame `b` differs from frame `a` in its colour channels. Alpha is
@@ -108,7 +135,9 @@ offscreen :: scope {
         // steps by it. Null when the frames match.
         worst: i64 = 0;
         at: ?PixelStep = null;
+        // The pixels that step past the tolerance.
         over: ?PixelsOver = null;
+        strays: ?Strays = null;
 
         describe :: (self: ColourDiff) -> string {
             p := self.at ?? return "the frames match";
@@ -116,15 +145,43 @@ offscreen :: scope {
             if o := self.over {
                 spread = format("{} pixels step past the tolerance, from ({}, {}) to ({}, {})", o.count, o.min_x, o.min_y, o.max_x, o.max_y);
             }
-            format("largest step {} at ({}, {}), rgb {} {} {} against {} {} {}; {}",
-                self.worst, p.x, p.y, p.a.r, p.a.g, p.a.b, p.b.r, p.b.g, p.b.b, spread)
+            lone := "each takes a colour of the other frame around it";
+            if q := self.strays {
+                o := q.pixels;
+                f := q.first;
+                lone = format("{} take a colour the other frame does not show around them, from ({}, {}) to ({}, {}), the first at ({}, {}), rgb {} {} {} against {} {} {}",
+                    o.count, o.min_x, o.min_y, o.max_x, o.max_y, f.x, f.y, f.a.r, f.a.g, f.a.b, f.b.r, f.b.g, f.b.b);
+            }
+            format("largest step {} at ({}, {}), rgb {} {} {} against {} {} {}; {}; {}",
+                self.worst, p.x, p.y, p.a.r, p.a.g, p.a.b, p.b.r, p.b.g, p.b.b, spread, lone)
         }
+    }
+
+    // Whether the colour of frame `x` at pixel (`px`, `py`) lies within
+    // `tolerance` of the colours of frame `y` at that pixel and the 8
+    // around it, channel by channel. Both frames are `w` × `h` pixels.
+    near_around :: (x: []u8, y: []u8, w: i64, h: i64, px: i64, py: i64, tolerance: i64) -> bool {
+        for k in 0..3 {
+            lo : i64 = 255;
+            hi : i64 = 0;
+            for qy in math.max(py - 1, 0)..math.min(py + 2, h) {
+                for qx in math.max(px - 1, 0)..math.min(px + 2, w) {
+                    v := y[(qy * w + qx) * 4 + k] as i64;
+                    lo = math.min(lo, v);
+                    hi = math.max(hi, v);
+                }
+            }
+            c := x[(py * w + px) * 4 + k] as i64;
+            if c < lo - tolerance or c > hi + tolerance return false;
+        }
+        true
     }
 
     // How frame `b` differs from frame `a`, both `w` pixels wide, the
     // pixels that step past `tolerance` counted.
     colour_diff :: (a: []u8, b: []u8, w: i64, tolerance: i64) -> ColourDiff {
         out := ColourDiff{};
+        h := a.len / 4 / w;
         for px in 0..a.len / 4 {
             i := px * 4;
             step : i64 = 0;
@@ -132,35 +189,35 @@ offscreen :: scope {
             if step == 0 continue;
             x := px % w;
             y := px / w;
+            here := PixelStep{
+                x = x, y = y,
+                a = Rgb{ r = a[i], g = a[i + 1], b = a[i + 2] },
+                b = Rgb{ r = b[i], g = b[i + 1], b = b[i + 2] },
+            };
             if step > out.worst {
                 out.worst = step;
-                out.at = PixelStep{
-                    x = x, y = y,
-                    a = Rgb{ r = a[i], g = a[i + 1], b = a[i + 2] },
-                    b = Rgb{ r = b[i], g = b[i + 1], b = b[i + 2] },
-                };
+                out.at = here;
             }
             if step <= tolerance continue;
-            if o := out.over {
-                out.over = PixelsOver{
-                    count = o.count + 1,
-                    min_x = math.min(o.min_x, x),
-                    min_y = math.min(o.min_y, y),
-                    max_x = math.max(o.max_x, x),
-                    max_y = math.max(o.max_y, y),
-                };
+            out.over = PixelsOver.with(out.over, x, y);
+            if near_around(b, a, w, h, x, y, tolerance) or near_around(a, b, w, h, x, y, tolerance) continue;
+            if q := out.strays {
+                out.strays = Strays{ pixels = PixelsOver.with(q.pixels, x, y), first = q.first };
             } else {
-                out.over = PixelsOver{ count = 1, min_x = x, min_y = y, max_x = x, max_y = y };
+                out.strays = Strays{ pixels = PixelsOver.with(null, x, y), first = here };
             }
         }
         out
     }
 
-    // How frame `b` differs from frame `a`, both drawn by `o`, when a
-    // colour channel steps past `tolerance`. Otherwise null.
-    mismatch :: (o: GpuFrame, a: []u8, b: []u8, tolerance: i64) -> ?string {
+    // How frame `b` differs from frame `a`, both drawn by `o`, when more
+    // than `edge_pixels` pixels step past `tolerance` in a colour channel,
+    // or one of them takes a colour the other frame does not show around
+    // it. Otherwise null.
+    mismatch :: (o: GpuFrame, a: []u8, b: []u8, tolerance: i64, edge_pixels: i64) -> ?string {
         d := colour_diff(a, b, o.pixel_width(), tolerance);
-        if d.worst <= tolerance return null;
+        over := d.over ?? return null;
+        if d.strays == null and over.count <= edge_pixels return null;
         format("{}: {}", o.name(), d.describe())
     }
 }

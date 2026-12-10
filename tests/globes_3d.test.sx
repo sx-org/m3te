@@ -805,6 +805,88 @@ private pcm_rising_zcr_hz :: (buf: []i16, frames: i64, ch: i64, rate: i64) -> f3
     try test.expect(!gyro_map_imu_wanted(false, true, true));
 }
 
+@test("the Map reads fused motion while a globe is awake, the accelerometer alone once the globes idle, and no IMU on the Board or in the background") {
+    timer := GyroIdleTimer{};
+    dt : f32 = 1.0 / 60.0;
+    try test.expectEqual(gyro_imu_source(true, true, timer.tick(dt, false)), ImuSource.fusion);
+    idle := false;
+    for frame in 0..60 { idle = timer.tick(dt, true); }
+    try test.expectEqual(gyro_imu_source(true, true, idle), ImuSource.accel);
+    try test.expectEqual(gyro_imu_source(true, false, idle), ImuSource.off);
+    try test.expectEqual(gyro_imu_source(false, true, idle), ImuSource.off);
+    try test.expectEqual(gyro_imu_source(true, true, timer.tick(dt, false)), ImuSource.fusion);
+}
+
+@test("GravitySplit gives the low-pass of the readings as unit gravity and the rest of each reading as linear acceleration") {
+    // A phone held 30 deg off upright at 20 Hz, with an accelerometer that reads 2% high.
+    dt : f64 = 0.05;
+    tilt : f32 = 30.0 * math.DEG2RAD;
+    up := math.Vec3{ x = math.sin(tilt), y = -math.cos(tilt), z = 0.0 };
+    still := up.scale(1.02);
+    split := GravitySplit{};
+    first := split.step(still, 0.0);
+    try test.expectApproxEqual(first.gravity.distance(up), 0.0 as f32, 1e-6 as f32);
+    try test.expectApproxEqual(first.linear.length(), 0.0 as f32, 1e-6 as f32);
+
+    alpha := math.exp(-(dt as f32) / GYRO_GRAVITY_TAU_S);
+    jerk := split.step(still.add(math.Vec3{ x = 0.5, y = 0.0, z = 0.0 }), dt);
+    try test.expectApproxEqual(jerk.linear.x, 0.5 * alpha, 1e-5 as f32);
+
+    after := jerk;
+    for k in 2..22 { after = split.step(still, (k as f64) * dt); }
+    try test.expectApproxEqual(after.gravity.distance(up), 0.0 as f32, 1e-4 as f32);
+    try test.expectApproxEqual(after.linear.length(), 0.0 as f32, 1e-4 as f32);
+}
+
+@test("sleeping globes stay asleep when the IMU changes from fused motion to a GravitySplit seeded with the fused gravity") {
+    // Fused gravity of an upright phone, and accelerometer readings 1 deg off it and 2% high, with
+    // 0.06 g of handheld jitter that flips sign at each 20 Hz reading.
+    fused := math.Vec3{ x = 0.0, y = -1.0, z = 0.0 };
+    off : f32 = 1.0 * math.DEG2RAD;
+    accel_g := math.Vec3{ x = math.sin(off), y = -math.cos(off), z = 0.0 }.scale(1.02);
+    sample_steps := math.round(0.050 / GLOBE_FIXED_DT) as i64;
+
+    sim := GlobeSim{};
+    sim.reset(g3dTest.PORTRAIT_VP);
+    on_fused := gyro_map_motion(fused.x, fused.y, 0.0, 0.0, 0.0, 0.0, 0.0, .portrait, fused.z, 0.0);
+    for step in 0..120 { _ = sim.step_fixed(on_fused, false); }
+    try test.expect(sim.is_asleep());
+
+    split := GravitySplit{};
+    split.seed(fused);
+    for k in 0..40 {
+        sgn : f32 = if k % 2 == 0 then 1.0 else -1.0;
+        reading := accel_g.add(math.Vec3{ x = 0.06 * sgn, y = 0.0, z = 0.0 });
+        parts := split.step(reading, (k as f64) * 0.05);
+        if k == 0 {
+            try test.expectApproxEqual(parts.gravity.distance(fused), 0.0 as f32, 1e-6 as f32);
+        }
+        ms := gyro_map_motion(
+            parts.gravity.x, parts.gravity.y, parts.linear.x, parts.linear.y, 0.0, 0.0, 0.0,
+            .portrait, parts.gravity.z, parts.linear.z);
+        for step in 0..sample_steps {
+            _ = sim.step_fixed(ms, false);
+            try test.expect(sim.is_asleep());
+        }
+    }
+}
+
+@test("ImuPoll reads a 20 Hz sensor 20 times a second at 120 Hz frames, and reads again on the next frame when it finds no new sample") {
+    poll := ImuPoll{};
+    reads := 0;
+    for frame in 0..120 {
+        if poll.due(1.0 / 120.0) {
+            poll.read(1.0 / 20.0);
+            reads += 1;
+        }
+    }
+    try test.expectEqual(reads, 20);
+
+    empty := ImuPoll{};
+    try test.expect(empty.due(1.0 / 60.0));
+    try test.expect(empty.due(1.0 / 60.0));
+}
+
 @test("Foldable reality-plane globes stay frame-pinned at top-left behind glass with zero unfold slingshot, inverted Z-gravity, and symmetric scale") {
     // 1. Symmetric screen scale across portrait and landscape.
     try test.expectApproxEqual(globe_screen_scale(g3dTest.PORTRAIT_VP), globe_screen_scale(g3dTest.LANDSCAPE_VP), 1e-5 as f32);

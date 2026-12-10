@@ -8,10 +8,11 @@
 
 MAP_GESTURE_MAX_POINTERS :: 6;
 MAP_GESTURE_SLOP         :f32: 10.0;
-// A stone that the finger leaves faster than this is a flick that pans the map. A slower drag pulls the stone.
-MAP_GESTURE_PULL_HOLD_S  :f32: 0.070;
+// A stone that the finger leaves sooner than this after touch-down is a flick that pans the map. A later drag
+// pulls the stone.
+MAP_GESTURE_PULL_HOLD_NS :i64: 70_000_000;
 // A wire note that a drag along the wire takes into a pan inside this window is choked.
-MAP_GESTURE_CHOKE_S      :f32: 0.060;
+MAP_GESTURE_CHOKE_NS     :i64: 60_000_000;
 // A choked wire note is silent this long after the choke.
 MAP_GESTURE_CHOKE_MS     :f64: 15.0;
 // A drag within this angle of the local wire tangent runs along the wire. A wider drag crosses wires.
@@ -36,9 +37,9 @@ MapHit :: enum {
 }
 
 MapGestureKind :: enum {
-    stone_press;
-    stone_pull;
-    wire_note;
+    stone_press: i64;
+    stone_pull: i64;
+    wire_note: MapWireHit;
     strum;
     pan;
 }
@@ -86,11 +87,13 @@ MapGestureAction :: enum {
 MapGesturePointer :: struct {
     id: u64;
     kind: MapGestureKind;
-    hit: MapHit;
+    // The pointer touched down on the empty map.
+    on_empty: bool;
     down_pos: Point;
     last_pos: Point;
-    down_t: f32;
-    last_t: f32;
+    // Event times in nanoseconds.
+    down_ns: i64;
+    last_ns: i64;
     travel: f32 = 0.0;
     vel: Point = .{};
 }
@@ -131,7 +134,7 @@ MapGestureArbiter :: struct {
         false
     }
 
-    on_down :: (self: *MapGestureArbiter, id: u64, pos: Point, t: f32, hit: MapHit) -> MapGestureAction {
+    on_down :: (self: *MapGestureArbiter, id: u64, pos: Point, ns: i64, hit: MapHit) -> MapGestureAction {
         if self.find(id) != null return .none;
         slot : ?i64 = null;
         for i in 0..MAP_GESTURE_MAX_POINTERS {
@@ -152,30 +155,31 @@ MapGestureArbiter :: struct {
         if oi := other {
             o := self.pointers[oi] ?? return .none;
             second := MapSecondFinger{ other = o.id };
-            if o.kind == .stone_press or o.kind == .stone_pull {
-                if lv := map_hit_stone(o.hit) { second.cancel_stone = lv; }
-            } else if o.kind == .wire_note {
-                if w := map_hit_wire(o.hit) { second.choke = w.note; }
+            match o.kind {
+                case .stone_press: |lv| { second.cancel_stone = lv; }
+                case .stone_pull: |lv| { second.cancel_stone = lv; }
+                case .wire_note: |w| { second.choke = w.note; }
+                else: {}
             }
             if o.kind != .strum {
                 o.kind = .pan;
                 self.pointers[oi] = o;
             }
             self.pointers[si] = MapGesturePointer{
-                id = id, kind = .pan, hit = .empty,
-                down_pos = pos, last_pos = pos, down_t = t, last_t = t,
+                id = id, kind = .pan, on_empty = true,
+                down_pos = pos, last_pos = pos, down_ns = ns, last_ns = ns,
             };
             return .second_finger(second);
         }
 
         kind : MapGestureKind = match hit {
             case .empty: .pan;
-            case .stone: .stone_press;
-            case .wire: .wire_note;
+            case .stone: |lv| .stone_press(lv);
+            case .wire: |w| .wire_note(w);
         };
         self.pointers[si] = MapGesturePointer{
-            id = id, kind = kind, hit = hit,
-            down_pos = pos, last_pos = pos, down_t = t, last_t = t,
+            id = id, kind = kind, on_empty = hit == .empty,
+            down_pos = pos, last_pos = pos, down_ns = ns, last_ns = ns,
         };
         match hit {
             case .empty: return .pan_start;
@@ -184,46 +188,44 @@ MapGestureArbiter :: struct {
         }
     }
 
-    on_move :: (self: *MapGestureArbiter, id: u64, pos: Point, t: f32) -> MapGestureAction {
+    on_move :: (self: *MapGestureArbiter, id: u64, pos: Point, ns: i64) -> MapGestureAction {
         i := self.find(id) ?? return .none;
         p := self.pointers[i] ?? return .none;
         step := pos.sub(p.last_pos);
-        dt := math.max(t - p.last_t, 0.001 as f32);
+        dt := math.max(((ns - p.last_ns) as f64 / 1_000_000_000.0) as f32, 0.001 as f32);
         p.travel += math.hypot(step.x, step.y);
         p.vel = step.scale(1.0 / dt);
         prev := p.last_pos;
         p.last_pos = pos;
-        p.last_t = t;
+        p.last_ns = ns;
         d := pos.sub(p.down_pos);
         moved := math.hypot(d.x, d.y) >= MAP_GESTURE_SLOP;
-        elapsed := t - p.down_t;
+        elapsed := ns - p.down_ns;
 
         out : MapGestureAction = .none;
         match p.kind {
             case .pan: {
                 out = .pan(step);
             }
-            case .stone_press: {
+            case .stone_press: |lv| {
                 if moved {
-                    lv := map_hit_stone(p.hit) ?? 0;
-                    if elapsed < MAP_GESTURE_PULL_HOLD_S {
+                    if elapsed < MAP_GESTURE_PULL_HOLD_NS {
                         p.kind = .pan;
                         out = .flick_to_pan(lv);
                     } else {
-                        p.kind = .stone_pull;
+                        p.kind = .stone_pull(lv);
                         out = .pull_start(lv);
                     }
                 }
             }
-            case .stone_pull: {
-                out = .pull_move(map_hit_stone(p.hit) ?? 0);
+            case .stone_pull: |lv| {
+                out = .pull_move(lv);
             }
-            case .wire_note: {
+            case .wire_note: |w| {
                 if moved {
-                    w := map_hit_wire(p.hit) ?? MapWireHit{ note = .{ wire = 0, note = 0 }, tangent = .{ x = 1.0, y = 0.0 } };
                     if map_drag_along_wire(d, w.tangent) {
                         p.kind = .pan;
-                        out = if elapsed <= MAP_GESTURE_CHOKE_S then .choke_to_pan(w.note) else .wire_to_pan(w.note);
+                        out = if elapsed <= MAP_GESTURE_CHOKE_NS then .choke_to_pan(w.note) else .wire_to_pan(w.note);
                     } else {
                         p.kind = .strum;
                         out = .strum_start(w.note);
@@ -238,8 +240,7 @@ MapGestureArbiter :: struct {
         out
     }
 
-    on_up :: (self: *MapGestureArbiter, id: u64, t: f32) -> MapGestureAction {
-        _ = t;
+    on_up :: (self: *MapGestureArbiter, id: u64) -> MapGestureAction {
         i := self.find(id) ?? return .none;
         p := self.pointers[i] ?? return .none;
         self.pointers[i] = null;
@@ -247,14 +248,13 @@ MapGestureArbiter :: struct {
         still := math.hypot(d.x, d.y) < MAP_GESTURE_SLOP;
         match p.kind {
             case .pan: {
-                if still and p.travel < MAP_GESTURE_SLOP and map_hit_is_empty(p.hit) {
-                    if self.preview_level != null { self.preview_level = null; }
+                if still and p.travel < MAP_GESTURE_SLOP and p.on_empty {
+                    self.preview_level = null;
                     return .empty_tap(p.last_pos);
                 }
                 return .pan_release(p.vel);
             }
-            case .stone_press: {
-                lv := map_hit_stone(p.hit) ?? return .none;
+            case .stone_press: |lv| {
                 if self.preview_level == lv {
                     self.preview_level = null;
                     return .launch(lv);
@@ -262,14 +262,8 @@ MapGestureArbiter :: struct {
                 self.preview_level = lv;
                 return .stone_tap(lv);
             }
-            case .stone_pull: {
-                lv := map_hit_stone(p.hit) ?? return .none;
-                return .pull_release(lv);
-            }
-            case .wire_note: {
-                w := map_hit_wire(p.hit) ?? return .none;
-                return .wire_release(w.note);
-            }
+            case .stone_pull: |lv| return .pull_release(lv);
+            case .wire_note: |w| return .wire_release(w.note);
             case .strum: return .none;
         }
     }
@@ -296,20 +290,6 @@ map_hit_stone :: (hit: MapHit) -> ?i64 {
     match hit {
         case .stone: |lv| return lv;
         else: return null;
-    }
-}
-
-map_hit_wire :: (hit: MapHit) -> ?MapWireHit {
-    match hit {
-        case .wire: |w| return w;
-        else: return null;
-    }
-}
-
-map_hit_is_empty :: (hit: MapHit) -> bool {
-    match hit {
-        case .empty: return true;
-        else: return false;
     }
 }
 

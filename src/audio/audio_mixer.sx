@@ -380,10 +380,15 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     // std mixer plays it from `start`, the next render call or later, to the
     // end of its clip or of its fade.
     private CueVoice :: struct {
-        id: u64 = 0;
-        start: u64 = 0;
+        id: u64;
+        start: u64;
         end: ?u64 = null;
         stopping: bool = false;
+    }
+
+    private CueSlot :: struct {
+        slot: i64;
+        voice: CueVoice;
     }
 
     private WavInfo :: struct {
@@ -391,15 +396,20 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         rate: i64;
     }
 
-    // A buffer of the pool of synthesized mono clips at 44.1 kHz. Its clip
-    // voice reads it from mix frame `start` up to `end`.
+    // The clip voice that reads a pool buffer from mix frame `start` up to
+    // `end`.
+    private PcmVoice :: struct {
+        id: u64;
+        start: u64;
+        end: u64;
+        stopping: bool = false;
+        bus: PcmBus;
+    }
+
+    // A buffer of the pool of synthesized mono clips at 44.1 kHz.
     private PcmSlot :: struct {
         samples: []f32 = .[];
-        id: u64 = 0;
-        start: u64 = 0;
-        end: u64 = 0;
-        stopping: bool = false;
-        bus: PcmBus = .melodic;
+        voice: ?PcmVoice = null;
     }
 
     // The rubber-band cord: a G-major harmonic voice that follows the
@@ -497,29 +507,30 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
 
     // The bytes and the decoder that one stream slot reads.
     private Feed :: struct {
-        bytes: string = "";
-        owned: bool = false;
-        open: bool = false;
-        decoder: qoa.Decoder = ---;
-        source: LoopSource = ---;
+        bytes: string;
+        owned: bool;
+        decoder: qoa.Decoder;
+        source: LoopSource;
     }
 
     private g_mixer        : ?*mixer.Mixer = null;
     // A worker thread refills the stream rings while the output stream
     // runs; else `mixer_tick` refills them.
     private g_worker       : atomic.Atomic(bool) = .{ value = false };
-    // A cue's clip is set while `g_clip_loaded` holds it.
-    private g_clips        : [AUDIO_CUE_COUNT]CueClip = ---;
-    private g_clip_loaded  : [AUDIO_CUE_COUNT]bool;
+    // The mixer reads a clip by pointer while a voice of it plays, so each
+    // loaded clip has its own allocation.
+    private g_clips        : [AUDIO_CUE_COUNT]?*CueClip;
     private g_cue_loop     : [AUDIO_CUE_COUNT]bool;
-    private g_cue_voices   : [AUDIO_CUE_COUNT][CUE_IDS]CueVoice;
+    private g_cue_voices   : [AUDIO_CUE_COUNT][CUE_IDS]?CueVoice;
     private g_pcm          : [PCM_POOL_SLOTS]PcmSlot;
     // The clip over each pool buffer, set when the buffer plays.
     private g_pcm_clips    : [PCM_POOL_SLOTS]mixer.Clip = ---;
     private g_cord         : CordVoice = .{};
     private g_breath       : BreathVoice = .{};
     private g_strings      : StringBank = ---;
-    private g_feeds        : [MUSIC_SLOTS][MUSIC_FEEDS]Feed;
+    // A stream slot reads its feed's source by pointer, so each open feed
+    // has its own allocation.
+    private g_feeds        : [MUSIC_SLOTS][MUSIC_FEEDS]?*Feed;
     private g_feed_next    : [MUSIC_SLOTS]i64;
     // Borrowed stage bytes that take the place of a stage's asset.
     private g_stage_bytes  : [MUSIC_TRACK_COUNT]?string;
@@ -581,12 +592,19 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         WavInfo{ pcm = pcm, rate = rate }
     }
 
+    private free_clip :: (cue: AudioCue) {
+        c := g_clips[cue] ?? return;
+        context.allocator.free(c.raw);
+        context.allocator.free(c);
+        g_clips[cue] = null;
+    }
+
     private set_clip :: (cue: AudioCue, raw: []u8, info: WavInfo) {
-        g_clips[cue] = CueClip{
+        free_clip(cue);
+        g_clips[cue] = context.allocator.make(CueClip{
             raw = raw,
             clip = .{ pcm = .int16{ info.pcm }, channels = 1, rate = info.rate as i32, maxVoices = cue_max_voices(cue) },
-        };
-        g_clip_loaded[cue] = true;
+        });
     }
 
     private load_clip :: (cue: AudioCue) -> bool {
@@ -607,13 +625,14 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
             context.allocator.free(owned);
             return false;
         };
-        if g_clip_loaded[cue] { context.allocator.free(g_clips[cue].raw); }
         set_clip(cue, owned, info);
         true
     }
 
-    mixer_clip_rate :: (cue: AudioCue) -> ?i64 =>
-        if g_clip_loaded[cue] then g_clips[cue].clip.rate as i64 else null;
+    mixer_clip_rate :: (cue: AudioCue) -> ?i64 {
+        c := g_clips[cue] ?? return null;
+        c.clip.rate as i64
+    }
 
     // Counts a command sent to the mixer, so that `mixer_sfx_quiet` waits
     // for the render call that takes it.
@@ -624,10 +643,16 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     // next call.
     private take_frame :: () -> u64 => g_mixed.load(.acquire) + g_render_max.load(.acquire);
 
-    private close_feed :: (f: *Feed) {
-        if f.open { f.decoder.deinit(); }
+    private free_feed :: (f: *Feed) {
+        f.decoder.deinit();
         if f.owned { context.allocator.free(f.bytes); }
-        f.* = Feed{};
+        context.allocator.free(f);
+    }
+
+    private close_feed :: (s: i64, k: i64) {
+        f := g_feeds[s][k] ?? return;
+        free_feed(f);
+        g_feeds[s][k] = null;
     }
 
     mixer_unload_bank :: () {
@@ -635,23 +660,18 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
             m.deinit();
             g_mixer = null;
             g_strings.deinit();
+            for *s in g_pcm { context.allocator.free(s.samples); }
         }
         for s in 0..MUSIC_SLOTS {
-            for k in 0..MUSIC_FEEDS { close_feed(*g_feeds[s][k]); }
+            for k in 0..MUSIC_FEEDS { close_feed(s, k); }
             g_feed_next[s] = 0;
         }
-        for *s in g_pcm {
-            if s.samples.len > 0 { context.allocator.free(s.samples); }
-            s.* = PcmSlot{};
-        }
+        for *s in g_pcm { s.* = PcmSlot{}; }
         for c in 0..AUDIO_CUE_COUNT {
-            if g_clip_loaded[c] { context.allocator.free(g_clips[c].raw); }
-            g_clip_loaded[c] = false;
+            free_clip(c as AudioCue);
+            for k in 0..CUE_IDS { g_cue_voices[c][k] = null; }
         }
         mem.zero(g_cue_loop[..]);
-        for c in 0..AUDIO_CUE_COUNT {
-            for k in 0..CUE_IDS { g_cue_voices[c][k] = CueVoice{}; }
-        }
         for t in 0..MUSIC_TRACK_COUNT {
             g_stage_bytes[t] = null;
             g_stage_tempo[t] = null;
@@ -830,10 +850,13 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         if g_strings.silence() { sent(); }
     }
 
-    private cue_voice_sounds :: (v: CueVoice, now: u64) -> bool {
-        if v.id == 0 return false;
-        end := v.end ?? return true;
-        end > now
+    // The voice of `cue` in slot `k`, while it sounds at mix frame `now`.
+    private cue_voice :: (cue: AudioCue, k: i64, now: u64) -> ?CueVoice {
+        v := g_cue_voices[cue][k] ?? return null;
+        if end := v.end {
+            if end <= now return null;
+        }
+        v
     }
 
     // The voices of `cue` that play at the start of the next render call
@@ -842,8 +865,8 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         now := g_mixed.load(.acquire);
         n : i64 = 0;
         for k in 0..CUE_IDS {
-            v := g_cue_voices[cue][k];
-            if cue_voice_sounds(v, now) and !v.stopping { n += 1; }
+            v := cue_voice(cue, k, now) ?? continue;
+            if !v.stopping { n += 1; }
         }
         n
     }
@@ -854,13 +877,21 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         n
     }
 
+    // The voice of pool buffer `s`, while it reads the buffer at mix frame
+    // `now` or later.
+    private pcm_voice :: (s: PcmSlot, now: u64) -> ?PcmVoice {
+        v := s.voice ?? return null;
+        if v.end <= now return null;
+        v
+    }
+
     // The pool buffers that a clip voice reads at the start of the next
     // render call or later.
     mixer_active_pcm_voices :: () -> i64 {
         now := g_mixed.load(.acquire);
         n : i64 = 0;
         for *s in g_pcm {
-            if s.end > now { n += 1; }
+            if pcm_voice(s.*, now) != null { n += 1; }
         }
         n
     }
@@ -916,8 +947,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     private stop_cue_ids :: (m: *mixer.Mixer, cue: AudioCue, fade_ms: f64) {
         now := g_mixed.load(.acquire);
         for k in 0..CUE_IDS {
-            v := (*g_cue_voices[cue][k]) as *CueVoice;
-            if !cue_voice_sounds(v.*, now) continue;
+            v := cue_voice(cue, k, now) ?? continue;
             m.stopVoice(v.id, fade_ms) catch {};
             sent();
             from := if v.start > now then v.start else now;
@@ -927,12 +957,14 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
             }
             v.end = stop;
             v.stopping = true;
+            g_cue_voices[cue][k] = v;
         }
     }
 
     private play_cue :: (cue: AudioCue, gain: f32, pan: f32, delay_ms: f32) {
         m := g_mixer ?? return;
-        if !g_sfx_on or !g_clip_loaded[cue] return;
+        if !g_sfx_on return;
+        c := g_clips[cue] ?? return;
         now := g_mixed.load(.acquire);
         rate := g_output_rate.load(.acquire) as f64;
         start := now;
@@ -942,7 +974,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
             start = now + ((d as f64) * rate / 1000.0) as u64;
             at = start;
         }
-        clip := *g_clips[cue].clip;
+        clip := *c.clip;
         play := mixer.Play{
             bus = mixer.sfx,
             gain = SFX_GAIN * finite_clamp(gain, 0.0, 4.0, 0.0),
@@ -953,33 +985,36 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         id := m.playClip(clip, play) catch { return; };
         sent();
         // A voice past the clip's limit takes the place of the oldest voice
-        // of the clip, which fades out over 5 ms.
+        // of the clip, which fades out over 5 ms. The new voice takes a free
+        // slot, else the slot of the oldest voice.
         free : ?i64 = null;
-        count : i64 = 0;
         oldest : i64 = 0;
+        victim : ?CueSlot = null;
+        count : i64 = 0;
         for k in 0..CUE_IDS {
-            v := g_cue_voices[cue][k];
-            if !cue_voice_sounds(v, now) {
+            v := cue_voice(cue, k, now) ?? {
                 free = k;
                 continue;
+            };
+            if o := cue_voice(cue, oldest, now) {
+                if v.id < o.id { oldest = k; }
+            } else {
+                oldest = k;
             }
-            if v.id < g_cue_voices[cue][oldest].id or !cue_voice_sounds(g_cue_voices[cue][oldest], now) { oldest = k; }
-            if !v.stopping { count += 1; }
+            if v.stopping continue;
+            count += 1;
+            if vs := victim {
+                if v.id < vs.voice.id { victim = CueSlot{ slot = k, voice = v }; }
+            } else {
+                victim = CueSlot{ slot = k, voice = v };
+            }
         }
         if count >= clip.maxVoices {
-            victim : ?i64 = null;
-            for k in 0..CUE_IDS {
-                v := g_cue_voices[cue][k];
-                if !cue_voice_sounds(v, now) or v.stopping continue;
-                if vi := victim {
-                    if v.id < g_cue_voices[cue][vi].id { victim = k; }
-                } else {
-                    victim = k;
-                }
-            }
-            if vi := victim {
-                g_cue_voices[cue][vi].end = fade_end(now, 5.0);
-                g_cue_voices[cue][vi].stopping = true;
+            if vs := victim {
+                v := vs.voice;
+                v.end = fade_end(now, 5.0);
+                v.stopping = true;
+                g_cue_voices[cue][vs.slot] = v;
             }
         }
         slot := free ?? oldest;
@@ -1017,7 +1052,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         now := g_mixed.load(.acquire);
         free : ?i64 = null;
         for i in 0..PCM_POOL_SLOTS {
-            if g_pcm[i].end <= now {
+            if pcm_voice(g_pcm[i], now) == null {
                 free = i;
                 break;
             }
@@ -1046,7 +1081,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         // The voice steps through the clip in floats, and can take one frame
         // more than the clip's length at the output rate.
         frames := math.ceil(n as f64 * rate / PCM_RATE as f64) as u64 + 1;
-        s.* = PcmSlot{ samples = s.samples, id = id, start = start, end = start + frames, bus = bus };
+        s.voice = PcmVoice{ id = id, start = start, end = start + frames, bus = bus };
         mixer_reset_silence();
         true
     }
@@ -1058,17 +1093,19 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         m := g_mixer ?? return;
         now := g_mixed.load(.acquire);
         for *s in g_pcm {
-            if s.end <= now or s.stopping continue;
+            v := pcm_voice(s.*, now) ?? continue;
+            if v.stopping continue;
             if b := bus {
-                if s.bus != b continue;
+                if v.bus != b continue;
             }
-            m.stopVoice(s.id, PCM_FADE_MS) catch { continue; };
+            m.stopVoice(v.id, PCM_FADE_MS) catch { continue; };
             sent();
             from := take_frame();
-            if s.start > from { from = s.start; }
+            if v.start > from { from = v.start; }
             stop := fade_end(from, PCM_FADE_MS);
-            if stop < s.end { s.end = stop; }
-            s.stopping = true;
+            if stop < v.end { v.end = stop; }
+            v.stopping = true;
+            s.voice = v;
         }
     }
 
@@ -1140,32 +1177,36 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     // The track that leads the music, once it started.
     mixer_music_lead :: () -> ?MusicTrack => g_music_lead;
 
-    private open_feed :: (f: *Feed, track: MusicTrack) -> bool {
+    // The feed of `track`: its bytes and a decoder over them.
+    private open_feed :: (track: MusicTrack) -> ?*Feed {
         bytes : string = "";
         owned := false;
         if b := g_stage_bytes[track] {
             bytes = b;
         } else {
-            data := assets.read(MUSIC_STAGES[track].path) ?? return false;
+            data := assets.read(MUSIC_STAGES[track].path) ?? return null;
             bytes = data;
             owned = true;
         }
         decoder := qoa.Decoder.init(bytes) catch {
             if owned { context.allocator.free(bytes); }
-            return false;
+            return null;
         };
-        f.* = Feed{ bytes = bytes, owned = owned, open = true, decoder = decoder };
+        f := context.allocator.create(Feed);
+        f.bytes = bytes;
+        f.owned = owned;
+        f.decoder = decoder;
         frames := f.decoder.length() catch {
-            close_feed(f);
-            return false;
+            free_feed(f);
+            return null;
         };
         // A track of no frames cannot loop.
         if frames == 0 {
-            close_feed(f);
-            return false;
+            free_feed(f);
+            return null;
         }
         f.source = LoopSource{ decoder = *f.decoder, frames = frames };
-        true
+        f
     }
 
     // The frame at which `track` starts again: the start of the bar of its
@@ -1204,23 +1245,23 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         }
         s := slot ?? return;
         k := g_feed_next[s];
-        f := (*g_feeds[s][k]) as *Feed;
-        close_feed(f);
-        if !open_feed(f, want) {
+        close_feed(s, k);
+        f := open_feed(want) ?? {
             mx_log("[sx] audio: music stage load failed");
             g_music_lead = want;
             return;
-        }
+        };
         start := resume_start(m, want, f.decoder.rate);
         track := mixer.Track{ id = track_id(want), bus = mixer.music, tempo = stage_tempo(want) };
         m.load(s, f.source, track, start) catch {
             mx_log("[sx] audio: music stage load failed");
-            close_feed(f);
+            free_feed(f);
             g_music_lead = want;
             return;
         };
+        g_feeds[s][k] = f;
         // The slot no longer reads its other feed.
-        close_feed(*g_feeds[s][1 - k]);
+        close_feed(s, 1 - k);
         g_feed_next[s] = 1 - k;
         if g_music_lead == null {
             m.play(s, MUSIC_FIRST_FADE_MS) catch {};

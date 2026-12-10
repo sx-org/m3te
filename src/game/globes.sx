@@ -3,6 +3,7 @@
 
 @import "modules/std.sx";
 @import "modules/std/math.sx";
+@import "modules/std/map.sx";
 @import "modules/ui/types.sx";
 @import "modules/ui/path.sx";
 @import "modules/ui/render.sx";
@@ -11,6 +12,7 @@
 @import "layout_tier.sx";
 @import "circle_quads.sx";
 @import "src/views/candy.sx";
+@import "src/views/sprite_cells.sx";
 
 GLOBE_COUNT         :: 2;
 GLOBE_SFX           :: 0;
@@ -2797,6 +2799,15 @@ private draw_globe_3d_crystal :: (
     }
 }
 
+// The strength, from 0 to 1, of the flash that sweeps the body of globe
+// `idx` at `clock`, or null outside the flash.
+private globe_flash_env :: (idx: i64, clock: f32) -> ?f32 {
+    g_phase : f32 = if idx == GLOBE_SFX then 0.5 else 3.0;
+    t_cycle := (clock + g_phase) - math.floor((clock + g_phase) / 5.0) * 5.0;
+    if t_cycle < 0.0 or t_cycle >= 0.35 return null;
+    math.sin((t_cycle / 0.35) * math.PI)
+}
+
 private draw_globe_body :: (
     rc: *RenderContext, idx: i64, g: *Globe, xf: Affine, cap_xf: Affine, disc: ?GlobeDisc, on: bool, clock: f32, p: *Path, p2: *Path,
     reduce_motion: bool = false,
@@ -2915,10 +2926,7 @@ private draw_globe_body :: (
     add_disc_quad(rc, glint_c, 1.45 * glint_s, Color{ r = 255, g = 255, b = 255, a = glint_a });
 
     if on and g.drag == null and !reduce_motion {
-        g_phase : f32 = if idx == GLOBE_SFX then 0.5 else 3.0;
-        t_cycle := (clock + g_phase) - math.floor((clock + g_phase) / 5.0) * 5.0;
-        if t_cycle >= 0.0 and t_cycle < 0.35 {
-            env := math.sin((t_cycle / 0.35) * math.PI);
+        if env := globe_flash_env(idx, clock) {
             flash_max := math.lerp(135.0 as f32, 65.0 as f32, bt);
             p.reset();
             p.moveTo(-1.0, -12.6);
@@ -3176,10 +3184,127 @@ private draw_globe_pane_sheen :: (
     }
 }
 
+// What the cell of an asleep globe shows: its cord, its shadows, its
+// body, its caustic and the sheen of the pane.
+GlobeCellKey :: struct {
+    idx: i64;
+    on: bool;
+    anchor: Point;
+    pos: Point;
+    z: f32;
+    slack: ?Point;
+    qx: f32;
+    qy: f32;
+    qz: f32;
+    qw: f32;
+    rest_len: f32;
+    wobble_angle: f32;
+    scale: f32;
+    vis_s: f32;
+    hud_configured: bool;
+    behind_glass_t: f32;
+    // The sheen tilt in steps of 0.02, null in front of the glass.
+    sheen: ?i64;
+}
+
+// The control point of the slack cord of globe `g` on a grid of a quarter
+// point, or null for a taut cord, which draws straight.
+private globe_cell_slack :: (sim: *GlobeSim, g: *Globe) -> ?Point {
+    if globe_cord_len3(sim, g) >= g.rest_len return null;
+    c := globe_slack_ctrl(sim, g, globe_eyelet_pos_g(sim, g));
+    Point{ x = math.round(c.x * 4.0) / 4.0, y = math.round(c.y * 4.0) / 4.0 }
+}
+
+private globe_cell_key :: (sim: *GlobeSim, idx: i64, g: *Globe, vis_s: f32, on: bool) -> GlobeCellKey => GlobeCellKey{
+    idx = idx,
+    on = on,
+    anchor = g.anchor,
+    pos = g.pos,
+    z = g.z,
+    slack = globe_cell_slack(sim, g),
+    qx = g.qx,
+    qy = g.qy,
+    qz = g.qz,
+    qw = g.qw,
+    rest_len = g.rest_len,
+    wobble_angle = g.wobble_angle,
+    scale = sim.scale,
+    vis_s = vis_s,
+    hud_configured = sim.hud_configured,
+    behind_glass_t = sim.behind_glass_t,
+    sheen = globe_cell_sheen(sim),
+};
+
+// The sheen tilt of the pane in steps of 0.02, or null when the pane draws
+// no sheen.
+private globe_cell_sheen :: (sim: *GlobeSim) -> ?i64 {
+    if sim.behind_glass_t <= 0.01 return null;
+    math.round(sim.glass_sheen_tilt * 50.0) as i64
+}
+
+// The box, in the points of the sim, that globe `g` draws its layers in:
+// its cord from the anchor to the eyelet, and its body, aura and shadow.
+globe_cell_box :: (sim: *GlobeSim, g: *Globe, vis_s: f32) -> Frame {
+    eyelet := globe_eyelet_pos_g(sim, g);
+    ctrl := globe_cell_slack(sim, g) ?? eyelet;
+    lo := Point{
+        x = math.min(math.min(g.anchor.x, g.pos.x), math.min(eyelet.x, ctrl.x)),
+        y = math.min(math.min(g.anchor.y, g.pos.y), math.min(eyelet.y, ctrl.y)),
+    };
+    hi := Point{
+        x = math.max(math.max(g.anchor.x, g.pos.x), math.max(eyelet.x, ctrl.x)),
+        y = math.max(math.max(g.anchor.y, g.pos.y), math.max(eyelet.y, ctrl.y)),
+    };
+    ds := vis_s * globe_depth_scale(sim, g);
+    sq := globe_squash(sim, g);
+    body := (GLOBE_RADIUS + 4.5) * ds * math.max(sq.x, sq.y);
+    z_anc := math.max(1.0, GLOBE_CUBOID_ANCHOR_Z * sim.scale);
+    h_ratio := math.clamp(g.z / z_anc, 0.0, GLOBE_CUBOID_DEPTH / GLOBE_CUBOID_ANCHOR_Z);
+    sh_off := globe_shadow_offset(sim, g, vis_s);
+    sh_r := GLOBE_RADIUS * (0.94 + 0.14 * h_ratio) * ds;
+    pad_x := math.max(body, sh_r + math.abs(sh_off.x)) + 2.0;
+    pad_y := math.max(body, sh_r + math.abs(sh_off.y)) + 2.0;
+    Frame.make(lo.x - pad_x, lo.y - pad_y, hi.x - lo.x + 2.0 * pad_x, hi.y - lo.y + 2.0 * pad_y)
+}
+
+// The layers of globe `idx` alone, in the order the overlay draws them.
+private draw_globe_layers :: (
+    rc: *RenderContext, sim: *GlobeSim, idx: i64, g: *Globe, s: f32, vis_s: f32, off: Point,
+    on: bool, clock: f32, bt: f32, contact: f32, reduce_motion: bool, p: *Path, p2: *Path,
+) {
+    behind := bt > 0.5;
+    xf := globe_transform(sim, g, vis_s, off);
+    cap_xf := globe_cap_transform(sim, g, vis_s, off);
+    disc := globe_disc(sim, g, xf);
+    draw_globe_cord_shadow(rc, sim, g, s, vis_s, off, p);
+    draw_globe_glass_shadow(rc, sim, idx, g, vis_s, off, on);
+    if !behind { draw_globe_contact_caustic(rc, sim, idx, g, vis_s, off, on); }
+    glass_op := math.lerp(1.0 as f32, math.lerp(0.84 as f32, 0.96 as f32, contact), bt);
+    prev_op := rc.opacity;
+    if glass_op < 0.999 { rc.pushOpacity(glass_op); }
+    draw_globe_cord(rc, sim, g, s, off, p);
+    if glass_op < 0.999 { rc.popOpacity(prev_op); }
+    if glass_op < 0.999 { rc.pushOpacity(glass_op); }
+    draw_globe_body(rc, idx, g, xf, cap_xf, disc, on, clock, p, p2, reduce_motion, bt);
+    if glass_op < 0.999 { rc.popOpacity(prev_op); }
+    if behind { draw_globe_contact_caustic(rc, sim, idx, g, vis_s, off, on); }
+    if bt > 0.01 { draw_globe_pane_sheen(rc, sim, g, xf, disc, vis_s, off, contact, p); }
+}
+
+// Whether a ripple of the glass shows.
+private globe_glass_fx_shows :: (sim: *GlobeSim) -> bool {
+    for k in 0..GLOBE_FX_SLOTS {
+        fx := sim.glass_fx[k];
+        if fx.active and fx.age < GLOBE_GLASS_FX_LIFE_S return true;
+    }
+    false
+}
+
 draw_globes_overlay :: (
     rc: *RenderContext, sim: *GlobeSim, bounds: Frame,
     sfx_on: bool, music_on: bool, clock: f32,
     reduce_motion: bool = false,
+    cells: ?*SpriteCells = null,
 ) {
     if sim == null return;
     if bounds.size.width <= 0.0 or bounds.size.height <= 0.0 return;
@@ -3222,12 +3347,49 @@ draw_globes_overlay :: (
     p.reset();
     p2.reset();
 
+    // An asleep globe draws from its cell while no flash sweeps it, no
+    // ripple of the glass shows, and the boxes of the two globes stay apart:
+    // the overlay draws the layers of both globes in turn.
+    in_cell : [GLOBE_COUNT]?SpriteCellTarget = .[ null, null ];
+    if cs := cells {
+        boxes : [GLOBE_COUNT]Frame;
+        for i in 0..GLOBE_COUNT { boxes[i] = globe_cell_box(sim, *rg[i], vis_s); }
+        apart := boxes[0].maxX() <= boxes[1].origin.x or boxes[1].maxX() <= boxes[0].origin.x
+            or boxes[0].maxY() <= boxes[1].origin.y or boxes[1].maxY() <= boxes[0].origin.y;
+        if apart and !globe_glass_fx_shows(sim) {
+            for i in 0..GLOBE_COUNT {
+                if !rg[i].asleep or rg[i].drag != null continue;
+                on := if i == GLOBE_SFX then sfx_on else music_on;
+                slot := sprite_cell_globe(i);
+                if on and !reduce_motion and globe_flash_env(i, clock) != null {
+                    cs.hold(slot);
+                    continue;
+                }
+                box_c := Point{ x = boxes[i].midX(), y = boxes[i].midY() };
+                key := globe_cell_key(sim, i, *rg[i], vis_s, on);
+                extent := Size{ width = boxes[i].size.width * 0.5, height = boxes[i].size.height * 0.5 };
+                shown := cs.show(slot, mapHashKey(key), extent, box_c.add(off));
+                if rec := cs.recording(slot) {
+                    r := rec;
+                    draw_globe_layers(*r.rc, sim, i, *rg[i], s, vis_s, r.center.sub(box_c), on, clock, bt, contacts[i], reduce_motion, p, p2);
+                    p.reset();
+                    p2.reset();
+                }
+                if t := shown {
+                    in_cell[i] = t;
+                    SpriteCells.draw(rc, t, box_c.add(off));
+                }
+            }
+        }
+    }
+
     behind := bt > 0.5;
     order : [GLOBE_COUNT]i64 = if behind
         then (if rg[0].z >= rg[1].z then .[ 0, 1 ] else .[ 1, 0 ])
         else (if rg[0].z <= rg[1].z then .[ 0, 1 ] else .[ 1, 0 ]);
 
     for idx in order {
+        if in_cell[idx] != null continue;
         on := if idx == GLOBE_SFX then sfx_on else music_on;
         draw_globe_cord_shadow(rc, sim, *rg[idx], s, vis_s, off, p);
         draw_globe_glass_shadow(rc, sim, idx, *rg[idx], vis_s, off, on);
@@ -3240,6 +3402,7 @@ draw_globes_overlay :: (
     }
 
     for idx in order {
+        if in_cell[idx] != null continue;
         glass_op := math.lerp(1.0 as f32, math.lerp(0.84 as f32, 0.96 as f32, contacts[idx]), bt);
         prev_op := rc.opacity;
         if glass_op < 0.999 { rc.pushOpacity(glass_op); }
@@ -3247,6 +3410,7 @@ draw_globes_overlay :: (
         if glass_op < 0.999 { rc.popOpacity(prev_op); }
     }
     for idx in order {
+        if in_cell[idx] != null continue;
         on := if idx == GLOBE_SFX then sfx_on else music_on;
         glass_op := math.lerp(1.0 as f32, math.lerp(0.84 as f32, 0.96 as f32, contacts[idx]), bt);
         prev_op := rc.opacity;
@@ -3257,6 +3421,7 @@ draw_globes_overlay :: (
 
     if behind {
         for idx in order {
+            if in_cell[idx] != null continue;
             on := if idx == GLOBE_SFX then sfx_on else music_on;
             draw_globe_contact_caustic(rc, sim, idx, *rg[idx], vis_s, off, on);
         }
@@ -3265,6 +3430,7 @@ draw_globes_overlay :: (
 
     if bt > 0.01 {
         for idx in order {
+            if in_cell[idx] != null continue;
             draw_globe_pane_sheen(rc, sim, *rg[idx], xfs[idx], discs[idx], vis_s, off, contacts[idx], p);
         }
     }

@@ -1,0 +1,249 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/mem.sx";
+@import "modules/gpu/types.sx";
+@import "modules/gpu/api.sx";
+@import "modules/gpu/offscreen_gles3.sx";
+inline if @host.os == .macos {
+    @import "modules/gpu/offscreen_metal.sx";
+}
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/renderer.sx";
+
+offscreen :: scope {
+    // A frame of an offscreen GPU, drawn at the DPI scale of its renderer.
+    GpuFrame :: interface {
+        // The GPU API the frame draws with.
+        name :: (self: *Self) -> string;
+        pixel_width :: (self: *Self) -> i64;
+        renderer :: (self: *Self) -> *UIRenderer;
+        gpu :: (self: *Self) -> GPU;
+        // Draws `tree` into the frame and reads it back, top row first.
+        draw :: (self: *Self, tree: *RenderTree) -> ?[]u8;
+    }
+
+    Gles3Frame :: struct {
+        host: Gles3Offscreen = .{};
+        ui: UIRenderer = .{};
+        w: i32 = 0;
+        h: i32 = 0;
+
+        open :: (self: *Gles3Frame, eglPath: string, w: i32, h: i32, dpi: f32) -> bool {
+            self.w = w;
+            self.h = h;
+            if !self.host.open(eglPath, w, h) return false;
+            self.ui.gpu = self.host.gpu as GPU;
+            self.ui.init();
+            self.ui.dpiScale = dpi;
+            self.ui.makeGles3Shaders()
+        }
+    }
+
+    impl GpuFrame for Gles3Frame {
+        name :: (self: *Gles3Frame) -> string => "GLES3";
+        pixel_width :: (self: *Gles3Frame) -> i64 => self.w as i64;
+        renderer :: (self: *Gles3Frame) -> *UIRenderer => *self.ui;
+        gpu :: (self: *Gles3Frame) -> GPU => self.host.gpu as GPU;
+        draw :: (self: *Gles3Frame, tree: *RenderTree) -> ?[]u8 {
+            if !self.host.gpu.beginFrame(ClearColor.black()) return null;
+            k := self.ui.dpiScale;
+            self.ui.begin(self.w as f32 / k, self.h as f32 / k, 0);
+            self.ui.process(tree);
+            self.ui.flush();
+            self.host.gpu.endFrame(0.0);
+            self.host.gpu.readOffscreen()
+        }
+    }
+
+    // The offscreen frames of `w` × `h` pixels at `dpi` pixels a point that
+    // this host draws: Metal on macOS, and GLES3 where the Android SDK
+    // holds ANGLE.
+    frames :: (w: i32, h: i32, dpi: f32) -> List(GpuFrame) {
+        out : List(GpuFrame) = .{};
+        inline if @host.os == .macos {
+            surface := context.allocator.make(MetalOffscreen{});
+            if surface.open(w, h) {
+                surface.renderer.dpiScale = dpi;
+                out.append(context.allocator.make(MetalFrame{ surface = surface }) as GpuFrame);
+            }
+        }
+        if egl := angleEglPath() {
+            gles3 := context.allocator.make(Gles3Frame{});
+            if gles3.open(egl, w, h, dpi) { out.append(gles3 as GpuFrame); }
+        }
+        out
+    }
+
+    // How many pixels a baked cell may draw unlike the live frame. A cell draws
+    // its scene at other coordinates, and a rect with no antialiasing, or
+    // a stroke whose triangles fold over at a join, takes a pixel only when
+    // its edge passes the pixel's centre. A rounding error can move such an
+    // edge past the centres of a row of pixels, and each of them takes a
+    // colour the other frame shows next to it.
+    EDGE_PIXELS :: 64;
+
+    Rgb :: struct {
+        r: u8;
+        g: u8;
+        b: u8;
+    }
+
+    // A pixel `x` across and `y` down, and its colour in two frames.
+    PixelStep :: struct {
+        x: i64;
+        y: i64;
+        a: Rgb;
+        b: Rgb;
+    }
+
+    // The pixels whose colour steps past a tolerance between two frames,
+    // and the box they span.
+    PixelsOver :: struct {
+        count: i64;
+        min_x: i64;
+        min_y: i64;
+        max_x: i64;
+        max_y: i64;
+
+        with :: (self: ?PixelsOver, x: i64, y: i64) -> PixelsOver {
+            o := self ?? return PixelsOver{ count = 1, min_x = x, min_y = y, max_x = x, max_y = y };
+            PixelsOver{
+                count = o.count + 1,
+                min_x = math.min(o.min_x, x),
+                min_y = math.min(o.min_y, y),
+                max_x = math.max(o.max_x, x),
+                max_y = math.max(o.max_y, y),
+            }
+        }
+    }
+
+    // The pixels past a tolerance whose colour in neither frame lies within
+    // the tolerance of the colours of the other frame at the pixel and the
+    // 8 around it, and the first of them.
+    Strays :: struct {
+        pixels: PixelsOver;
+        first: PixelStep;
+    }
+
+    // How frame `b` differs from frame `a` in its colour channels. Alpha is
+    // left out: on Metal an `.alpha` draw blends alpha as a·a + dst·(1−a),
+    // so the alpha of a live frame falls under each translucent draw, and
+    // the screen does not show it.
+    ColourDiff :: struct {
+        // The largest step of one colour channel, and the first pixel that
+        // steps by it. Null when the frames match.
+        worst: i64 = 0;
+        at: ?PixelStep = null;
+        // The pixels that step past the tolerance.
+        over: ?PixelsOver = null;
+        strays: ?Strays = null;
+
+        describe :: (self: ColourDiff) -> string {
+            p := self.at ?? return "the frames match";
+            spread := "no pixel steps past the tolerance";
+            if o := self.over {
+                spread = format("{} pixels step past the tolerance, from ({}, {}) to ({}, {})", o.count, o.min_x, o.min_y, o.max_x, o.max_y);
+            }
+            lone := "each takes a colour of the other frame around it";
+            if q := self.strays {
+                o := q.pixels;
+                f := q.first;
+                lone = format("{} take a colour the other frame does not show around them, from ({}, {}) to ({}, {}), the first at ({}, {}), rgb {} {} {} against {} {} {}",
+                    o.count, o.min_x, o.min_y, o.max_x, o.max_y, f.x, f.y, f.a.r, f.a.g, f.a.b, f.b.r, f.b.g, f.b.b);
+            }
+            format("largest step {} at ({}, {}), rgb {} {} {} against {} {} {}; {}; {}",
+                self.worst, p.x, p.y, p.a.r, p.a.g, p.a.b, p.b.r, p.b.g, p.b.b, spread, lone)
+        }
+    }
+
+    // Whether the colour of frame `x` at pixel (`px`, `py`) lies within
+    // `tolerance` of the colours of frame `y` at that pixel and the 8
+    // around it, channel by channel. Both frames are `w` × `h` pixels.
+    near_around :: (x: []u8, y: []u8, w: i64, h: i64, px: i64, py: i64, tolerance: i64) -> bool {
+        for k in 0..3 {
+            lo : i64 = 255;
+            hi : i64 = 0;
+            for qy in math.max(py - 1, 0)..math.min(py + 2, h) {
+                for qx in math.max(px - 1, 0)..math.min(px + 2, w) {
+                    v := y[(qy * w + qx) * 4 + k] as i64;
+                    lo = math.min(lo, v);
+                    hi = math.max(hi, v);
+                }
+            }
+            c := x[(py * w + px) * 4 + k] as i64;
+            if c < lo - tolerance or c > hi + tolerance return false;
+        }
+        true
+    }
+
+    // How frame `b` differs from frame `a`, both `w` pixels wide, the
+    // pixels that step past `tolerance` counted.
+    colour_diff :: (a: []u8, b: []u8, w: i64, tolerance: i64) -> ColourDiff {
+        out := ColourDiff{};
+        h := a.len / 4 / w;
+        for px in 0..a.len / 4 {
+            i := px * 4;
+            step : i64 = 0;
+            for k in 0..3 { step = math.max(step, math.abs((a[i + k] as i64) - (b[i + k] as i64))); }
+            if step == 0 continue;
+            x := px % w;
+            y := px / w;
+            here := PixelStep{
+                x = x, y = y,
+                a = Rgb{ r = a[i], g = a[i + 1], b = a[i + 2] },
+                b = Rgb{ r = b[i], g = b[i + 1], b = b[i + 2] },
+            };
+            if step > out.worst {
+                out.worst = step;
+                out.at = here;
+            }
+            if step <= tolerance continue;
+            out.over = PixelsOver.with(out.over, x, y);
+            if near_around(b, a, w, h, x, y, tolerance) or near_around(a, b, w, h, x, y, tolerance) continue;
+            if q := out.strays {
+                out.strays = Strays{ pixels = PixelsOver.with(q.pixels, x, y), first = q.first };
+            } else {
+                out.strays = Strays{ pixels = PixelsOver.with(null, x, y), first = here };
+            }
+        }
+        out
+    }
+
+    // How frame `b` differs from frame `a`, both drawn by `o`, when more
+    // than `edge_pixels` pixels step past `tolerance` in a colour channel,
+    // or one of them takes a colour the other frame does not show around
+    // it. Otherwise null.
+    mismatch :: (o: GpuFrame, a: []u8, b: []u8, tolerance: i64, edge_pixels: i64) -> ?string {
+        d := colour_diff(a, b, o.pixel_width(), tolerance);
+        over := d.over ?? return null;
+        if d.strays == null and over.count <= edge_pixels return null;
+        format("{}: {}", o.name(), d.describe())
+    }
+}
+
+inline if @host.os == .macos {
+    MetalFrame :: struct {
+        surface: *MetalOffscreen;
+    }
+
+    impl offscreen.GpuFrame for MetalFrame {
+        name :: (self: *MetalFrame) -> string => "Metal";
+        pixel_width :: (self: *MetalFrame) -> i64 => self.surface.w as i64;
+        renderer :: (self: *MetalFrame) -> *UIRenderer => *self.surface.renderer;
+        gpu :: (self: *MetalFrame) -> GPU => self.surface.gpu as GPU;
+        draw :: (self: *MetalFrame, tree: *RenderTree) -> ?[]u8 {
+            o := self.surface;
+            if !o.gpu.beginFrame(ClearColor.black()) return null;
+            k := o.renderer.dpiScale;
+            o.renderer.begin(o.w as f32 / k, o.h as f32 / k, o.font.textureId());
+            o.renderer.process(tree);
+            o.font.uploadAtlasToGpu();
+            o.renderer.flush();
+            o.gpu.endFrame(0.0);
+            px := mem.alloc(context.allocator, u8, (o.w as i64) * (o.h as i64) * 4);
+            if !o.gpu.readOffscreen(px.ptr) return null;
+            px
+        }
+    }
+}

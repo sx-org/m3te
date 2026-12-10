@@ -31,6 +31,12 @@
 @import "src/game/guide.sx";
 @import "src/game/layout_tier.sx";
 @import "src/game/map_pan.sx";
+@import "src/game/map_gesture.sx";
+@import "src/game/map_depth.sx";
+@import "src/game/stage_tiles.sx";
+@import "src/game/river_staff.sx";
+@import "src/game/river_sections.sx";
+@import "src/audio/strings.sx";
 @import "src/platform/hinge.sx";
 @import "src/save/save.sx";
 @import "src/audio/audio.sx";
@@ -418,15 +424,7 @@ map_note_for_up_outcome :: (
     meds: *MedallionSim,
 ) -> ?MapNoteTrigger {
     match outcome {
-        case .launch: |lv| {
-            return MapNoteTrigger{
-                level_idx = lv - 1,
-                instrument = .piano,
-                unlocked = true,
-                pull_strength = 0.75,
-            };
-        }
-        case .note_tap: |lv| {
+        case .tap: |lv| {
             return MapNoteTrigger{
                 level_idx = lv - 1,
                 instrument = .piano,
@@ -658,6 +656,12 @@ MapState :: struct {
     pan: MapPanRail = .{};
     follow: MapNoteFollow = .{};
     drag_last_x: f32 = 0.0;
+    gesture: MapGestureArbiter = .{};
+    plucks: [MAP_PLUCK_RINGS]?MapPluckRing = .[ null, null, null, null, null, null ];
+    next_pluck: i64 = 0;
+    plucks_active: bool = false;
+    stage_grounds: StageTiles = .{};
+    depth: MapDepthQueue = .{};
     bounce_edge: ?BounceEdge = null;
     overscroll_stretch_band: f32 = MAP_OVERSCROLL_STRETCH_BAND;
     dragging: bool = false;
@@ -716,6 +720,29 @@ MapState :: struct {
     pull_finger_marker: ?Point = null;
 
     scroll :: (self: *MapState) -> Point => Point{ x = self.pan.x, y = self.scroll_y };
+
+    // A pluck ring that spreads on the water under the flat screen point `flat`.
+    spawn_pluck :: (self: *MapState, flat: Point, clock: f32) {
+        self.plucks[self.next_pluck] = MapPluckRing{ at = Point{ x = flat.x + self.pan.x, y = flat.y + self.scroll_y }, since = clock };
+        self.next_pluck = (self.next_pluck + 1) % MAP_PLUCK_RINGS;
+    }
+
+    plucks_live :: (self: *MapState, clock: f32) -> bool {
+        for i in 0..MAP_PLUCK_RINGS {
+            if r := self.plucks[i] {
+                if clock - r.since < MAP_PLUCK_RING_S return true;
+            }
+        }
+        false
+    }
+
+    // Moves the 2D pan a share of the way toward the screen point `screen`, so that a trail of played notes leads the view.
+    follow_toward :: (self: *MapState, screen: Point, frame: Frame) {
+        if self.dragging return;
+        d := Point{ x = screen.x - frame.midX(), y = screen.y - frame.midY() };
+        base := self.follow.target ?? self.scroll();
+        self.follow.on_note(Point{ x = base.x + d.x * MAP_NOTE_FOLLOW_SHARE, y = base.y + d.y * MAP_NOTE_FOLLOW_SHARE });
+    }
 
     // Eases the 2D pan toward the view that centers stone `lv`.
     follow_level :: (self: *MapState, lv: i64, frame: Frame, safe: EdgeInsets = .{}, fold: FoldInfo = .{}) {
@@ -1144,6 +1171,7 @@ MapState :: struct {
             self.unlock_anim_level = null;
         }
         self.tick_pan(step, frame, m);
+        self.plucks_active = self.plucks_live(clock);
     }
 
     tick_pan :: (self: *MapState, step: f32, frame: Frame, m: MapMetrics) {
@@ -1301,6 +1329,7 @@ MapState :: struct {
     stop_all_pointers :: (self: *MapState, scale: f32 = 1.0) {
         self.dragging = false;
         self.pan.dragging = false;
+        self.gesture.cancel_all();
         self.pointer = null;
         self.drag_moved = 0.0;
         self.drag_max_disp = 0.0;
@@ -1316,6 +1345,7 @@ MapState :: struct {
 
     deinit :: (self: *MapState) {
         self.draw_path.deinit();
+        self.depth.deinit();
         self.globes.deinit();
     }
 
@@ -1348,6 +1378,7 @@ MapState :: struct {
             and math.abs(self.scroll_vel) < 1.0
             and self.pan.settled()
             and self.follow.target == null
+            and !self.plucks_active
             and self.unlock_anim_level == null
             and self.star_improve == null
             and !self.arrival_active
@@ -2528,6 +2559,84 @@ map_compute_family_targets :: (
     map_swift_family_targets_for_input(sw_ptr, *swift_in, cam_ptr, out, *light)
 }
 
+MAP_STAFF_GAP         :f32: 4.5;
+MAP_WIRE_HIT_R        :f32: 14.0;
+MAP_PLUCK_RINGS       :: 6;
+MAP_PLUCK_RING_S      :f32: 0.9;
+MAP_NOTE_FOLLOW_SHARE :f32: 0.35;
+MAP_STRUM_SPACING_MS  :f64: 14.0;
+MAP_PHRASE_SPACING_MS :f64: 150.0;
+
+// A pluck ring on the water, at `at` in map space: x + scroll_x, y + scroll_y.
+MapPluckRing :: struct {
+    at: Point;
+    since: f32;
+}
+
+// The staff span from stone `lv` to stone `lv + 1`, on the flat ground of the map.
+map_staff_span :: (lv: i64, m: MapMetrics, frame: Frame, scroll_y: f32) -> StaffSpan =>
+    StaffSpan{
+        a = node_screen_pos(lv, m, frame, scroll_y),
+        b = node_screen_pos(lv + 1, m, frame, scroll_y),
+        gap = MAP_STAFF_GAP * m.scale_s,
+    };
+
+// The staff spans the player discovered: one from each unlocked stone to the next stone.
+map_staff_span_count :: (unlocked: i64) -> i64 => math.clamp(unlocked, 0, LEVEL_COUNT - 1);
+
+MapStaffHit :: struct {
+    lv: i64;
+    hit: StaffWireHit;
+}
+
+// The discovered staff wire under the screen point `screen`.
+map_staff_hit :: (screen: Point, m: MapMetrics, frame: Frame, scroll_y: f32, cam: *MapCamera, unlocked: i64) -> ?MapStaffHit {
+    for lv in 1..(map_staff_span_count(unlocked) + 1) {
+        span := map_staff_span(lv, m, frame, scroll_y);
+        if h := staff_wire_hit(*span, cam, screen, MAP_WIRE_HIT_R * m.scale_s) {
+            return MapStaffHit{ lv = lv, hit = h };
+        }
+    }
+    null
+}
+
+// The wire hit of `sh` as the gesture arbiter takes it: the wire sounds the nearest section note of its span.
+map_wire_hit_for :: (sh: MapStaffHit) -> MapWireHit =>
+    MapWireHit{
+        note = MapWireNote{ wire = sh.hit.wire, note = river_wire_note(sh.lv, sh.hit.wire) },
+        tangent = sh.hit.tangent,
+    };
+
+// The river keys that the screen segment `a..b` strums: each crossed wire with its nearest section note.
+map_strum_keys :: (
+    a: Point, b: Point, m: MapMetrics, frame: Frame, scroll_y: f32, cam: *MapCamera, unlocked: i64,
+    out: *[STRING_VOICES]StringKey,
+) -> i64 {
+    n : i64 = 0;
+    for lv in 1..(map_staff_span_count(unlocked) + 1) {
+        span := map_staff_span(lv, m, frame, scroll_y);
+        bits := staff_crossed_wires(*span, cam, a, b);
+        for k in 0..STAFF_WIRES {
+            if (bits & ((1 as u8) << (k as u8))) == 0 or n >= STRING_VOICES continue;
+            out.*[n] = StringKey{ wire = k, note = river_wire_note(lv, k) };
+            n += 1;
+        }
+    }
+    n
+}
+
+// The river keys of the section notes of stone `lv` that the player discovered: the whole section of
+// an unlocked stone, the first note of a locked one.
+map_section_keys :: (lv: i64, unlocked: i64, out: *[STRING_VOICES]StringKey) -> i64 {
+    sec := river_section(lv);
+    n := if lv <= unlocked then math.min(sec.len, STRING_VOICES) else 1;
+    for i in 0..n {
+        midi := river_section_note(lv, i);
+        out.*[i] = StringKey{ wire = river_wire_for(midi), note = midi };
+    }
+    n
+}
+
 // The river's mean offset from the trail center, in trail widths, over the map heights `v0..v1`.
 map_river_x_norm :: (v0: f32, v1: f32) -> f32 {
     samples :: 8;
@@ -2892,6 +3001,265 @@ private draw_biome_gem :: (
                     col.withAlpha(math.clamp(245.0 * mf, 0.0, 255.0) as u8), scratch);
             }
         }
+    }
+}
+
+MapSun2D :: struct {
+    // The ground direction toward the sun.
+    dir: Point;
+    elev_tan: f32;
+}
+
+// The 2 ground tiles of a stage between the flat heights `img_y0..img_y1`, each over its half of the panorama.
+private draw_stage_ground_tiles :: (
+    rc: *RenderContext,
+    cam: *MapCamera,
+    tiles: [STAGE_TILES_PER_STAGE]u32,
+    img_y0: f32,
+    img_y1: f32,
+    view_y0: f32,
+    view_y1: f32,
+) {
+    strips : [MAP_PERSP_STRIPS]MapPerspStrip;
+    n := cam.slice_image_band(img_y0, img_y1, 0.0, 1.0, view_y0, view_y1, *strips);
+    half := 1.0 / (STAGE_TILES_PER_STAGE as f32);
+    for i in 0..n {
+        st := strips[i];
+        if st.y1 <= st.y0 or st.u1 <= st.u0 continue;
+        for j in 0..STAGE_TILES_PER_STAGE {
+            ta := (j as f32) * half;
+            tb := ta + half;
+            ua := math.max(st.u0, ta);
+            ub := math.min(st.u1, tb);
+            if ub <= ua continue;
+            xa := cam.col_x + (ua - st.u0) / (st.u1 - st.u0) * cam.col_w;
+            xb := cam.col_x + (ub - st.u0) / (st.u1 - st.u0) * cam.col_w;
+            rc.addImageUv(
+                Frame.make(xa, st.y0, xb - xa, st.y1 - st.y0),
+                tiles[j],
+                Point{ x = (ua - ta) / half, y = st.v0 },
+                Point{ x = (ub - ta) / half, y = st.v1 },
+            );
+        }
+    }
+}
+
+private MAP_GATE_RIDGE_STEPS :: 28;
+private MAP_GATE_COLORS : [MAP_GATE_COUNT]Color : .[
+    Color{ r = 84,  g = 92,  b = 128, a = 244 },
+    Color{ r = 78,  g = 104, b = 118, a = 244 },
+    Color{ r = 102, g = 88,  b = 124, a = 244 },
+    Color{ r = 72,  g = 94,  b = 112, a = 244 },
+    Color{ r = 108, g = 96,  b = 130, a = 244 },
+];
+
+// The height share of gate `gi`'s ridge at panorama position `t`: peaks on each side and a pass where the river runs.
+private map_gate_profile :: (gi: i64, t: f32, pass_t: f32) -> f32 {
+    ph := (gi as f32) * 1.7;
+    peaks := 0.58 + 0.24 * math.sin(t * math.TAU * 3.0 + ph) + 0.18 * math.sin(t * math.TAU * 7.0 + ph * 0.6);
+    g := (t - pass_t) / 0.035;
+    peaks * (1.0 - 0.55 * math.exp(-g * g))
+}
+
+// The ridge of stage gate `gi`: a mountain wall standing on its ground line that hides the valley behind it.
+private draw_map_gate_ridge :: (
+    rc: *RenderContext, cam: *MapCamera, gi: i64, m: MapMetrics, art_y: f32, crest_t: f32, plate_f: Frame, path: *Path,
+) {
+    gy := art_y + map_gate_v(gi) * m.art_h;
+    h_max := map_gate_height(m.art_h, crest_t);
+    pass_t := 0.5 + map_river_x_at(map_gate_v(gi)) * m.col_w / math.max(1.0, m.pano_w);
+    x0 := plate_f.origin.x - 24.0;
+    x1 := plate_f.maxX() + 24.0;
+    path.reset();
+    for i in 0..(MAP_GATE_RIDGE_STEPS + 1) {
+        x := math.lerp(x0, x1, (i as f32) / (MAP_GATE_RIDGE_STEPS as f32));
+        t := (x - m.pano_x) / math.max(1.0, m.pano_w);
+        top := cam.project(Point{ x = x, y = gy }, h_max * map_gate_profile(gi, t, pass_t));
+        if i == 0 { path.moveTo(top.pos.x, top.pos.y); } else { path.lineTo(top.pos.x, top.pos.y); }
+    }
+    for i in 0..(MAP_GATE_RIDGE_STEPS + 1) {
+        x := math.lerp(x1, x0, (i as f32) / (MAP_GATE_RIDGE_STEPS as f32));
+        base := cam.project(Point{ x = x, y = gy });
+        path.lineTo(base.pos.x, base.pos.y);
+    }
+    path.close();
+    rc.addFill(path, MAP_GATE_COLORS[gi]);
+    rc.addStroke(path, Color{ r = 255, g = 236, b = 214, a = 54 }, StrokeStyle{ width = 1.2 * m.scale_s, cap = .round, join = .round });
+}
+
+// The valley-mist veil behind the ridge of gate `gi`, thickest at the ridge.
+private draw_map_gate_mist :: (rc: *RenderContext, cam: *MapCamera, gi: i64, m: MapMetrics, art_y: f32, plate_f: Frame, alpha: f32) {
+    if alpha <= 0.004 return;
+    gv := map_gate_v(gi);
+    far := cam.project(Point{ x = plate_f.midX(), y = art_y + (gv - MAP_GATE_MIST_DEPTH) * m.art_h });
+    near := cam.project(Point{ x = plate_f.midX(), y = art_y + gv * m.art_h });
+    if !far.visible or !near.visible or near.pos.y <= far.pos.y return;
+    stops := .[
+        GradientStop{ at = 0.0, color = Color{ r = 236, g = 228, b = 246, a = 0 } },
+        GradientStop{ at = 1.0, color = Color{ r = 236, g = 228, b = 246, a = map_alpha_u8(255, alpha) } },
+    ];
+    bands := .[ VBand{ top = far.pos.y, bottom = near.pos.y, stops = stops[..], opacity = rc.opacity } ];
+    draw_vbands(rc, plate_f, bands[..]);
+}
+
+private MAP_STAFF_STEPS :: 16;
+
+private map_staff_polyline :: (path: *Path, span: *StaffSpan, cam: *MapCamera, pos: f32, u0: f32, u1: f32) -> bool {
+    path.reset();
+    for i in 0..(MAP_STAFF_STEPS + 1) {
+        pr := span.screen(cam, pos, math.lerp(u0, u1, (i as f32) / (MAP_STAFF_STEPS as f32)));
+        if !pr.visible return false;
+        if i == 0 { path.moveTo(pr.pos.x, pr.pos.y); } else { path.lineTo(pr.pos.x, pr.pos.y); }
+    }
+    true
+}
+
+// One span of the floating staff: its posts, the sun-skewed wire shadows and a flow-warped reflection on the
+// water, the 5 glowing wires, and the section notes of stone `lv` as beads, drops and ledger stubs.
+private draw_staff_span :: (
+    rc: *RenderContext, cam: *MapCamera, span: *StaffSpan, lv: i64, m: MapMetrics, art_y: f32,
+    sun: MapSun2D, clock: f32, map_tex: u32, path: *Path,
+) {
+    s := m.scale_s;
+    a := cam.project(span.a);
+    b := cam.project(span.b);
+    if !a.visible or !b.visible return;
+
+    if map_tex != 0 {
+        x0 := math.min(a.pos.x, b.pos.x) - 10.0 * s;
+        x1 := math.max(a.pos.x, b.pos.x) + 10.0 * s;
+        y0 := math.min(a.pos.y, b.pos.y);
+        y1 := math.max(a.pos.y, b.pos.y) + 18.0 * s;
+        fa := Point{ x = math.min(span.a.x, span.b.x) - 10.0 * s, y = math.min(span.a.y, span.b.y) - 18.0 * s };
+        fb := Point{ x = math.max(span.a.x, span.b.x) + 10.0 * s, y = math.min(span.a.y, span.b.y) };
+        pw := math.max(1.0, m.pano_w);
+        ah := math.max(1.0, m.art_h);
+        water := Water{ flow = WaterFlow{ amplitude = 1.2 * s, wavelength = 20.0 * s, speed = 16.0, time = clock } };
+        rc.addWaterReflection(
+            Frame.make(x0, y0, x1 - x0, y1 - y0),
+            .texture(map_tex),
+            water,
+            WaterFade{ near = 0.24, far = 0.0 },
+            Point{ x = (fa.x - m.pano_x) / pw, y = (fa.y - art_y) / ah },
+            Point{ x = (fb.x - m.pano_x) / pw, y = (fb.y - art_y) / ah },
+        );
+    }
+
+    for k in 0..STAFF_WIRES {
+        pos := (k * 2) as f32;
+        path.reset();
+        for i in 0..(MAP_STAFF_STEPS + 1) {
+            sh := cam.project(span.shadow(pos, (i as f32) / (MAP_STAFF_STEPS as f32), sun.dir, sun.elev_tan));
+            if i == 0 { path.moveTo(sh.pos.x, sh.pos.y); } else { path.lineTo(sh.pos.x, sh.pos.y); }
+        }
+        rc.addStroke(path, Color{ r = 24, g = 18, b = 44, a = 46 }, StrokeStyle{ width = 1.3 * s, cap = .round, join = .round });
+    }
+
+    posts : [2]f32 = .[ 0.0, 1.0 ];
+    for u in posts {
+        foot := cam.project(span.point(0.0, u).ground);
+        top := span.screen(cam, 8.0, u);
+        path.reset();
+        path.moveTo(foot.pos.x, foot.pos.y);
+        path.lineTo(top.pos.x, top.pos.y);
+        rc.addStroke(path, Color{ r = 132, g = 124, b = 138, a = 220 }, StrokeStyle{ width = 2.4 * s * top.k, cap = .round });
+        for k in 0..STAFF_WIRES {
+            peg := span.screen(cam, (k * 2) as f32, u);
+            pr := 1.1 * s * peg.k;
+            rc.addRoundedRect(Frame.make(peg.pos.x - pr, peg.pos.y - pr, 2.0 * pr, 2.0 * pr), Color{ r = 226, g = 214, b = 196, a = 230 }, pr);
+        }
+    }
+
+    for k in 0..STAFF_WIRES {
+        if !map_staff_polyline(path, span, cam, (k * 2) as f32, 0.0, 1.0) continue;
+        rc.addStroke(path, Color{ r = 255, g = 226, b = 168, a = 58 }, StrokeStyle{ width = 3.4 * s, cap = .round, join = .round });
+        rc.addStroke(path, Color{ r = 255, g = 250, b = 232, a = 210 }, StrokeStyle{ width = 0.9 * s, cap = .round, join = .round });
+    }
+
+    sec := river_section(lv);
+    n := sec.len;
+    for i in 0..n {
+        midi := river_section_note(lv, i);
+        pos := staff_position(midi);
+        u := ((i as f32) + 0.5) / (n as f32);
+        match staff_note_form(pos) {
+            case .bead: {
+                c := span.screen(cam, pos as f32, u);
+                r := 1.9 * s * c.k;
+                rc.addRoundedRect(Frame.make(c.pos.x - r, c.pos.y - r, 2.0 * r, 2.0 * r), Color{ r = 255, g = 214, b = 140, a = 240 }, r);
+            }
+            case .drop: {
+                c := span.screen(cam, pos as f32, u);
+                rw := 1.4 * s * c.k;
+                rh := 2.0 * s * c.k;
+                rc.addRoundedRect(Frame.make(c.pos.x - rw, c.pos.y - rh * 0.6, 2.0 * rw, 2.0 * rh), Color{ r = 190, g = 226, b = 255, a = 230 }, rw);
+            }
+            case .ledger_stub: {
+                du := 0.4 / (n as f32);
+                if !map_staff_polyline(path, span, cam, pos as f32, math.max(0.0, u - du), math.min(1.0, u + du)) continue;
+                rc.addStroke(path, Color{ r = 255, g = 244, b = 220, a = 170 }, StrokeStyle{ width = 0.9 * s, cap = .round });
+            }
+        }
+    }
+}
+
+// The pluck rings on the water, each a ripple of the map art that spreads and fades.
+private draw_map_pluck_rings :: (
+    rc: *RenderContext, cam: *MapCamera, map_state: *MapState, m: MapMetrics, frame: Frame, art_y: f32, clock: f32, map_tex: u32,
+) {
+    s := m.scale_s;
+    pw := math.max(1.0, m.pano_w);
+    ah := math.max(1.0, m.art_h);
+    for i in 0..MAP_PLUCK_RINGS {
+        ring := map_state.plucks[i] ?? continue;
+        age := clock - ring.since;
+        if age < 0.0 or age >= MAP_PLUCK_RING_S continue;
+        t := age / MAP_PLUCK_RING_S;
+        ease := 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+        flat := Point{ x = ring.at.x - map_state.pan.x, y = ring.at.y - map_state.scroll_y };
+        pr := cam.project(flat);
+        if !pr.visible continue;
+        r := math.lerp(4.0, 40.0, ease) * s * pr.k;
+        half := 46.0 * s * pr.k;
+        half_flat := 46.0 * s;
+        one := .[ WaterRipple{ center = pr.pos, radius = r, width = 7.0 * s * pr.k, amplitude = 3.0 * s * (1.0 - t) } ];
+        rc.addWaterSurface(
+            Frame.make(pr.pos.x - half, pr.pos.y - half, 2.0 * half, 2.0 * half),
+            .texture(map_tex),
+            Water{ ripples = one[..] },
+            Point{ x = (flat.x - half_flat - m.pano_x) / pw, y = (flat.y - half_flat - art_y) / ah },
+            Point{ x = (flat.x + half_flat - m.pano_x) / pw, y = (flat.y + half_flat - art_y) / ah },
+        );
+        rc.addStrokedRect(
+            Frame.make(pr.pos.x - r, pr.pos.y - r, 2.0 * r, 2.0 * r),
+            COLOR_TRANSPARENT,
+            Color{ r = 255, g = 250, b = 235, a = map_alpha_u8(120, 1.0 - t) },
+            1.2 * s, r);
+    }
+}
+
+// The preview crest over stone `lv`: a small staff that shows the first notes of its section.
+private draw_map_preview_crest :: (rc: *RenderContext, lv: i64, at: Point, r: f32, s: f32, path: *Path) {
+    w := 66.0 * s;
+    h := 30.0 * s;
+    f := Frame.make(at.x - w * 0.5, at.y - r - 10.0 * s - h, w, h);
+    rc.addStrokedRect(f, Color{ r = 44, g = 32, b = 74, a = 214 }, Color{ r = 255, g = 228, b = 170, a = 210 }, 1.2 * s, 9.0 * s);
+    gap := 3.6 * s;
+    base_y := f.maxY() - 7.0 * s;
+    for k in 0..STAFF_WIRES {
+        y := base_y - (k as f32) * gap;
+        path.reset();
+        path.moveTo(f.origin.x + 7.0 * s, y);
+        path.lineTo(f.maxX() - 7.0 * s, y);
+        rc.addStroke(path, Color{ r = 255, g = 246, b = 226, a = 120 }, StrokeStyle{ width = 0.6 * s });
+    }
+    shown := math.min(river_section(lv).len, 8);
+    for i in 0..shown {
+        pos := staff_position(river_section_note(lv, i));
+        x := f.origin.x + 11.0 * s + (i as f32) * ((w - 22.0 * s) / 7.0);
+        y := base_y - (pos as f32) * gap * 0.5;
+        nr := 1.7 * s;
+        rc.addRoundedRect(Frame.make(x - nr, y - nr, 2.0 * nr, 2.0 * nr), Color{ r = 255, g = 214, b = 140, a = 240 }, nr);
     }
 }
 
@@ -4208,6 +4576,19 @@ private WorldMapCanvas :: @OpenVariant(View) {
             use_scene_op := scene_alpha < 0.999;
             if use_scene_op { rc.pushOpacity(scene_alpha); }
 
+            if self.map_state != null and !zoom_active and cam.active {
+                for st in 0..STAGE_COUNT {
+                    g := self.map_state.stage_grounds.ground[st] ?? continue;
+                    match g {
+                        case .tiles: |tx| {
+                            span_v := stage_v_span(st);
+                            draw_stage_ground_tiles(rc, *cam, tx.ground, art_y + span_v[0] * m.art_h, art_y + span_v[1] * m.art_h, b.origin.y, b.maxY());
+                        }
+                        case .procedural: {}
+                    }
+                }
+            }
+
             draw_map_sun_sky(rc, plate_f, *light, mask_top, s);
             if !self.reduce_motion {
                 draw_ambient_sparkles(rc, m, b, eff_scroll_y, b.origin.y + self.safe.top + 8.0, self.clock, cam_ptr, scratch_path);
@@ -4535,20 +4916,59 @@ private WorldMapCanvas :: @OpenVariant(View) {
             sw_ptr_pre : ?*MapSwift = if self.map_state != null then *self.map_state.swift else null;
             swift_frame := map_swift_frame(*swift_in, sw_ptr_pre);
 
-            for i in 0..LEVEL_COUNT {
-                t := cell_rts[i] ?? continue;
-                SpriteCells.draw(rc, t, proj_pts[i]);
+            map_tex : u32 = if self.assets != null then self.assets.map_tex else 0;
+            river_live := !zoom_active and self.map_state != null;
+            if river_live and map_tex != 0 {
+                draw_map_pluck_rings(rc, *cam, self.map_state, m, b, art_y, self.clock, map_tex);
             }
+
+            local_q := MapDepthQueue{};
+            defer local_q.deinit();
+            q : *MapDepthQueue = if self.map_state != null then *self.map_state.depth else *local_q;
+            q.clear();
+            for i in 0..LEVEL_COUNT { q.push(MAP_NODE_NORMS[i].y, .stone(i + 1)); }
+            if river_live {
+                for lv in 1..(map_staff_span_count(unlocked) + 1) {
+                    q.push(math.max(MAP_NODE_NORMS[lv - 1].y, MAP_NODE_NORMS[lv].y), .wire_span(lv));
+                }
+                map_depth_push_gates(q, (eff_scroll_y + b.size.height * 0.5 - m.top_pad) / math.max(1.0, m.art_h));
+            }
+            q.sort();
+            focus_v := (eff_scroll_y + b.size.height * 0.5 - m.top_pad) / math.max(1.0, m.art_h);
+            sun_flat := Point{ x = light.key_dir.x, y = light.key_dir.y };
+            sun_len := math.max(1e-4, math.hypot(sun_flat.x, sun_flat.y));
+            sun := MapSun2D{ dir = sun_flat.scale(1.0 / sun_len), elev_tan = light.key_dir.z / sun_len };
             prev_scaling_text := rc.scalingText;
-            if scaling_text { rc.scalingText = true; }
-            for i in 0..LEVEL_COUNT {
-                if !node_vis[i] or in_cell[i] continue;
-                lv := i + 1;
-                if self.map_state != null and self.map_state.medallions.is_level_active(lv) continue;
-                sx := if i == 0 then bot_squash_sx else if i == LEVEL_COUNT - 1 then top_squash_sx else 1.0;
-                sy := if i == 0 then bot_squash_sy else if i == LEVEL_COUNT - 1 then top_squash_sy else 1.0;
-                draw_level_node(rc, lv, radii[i] * node_ks[i], poses[i], self.session, self.map_state, chrome_tex, vis_box, self.clock, s * node_ks[i], sx, sy, light.med_keyline_alpha, self.reduce_motion, scratch_path);
+            for item in q.items.items {
+                match item.kind {
+                    case .stone: |lv| {
+                        i := lv - 1;
+                        if t := cell_rts[i] {
+                            rc.scalingText = prev_scaling_text;
+                            SpriteCells.draw(rc, t, proj_pts[i]);
+                        }
+                        if !node_vis[i] or in_cell[i] continue;
+                        if self.map_state != null and self.map_state.medallions.is_level_active(lv) continue;
+                        if scaling_text { rc.scalingText = true; }
+                        sx := if i == 0 then bot_squash_sx else if i == LEVEL_COUNT - 1 then top_squash_sx else 1.0;
+                        sy := if i == 0 then bot_squash_sy else if i == LEVEL_COUNT - 1 then top_squash_sy else 1.0;
+                        draw_level_node(rc, lv, radii[i] * node_ks[i], poses[i], self.session, self.map_state, chrome_tex, vis_box, self.clock, s * node_ks[i], sx, sy, light.med_keyline_alpha, self.reduce_motion, scratch_path);
+                        rc.scalingText = prev_scaling_text;
+                    }
+                    case .wire_span: |lv| {
+                        span := map_staff_span(lv, m, b, eff_scroll_y);
+                        draw_staff_span(rc, *cam, *span, lv, m, art_y, sun, self.clock, map_tex, scratch_path);
+                    }
+                    case .mist: |gi| {
+                        draw_map_gate_mist(rc, *cam, gi, m, art_y, plate_f, map_gate_mist_alpha(map_gate_crest_t(map_gate_v(gi), focus_v)));
+                    }
+                    case .gate: |gi| {
+                        draw_map_gate_ridge(rc, *cam, gi, m, art_y, map_gate_crest_t(map_gate_v(gi), focus_v), plate_f, scratch_path);
+                    }
+                    else: {}
+                }
             }
+            if scaling_text { rc.scalingText = true; }
             if self.map_state != null {
                 for i in 0..LEVEL_COUNT {
                     if !node_vis[i] continue;
@@ -4563,6 +4983,11 @@ private WorldMapCanvas :: @OpenVariant(View) {
 
             if self.map_state != null {
                 draw_medallion_bursts(rc, *self.map_state.medallions, eff_scroll_y, vis_box, cam_ptr, scratch_path);
+                if plv := self.map_state.gesture.preview_level {
+                    if node_vis[plv - 1] and !zoom_active {
+                        draw_map_preview_crest(rc, plv, proj_pts[plv - 1], proj_radii[plv - 1], s, scratch_path);
+                    }
+                }
             }
 
             swift_fold_shift := Point.zero();

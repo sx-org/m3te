@@ -512,6 +512,12 @@ inline match @host.os {
 @import "src/game/map_perspective.sx";
 @import "src/game/map_sun.sx";
 @import "src/game/map_zoom.sx";
+@import "src/game/map_gesture.sx";
+@import "src/game/map_pan.sx";
+@import "src/game/stage_tiles.sx";
+@import "src/game/river_staff.sx";
+@import "src/game/river_sections.sx";
+@import "src/audio/strings.sx";
 @import "src/game/swipe_back.sx";
 @import "src/game/app_input.sx";
 @import "src/game/map_swift.sx";
@@ -1659,6 +1665,212 @@ private screen_x_pan :: (x: f32, f: Frame, max_pan: f32 = 0.48) -> f32 {
     if f.size.width <= 1.0 return 0.0;
     u := ((x - f.origin.x) / f.size.width) * 2.0 - 1.0;
     math.clamp(u * max_pan, -max_pan, max_pan)
+}
+
+private g_map_gesture_t0_ns : ?i64 = null;
+
+// The time of an input event on the clock of the map gesture arbiter, in seconds.
+private map_gesture_time :: (ns: i64, clock: f32) -> f32 {
+    if ns <= 0 return clock;
+    t0 := g_map_gesture_t0_ns ?? {
+        g_map_gesture_t0_ns = ns;
+        ns
+    };
+    (((ns - t0) as f64) / 1_000_000_000.0) as f32
+}
+
+MapUpResult :: struct {
+    screen_changed: bool = false;
+    to_ui: bool = true;
+}
+
+// A pointer that leaves the map: the arbiter's release action on the stone, the wire or the pan it held.
+private map_gesture_up :: (
+    d: PointerEvent,
+    root_frame: Frame,
+    map_m: MapMetrics,
+    map_cam: MapCamera,
+    map_clock: f32,
+    med_s: f32,
+    hinge_ptr: ?*HingeState,
+) -> MapUpResult {
+    out := MapUpResult{};
+    sfx_on := g_session.save.sfx_on and !g_capture;
+    note_pan := screen_x_pan(d.position.x, root_frame, 0.36);
+    unlocked_lv := g_session.unlocked();
+    was_map_drag := g_map_state.dragging and g_map_state.pointer == d.pointer.value;
+    med_up : MedUpOutcome = .none;
+    if g_map_state.medallions.captures_pointer(d.pointer.value) {
+        out.to_ui = false;
+        med_up = g_map_state.medallions.on_pointer_up(d.pointer.value, unlocked_lv, med_s, g_reduce_motion);
+    }
+    action := g_map_state.gesture.on_up(d.pointer.value, map_gesture_time(d.header.timeNs, map_clock));
+
+    match med_up {
+        case .locked_shake: |lv| {
+            g_map_state.gesture.preview_level = null;
+            if disp := map_dispatch_medallion_up_note(
+                g_map_state, med_up, unlocked_lv, root_frame, map_clock, g_safe_insets, g_fold, g_reduce_motion, sfx_on,
+            ) {
+                audio_play_map_note(disp.note.level_idx, disp.note.instrument, disp.note.unlocked, disp.note.pull_strength, note_pan);
+            }
+            if !g_capture { haptic_soft(0.35); }
+            mpos := map_level_node_screen_pos(lv, root_frame, g_map_state.scroll(), g_safe_insets, g_fold);
+            g_map_state.notify_swift_noise(
+                .medallion_locked, mpos, 0.68, false, lv,
+                map_clock, med_s, sfx_on, g_reduce_motion,
+            );
+            return out;
+        }
+        else: {}
+    }
+
+    match action {
+        case .stone_tap: |lv| {
+            if disp := map_dispatch_medallion_up_note(
+                g_map_state, med_up, unlocked_lv, root_frame, map_clock, g_safe_insets, g_fold, g_reduce_motion, sfx_on,
+            ) {
+                if disp.dance != .none {
+                    _ = g_map_state.swift.consume_dance_started();
+                    fire_swift_dance_cue(disp.dance);
+                }
+            }
+            midi := river_section_note(lv, 0);
+            if sfx_on { audio_pluck_river(river_wire_for(midi), midi, 0.8, note_pan); }
+            if !g_capture { haptic_soft(0.22); }
+            if lv == g_session.frontier() {
+                fl_busy := g_map_state.unlock_anim_level != null;
+                pl_busy := g_map_state.star_improve != null;
+                _ = g_map_state.swift.trigger_flutter(map_clock, false, fl_busy, pl_busy);
+            }
+            g_map_state.follow_level(lv, root_frame, g_safe_insets, g_fold);
+        }
+        case .launch: |lv| {
+            if !g_capture { haptic_tap(); }
+            if lv == g_session.frontier() {
+                fl_busy := g_map_state.unlock_anim_level != null;
+                pl_busy := g_map_state.star_improve != null;
+                _ = g_map_state.swift.trigger_flutter(map_clock, false, fl_busy, pl_busy);
+                if tip_mark_bit(*g_session.save.seen_tips, TIP_MAP_START) and !g_capture {
+                    g_session.flush_save();
+                }
+            }
+            g_map_state.stop_all_pointers(med_s);
+            _ = g_session.play_level(lv);
+            out.screen_changed = sync_screen_state_now(root_frame, map_clock, hinge_ptr);
+        }
+        case .pull_release: |lv| {
+            if disp := map_dispatch_medallion_up_note(
+                g_map_state, med_up, unlocked_lv, root_frame, map_clock, g_safe_insets, g_fold, g_reduce_motion, sfx_on,
+            ) {
+                if disp.dance != .none {
+                    _ = g_map_state.swift.consume_dance_started();
+                    fire_swift_dance_cue(disp.dance);
+                }
+            }
+            keys : [STRING_VOICES]StringKey = ---;
+            n := map_section_keys(lv, unlocked_lv, *keys);
+            tau := g_map_state.medallions.last_release_tau(lv);
+            if sfx_on and n > 0 {
+                audio_strum_river(keys[0..n], MAP_PHRASE_SPACING_MS, 0.55 + 0.35 * math.clamp(tau, 0.0, 1.0), note_pan);
+            }
+            g_map_state.follow_level(lv, root_frame, g_safe_insets, g_fold);
+        }
+        case .pan_release: {
+            if g_map_state.on_pointer_up(d.pointer.value) {
+                g_root.queue.push(.pointerCancel(d));
+                out.to_ui = false;
+            }
+        }
+        case .empty_tap: {
+            _ = g_map_state.on_pointer_up(d.pointer.value);
+            up_zoom := if g_trans_dir != .idle then eval_current_zoom_frame(root_frame, map_clock, false) else null;
+            flat_pos := app_map_unproject_screen_point(
+                d.position, *g_map_state.persp, root_frame,
+                map_m.plate_x, map_m.plate_w, map_m.pano_x, map_m.pano_w,
+                map_m.art_h, map_m.top_pad, map_m.path_cx,
+                g_map_state.scroll_y, up_zoom);
+            if was_map_drag
+                and g_session.all_cleared()
+                and !g_map_state.shrine_awaken.is_blocking_tap()
+                and g_map_state.shrine_choir.victory_phase == .none
+                and !g_map_state.shrine_choir.mate_ceremony_active
+                and try_shrine_tap(d.position, flat_pos, root_frame, *map_m, *map_cam, med_s)
+            {
+                tap_res := g_map_state.shrine_anim.trigger_sun_beam(map_clock, g_session.completed_count());
+                lh_hz : [3]f32 = .[ 0.0, 0.0, 0.0 ];
+                for j in 0..math.clamp(tap_res.lh_count, 0 as i64, 3 as i64) {
+                    lh_hz[j] = shrine_midi_to_hz(tap_res.lh_notes[j]);
+                }
+                audio_play_shrine_note(
+                    tap_res.freq_hz, tap_res.beam_power,
+                    tap_res.motif_complete or tap_res.cadence_hit,
+                    lh_hz, tap_res.lh_count, tap_res.lh_step_s, tap_res.lh_gain,
+                );
+                if !g_capture {
+                    haptic_soft(if tap_res.mistake == .ominous_break then 0.55 else 0.45);
+                }
+                g_map_state.shrine_choir.on_shrine_tap(
+                    tap_res, *g_map_state.shrine_anim.rhythm, map_clock, g_reduce_motion,
+                );
+                if g_map_state.shrine_choir.victory_phase != .none {
+                    g_map_state.shrine_anim.rhythm = .{};
+                }
+                if g_map_state.shrine_choir.consume_mate_unlocked() {
+                    g_map_state.shrine_anim.rhythm = .{};
+                    if g_capture {
+                        g_session.save.shrine_mate_unlocked = true;
+                    } else {
+                        _ = g_session.unlock_shrine_mate();
+                        haptic_soft(0.65);
+                    }
+                }
+                out.to_ui = false;
+            } else if was_map_drag and g_map_state.try_bird_tap(flat_pos, d.position, map_clock, med_s) {
+                out.to_ui = false;
+            } else if was_map_drag
+                and g_map_state.drag_moved <= DRAG_TAP_SLOP
+                and g_map_state.drag_max_disp <= DRAG_TAP_SLOP
+            {
+                g_map_state.notify_swift_noise(
+                    .map_tap, flat_pos, 0.62, false, null,
+                    map_clock, med_s, sfx_on, g_reduce_motion,
+                );
+            }
+        }
+        case .wire_release: {
+            out.to_ui = false;
+        }
+        else: {
+            if g_map_state.pointer == d.pointer.value {
+                _ = g_map_state.on_pointer_up(d.pointer.value);
+            }
+        }
+    }
+    out
+}
+
+// Pulls the stone that `pointer` holds toward the flat point `flat`.
+private map_pull_stone :: (pointer: u64, flat: Point, med_s: f32) {
+    mov := g_map_state.medallions.on_pointer_move(pointer, flat, g_map_state.scroll_y, 0.0, med_s);
+    if pl := mov.pluck { fire_med_pluck(pl); }
+    if ha := mov.haptic { fire_med_haptic(ha); }
+}
+
+// Keeps the ground of the visible stage and its nearer neighbour resident, and releases the rest.
+private stream_stage_grounds :: (root_frame: Frame, spec: MapLayoutSpec) {
+    m := map_metrics_for_spec(spec, root_frame, g_map_state.pan.x);
+    focus_v := (g_map_state.scroll_y + root_frame.size.height * 0.5 - m.top_pad) / math.max(1.0, m.art_h);
+    ch := g_map_state.stage_grounds.step(focus_v);
+    for e in ch.evict {
+        st := e ?? continue;
+        if g := g_map_state.stage_grounds.ground[st] { release_stage_ground(g, g_renderer.gpu); }
+        g_map_state.stage_grounds.evicted(st);
+    }
+    for l in ch.load {
+        st := l ?? continue;
+        g_map_state.stage_grounds.loaded(st, load_stage_ground(st, g_renderer.gpu));
+    }
 }
 
 private fire_med_pluck :: (p: MedPluckEvent) {
@@ -4206,46 +4418,70 @@ private frame :: () {
                                                 in_plate = zf_plate.contains(d.position);
                                             }
                                         }
-                                        if in_plate {
-                                            anchors_map : [LEVEL_COUNT]Point;
-                                            radii : [LEVEL_COUNT]f32;
-                                            map_node_anchors_for_spec(map_spec, root_frame, g_map_state.pan.x, *anchors_map, *radii, g_session);
-                                            down_out := g_map_state.medallions.on_pointer_down(
-                                                d.pointer.value, flat_pos,
-                                                g_map_state.scroll_y, g_map_state.scroll_vel,
-                                                anchors_map[0..LEVEL_COUNT], radii[0..LEVEL_COUNT],
-                                                g_session.unlocked(), med_s);
-                                            match down_out {
-                                                case .caught_scroll: {
-                                                    if !g_map_state.dragging {
-                                                        g_map_state.on_catch_scroll_down(d.pointer.value, flat_pos);
-                                                    }
+                                        catching := math.abs(g_map_state.scroll_vel) > MED_CATCH_VEL * med_s;
+                                        unlocked_lv := g_session.unlocked();
+                                        anchors_map : [LEVEL_COUNT]Point;
+                                        radii : [LEVEL_COUNT]f32;
+                                        map_node_anchors_for_spec(map_spec, root_frame, g_map_state.pan.x, *anchors_map, *radii, g_session);
+                                        hit : MapHit = .empty;
+                                        if in_plate and !catching {
+                                            if lv := g_map_state.medallions.hit_level(flat_pos, g_map_state.scroll_y, anchors_map[0..LEVEL_COUNT], radii[0..LEVEL_COUNT], med_s) {
+                                                hit = .stone(lv);
+                                            } else if down_zoom == null {
+                                                if sh := map_staff_hit(d.position, map_m, root_frame, g_map_state.scroll_y, *map_cam, unlocked_lv) {
+                                                    hit = .wire(map_wire_hit_for(sh));
+                                                }
+                                            }
+                                        }
+                                        action := g_map_state.gesture.on_down(d.pointer.value, d.position, map_gesture_time(d.header.timeNs, map_clock), hit);
+                                        match action {
+                                            case .pan_start: {
+                                                can_scroll := !g_map_state.dragging and g_map_state.medallions.can_background_scroll();
+                                                if can_scroll and catching {
+                                                    g_map_state.on_catch_scroll_down(d.pointer.value, flat_pos);
+                                                    push_to_ui = false;
+                                                } else if can_scroll {
+                                                    g_map_state.on_pointer_down(d.pointer.value, flat_pos.y, flat_pos.x);
+                                                } else {
                                                     push_to_ui = false;
                                                 }
-                                                case .claimed_press: {
+                                            }
+                                            case .none: {
+                                                if map_hit_stone(hit) != null {
+                                                    _ = g_map_state.medallions.on_pointer_down(
+                                                        d.pointer.value, flat_pos,
+                                                        g_map_state.scroll_y, g_map_state.scroll_vel,
+                                                        anchors_map[0..LEVEL_COUNT], radii[0..LEVEL_COUNT],
+                                                        unlocked_lv, med_s);
                                                     if !g_map_state.dragging {
                                                         g_map_state.auto_scroll_target = null;
                                                         g_map_state.auto_scroll_level = null;
                                                         g_map_state.scroll_vel = 0.0;
-                                                    }
-                                                    push_to_ui = false;
-                                                }
-                                                case .not_medallion: {
-                                                    if !g_map_state.dragging and g_map_state.medallions.can_background_scroll() {
-                                                        g_map_state.on_pointer_down(d.pointer.value, flat_pos.y, flat_pos.x);
-                                                    } else {
-                                                        push_to_ui = false;
+                                                        g_map_state.follow.target = null;
                                                     }
                                                 }
-                                            }
-                                        } else {
-                                            can_scroll := !g_map_state.dragging and g_map_state.medallions.can_background_scroll();
-                                            if can_scroll and math.abs(g_map_state.scroll_vel) > MED_CATCH_VEL * med_s {
-                                                g_map_state.on_catch_scroll_down(d.pointer.value, flat_pos);
                                                 push_to_ui = false;
-                                            } else if can_scroll {
-                                                g_map_state.on_pointer_down(d.pointer.value, flat_pos.y, flat_pos.x);
-                                            } else {
+                                            }
+                                            case .wire_note: |w| {
+                                                if g_session.save.sfx_on and !g_capture {
+                                                    audio_pluck_river(w.wire, w.note, 0.8, screen_x_pan(d.position.x, root_frame, 0.36));
+                                                }
+                                                if !g_capture { haptic_soft(0.18); }
+                                                g_map_state.spawn_pluck(flat_pos, map_clock);
+                                                g_map_state.follow_toward(d.position, root_frame);
+                                                push_to_ui = false;
+                                            }
+                                            case .second_finger: |sf| {
+                                                if sf.cancel_stone != null {
+                                                    g_map_state.medallions.on_pointer_cancel(sf.other, med_s);
+                                                }
+                                                if ch := sf.choke { audio_rest_river(ch.wire, ch.note); }
+                                                if !g_map_state.dragging {
+                                                    g_map_state.on_pointer_down(d.pointer.value, flat_pos.y, flat_pos.x);
+                                                }
+                                                push_to_ui = false;
+                                            }
+                                            else: {
                                                 push_to_ui = false;
                                             }
                                         }
@@ -4266,31 +4502,54 @@ private frame :: () {
                                             map_m.plate_x, map_m.plate_w, map_m.pano_x, map_m.pano_w,
                                             map_m.art_h, map_m.top_pad, map_m.path_cx,
                                             g_map_state.scroll_y, move_zoom);
-                                        if g_map_state.medallions.captures_pointer(d.pointer.value) {
-                                            mov := g_map_state.medallions.on_pointer_move(
-                                                d.pointer.value, flat_pos, g_map_state.scroll_y, 0.0, med_s);
-                                            if pl := mov.pluck { fire_med_pluck(pl); }
-                                            if ha := mov.haptic { fire_med_haptic(ha); }
-                                            match mov.kind {
-                                                case .handoff_to_scroll: {
-                                                    g_map_state.map_scroll_to_medallion_handoff(
-                                                        d.pointer.value, flat_pos, Point{ x = mov.total_dx, y = mov.total_dy },
-                                                        move_dt, mov.press_elapsed);
+                                        kind_before := g_map_state.gesture.kind_of(d.pointer.value);
+                                        action := g_map_state.gesture.on_move(d.pointer.value, d.position, map_gesture_time(d.header.timeNs, map_clock));
+                                        match action {
+                                            case .pan: {
+                                                g_map_state.on_pointer_move(d.pointer.value, flat_pos.y, move_dt, flat_pos.x);
+                                                if g_map_state.dragging and g_map_state.pointer == d.pointer.value {
                                                     g_map_state.medallions.sync_pull_scroll(g_map_state.scroll_y, med_s);
                                                 }
-                                                case .scroll_active: {
-                                                    g_map_state.on_pointer_move(d.pointer.value, flat_pos.y, move_dt, flat_pos.x);
-                                                    g_map_state.medallions.sync_pull_scroll(g_map_state.scroll_y, med_s);
-                                                }
-                                                else: {}
                                             }
-                                            push_to_ui = false;
-                                        } else {
-                                            g_map_state.on_pointer_move(d.pointer.value, flat_pos.y, move_dt, flat_pos.x);
-                                            if g_map_state.dragging and g_map_state.pointer == d.pointer.value {
+                                            case .flick_to_pan: {
+                                                mov := g_map_state.medallions.flick_to_scroll(d.pointer.value, flat_pos, med_s);
+                                                g_map_state.map_scroll_to_medallion_handoff(
+                                                    d.pointer.value, flat_pos, Point{ x = mov.total_dx, y = mov.total_dy },
+                                                    move_dt, mov.press_elapsed);
                                                 g_map_state.medallions.sync_pull_scroll(g_map_state.scroll_y, med_s);
                                             }
+                                            case .pull_start: {
+                                                map_pull_stone(d.pointer.value, flat_pos, med_s);
+                                            }
+                                            case .pull_move: {
+                                                map_pull_stone(d.pointer.value, flat_pos, med_s);
+                                            }
+                                            case .choke_to_pan: |w| {
+                                                audio_rest_river(w.wire, w.note);
+                                                if !g_map_state.dragging {
+                                                    g_map_state.on_pointer_down(d.pointer.value, flat_pos.y, flat_pos.x);
+                                                }
+                                            }
+                                            case .wire_to_pan: {
+                                                if !g_map_state.dragging {
+                                                    g_map_state.on_pointer_down(d.pointer.value, flat_pos.y, flat_pos.x);
+                                                }
+                                            }
+                                            case .strum: |seg| {
+                                                keys : [STRING_VOICES]StringKey = ---;
+                                                n := map_strum_keys(seg.a, seg.b, map_m, root_frame, g_map_state.scroll_y, *map_cam, g_session.unlocked(), *keys);
+                                                if n > 0 {
+                                                    if g_session.save.sfx_on and !g_capture {
+                                                        audio_strum_river(keys[0..n], MAP_STRUM_SPACING_MS, 0.7, screen_x_pan(d.position.x, root_frame, 0.36));
+                                                    }
+                                                    if !g_capture { haptic_soft(0.14); }
+                                                    g_map_state.spawn_pluck(flat_pos, map_clock);
+                                                    g_map_state.follow_toward(d.position, root_frame);
+                                                }
+                                            }
+                                            else: {}
                                         }
+                                        if kind_before != .pan { push_to_ui = false; }
                                     }
                                 }
                                 case .pointerUp: |d| {
@@ -4339,124 +4598,9 @@ private frame :: () {
                                             push_to_ui = false;
                                         }
                                         case .none: {
-                                            if g_map_state.medallions.captures_pointer(d.pointer.value) {
-                                                was_scroll_owner := g_map_state.pointer == d.pointer.value;
-                                                unlocked_lv := g_session.unlocked();
-                                                uout := g_map_state.medallions.on_pointer_up(
-                                                    d.pointer.value, unlocked_lv, med_s, g_reduce_motion);
-                                                if was_scroll_owner {
-                                                    _ = g_map_state.on_pointer_up(d.pointer.value);
-                                                }
-                                                if disp := map_dispatch_medallion_up_note(
-                                                    g_map_state, uout, unlocked_lv,
-                                                    root_frame, map_clock, g_safe_insets, g_fold, g_reduce_motion,
-                                                    g_session.save.sfx_on and !g_capture,
-                                                ) {
-                                                    audio_play_map_note(
-                                                        disp.note.level_idx, disp.note.instrument,
-                                                        disp.note.unlocked, disp.note.pull_strength,
-                                                        screen_x_pan(d.position.x, root_frame, 0.36));
-                                                    if disp.dance != .none {
-                                                        _ = g_map_state.swift.consume_dance_started();
-                                                        fire_swift_dance_cue(disp.dance);
-                                                    }
-                                                }
-                                                match uout {
-                                                    case .launch: |lv| {
-                                                        if !g_capture { haptic_tap(); }
-                                                        if lv == g_session.frontier() {
-                                                            fl_busy := g_map_state.unlock_anim_level != null;
-                                                            pl_busy := g_map_state.star_improve != null;
-                                                            _ = g_map_state.swift.trigger_flutter(map_clock, false, fl_busy, pl_busy);
-                                                            if tip_mark_bit(*g_session.save.seen_tips, TIP_MAP_START) and !g_capture {
-                                                                g_session.flush_save();
-                                                            }
-                                                        }
-                                                        g_map_state.stop_all_pointers(med_s);
-                                                        _ = g_session.play_level(lv);
-                                                        if sync_screen_state_now(root_frame, map_clock, hinge_ptr) {
-                                                            ev_map_ready = false;
-                                                        }
-                                                    }
-                                                    case .note_tap: |lv| {
-                                                        if !g_capture { haptic_soft(0.22); }
-                                                        if lv == g_session.frontier() {
-                                                            fl_busy := g_map_state.unlock_anim_level != null;
-                                                            pl_busy := g_map_state.star_improve != null;
-                                                            _ = g_map_state.swift.trigger_flutter(map_clock, false, fl_busy, pl_busy);
-                                                        }
-                                                    }
-                                                    case .locked_shake: |lv| {
-                                                        if !g_capture { haptic_soft(0.35); }
-                                                        mpos := map_level_node_screen_pos(lv, root_frame, g_map_state.scroll(), g_safe_insets, g_fold);
-                                                        g_map_state.notify_swift_noise(
-                                                            .medallion_locked, mpos, 0.68, false, lv,
-                                                            map_clock, med_s, g_session.save.sfx_on and !g_capture, g_reduce_motion,
-                                                        );
-                                                    }
-                                                    case .pull_released: {}
-                                                    case .none: {}
-                                                }
-                                                push_to_ui = false;
-                                            } else {
-                                                up_zoom := if g_trans_dir != .idle then eval_current_zoom_frame(root_frame, map_clock, false) else null;
-                                                flat_pos := app_map_unproject_screen_point(
-                                                    d.position, *g_map_state.persp, root_frame,
-                                                    map_m.plate_x, map_m.plate_w, map_m.pano_x, map_m.pano_w,
-                                                    map_m.art_h, map_m.top_pad, map_m.path_cx,
-                                                    g_map_state.scroll_y, up_zoom);
-                                                was_map_drag := g_map_state.dragging and g_map_state.pointer == d.pointer.value;
-                                                if g_map_state.on_pointer_up(d.pointer.value) {
-                                                    g_root.queue.push(.pointerCancel(d));
-                                                    push_to_ui = false;
-                                                } else if was_map_drag
-                                                    and g_session.all_cleared()
-                                                    and !g_map_state.shrine_awaken.is_blocking_tap()
-                                                    and g_map_state.shrine_choir.victory_phase == .none
-                                                    and !g_map_state.shrine_choir.mate_ceremony_active
-                                                    and try_shrine_tap(d.position, flat_pos, root_frame, *map_m, *map_cam, med_s)
-                                                {
-                                                    tap_res := g_map_state.shrine_anim.trigger_sun_beam(map_clock, g_session.completed_count());
-                                                    lh_hz : [3]f32 = .[ 0.0, 0.0, 0.0 ];
-                                                    for j in 0..math.clamp(tap_res.lh_count, 0 as i64, 3 as i64) {
-                                                        lh_hz[j] = shrine_midi_to_hz(tap_res.lh_notes[j]);
-                                                    }
-                                                    audio_play_shrine_note(
-                                                        tap_res.freq_hz, tap_res.beam_power,
-                                                        tap_res.motif_complete or tap_res.cadence_hit,
-                                                        lh_hz, tap_res.lh_count, tap_res.lh_step_s, tap_res.lh_gain,
-                                                    );
-                                                    if !g_capture {
-                                                        haptic_soft(if tap_res.mistake == .ominous_break then 0.55 else 0.45);
-                                                    }
-                                                    g_map_state.shrine_choir.on_shrine_tap(
-                                                        tap_res, *g_map_state.shrine_anim.rhythm, map_clock, g_reduce_motion,
-                                                    );
-                                                    if g_map_state.shrine_choir.victory_phase != .none {
-                                                        g_map_state.shrine_anim.rhythm = .{};
-                                                    }
-                                                    if g_map_state.shrine_choir.consume_mate_unlocked() {
-                                                        g_map_state.shrine_anim.rhythm = .{};
-                                                        if g_capture {
-                                                            g_session.save.shrine_mate_unlocked = true;
-                                                        } else {
-                                                            _ = g_session.unlock_shrine_mate();
-                                                            haptic_soft(0.65);
-                                                        }
-                                                    }
-                                                    push_to_ui = false;
-                                                } else if was_map_drag and g_map_state.try_bird_tap(flat_pos, d.position, map_clock, med_s) {
-                                                    push_to_ui = false;
-                                                } else if was_map_drag
-                                                    and g_map_state.drag_moved <= DRAG_TAP_SLOP
-                                                    and g_map_state.drag_max_disp <= DRAG_TAP_SLOP
-                                                {
-                                                    g_map_state.notify_swift_noise(
-                                                        .map_tap, flat_pos, 0.62, false, null,
-                                                        map_clock, med_s, g_session.save.sfx_on and !g_capture, g_reduce_motion,
-                                                    );
-                                                }
-                                            }
+                                            up := map_gesture_up(d, root_frame, map_m, map_cam, map_clock, med_s, hinge_ptr);
+                                            if up.screen_changed { ev_map_ready = false; }
+                                            if !up.to_ui { push_to_ui = false; }
                                         }
                                     }
                                 }
@@ -4464,6 +4608,7 @@ private frame :: () {
                                     if g_map_move_last_ptr == d.pointer.value {
                                         g_map_move_last_ptr = null;
                                     }
+                                    _ = g_map_state.gesture.on_cancel(d.pointer.value);
                                     if g_map_state.globes.on_pointer_cancel(d.pointer.value) {
                                         audio_set_cord_stretch(0.0, 0.0, 0.0);
                                         push_to_ui = false;
@@ -4480,6 +4625,7 @@ private frame :: () {
                                         if g_map_move_last_ptr == d.pointer.value {
                                             g_map_move_last_ptr = null;
                                         }
+                                        _ = g_map_state.gesture.on_cancel(d.pointer.value);
                                         if g_map_state.globes.on_pointer_cancel(d.pointer.value) {
                                             audio_set_cord_stretch(0.0, 0.0, 0.0);
                                         }
@@ -4496,8 +4642,13 @@ private frame :: () {
                                 }
                                 case .scroll: |s| {
                                     if g_guide != null { g_guide.yield(); }
-                                    g_map_state.on_wheel(s.delta, root_frame, g_safe_insets, g_fold);
-                                    g_map_state.medallions.sync_pull_scroll(g_map_state.scroll_y, med_s);
+                                    match g_map_state.gesture.on_wheel(s.delta) {
+                                        case .pan: {
+                                            g_map_state.on_wheel(s.delta, root_frame, g_safe_insets, g_fold);
+                                            g_map_state.medallions.sync_pull_scroll(g_map_state.scroll_y, med_s);
+                                        }
+                                        else: {}
+                                    }
                                 }
                                 else: {}
                             }
@@ -4807,6 +4958,7 @@ private frame :: () {
         map_spec_now := g_map_state.resolve_layout(root_frame, g_safe_insets, g_fold, g_reduce_motion);
         if !pinned {
             g_map_state.tick(g_delta_time, root_frame, clock, g_safe_insets, g_fold, g_reduce_motion, g_session);
+            stream_stage_grounds(root_frame, map_spec_now);
             g_map_state.persp.tick(g_delta_time, root_frame.size.width, root_frame.size.height, motion_s, g_reduce_motion);
             map_spec_now = g_map_state.cached_layout;
             if !is_m3_globe_regression_scene() and g_bench_mode == .none {
@@ -7373,6 +7525,13 @@ private shutdown_globals :: () {
             else: {}
         }
         g_assets.deinit(cur_gpu);
+        if g_map_state != null {
+            for st in 0..STAGE_COUNT {
+                g := g_map_state.stage_grounds.ground[st] ?? continue;
+                release_stage_ground(g, cur_gpu);
+                g_map_state.stage_grounds.evicted(st);
+            }
+        }
         context.allocator.free(g_assets);
         g_assets = null;
     }

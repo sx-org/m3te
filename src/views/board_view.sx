@@ -1,5 +1,6 @@
 @import "modules/std.sx";
 @import "modules/std/math.sx";
+@import "modules/std/map.sx";
 @import "modules/ffi/opengl.sx";
 @import "vendors/stb_image/stb_image.sx";
 @import "modules/gpu/api.sx";
@@ -36,6 +37,7 @@
 @import "src/platform/hinge.sx";
 @import "foresight_view.sx";
 @import "twist_view.sx";
+@import "sprite_cells.sx";
 
 GEM_FILL_FRAC      :f32: 0.89;
 SPECIAL_FILL_FRAC  :f32: 0.90;
@@ -5817,6 +5819,13 @@ private vcap_frame :: (x: f32, y0: f32, y1: f32, w: f32) -> Frame {
     Frame.make(x - w * 0.5, top - w * 0.5, w, h + w)
 }
 
+// What the cell of the Map back button shows: the button at rest.
+private MapBackButtonCellKey :: struct {
+    zone: Zone;
+    chrome_tex: u32;
+    dim: f32;
+}
+
 MapBackButton :: @OpenVariant(View) {
     zone: Zone = .dewdrop_shore;
     chrome_tex: u32 = 0;
@@ -5825,6 +5834,7 @@ MapBackButton :: @OpenVariant(View) {
     anim_id: ?u64 = null;
     diam: f32 = HUD_MAP_BTN_DIM;
     reduce_motion: bool = false;
+    cells: ?*SpriteCells = null;
 
     fit :: (self: *MapBackButton, proposal: ProposedSize) -> Size =>
         Size{ width = proposal.width ?? self.diam, height = proposal.height ?? self.diam };
@@ -5833,7 +5843,40 @@ MapBackButton :: @OpenVariant(View) {
 
     render :: (self: *MapBackButton, rc: *RenderContext, frame: Frame) {
         dim := math.min(self.diam, math.min(frame.size.width, frame.size.height));
-        med_f := Frame.make(frame.midX() - dim * 0.5, frame.midY() - dim * 0.5, dim, dim);
+        center := Point{ x = frame.midX(), y = frame.midY() };
+        if cs := self.cells {
+            if self.at_rest() {
+                key := MapBackButtonCellKey{ zone = self.zone, chrome_tex = self.chrome_tex, dim = dim };
+                // The halo, 0.56 · dim from the centre, and the dropped,
+                // blurred shadow past it.
+                e := dim * 0.56 + 30.0;
+                if t := cs.show(SPRITE_CELL_BACK, mapHashKey(key), Size{ width = e, height = e }) {
+                    SpriteCells.draw(rc, t, center);
+                    return;
+                }
+                if rec := cs.recording(SPRITE_CELL_BACK) {
+                    r := rec;
+                    self.draw_about(*r.rc, r.center, dim);
+                }
+            } else {
+                cs.hold(SPRITE_CELL_BACK);
+            }
+        }
+        self.draw_about(rc, center, dim);
+    }
+
+    // Whether the button holds still: no press, rebound or glint.
+    at_rest :: (self: *MapBackButton) -> bool {
+        pose := press_pose(self.anim_id, self.pressed, self.clock, self.reduce_motion);
+        if pose.scale_x != 1.0 or pose.scale_y != 1.0 or pose.dy != 0.0 or pose.wash != 0.0
+            or pose.shadow_t != 0.0 or pose.burst_t != null return false;
+        if self.reduce_motion return true;
+        t := self.clock + 0.25;
+        t - math.floor(t / 5.0) * 5.0 >= 0.35
+    }
+
+    draw_about :: (self: *MapBackButton, rc: *RenderContext, center: Point, dim: f32) {
+        med_f := Frame.make(center.x - dim * 0.5, center.y - dim * 0.5, dim, dim);
         mc := zone_medallion_colors(self.zone);
         scratch := Path.init();
         defer scratch.deinit();
@@ -5951,6 +5994,35 @@ private draw_move_bead_pop_fx :: (
     }
 }
 
+// What the cell of the move beads shows: the strand, the spent slots and
+// each bead but the lead one, still.
+private MoveBeadsCellKey :: struct {
+    p0: Point;
+    ctrl: Point;
+    p2: Point;
+    is_vert: bool;
+    outward: f32;
+    star_d: f32;
+    rem: i64;
+    tot: i64;
+    caut_w: f32;
+    crit_w: f32;
+}
+
+private MoveBeadParts :: enum {
+    all;
+    settled;
+    lead;
+}
+
+private score_arch_moved :: (arch: ScoreArch, d: Point) -> ScoreArch => ScoreArch{
+    p0 = arch.p0.add(d),
+    ctrl = arch.ctrl.add(d),
+    p2 = arch.p2.add(d),
+    apex = arch.apex.add(d),
+    bounds = arch.bounds.moved(d),
+};
+
 private draw_move_beads :: (
     rc: *RenderContext,
     arch: ScoreArch,
@@ -5967,15 +6039,84 @@ private draw_move_beads :: (
     loss_zero_pulse: f32,
     reduce_motion: bool,
     scratch: *Path,
+    cells: ?*SpriteCells = null,
 ) {
     tot := math.max(1, total_moves);
     rem := math.clamp(moves_left, 0, tot);
+    cs := cells ?? {
+        draw_move_bead_parts(rc, arch, state, is_vert, outward, star_d, rem, tot, clock, preview_q, red_mix, shake_x, loss_zero_pulse, reduce_motion, scratch, .all);
+        return;
+    };
+    urgency := move_bead_urgency(state, rem);
+    still := arch_string_is_still(state) and state.bead_pop_t() == null and red_mix <= 0.01
+        and (rem > 0 or loss_zero_pulse <= 0.02)
+        and (reduce_motion or (urgency.caut_w == 0.0 and urgency.crit_w == 0.0));
+    if !still {
+        cs.hold(SPRITE_CELL_BEADS);
+        draw_move_bead_parts(rc, arch, state, is_vert, outward, star_d, rem, tot, clock, preview_q, red_mix, shake_x, loss_zero_pulse, reduce_motion, scratch, .all);
+        return;
+    }
+    key := MoveBeadsCellKey{
+        p0 = arch.p0, ctrl = arch.ctrl, p2 = arch.p2, is_vert = is_vert, outward = outward,
+        star_d = star_d, rem = rem, tot = tot, caut_w = urgency.caut_w, crit_w = urgency.crit_w,
+    };
+    off := move_bead_offset(is_vert, outward, star_d);
+    lo := Point{ x = math.min(math.min(arch.p0.x, arch.ctrl.x), arch.p2.x), y = math.min(math.min(arch.p0.y, arch.ctrl.y), arch.p2.y) };
+    hi := Point{ x = math.max(math.max(arch.p0.x, arch.ctrl.x), arch.p2.x), y = math.max(math.max(arch.p0.y, arch.ctrl.y), arch.p2.y) };
+    center := Point{ x = (lo.x + hi.x) * 0.5 + off.x, y = (lo.y + hi.y) * 0.5 + off.y };
+    // A bead swells to 1.07 of its width and drops its shadow 1.2 points.
+    pad := move_bead_diam(arch, is_vert, tot) * 0.62 + 3.0;
+    extent := Size{ width = (hi.x - lo.x) * 0.5 + pad, height = (hi.y - lo.y) * 0.5 + pad };
+    if t := cs.show(SPRITE_CELL_BEADS, mapHashKey(key), extent) {
+        SpriteCells.draw(rc, t, center);
+        draw_move_bead_parts(rc, arch, state, is_vert, outward, star_d, rem, tot, clock, preview_q, red_mix, shake_x, loss_zero_pulse, reduce_motion, scratch, .lead);
+        return;
+    }
+    if rec := cs.recording(SPRITE_CELL_BEADS) {
+        r := rec;
+        moved := score_arch_moved(arch, r.center.sub(center));
+        draw_move_bead_parts(*r.rc, moved, state, is_vert, outward, star_d, rem, tot, clock, preview_q, red_mix, shake_x, loss_zero_pulse, reduce_motion, scratch, .settled);
+    }
+    draw_move_bead_parts(rc, arch, state, is_vert, outward, star_d, rem, tot, clock, preview_q, red_mix, shake_x, loss_zero_pulse, reduce_motion, scratch, .all);
+}
+
+// The blend of the move beads toward their caution and their critical
+// colours.
+private MoveBeadUrgency :: struct {
+    caut_w: f32;
+    crit_w: f32;
+}
+
+private move_bead_urgency :: (state: *ArchPulseState, rem: i64) -> MoveBeadUrgency {
+    caut_w : f32 = if state.last_moves_seen != null
+        then math.clamp(state.bead_caut_blend, 0.0 as f32, 1.0 as f32)
+        else (if rem <= 5 then 1.0 else 0.0);
+    crit_w : f32 = if state.last_moves_seen != null
+        then math.clamp(state.bead_crit_blend, 0.0 as f32, 1.0 as f32)
+        else (if rem <= 3 then 1.0 else 0.0);
+    MoveBeadUrgency{ caut_w = caut_w, crit_w = crit_w }
+}
+
+// Where the strand of move beads hangs from the arch.
+private move_bead_offset :: (is_vert: bool, outward: f32, star_d: f32) -> Point => Point{
+    x = if is_vert then -outward * vert_move_bead_offset(star_d) else 0.0,
+    y = if is_vert then 0.0 else horiz_move_bead_offset(star_d),
+};
+
+private move_bead_diam :: (arch: ScoreArch, is_vert: bool, tot: i64) -> f32 {
     span_raw := if is_vert then math.abs(arch.p0.y - arch.p2.y) else (arch.p2.x - arch.p0.x);
     span_px := math.max(40.0 as f32, span_raw * (MOVE_BEAD_S_END - MOVE_BEAD_S_START));
-    base_d := score_string_move_bead_diam(tot, span_px);
-    off_x : f32 = if is_vert then -outward * vert_move_bead_offset(star_d) else 0.0;
-    off_y : f32 = if is_vert then 0.0 else horiz_move_bead_offset(star_d);
+    score_string_move_bead_diam(tot, span_px)
+}
 
+// The strand of the move beads `off` from the arch, its spent slots past
+// the `rem` beads left, and the pop of a spent bead.
+private draw_move_bead_strand :: (
+    rc: *RenderContext, arch: ScoreArch, state: *ArchPulseState, is_vert: bool, outward: f32,
+    rem: i64, tot: i64, base_d: f32, off: Point, loss_zero_pulse: f32, scratch: *Path,
+) {
+    off_x := off.x;
+    off_y := off.y;
     scratch.reset();
     if is_vert {
         build_varch_segment_path(scratch, arch, state, outward, MOVE_BEAD_S_START, MOVE_BEAD_S_END, off_x);
@@ -6008,14 +6149,41 @@ private draw_move_beads :: (
             }
         }
     }
+}
+
+// Draws the `parts` of the move beads, `rem` of `tot` left: `.settled`
+// leaves out the lead bead, and `.lead` draws the lead bead alone.
+private draw_move_bead_parts :: (
+    rc: *RenderContext,
+    arch: ScoreArch,
+    state: *ArchPulseState,
+    is_vert: bool,
+    outward: f32,
+    star_d: f32,
+    rem: i64,
+    tot: i64,
+    clock: f32,
+    preview_q: f32,
+    red_mix: f32,
+    shake_x: f32,
+    loss_zero_pulse: f32,
+    reduce_motion: bool,
+    scratch: *Path,
+    parts: MoveBeadParts,
+) {
+    base_d := move_bead_diam(arch, is_vert, tot);
+    off := move_bead_offset(is_vert, outward, star_d);
+    off_x := off.x;
+    off_y := off.y;
+
+    if parts != .lead {
+        draw_move_bead_strand(rc, arch, state, is_vert, outward, rem, tot, base_d, off, loss_zero_pulse, scratch);
+    }
 
     if rem <= 0 return;
-    caut_w : f32 = if state.last_moves_seen != null
-        then math.clamp(state.bead_caut_blend, 0.0 as f32, 1.0 as f32)
-        else (if rem <= 5 then 1.0 else 0.0);
-    crit_w : f32 = if state.last_moves_seen != null
-        then math.clamp(state.bead_crit_blend, 0.0 as f32, 1.0 as f32)
-        else (if rem <= 3 then 1.0 else 0.0);
+    urgency := move_bead_urgency(state, rem);
+    caut_w := urgency.caut_w;
+    crit_w := urgency.crit_w;
     pulse_p : f32 = if reduce_motion
         then 0.5
         else if state.last_moves_seen != null
@@ -6040,7 +6208,9 @@ private draw_move_beads :: (
     }
 
     urg_boost := (0.08 * caut_w + 0.06 * crit_w) * pulse_p;
-    for i in 0..rem {
+    first := if parts == .lead then rem - 1 else 0;
+    last := if parts == .settled then rem - 1 else rem;
+    for i in first..last {
         s_i := score_string_move_bead_slot_s(i, tot);
         pt := if is_vert then varch_sample_pt(arch, state, outward, s_i) else arch_sample_pt(arch, state, s_i);
         is_lead := i == rem - 1;
@@ -6338,7 +6508,7 @@ private draw_portrait_score_arch :: (
     rc: *RenderContext, lay: BoardLayout, board: *Board,
     session: *Session, fx: *BoardFx,
     clock: f32, preview_q: f32, red_mix: f32, shake_x: f32,
-    reduce_motion: bool, scratch: *Path,
+    reduce_motion: bool, scratch: *Path, cells: ?*SpriteCells,
 ) {
     grid := lay.grid_frame();
     if grid.size.width <= 30.0 return;
@@ -6354,12 +6524,12 @@ private draw_portrait_score_arch :: (
 
     draw_score_string(rc, arch, state, false, 1.0, scratch);
     draw_move_beads(rc, arch, state, false, 1.0, 24.0, board.moves_remaining(), board.move_limit,
-        clock, preview_q, red_mix, shake_x, 0.0, reduce_motion, scratch);
+        clock, preview_q, red_mix, shake_x, 0.0, reduce_motion, scratch, cells);
 
     ticks : [2]f32 = .[ARCH_TICK_T2, ARCH_TICK_T3];
     lv := level(session.level);
 
-    draw_zone_seal(rc, arch.p0, 22.0 * 1.15, lv.zone, state, scratch);
+    draw_zone_seal(rc, arch.p0, 22.0 * 1.15, lv.zone, state, scratch, cells);
     for k in 0..2 {
         pt := arch_sample_pt(arch, state, ticks[k]);
         if sit := state.star_ignite_t(k) {
@@ -6372,7 +6542,7 @@ private draw_landscape_score_thread :: (
     rc: *RenderContext, thread_x: f32, y_top: f32, y_bot: f32,
     board: *Board, session: *Session, fx: *BoardFx,
     clock: f32, preview_q: f32, red_mix: f32, shake_x: f32,
-    reduce_motion: bool, scratch: *Path,
+    reduce_motion: bool, scratch: *Path, cells: ?*SpriteCells,
 ) {
     if y_bot <= y_top + 20.0 return;
 
@@ -6394,12 +6564,12 @@ private draw_landscape_score_thread :: (
     };
     draw_score_string(rc, thread_arch, state, true, 1.0, scratch);
     draw_move_beads(rc, thread_arch, state, true, 1.0, 22.0, board.moves_remaining(), board.move_limit,
-        clock, preview_q, red_mix, shake_x, 0.0, reduce_motion, scratch);
+        clock, preview_q, red_mix, shake_x, 0.0, reduce_motion, scratch, cells);
 
     ticks : [2]f32 = .[ARCH_TICK_T2, ARCH_TICK_T3];
     lv := level(session.level);
 
-    draw_zone_seal(rc, varch_sample_pt(thread_arch, state, 1.0, 0.0), 20.0 * 1.15, lv.zone, state, scratch);
+    draw_zone_seal(rc, varch_sample_pt(thread_arch, state, 1.0, 0.0), 20.0 * 1.15, lv.zone, state, scratch, cells);
     for k in 0..2 {
         pt := varch_sample_pt(thread_arch, state, 1.0, ticks[k]);
         if sit := state.star_ignite_t(k) {
@@ -6615,6 +6785,7 @@ private draw_spec_gauge :: (
     hud_flock: ?*BoardHudFlock,
     reduce_motion: bool,
     scratch: *Path,
+    cells: ?*SpriteCells,
 ) {
     t2 := board.target_2;
     t3 := board.target_3;
@@ -6628,13 +6799,13 @@ private draw_spec_gauge :: (
 
     loss_zp : f32 = if hf := hud_flock { hf.loss_zero_pulse } else { 0.0 };
     draw_move_beads(rc, arch, state, is_vert, outward, metrics.star_diam, board.moves_remaining(), board.move_limit,
-        clock, preview_q, red_mix, shake_x, loss_zp, reduce_motion, scratch);
+        clock, preview_q, red_mix, shake_x, loss_zp, reduce_motion, scratch, cells);
 
     ticks : [2]f32 = .[ARCH_TICK_T2, ARCH_TICK_T3];
     star_d := metrics.star_diam;
     lv := level(session.level);
 
-    draw_zone_seal(rc, arch.p0, star_d * 1.15, lv.zone, state, scratch);
+    draw_zone_seal(rc, arch.p0, star_d * 1.15, lv.zone, state, scratch, cells);
     for k in 0..2 {
         pt := if is_vert then varch_sample_pt(arch, state, outward, ticks[k]) else arch_sample_pt(arch, state, ticks[k]);
         if sit := state.star_ignite_t(k) {
@@ -6656,6 +6827,7 @@ BoardHudView :: @OpenVariant(View) {
     hud_flock: ?*BoardHudFlock = null;
     reduce_motion: bool = false;
     render_alpha: f32 = 1.0;
+    cells: ?*SpriteCells = null;
 
     fit :: (self: *BoardHudView, proposal: ProposedSize) -> Size =>
         Size{ width = proposal.width ?? 0.0, height = proposal.height ?? 0.0 };
@@ -6696,7 +6868,7 @@ BoardHudView :: @OpenVariant(View) {
                 if rr.size.height > 24.0 and rr.size.width > 24.0 {
                     outward : f32 = if sp.rail_on_left then -1.0 else 1.0;
                     draw_spec_gauge(rc, arch, true, outward, *m, self.board, self.session, self.fx,
-                        self.clock, preview_q, red_mix, shake_x, self.hud_flock, self.reduce_motion, scratch);
+                        self.clock, preview_q, red_mix, shake_x, self.hud_flock, self.reduce_motion, scratch, self.cells);
                 }
                 return;
             }
@@ -6704,7 +6876,7 @@ BoardHudView :: @OpenVariant(View) {
             arch := board_spec_horiz_arch(*sp, *m);
             if sp.gauge_rect.size.width > 30.0 and sp.gauge_rect.size.height > 24.0 {
                 draw_spec_gauge(rc, arch, false, 1.0, *m, self.board, self.session, self.fx,
-                    self.clock, preview_q, red_mix, shake_x, self.hud_flock, self.reduce_motion, scratch);
+                    self.clock, preview_q, red_mix, shake_x, self.hud_flock, self.reduce_motion, scratch, self.cells);
             }
             return;
         }
@@ -6715,12 +6887,12 @@ BoardHudView :: @OpenVariant(View) {
             y_top := frame.origin.y + 60.0;
             y_bot := frame.maxY() - 16.0;
             draw_landscape_score_thread(rc, thread_x, y_top, y_bot, self.board, self.session, self.fx,
-                self.clock, preview_q, red_mix, shake_x, self.reduce_motion, scratch);
+                self.clock, preview_q, red_mix, shake_x, self.reduce_motion, scratch, self.cells);
             return;
         }
 
         draw_portrait_score_arch(rc, self.grid, self.board, self.session, self.fx,
-            self.clock, preview_q, red_mix, shake_x, self.reduce_motion, scratch);
+            self.clock, preview_q, red_mix, shake_x, self.reduce_motion, scratch, self.cells);
     }
 }
 
@@ -7209,6 +7381,7 @@ build_board_screen :: (
     zoom: ?ZoomFrame = null,
     hud_flock: ?*BoardHudFlock = null,
     plate: ?*BoardPlate = null,
+    cells: ?*SpriteCells = null,
 ) -> View {
     clock := if motion != null then motion.clock else 0.0;
     spec : BoardLayoutSpec;
@@ -7450,6 +7623,7 @@ build_board_screen :: (
                 hud_flock = hud_flock,
                 reduce_motion = reduce_motion,
                 render_alpha = hud_cur_alpha,
+                cells = cells,
             }, frame);
         }
 
@@ -7472,7 +7646,7 @@ build_board_screen :: (
                 with_opacity(MapBackButton{
                     zone = lv.zone, chrome_tex = chrome_tex, clock = clock,
                     pressed = chip_pressed, anim_id = chip_id.value, diam = back_diam,
-                    reduce_motion = reduce_motion,
+                    reduce_motion = reduce_motion, cells = cells,
                 }, if hud_alpha > 0.004 then hud_alpha else 0.0),
                 chip_id, chip_tap), chip_hit);
         }

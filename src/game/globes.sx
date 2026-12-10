@@ -338,6 +338,60 @@ private smoothstep :: (edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+private GlobeMotionMags :: struct {
+    a_true: Point;
+    a_true_z: f32;
+    a_mag: f32;
+    w_mag: f32;
+
+    // The device acceleration clamped to MOTION_ACCEL_CLAMP in 3D, and its magnitude and the rotation rate.
+    of :: (motion: MotionSample) -> GlobeMotionMags {
+        a_raw3_mag := math.sqrt(
+            motion.a_true.x * motion.a_true.x
+            + motion.a_true.y * motion.a_true.y
+            + motion.a_true_z * motion.a_true_z);
+        a_scale : f32 = if a_raw3_mag > MOTION_ACCEL_CLAMP and a_raw3_mag > 1e-6
+            then MOTION_ACCEL_CLAMP / a_raw3_mag
+            else 1.0;
+        a_true := Point{ x = motion.a_true.x * a_scale, y = motion.a_true.y * a_scale };
+        a_true_z := motion.a_true_z * a_scale;
+        GlobeMotionMags{
+            a_true = a_true,
+            a_true_z = a_true_z,
+            a_mag = math.sqrt(a_true.x * a_true.x + a_true.y * a_true.y + a_true_z * a_true_z),
+            w_mag = math.sqrt(
+                motion.omega_x * motion.omega_x
+                + motion.omega_y * motion.omega_y
+                + motion.omega_z * motion.omega_z),
+        }
+    }
+}
+
+private GlobeGravity :: struct {
+    g2: Point;
+    gz: f32;
+    behind_t: f32;
+    side: f32;
+}
+
+private globe_gravity :: (self: *GlobeSim, rest: GlobeRestGravity) -> GlobeGravity {
+    s := self.scale;
+    m_g := math.hypot(rest.g2.x, rest.g2.y);
+    z_flat := smoothstep(0.35, 0.85, math.abs(rest.gz));
+    g_mix := math.max(smoothstep(0.15, 0.35, m_g), z_flat);
+    bt := math.clamp(self.behind_glass_t, 0.0 as f32, 1.0 as f32);
+    side_s : f32 = 1.0 - 2.0 * bt;
+    GlobeGravity{
+        g2 = Point{
+            x = GLOBE_G * s * math.lerp(0.0, rest.g2.x, g_mix),
+            y = GLOBE_G * s * math.lerp(0.35, rest.g2.y, g_mix),
+        },
+        gz = -GLOBE_G_Z * s * rest.gz * side_s,
+        behind_t = bt,
+        side = side_s,
+    }
+}
+
 private wrap_pi :: (a: f32) -> f32 {
     if !math.isFinite(a) return 0.0;
     r := a - math.floor((a + (math.PI as f32)) / (math.TAU as f32)) * (math.TAU as f32);
@@ -1185,6 +1239,26 @@ GlobeSim :: struct {
     is_asleep :: (self: *GlobeSim) -> bool =>
         self.globes[0].asleep and self.globes[1].asleep;
 
+    // Whether a `step_fixed` under `motion` only advances the clock and the rest gravity: both globes
+    // sleep unheld, no effect or cooldown runs, and `motion` stays below every wake band.
+    is_idle_under :: (self: *GlobeSim, motion: MotionSample, glass_vel: ?Point = null) -> bool {
+        for i in 0..GLOBE_COUNT {
+            g : *Globe = *self.globes[i];
+            if !g.asleep or g.drag != null or g.edge_cd > 0.0 or g.glass_cd > 0.0 return false;
+        }
+        for k in 0..GLOBE_FX_SLOTS {
+            if self.clinks[k].active or self.edges[k].active or self.glass_fx[k].active return false;
+        }
+        mm := GlobeMotionMags.of(motion);
+        if mm.a_mag > GLOBE_WAKE_SOFT_ACCEL or mm.w_mag > GLOBE_WAKE_SOFT_OMEGA return false;
+        if globe_g_delta(motion, self.sleep_g2, self.sleep_gz) > GLOBE_WAKE_TILT return false;
+        v_glass := glass_vel ?? self.glass_vel;
+        if math.hypot(v_glass.x, v_glass.y) > 2.0 * self.scale {
+            if self.globes[0].on_glass or self.globes[1].on_glass return false;
+        }
+        true
+    }
+
     has_active_pointer :: (self: *GlobeSim) -> bool =>
         self.globes[0].drag != null or self.globes[1].drag != null;
 
@@ -1413,32 +1487,18 @@ GlobeSim :: struct {
         rest := self.rest_g ?? GlobeRestGravity.at(motion);
         rest_step := rest.track(motion);
         self.rest_g = rest;
-        m_g := math.hypot(rest.g2.x, rest.g2.y);
-        z_flat := smoothstep(0.35, 0.85, math.abs(rest.gz));
-        g_mix := math.max(smoothstep(0.15, 0.35, m_g), z_flat);
-        g_eff := Point{
-            x = g_s * math.lerp(0.0, rest.g2.x, g_mix),
-            y = g_s * math.lerp(0.35, rest.g2.y, g_mix),
-        };
-        bt := math.clamp(self.behind_glass_t, 0.0 as f32, 1.0 as f32);
-        side_s : f32 = 1.0 - 2.0 * bt;
-        g_eff_z := -g_z_s * rest.gz * side_s;
+        grav := globe_gravity(self, rest);
+        g_eff := grav.g2;
+        g_eff_z := grav.gz;
+        bt := grav.behind_t;
+        side_s := grav.side;
         self.last_g_eff = g_eff;
 
-        a_raw3_mag := math.sqrt(
-            motion.a_true.x * motion.a_true.x
-            + motion.a_true.y * motion.a_true.y
-            + motion.a_true_z * motion.a_true_z);
-        a_scale : f32 = if a_raw3_mag > MOTION_ACCEL_CLAMP and a_raw3_mag > 1e-6
-            then MOTION_ACCEL_CLAMP / a_raw3_mag
-            else 1.0;
-        a_true := Point{ x = motion.a_true.x * a_scale, y = motion.a_true.y * a_scale };
-        a_true_z := motion.a_true_z * a_scale;
-        a_mag := math.sqrt(a_true.x * a_true.x + a_true.y * a_true.y + a_true_z * a_true_z);
-        w_mag := math.sqrt(
-            motion.omega_x * motion.omega_x
-            + motion.omega_y * motion.omega_y
-            + motion.omega_z * motion.omega_z);
+        mm := GlobeMotionMags.of(motion);
+        a_true := mm.a_true;
+        a_true_z := mm.a_true_z;
+        a_mag := mm.a_mag;
+        w_mag := mm.w_mag;
         // Acceleration and rotation inside the stay-awake band are handheld jitter and push no globe:
         // at 1.2 pt/s sleep speed, 0.06 g of jitter alone keeps a hanging globe awake.
         a_gain : f32 = if a_mag > GLOBE_AWAKE_ACCEL then 1.6 else 0.0;
@@ -2063,6 +2123,26 @@ GlobeSim :: struct {
         self.accum = math.min(self.accum + dt, max_step_time);
 
         steps := 0;
+        if self.is_idle_under(motion, glass_vel) {
+            while self.accum >= GLOBE_FIXED_DT and steps < GLOBE_MAX_SUBSTEPS {
+                self.accum -= GLOBE_FIXED_DT;
+                self.sim_time += GLOBE_FIXED_DT;
+                rest := self.rest_g ?? GlobeRestGravity.at(motion);
+                _ = rest.track(motion);
+                self.rest_g = rest;
+                steps += 1;
+            }
+            if steps > 0 {
+                if rest := self.rest_g { self.last_g_eff = globe_gravity(self, rest).g2; }
+                self.wake_soft_s = 0.0;
+                for i in 0..GLOBE_COUNT {
+                    self.globes[i].prev_pos = self.globes[i].pos;
+                    self.globes[i].prev_z = self.globes[i].z;
+                    self.globes[i].prev_wobble_angle = self.globes[i].wobble_angle;
+                }
+            }
+            return out;
+        }
         while self.accum >= GLOBE_FIXED_DT and steps < GLOBE_MAX_SUBSTEPS {
             self.accum -= GLOBE_FIXED_DT;
             ev := self.step_fixed(motion, reduce_motion, glass_vel);

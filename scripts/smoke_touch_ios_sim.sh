@@ -81,15 +81,30 @@ else:
 PY
 }
 
+boot_sim=0
 if [ -z "$udid" ]; then
   picked="$(pick_simulator)"
   sim_state="${picked%% *}"
   udid="${picked#* }"
   if [ "$sim_state" != "BOOTED" ]; then
-    echo "== Booting iPhone simulator $udid"
-    xcrun simctl boot "$udid"
-    xcrun simctl bootstatus "$udid" -b
+    boot_sim=1
   fi
+fi
+
+stop_sim_app() {
+  local status=$?
+  xcrun simctl terminate "$udid" "$bundle_id" 2>/dev/null || true
+  if [ "$boot_sim" -eq 1 ]; then
+    xcrun simctl shutdown "$udid" 2>/dev/null || true
+  fi
+  exit "$status"
+}
+trap stop_sim_app EXIT
+
+if [ "$boot_sim" -eq 1 ]; then
+  echo "== Booting iPhone simulator $udid"
+  xcrun simctl boot "$udid"
+  xcrun simctl bootstatus "$udid" -b
 fi
 
 echo "== Installing clean $bundle_id on simulator $udid"

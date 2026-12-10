@@ -247,11 +247,18 @@ inline match @host.os {
         private g_android_display_listener_ref : ?*void = null;
         private g_android_display_registered   : bool = false;
 
+        // A PushLocalFrame that fails leaves an OutOfMemoryError pending.
+        private android_push_local_frame :: (env: *void, capacity: i32) -> bool {
+            if jniPushLocalFrame(env, capacity) return true;
+            jniExceptionClear(env);
+            false
+        }
+
         // UI thread: with no handler, DisplayManager calls the listener on the looper of the caller.
         private android_listen_display :: (env: *void, ctx: *JContext, listen: bool) {
             if listen == g_android_display_registered return;
             listener_ref := g_android_display_listener_ref ?? return;
-            if !jniPushLocalFrame(env, 8) return;
+            if !android_push_local_frame(env, 8) return;
             defer jniPopLocalFrame(env);
             push .{ jni = env } {
                 svc := sxAndroidSystemService(ctx, "display");
@@ -275,7 +282,7 @@ inline match @host.os {
         }
 
         private android_update_display_rotation :: (env: *void, a: *ActivityClass) {
-            if !jniPushLocalFrame(env, 16) return;
+            if !android_push_local_frame(env, 16) return;
             defer jniPopLocalFrame(env);
             push .{ jni = env } {
                 ra := (a as *void) as *RotActivity;
@@ -445,7 +452,7 @@ inline match @host.os {
             android_back_ref_lock();
             if act_ref := g_android_activity_ref {
                 if run_ref := g_android_back_runnable {
-                    if jniPushLocalFrame(env, 8) {
+                    if android_push_local_frame(env, 8) {
                         push .{ jni = env } {
                             (act_ref as *BackActivity).runOnUiThread(run_ref as *JRunnable);
                         }
@@ -495,6 +502,7 @@ inline match @host.os {
 @import "src/audio/audio.sx";
 @import "src/audio/haptics.sx";
 @import "src/platform/gyro.sx";
+@import "src/platform/frame_pace.sx";
 @import "src/game/levels.sx";
 @import "src/game/guide.sx";
 @import "src/game/globes.sx";
@@ -538,6 +546,7 @@ private g_viewport_w : f32 = 800.0;
 private g_viewport_h : f32 = 600.0;
 private g_safe_insets : EdgeInsets;
 private g_in_background : bool = false;
+private g_frame_pacer : FramePacer = .{};
 private g_polling_events : bool = false;
 
 private g_root : *UiRoot = null;
@@ -2010,11 +2019,11 @@ private flush_deferred_shrine_clear :: () {
 // The idle timer stays clear while the Map IMU is off, so the IMU starts again at the active rate.
 private sync_map_imu :: () {
     on := gyro_map_imu_wanted(g_session.in_menu, g_back.is_active(), g_reduce_motion);
+    gyro_set_map_visible(on);
     if !on {
         g_gyro_idle = .{};
         gyro_set_idle(false);
     }
-    gyro_set_map_visible(on);
 }
 
 private apply_swipe_back_out :: (out: SwipeBackOut, root_frame: Frame, cancel_ev: ?PointerEvent = null) {
@@ -3612,6 +3621,17 @@ private emit_g3_layout_dump :: (root_frame: Frame, dpi: f32) {
     }
 }
 
+// Whether anything on screen moves fast enough to pace the frame at the display's maximum.
+private frame_moves_fast :: () -> bool {
+    if g_trans_dir != .idle or g_back.is_active() return true;
+    if g_hinge.is_moving() or g_hud_flock.in_flight() return true;
+    if g_session.in_menu return g_map_state.moves_fast();
+    if g_board_trans.is_active() return true;
+    if g_drag.active or g_tactical.is_active() return true;
+    if g_anim.active return true;
+    g_fx.has_active() or g_fx.arch.score_rolling
+}
+
 private render_scene :: (proj_w: f32, proj_h: f32) {
     if g_swift_state != null {
         g_swift_state.map_live = false;
@@ -3654,9 +3674,14 @@ private frame :: () {
 
     fc := plat.beginFrame();
     g_delta_time = if math.isFinite(fc.deltaTime) then math.clamp(fc.deltaTime, 0.0 as f32, 0.05 as f32) else 0.0;
+    inline if @host.os == .android {
+        g_delta_time = android_frame_dt(g_delta_time, g_in_background);
+    }
+    read_background := false;
     for *ev in events {
         match ev {
             case .foreground: { g_delta_time = 0.0; }
+            case .background: { read_background = true; }
             else: {}
         }
     }
@@ -3990,7 +4015,8 @@ private frame :: () {
                 plat.stop();
             }
             case .background: {
-                inline if @host.os == .ios { g_in_background = true; }
+                inline if @host.os == .ios or @host.os == .android { g_in_background = true; }
+                g_frame_pacer.touch_left = 0.0;
                 g_map_move_last_ptr = null;
                 flush_hinge_log_if_needed(true);
                 if g_back.phase != .idle {
@@ -4018,6 +4044,8 @@ private frame :: () {
                 hinge_android_on_foreground();
             }
             case .input: |ie| {
+                if g_in_background continue;
+                g_frame_pacer.note_input(ie);
                 input_ev := if need_ev_scale then scale_input_event(ie, ev_scale_x, ev_scale_y) else ie;
                 inline if @host.os != .ios and @host.os != .wasm and @host.os != .android {
                     match input_ev {
@@ -4476,7 +4504,11 @@ private frame :: () {
     }
 
     // Never touch the GPU while backgrounded.
-    if g_in_background return;
+    inline if @host.os == .android {
+        if !android_should_draw(read_background, gAndroidPlat.eglSurface != null) return;
+    } else {
+        if g_in_background return;
+    }
 
     flush_orphaned_board_pointers(root_frame);
     drain_android_back(root_frame);
@@ -5155,6 +5187,10 @@ private frame :: () {
         }
     }
 
+    if pace := g_frame_pacer.step(frame_moves_fast(), g_delta_time) {
+        plat.setFrameRate(frame_rate_for(pace));
+    }
+
     inline match @host.os {
         case .ios: {
             layer := gUikitPlat.glLayer;
@@ -5167,6 +5203,7 @@ private frame :: () {
             } else if g_metal_gpu.pixelW != gUikitPlat.pixelW or g_metal_gpu.pixelH != gUikitPlat.pixelH {
                 g_metal_gpu.resize(gUikitPlat.pixelW, gUikitPlat.pixelH);
             }
+            g_metal_gpu.setFramebufferOnly(!needs_frame_color(*g_root.snapshot.scene, g_trans_dir != .idle));
             if !g_metal_gpu.beginFrame(CLEAR_COLOR) return;
             render_scene(proj_w, proj_h);
             g_metal_gpu.endFrame(fc.targetPresentTime);
@@ -5189,6 +5226,7 @@ private frame :: () {
                 } else if g_metal_gpu.pixelW != fc.pixelW or g_metal_gpu.pixelH != fc.pixelH {
                     g_metal_gpu.resize(fc.pixelW, fc.pixelH);
                 }
+                g_metal_gpu.setFramebufferOnly(!needs_frame_color(*g_root.snapshot.scene, g_trans_dir != .idle));
                 if !g_metal_gpu.beginFrame(CLEAR_COLOR) { gSdlPlat.inFrame = false; return; }
                 render_scene(proj_w, proj_h);
                 g_metal_gpu.endFrame(0.0);
@@ -5556,6 +5594,16 @@ inline if @host.os == .android {
             hinge_android_on_foreground();
             gyro_on_foreground();
             audio_on_foreground();
+        }
+
+        onStart :: (self: *Self) {
+            super.onStart();
+            sxAndroidStart(gAndroidPlat);
+        }
+
+        onStop :: (self: *Self) {
+            sxAndroidStop(gAndroidPlat);
+            super.onStop();
         }
 
         onPause   :: (self: *Self) {
@@ -7185,6 +7233,7 @@ private shutdown_globals :: () {
     g_polling_events = false;
     g_delta_time = 0.016;
     g_in_background = false;
+    g_frame_pacer = .{};
     g_fps_on = false;
     g_fps_avg_dt = 0.016;
     g_show_frame_ms = false;

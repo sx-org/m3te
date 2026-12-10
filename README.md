@@ -110,11 +110,11 @@ Open `http://localhost:8000` in a browser. Browser autoplay pauses audio until t
 | `src/views/menu.sx` | Scrolling 5-biome world map (Scroll and two-page Spread), vellum margins, elastic map-end bounce, biome-moored level medallions, level preview crests, top-edge 2D elastic-cord ornament globes, and wordless guide overlays |
 | `src/views/board_view.sx` | Twilight velvet board (Stack, Rail, Open Box, and Split Stack trays), astrolabe special halos, plucked score arch and vertical gauge, tactical swap feedback, icon-first crests, vector FX, popups, `BoardGuideOverlay`, and 3D Swift overlay |
 | `src/views/app_view.sx` | Horizontal page slide compositor (`AppSlide`) between map and board |
-| `src/audio/` | The game's audio over the `sx` std mixer (`audio_mixer.sx`): 6 streamed map stage tracks, the world hush, and the song clock. 33 warm G-major SFX clips, a 16-voice plucked string bank (`strings.sx`), procedural globe-clink and hinge music-box synthesis (`synth.sx`, `hinge_audio.sx`), iOS RemoteIO / Android AAudio / SDL3 backends, and iOS haptics (`haptics.sx`) |
+| `src/audio/` | The game's audio over the `sx` std mixer (`audio_mixer.sx`): 6 streamed map stage tracks, the world hush, and the song clock. Stage rhythm tables and their queries (`rhythm_meta.sx`, `rhythm_tables.sx`). 33 warm G-major SFX clips, a 16-voice plucked string bank (`strings.sx`), procedural globe-clink and hinge music-box synthesis (`synth.sx`, `hinge_audio.sx`), iOS RemoteIO / Android AAudio / SDL3 backends, and iOS haptics (`haptics.sx`) |
 | `src/save/` | Atomic v2 local persistence (`stars[15]`, `level_best[15]`, `sfx_on`, `music_on`, `seen_tips`) for files and web `localStorage` (`save_wasm.c`) |
 | `tests/` | Native `sx test` suite (`tests/*.test.sx` and `tests/helpers.sx`) |
 | `scripts/` | Physical device install and App Store / Google Play release scripts (`install_iphone.sh`, `build_ipa.sh`, `build_aab.sh`, `version.py`, `release.py`) |
-| `tools/` | Level calibrator (`calibrate_levels.sx`), WAV pitch checker (`measure_pitch.py`), and golden capture script (`regen_goldens.sh`) |
+| `tools/` | Level calibrator (`calibrate_levels.sx`), WAV pitch checker (`measure_pitch.py`), stage stem analyzer (`audio_rhythm/analyze_stems.py`), and golden capture script (`regen_goldens.sh`) |
 | `goldens/` | Reference screenshots for visual comparison |
 | `icons/` | App icon source (`AppIcon.png`) |
 | `store/` | App Store metadata, screenshots, and shared release notes |
@@ -161,7 +161,7 @@ On `simctl launch`, prefix each variable with `SIMCTL_CHILD_` and pass `--termin
 
 On debuggable Android builds, `SxApp.onCreate` reads `--es` launch intent extras: `m3te_scene`, `m3te_time`, `m3te_annotate`, `m3te_t`, `m3te_tips`, `m3te_motion`, and `m3te_bench`. Release Android builds ignore these intent extras.
 
-Two additional environment variables control runtime behavior without entering capture mode. `M3TE_OPENGL=1` selects OpenGL on macOS, and `M3TE_SAVE_DIR=<path>` overrides the local save directory.
+Three additional environment variables control runtime behavior without entering capture mode. `M3TE_OPENGL=1` selects OpenGL on macOS, and `M3TE_SAVE_DIR=<path>` overrides the local save directory. `M3TE_RHYTHM_METRONOME=1` (on Android, the intent extra `m3te_rhythm_metronome=1`) shows a disc in the top-right corner that flashes on each beat of the playing stage, and in gold with a screen-edge flash on each downbeat. The flashes follow the song clock after the output latency, so they show whether the picture and the sound agree on a device or over Bluetooth.
 
 Example capture of a resting board on iOS Simulator:
 
@@ -185,6 +185,7 @@ xcrun simctl spawn "$udid" log show --last 30s \
 - **Art**: Original hand-painted crystal sprites (`assets/gems/gems.png`, `assets/gems/specials.png`) and UI chrome atlas (`assets/ui/chrome.png`). Match shards, glints, blast rings, and filaments render procedurally as vector paths. Original map and icon art live in `assets/map/world_map.jpg` (5-biome map), `assets/map/world_map_blur.jpg` (board backdrop), and `icons/AppIcon.png`.
 - **SFX**: 33 warm G-major clips live in `assets/audio/` (44100 Hz, mono, signed 16-bit PCM WAV). `src/audio/synth.sx` adds procedural globe-clink synthesis. See `assets/audio/LICENSE.txt` for the full cue list and ownership. Measure clip pitch with `python3 tools/measure_pitch.py <file.wav>`.
 - **Music**: each of the 6 map stages streams a QOA track through the std mixer (`modules/std/audio/mixer.sx`, `modules/std/audio/qoa.sx`). A stage change crossfades on the next bar downbeat. Stages 1 to 5 play `assets/audio/map-g-major-atmosphere.qoa` and stage 6 plays `assets/audio/map-upbeat-g-major-flow.qoa`. Plucked strings and stone notes duck the music (the world hush). Toggle music and SFX with the ornament globes on the world map.
+- **Rhythm**: `python3 tools/audio_rhythm/analyze_stems.py --stems <dir>` reads one folder of 48 kHz WAV stems for each stage (`Morning Dew`, `Friendship`, `Defeat`, `Endure`, `Duel`, `Breathe`, for stages 1 to 6) and writes the beats, downbeats, sections and 10 Hz `pulse`, `swell` and `climax` envelopes to `src/audio/rhythm_tables.sx`. The stems stay outside `assets/`. A stage with no folder gets a placeholder grid, and the committed tables are placeholder grids. `rhythm_sample_at` in `src/audio/rhythm_meta.sx` reads a stage's rhythm at a song frame. Run the analyzer tests with `python3 -m unittest discover -s tools/audio_rhythm` (numpy, and `sx` on `PATH` for the compile check).
 - **Fonts**: Custom `M3teCrystal` TrueType family (`assets/fonts/M3teCrystal-Display.ttf`, `M3teCrystal-FacetLight.ttf`, `M3teCrystal-FacetDark.ttf`, and `M3teCrystal-HUD.ttf`) generated by `tools/m3te_crystal/`.
 
 ---

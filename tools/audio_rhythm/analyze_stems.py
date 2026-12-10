@@ -63,9 +63,10 @@ TEMPO_MIN_BPM = 50.0
 TEMPO_MAX_BPM = 200.0
 TEMPO_PRIOR_BPM = 110.0
 DP_TIGHTNESS = 100.0
-# A beat moves to the sample where the energy of the next REFINE_SPAN
-# samples over that of the last REFINE_SPAN samples is highest, within
-# REFINE_REACH samples, when that ratio is at least REFINE_MIN_RATIO.
+# A beat moves to the sample where the energy of the first difference over
+# the next REFINE_SPAN samples, over that of the last REFINE_SPAN samples,
+# is highest within REFINE_REACH samples, when that ratio is at least
+# REFINE_MIN_RATIO.
 REFINE_SPAN = 96
 REFINE_REACH = 1200
 REFINE_MIN_RATIO = 2.0
@@ -316,7 +317,10 @@ def find_beats(source: np.ndarray, length: int) -> tuple[list[int], np.ndarray]:
     onset = onset_curve(source)
     period = tempo_period(onset)
     onset_beats = track_beats(onset, period)
-    energy = source * source
+    # The first difference keeps the attacks and drops the bass periods,
+    # which swing the energy of a 2 ms window.
+    edge = np.diff(source, prepend=source[:1])
+    energy = edge * edge
     energy_cs = np.concatenate([[0.0], np.cumsum(energy)])
     floor = 1e-4 * energy.mean() * REFINE_SPAN
     beats = []
@@ -327,6 +331,12 @@ def find_beats(source: np.ndarray, length: int) -> tuple[list[int], np.ndarray]:
         b = refine_beat(energy_cs, floor, frame, length)
         if not beats or b > beats[-1]:
             beats.append(b)
+    # The loop plays the first beat after the last one: a last beat less
+    # than half a beat before the next pass's first beat is not a beat.
+    if len(beats) > 2:
+        half = 0.5 * float(np.median(np.diff(beats)))
+        while len(beats) > 2 and length + beats[0] - beats[-1] < half:
+            beats.pop()
     return beats, onset
 
 
@@ -423,15 +433,17 @@ def phrase_mood(rel: float, rise: float, drop: float) -> str:
 
 
 def find_sections(downbeats: list[int], mix_level: np.ndarray, length: int) -> list[Section]:
-    starts = downbeats[::PHRASE_BARS]
-    bounds = [0] + starts[1:] + [length]
     points = np.arange(len(mix_level)) * ENVELOPE_HOP
+    # A phrase that holds no envelope point, such as a part bar at the end
+    # of the loop, stays in the phrase before it.
+    starts = [0] + [d for d in downbeats[::PHRASE_BARS][1:] if np.any((points >= d) & (points < length))]
+    bounds = starts + [length]
     energy, rise = [], []
     for a, b in zip(bounds[:-1], bounds[1:]):
         v = mix_level[(points >= a) & (points < b)]
         half = len(v) // 2
         energy.append(v.mean())
-        rise.append(v[half:].mean() - v[:half].mean())
+        rise.append(v[half:].mean() - v[:half].mean() if half > 0 else 0.0)
     energy = np.array(energy)
     span = energy.max() - energy.min()
     rel = (energy - energy.min()) / span if span > 0 else np.zeros(len(energy))

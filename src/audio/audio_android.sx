@@ -1,4 +1,4 @@
-// Android AAudio backend over the shared mixer (requires API 26+, linked with -laaudio).
+// Android AAudio backend over the game's mixer (requires API 26+, linked with -laaudio).
 
 @import "modules/std.sx";
 @import "modules/std/atomic.sx";
@@ -24,11 +24,15 @@ private AAudioStream_getSampleRate :: (s: *void) -> i32 @extern();
 private AAudioStream_getState :: (s: *void) -> i32 @extern();
 private AAudioStream_waitForStateChange :: (s: *void, input_state: i32, next_state: *i32, timeout_ns: i64) -> i32 @extern();
 private AAudioStream_close :: (s: *void) -> i32 @extern();
+private AAudioStream_getTimestamp :: (s: *void, clockid: i32, frame_position: *i64, time_ns: *i64) -> i32 @extern();
+private AAudioStream_getFramesWritten :: (s: *void) -> i64 @extern();
 
 // AAudio constants and AAudioStream_state_t subset (<aaudio/AAudio.h>).
 private AAUDIO_DIRECTION_OUTPUT            :: 0;
 private AAUDIO_SHARING_MODE_SHARED         :: 0;
 private AAUDIO_PERFORMANCE_MODE_NONE       :: 10;
+private AAUDIO_PERFORMANCE_MODE_LOW_LATENCY :: 12;
+private CLOCK_MONOTONIC                    :: 1;
 private AAUDIO_USAGE_GAME                  :: 14;
 private AAUDIO_FORMAT_PCM_I16              :: 1;
 private AAUDIO_CALLBACK_RESULT_CONTINUE    :: 0;
@@ -56,6 +60,10 @@ private g_watchdog_t          : f32 = 0.0;
 private g_watchdog_last       : ?i32 = null;
 private g_set_usage_probed    : bool = false;
 private g_set_usage_fn        : ?AAudioSetUsageFn = null;
+// The performance mode that the open stream has, and the one that the game asks for.
+private g_low_latency         : bool = false;
+private g_want_low_latency    : bool = false;
+private g_rate                : i32 = 48000;
 
 private android_audio_lock :: () {
     if g_stream_mu_state.load(.acquire) != 2 {
@@ -77,7 +85,7 @@ private sx_audio_mix_cb :: (stream: *void, user: *void, audio_data: *void, num_f
     frames := num_frames as i64;
     ch := g_channels.load(.acquire) as i64;
     out : []i16 = .{ ptr = audio_data as [*]i16, len = frames * ch };
-    mix_into(out, frames, ch);
+    mix_into(out, frames, ch, audio_now_ns());
     AAUDIO_CALLBACK_RESULT_CONTINUE
 }
 
@@ -113,9 +121,10 @@ private android_audio_open_stream :: () -> bool {
     }
     AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
     AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
-    // A stream takes its performance mode when it opens, and a new stream cuts the music, so the
-    // Map keeps NONE and does not change to POWER_SAVING.
-    AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_NONE);
+    // A stream takes its performance mode when it opens: LOW_LATENCY while the Board plays or river
+    // wires show, and NONE, not POWER_SAVING, on the Map.
+    g_low_latency = g_want_low_latency;
+    AAudioStreamBuilder_setPerformanceMode(builder, if g_low_latency then AAUDIO_PERFORMANCE_MODE_LOW_LATENCY else AAUDIO_PERFORMANCE_MODE_NONE);
     android_apply_usage(builder, AAUDIO_USAGE_GAME);
     AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
     AAudioStreamBuilder_setChannelCount(builder, 2);
@@ -129,7 +138,10 @@ private android_audio_open_stream :: () -> bool {
         return false;
     }
     actual_rate := AAudioStream_getSampleRate(stream);
-    if actual_rate > 0 { mixer_set_output_rate(actual_rate); }
+    if actual_rate > 0 {
+        mixer_set_output_rate(actual_rate);
+        g_rate = actual_rate;
+    }
     g_channels.store(math.max(AAudioStream_getChannelCount(stream), 1 as i32), .release);
 
     if AAudioStream_requestStart(stream) != 0 {
@@ -154,7 +166,7 @@ android_audio_init :: () -> bool {
         g_stream = null;
     }
     if !g_android_bank_loaded {
-        if !mixer_load_bank() return false;
+        if !mixer_load_bank(.worker) return false;
         g_android_bank_loaded = true;
     }
     g_android_inited = true;
@@ -279,4 +291,33 @@ android_audio_watchdog :: (dt: f32) {
         _ = AAudioStream_requestStart(g_stream);
     }
     g_watchdog_last = st;
+}
+
+android_audio_low_latency :: () -> bool => g_low_latency;
+
+// Opens the stream again in the low latency mode, or out of it.
+android_audio_set_low_latency :: (on: bool) {
+    android_audio_lock();
+    defer android_audio_unlock();
+    g_want_low_latency = on;
+    if g_stream == null or g_low_latency == on or g_android_bg.load(.acquire) != 0 or g_android_idle_paused.load(.acquire) return;
+    _ = AAudioStream_requestStop(g_stream);
+    _ = AAudioStream_close(g_stream);
+    g_stream = null;
+    _ = android_audio_open_stream();
+}
+
+// The time from the callback that writes a frame to the presentation of that
+// frame, from the stream's last presented frame and its time.
+android_audio_update_latency :: () {
+    android_audio_lock();
+    defer android_audio_unlock();
+    if g_stream == null return;
+    position : i64 = 0;
+    presented : i64 = 0;
+    if AAudioStream_getTimestamp(g_stream, CLOCK_MONOTONIC, *position, *presented) != 0 return;
+    written := AAudioStream_getFramesWritten(g_stream);
+    at := presented + (written - position) * 1000000000 / g_rate as i64;
+    lat := at - audio_now_ns() as i64;
+    if lat > 0 and lat < 1000000000 { mixer_set_output_latency(lat as u64); }
 }

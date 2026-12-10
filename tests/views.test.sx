@@ -30,6 +30,7 @@
 @import "src/views/board_view.sx";
 @import "src/views/twist_view.sx";
 @import "src/views/menu.sx";
+@import "src/game/overdraw.sx";
 @import "tests/helpers.sx";
 @import "modules/ui/surface.sx";
 inline if @host.os == .macos {
@@ -53,6 +54,25 @@ viewsTest :: scope {
         map_w = 768,
         map_h = 3098,
     };
+
+    // The largest channel step between `bands` stacked and `merged` drawn
+    // alone over the rows from `top` to `bottom`, over black, white and a
+    // lilac, read at every quarter row.
+    stack_gap :: (bands: []VBand, merged: []GradientStop, top: f32, bottom: f32) -> f32 {
+        unders : [3]Color = .[ COLOR_BLACK, COLOR_WHITE, Color{ r = 128, g = 96, b = 160, a = 255 } ];
+        worst : f32 = 0.0;
+        y := top + 0.125;
+        while y < bottom {
+            stacked := vbands_at(bands, y, .below);
+            one := ramp_at(merged, (y - top) / (bottom - top));
+            for c in unders {
+                under := Premul.of(c, 1.0);
+                worst = math.max(worst, stacked.over(under).gap(one.over(under)));
+            }
+            y += 0.25;
+        }
+        worst
+    }
 
     // The colour of `p`: a gradient gives its first stop.
     paint_ink :: (tree: *RenderTree, p: NodePaint) -> Color => match p {
@@ -546,26 +566,85 @@ viewsTest :: scope {
     fb_blurs : i64 = 0;
     fb_clips_push : i64 = 0;
     fb_clips_pop : i64 = 0;
-    fb_solid_base := false;
-    fb_tint_grad := false;
+    fb_rects : i64 = 0;
+    fb_opaque_grad := false;
     for n in fb_tree.nodes {
         if n.type == .image { fb_imgs += 1; }
         if n.type == .backdropBlur { fb_blurs += 1; }
         if n.type == .clipPush { fb_clips_push += 1; }
         if n.type == .clipPop { fb_clips_pop += 1; }
         if n.type == .rect {
+            fb_rects += 1;
             match n.fill {
-                case .color: |fc| { if fc.a == 255 { fb_solid_base = true; } }
-                case .gradient: |_| { fb_tint_grad = true; }
+                case .gradient: |gi| {
+                    fb_opaque_grad = true;
+                    for st in fb_tree.stopsOf(fb_tree.gradients.items[gi]) {
+                        if st.color.a != 255 { fb_opaque_grad = false; }
+                    }
+                }
                 else: {}
             }
         }
     }
     try test.expectEqual(fb_imgs, 0);
     try test.expectEqual(fb_blurs, 0);
-    try test.expect(fb_solid_base and fb_tint_grad);
+    try test.expectEqual(fb_rects, 1);
+    try test.expect(fb_opaque_grad);
     try test.expectEqual(fb_clips_push, 1);
     try test.expectEqual(fb_clips_pop, 1);
+}
+
+@test("the backdrop wash draws pearl and the zone tint as one gradient within one step of the two stacked") {
+    vp := Frame.make(0.0, 0.0, 390.0, 844.0);
+    tree := RenderTree.init();
+    defer tree.deinit();
+    rc := RenderContext.init(*tree);
+    draw_board_backdrop_wash(*rc, vp, .amethyst_grove, 1.0);
+    try test.expectEqual(tree.nodes.len, 1);
+    merged : []GradientStop = ---;
+    match tree.nodes.items[0].fill {
+        case .gradient: |gi| { merged = tree.stopsOf(tree.gradients.items[gi]); }
+        else: { try test.expect(false); return; }
+    }
+    pearl := .[
+        GradientStop{ at = 0.0,  color = Color{ r = 255, g = 255, b = 255, a = 40 } },
+        GradientStop{ at = 0.45, color = Color{ r = 255, g = 255, b = 255, a = 14 } },
+        GradientStop{ at = 1.0,  color = Color{ r = 255, g = 255, b = 255, a = 18 } },
+    ];
+    tint := .[
+        GradientStop{ at = 0.0,  color = Color{ r = 178, g = 124, b = 246, a = 20 } },
+        GradientStop{ at = 0.52, color = Color{ r = 206, g = 168, b = 250, a = 10 } },
+        GradientStop{ at = 1.0,  color = Color{ r = 120, g = 68,  b = 198, a = 26 } },
+    ];
+    bands := .[
+        VBand{ top = 0.0, bottom = 844.0, stops = pearl[0..3] },
+        VBand{ top = 0.0, bottom = 844.0, stops = tint[0..3] },
+    ];
+    try test.expect(viewsTest.stack_gap(bands[0..2], merged, 0.0, 844.0) <= 1.0);
+}
+
+@test("the velvet gradient holds the sheen within one step of the sheen stacked over the velvet") {
+    merged := sheened_velvet_stops(.ruby_cliffs, 1.0);
+    bands := .[
+        VBand{ top = 0.0, bottom = 400.0, stops = zone_velvet_grad(.ruby_cliffs).stops },
+        VBand{ top = 0.0, bottom = 400.0, stops = BOARD_VELVET_SHEEN.stops },
+    ];
+    try test.expect(viewsTest.stack_gap(bands[0..2], merged.slice(), 0.0, 400.0) <= 1.0);
+
+    board : Board;
+    board.init_level(level(1));
+    view := BoardGridView{ board = *board, grid = BoardLayout{ cell_size = 40.0, origin = Point{ x = 20.0, y = 20.0 } }, zone = .ruby_cliffs };
+    tree := RenderTree.init();
+    defer tree.deinit();
+    rc := RenderContext.init(*tree);
+    scratch := Path.init();
+    defer scratch.deinit();
+    view.draw_board_velvet_frame(*rc, view.grid, *scratch);
+    tray_fills : i64 = 0;
+    for n in tree.nodes {
+        if n.type == .roundedRect and n.strokeWidth == 0.0 { tray_fills += 1; }
+    }
+    try test.expectEqual(tray_fills, 1);
 }
 
 @test("mega_cross clear frame emits rectangular 3-layer bezel, 6 starlance lanes, prismatic hairlines, and piece sprites") {

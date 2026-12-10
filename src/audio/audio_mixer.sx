@@ -366,6 +366,9 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     private MUSIC_ON_MS     :f64: 300.0;
     // The string bank, the cord and the breath.
     private SYNTH_VOICES    :: 3;
+    // The period of the refill worker. `endWorker` waits for the worker's
+    // sleep to end on the thread that pauses the output stream.
+    private REFILL_MS       :: 10;
 
     // The WAV bytes of a cue and the clip over them.
     private CueClip :: struct {
@@ -502,7 +505,9 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     }
 
     private g_mixer        : ?*mixer.Mixer = null;
-    private g_refill       : MixerRefill = .worker;
+    // A worker thread refills the stream rings while the output stream
+    // runs; else `mixer_tick` refills them.
+    private g_worker       : atomic.Atomic(bool) = .{ value = false };
     // A cue's clip is set while `g_clip_loaded` holds it.
     private g_clips        : [AUDIO_CUE_COUNT]CueClip = ---;
     private g_clip_loaded  : [AUDIO_CUE_COUNT]bool;
@@ -655,6 +660,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         g_breath = BreathVoice{};
         g_music_lead = null;
         g_music_want.store(0, .relaxed);
+        g_worker.store(false, .relaxed);
         g_mixed.store(0, .relaxed);
         g_render_max.store(0, .relaxed);
         g_wake_mixed.store(0, .relaxed);
@@ -702,7 +708,6 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
             return false;
         };
         g_mixer = m;
-        g_refill = refill;
         g_strings = StringBank.init();
         for *s in g_pcm { s.samples = context.allocator.alloc(f32, PCM_SLOT_CAP); }
         // The string bank starts at mix frame 0, so its frame count is the
@@ -714,10 +719,28 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         m.setBusEnabled(mixer.music, false, 0.0) catch {};
         apply_bus_gains();
         if refill == .worker {
-            m.startWorker(10) catch { g_refill = .pump; };
+            g_worker.store(true, .release);
+            mixer_refill_resume();
         }
         mx_log("[sx] audio: bank loaded");
         true
+    }
+
+    // The output stream stops: the worker stops until the stream runs again.
+    mixer_refill_pause :: () {
+        m := g_mixer ?? return;
+        if g_worker.load(.acquire) { m.endWorker(); }
+    }
+
+    // The output stream runs. A worker that cannot start leaves the refill
+    // to `mixer_tick`.
+    mixer_refill_resume :: () {
+        m := g_mixer ?? return;
+        if !g_worker.load(.acquire) return;
+        m.startWorker(REFILL_MS) catch {
+            g_worker.store(false, .release);
+            mx_log("[sx] audio: refill worker start failed");
+        };
     }
 
     // Takes `bytes` and `tempo` for `track` in place of its asset. The bytes
@@ -1208,11 +1231,17 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         g_music_lead = want;
     }
 
+    // A worker thread refills the stream rings now.
+    mixer_refill_running :: () -> bool {
+        m := g_mixer ?? return false;
+        m.worker != null
+    }
+
     // The game thread's tick: refills the stream rings when no worker does,
     // and starts a wanted track that waits for a slot.
     mixer_tick :: () {
         m := g_mixer ?? return;
-        if g_refill == .pump { m.pump() catch {}; }
+        if !g_worker.load(.acquire) { m.pump() catch {}; }
         music_sync();
     }
 

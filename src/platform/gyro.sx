@@ -214,30 +214,43 @@ gyro_map_android_motion :: (
         -lin_z * inv_g)
 }
 
-// The iOS IMU source and its last sample. A change of source keeps the last sample until the new
-// sensor reads.
+// One CoreMotion reading, in the device frame or in the view frame of a motion body. User acceleration
+// is the reading less gravity.
+ImuReading :: struct {
+    gravity: math.Vec3;
+    user_accel: math.Vec3;
+    rotation: math.Vec3;
+    motion_body: bool;
+
+    // The view frame of a motion body turns with the interface, so the orientation maps a device-frame reading only.
+    sample :: (self: ImuReading, orient: ScreenOrient) -> MotionSample => gyro_map_motion(
+        self.gravity.x, self.gravity.y,
+        self.user_accel.x, self.user_accel.y,
+        self.rotation.x, self.rotation.y, self.rotation.z,
+        if self.motion_body then .portrait else orient,
+        self.gravity.z, self.user_accel.z);
+}
+
+// The iOS IMU source and its last reading. A change of source keeps the reading until the new sensor
+// reads, so the frame of that reading, not the source, tells if a motion body mapped the sample. The
+// sample maps the reading with the current interface orientation.
 ImuFeed :: struct {
     source: ImuSource = .off;
     // The motion manager has a motion body, so a fused reading comes in the view frame.
     body_set: bool = false;
     orient: ScreenOrient = .portrait;
     split: GravitySplit = .{};
-    raw_g: ?math.Vec3 = null;
-    latest: MotionSample = .{};
+    reading: ?ImuReading = null;
 
     switch_to :: (self: *ImuFeed, source: ImuSource) {
-        from := self.source;
         self.source = source;
         match source {
-            case .off: {
-                self.latest = .{};
-                self.raw_g = null;
-            }
+            case .off: { self.reading = null; }
             case .accel: {
                 self.split = .{};
-                // The accelerometer reads in the device frame, and a motion body gives fused gravity in the view frame.
-                if from == .fusion and !self.body_set {
-                    if g := self.raw_g { self.split.seed(g); }
+                // The accelerometer reads in the device frame, so a reading of a motion body seeds no low-pass.
+                if r := self.reading {
+                    if !r.motion_body { self.split.seed(r.gravity); }
                 }
             }
             case .fusion: {}
@@ -245,31 +258,39 @@ ImuFeed :: struct {
     }
 
     put_fused :: (self: *ImuFeed, gravity: math.Vec3, user_accel: math.Vec3, rotation: math.Vec3) {
-        self.raw_g = gravity;
-        orient : ScreenOrient = if self.body_set then .portrait else self.orient;
-        self.latest = gyro_map_motion(
-            gravity.x, gravity.y,
-            user_accel.x, user_accel.y,
-            rotation.x, rotation.y, rotation.z,
-            orient,
-            gravity.z, user_accel.z);
+        self.reading = ImuReading{
+            gravity = gravity,
+            user_accel = user_accel,
+            rotation = rotation,
+            motion_body = self.body_set,
+        };
     }
 
     // `acc` is gravity plus user acceleration, in the fused device frame.
     put_accel :: (self: *ImuFeed, acc: math.Vec3, t_s: f64) {
         parts := self.split.step(acc, t_s);
-        self.raw_g = parts.gravity;
-        self.latest = gyro_map_motion(
-            parts.gravity.x, parts.gravity.y,
-            parts.linear.x, parts.linear.y,
-            0.0, 0.0, 0.0,
-            self.orient,
-            parts.gravity.z, parts.linear.z);
+        self.reading = ImuReading{
+            gravity = parts.gravity,
+            user_accel = parts.linear,
+            rotation = math.Vec3.zero(),
+            motion_body = false,
+        };
     }
 
-    sample :: (self: *ImuFeed) -> MotionSample => self.latest;
+    sample :: (self: *ImuFeed) -> MotionSample {
+        r := self.reading ?? return .{};
+        r.sample(self.orient)
+    }
 
-    using_motion_body :: (self: *ImuFeed) -> bool => self.body_set and self.source == .fusion;
+    using_motion_body :: (self: *ImuFeed) -> bool {
+        r := self.reading ?? return false;
+        r.motion_body
+    }
+
+    raw_gravity :: (self: *ImuFeed) -> ?math.Vec3 {
+        r := self.reading ?? return null;
+        r.gravity
+    }
 }
 
 gyro_orient_from_android_rotation :: (rot: i32) -> ScreenOrient => match rot {
@@ -817,7 +838,8 @@ gyro_current_orient :: () -> ScreenOrient {
     .portrait
 }
 
-// A motion body applies to fused samples only: accelerometer samples stay in the device frame.
+// Whether a motion body mapped the sample of gyro_sample. It maps fused readings only, and accelerometer
+// readings stay in the device frame.
 gyro_ios_using_motion_body :: () -> bool {
     inline if @host.os == .ios and !@host.isSimulator {
         return g_imu.using_motion_body();
@@ -827,7 +849,7 @@ gyro_ios_using_motion_body :: () -> bool {
 
 gyro_ios_raw_gravity :: () -> ?math.Vec3 {
     inline if @host.os == .ios and !@host.isSimulator {
-        return g_imu.raw_g;
+        return g_imu.raw_gravity();
     }
     null
 }
@@ -1057,7 +1079,7 @@ gyro_sample :: (reduce_motion: bool = false) -> MotionSample {
     }
     if reduce_motion return .{};
     inline if @host.os == .ios and !@host.isSimulator {
-        if g_imu.source != .off return g_imu.sample();
+        return g_imu.sample();
     }
     inline if @host.os == .android {
         and_gyro_lock();

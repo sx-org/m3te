@@ -173,6 +173,12 @@ impl Default for PcmBus {
     default :: (self: *PcmBus) { self.* = .melodic; }
 }
 
+MixerLoop :: enum {
+    silent;
+    bgm_only;
+    full;
+}
+
 cue_max_voices :: (cue: AudioCue) -> i64 => match cue {
     case .cadence_v:       1;
     case .cadence_i:       1;
@@ -400,10 +406,11 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     private g_mix_frame            : i64 = 0;
     private g_mixer_sfx_was_on     : bool = true;
     private g_cue_last_start_frame : [AUDIO_CUE_COUNT]?i64;
-    private g_density_gain         : f32 = 1.0;
-    private g_pcm_density_gain     : f32 = 1.0;
-    private g_auto_duck_gain       : f32 = 1.0;
-    private g_tactile_yield        : f32 = 1.0;
+    // A smoothed gain that rests at unity is held as its cut below 1.0 (gain = 1.0 - cut).
+    private g_density_cut          : f32 = 0.0;
+    private g_pcm_density_cut      : f32 = 0.0;
+    private g_duck_cut             : f32 = 0.0;
+    private g_yield_cut            : f32 = 0.0;
     private g_mus_lp_y             : f32 = 0.0;
     private g_cord_lp_y            : f32 = 0.0;
 
@@ -424,12 +431,16 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     private g_lim_atk_alpha        : f32 = 0.0;
     private g_lim_rel_alpha        : f32 = 0.0;
     private g_cord_coeffs          : CordStretchCoeffs = .{};
-    private g_lim_gain             : f32 = 1.0;
+    private g_lim_cut              : f32 = 0.0;
+    // The BGM-only loop puts frames into the delay line but not into the lookahead deque.
+    // Each of those frames peaks at or below LIMITER_CEILING, and the limiter acts only on
+    // a window peak above it, so the deque can leave them out.
     private g_lim_dq_val           : [LIMITER_MAX_LOOKAHEAD]f32;
     private g_lim_dq_seq           : [LIMITER_MAX_LOOKAHEAD]i64;
     private g_lim_dq_head          : i64 = 0;
     private g_lim_dq_tail          : i64 = 0;
     private g_lim_seq              : i64 = 0;
+    private g_mix_loop             : ?MixerLoop = null;
 
     private g_cue_q           : [CUE_RING]CueCmd;
     private g_cue_head        : atomic.Atomic(i64) = .{ value = 0 };
@@ -502,12 +513,20 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         g_lim_atk_alpha = (1.0 - math.exp(-1.0 / (0.0004 * rf))) as f32;
         g_lim_rel_alpha = (1.0 - math.exp(-1.0 / (0.095 * rf))) as f32;
         g_cord_coeffs = cord_stretch_coeffs(rate);
-        g_lim_gain = 1.0;
+        g_lim_cut = 0.0;
         g_mus_lp_y = 0.0;
         g_cord_lp_y = 0.0;
         g_lim_dq_head = 0;
         g_lim_dq_tail = 0;
         g_lim_seq = 0;
+    }
+
+    // An f32 gain under 1.0 moves in steps of 2^-24, so a one-pole release toward 1.0 stops
+    // where its step rounds to nothing (0.99946 for the 380 ms duck release at 48 kHz).
+    // A cut decays on, and a cut that leaves the gain at exactly 1.0 lands on 0.0.
+    private settle_cut :: (cut: f32, target: f32, alpha: f32) -> f32 {
+        next := cut + (target - cut) * alpha;
+        if 1.0 - next == 1.0 then 0.0 else next
     }
 
     private clear_onset_history :: () {
@@ -695,12 +714,13 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         g_mix_frame = 0;
         g_mixer_sfx_was_on = true;
         clear_onset_history();
-        g_density_gain = 1.0;
-        g_pcm_density_gain = 1.0;
-        g_auto_duck_gain = 1.0;
-        g_tactile_yield = 1.0;
+        g_density_cut = 0.0;
+        g_pcm_density_cut = 0.0;
+        g_duck_cut = 0.0;
+        g_yield_cut = 0.0;
         g_mus_lp_y = 0.0;
         g_cord_lp_y = 0.0;
+        g_mix_loop = null;
         g_output_rate.store(MIXER_BASE_RATE, .relaxed);
         reset_limiter_for_rate(MIXER_BASE_RATE);
         g_cue_head.store(0, .relaxed);
@@ -800,6 +820,9 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     // Frames of exact digital silence mixed since the last audible or draining mix, queued sound, or reset.
     mixer_silent_frames :: () -> i64 => g_mixer_silent_frames.load(.acquire);
     mixer_reset_silence :: ()        => g_mixer_silent_frames.store(0, .release);
+
+    // The loop the last mix_into with frames to mix took. Audio callback only.
+    mixer_last_loop :: () -> ?MixerLoop => g_mix_loop;
 
     mixer_set_sfx_on   :: (on: bool) => g_sfx_on.store(if on then 1 else 0, .release);
     mixer_set_music_on :: (on: bool) => g_music_on.store(if on then 1 else 0, .release);
@@ -1391,15 +1414,15 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         lim_atk_alpha := g_lim_atk_alpha;
         lim_rel_alpha := g_lim_rel_alpha;
 
-        density_gain := g_density_gain;
-        pcm_density_gain := g_pcm_density_gain;
-        auto_duck_gain := g_auto_duck_gain;
-        tactile_yield := g_tactile_yield;
+        density_cut := g_density_cut;
+        pcm_density_cut := g_pcm_density_cut;
+        duck_cut := g_duck_cut;
+        yield_cut := g_yield_cut;
         mus_lp_y := g_mus_lp_y;
         cord_lp_y := g_cord_lp_y;
         la := g_lim_delay;
         lim_pos := g_lim_pos;
-        lim_gain := g_lim_gain;
+        lim_cut := g_lim_cut;
         dq_head := g_lim_dq_head;
         dq_tail := g_lim_dq_tail;
         lim_seq := g_lim_seq;
@@ -1435,20 +1458,107 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
             and !cord_active
             and !breath_active
             and lim_silent_frames >= la
-            and lim_gain >= 0.9999
+            and lim_cut <= 0.0001
         {
             mem.zero(out[0..frames * ch]);
             _ = g_mixer_silent_frames.fetchAdd(frames, .release);
             g_mix_frame += frames;
             g_sfx_vol_cur = target_sfx_vol;
-            g_density_gain = 1.0;
-            g_pcm_density_gain = 1.0;
-            g_auto_duck_gain = 1.0;
-            g_tactile_yield = 1.0;
+            g_density_cut = 0.0;
+            g_pcm_density_cut = 0.0;
+            g_duck_cut = 0.0;
+            g_yield_cut = 0.0;
             g_mus_lp_y = 0.0;
             g_cord_lp_y = 0.0;
             g_cord_pan_cur = cord_target_pan;
-            g_lim_gain = 1.0;
+            g_lim_cut = 0.0;
+            g_mix_loop = .silent;
+            return;
+        }
+
+        steady_track := true;
+        for t in 0..MUSIC_TRACK_COUNT {
+            if track_w[t] != (if t == want_track then 1.0 else 0.0) { steady_track = false; }
+        }
+        // With the duck, density and yield gains at unity, the bus is the music alone, at most
+        // MUSIC_GAIN * FULL_SCALE, below LIMITER_CEILING and SAFETY_KNEE. A limiter cut of 0.0
+        // means that no frame in the lookahead window moves the limiter, so each output sample
+        // is a delayed bus sample.
+        if music_active
+            and act_pcm_n == 0
+            and act_pcm_fade_n == 0
+            and act_voices_n == 0
+            and act_fades_n == 0
+            and !cord_active
+            and !breath_active
+            and steady_track
+            and duck_cut == 0.0
+            and lim_cut == 0.0
+            and density_cut == 0.0
+            and pcm_density_cut == 0.0
+            and yield_cut == 0.0
+            and sfx_vol == target_sfx_vol
+        {
+            tpcm := g_music_tracks[want_track].pcm;
+            ph := music_phases[want_track];
+            step := music_steps[want_track];
+            limit := music_limits[want_track];
+            for i in 0..frames {
+                if music_gain < target_music_gain {
+                    music_gain = math.min(music_gain + music_ramp_step, target_music_gain);
+                } else if music_gain > target_music_gain {
+                    music_gain = math.max(music_gain - music_ramp_step, target_music_gain);
+                }
+                idx0 := (ph >> 16) as i64;
+                idx1 := if idx0 + 1 >= tpcm.len then 0 else idx0 + 1;
+                frac := (ph & 0xFFFF) as i64;
+                s0 := tpcm[idx0] as i64;
+                s1 := tpcm[idx1] as i64;
+                mus := ((s0 + (((s1 - s0) * frac) >> 16)) as f32) * music_gain;
+                ph += step;
+                while ph >= limit { ph -= limit; }
+                mus_lp_y += (mus - mus_lp_y) * mus_hp_alpha;
+
+                if math.abs(mus) <= 1e-6 {
+                    if lim_silent_frames < la { lim_silent_frames += 1; }
+                } else {
+                    lim_silent_frames = 0;
+                }
+                del_l := g_lim_buf_l[lim_pos];
+                del_r := g_lim_buf_r[lim_pos];
+                g_lim_buf_l[lim_pos] = mus;
+                g_lim_buf_r[lim_pos] = mus;
+                lim_pos += 1;
+                if lim_pos >= la { lim_pos = 0; }
+
+                if ch == 1 {
+                    out[i] = del_l as i16;
+                } else {
+                    base := i * ch;
+                    out[base]     = del_l as i16;
+                    out[base + 1] = del_r as i16;
+                    if ch > 2 {
+                        mid := (0.5 * (del_l + del_r)) as i16;
+                        for c in 2..ch {
+                            out[base + c] = mid;
+                        }
+                    }
+                }
+            }
+
+            g_mixer_silent_frames.store(0, .release);
+            g_mix_frame += frames;
+            g_music_phases[want_track] = ph;
+            for t in 0..MUSIC_TRACK_COUNT { g_music_track_w[t] = track_w[t]; }
+            g_music_gain = music_gain;
+            g_sfx_vol_cur = sfx_vol;
+            g_cord_pan_cur = cord_target_pan;
+            g_mus_lp_y = mus_lp_y;
+            g_cord_lp_y = 0.0;
+            g_lim_pos = lim_pos;
+            g_lim_seq = lim_seq + frames;
+            g_lim_silent_frames = lim_silent_frames;
+            g_mix_loop = .bgm_only;
             return;
         }
 
@@ -1655,33 +1765,33 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
             }
 
             n_tactile := n_sfx + n_foley + (if cord_active then 1 else 0);
-            target_density : f32 = TACTILE_DENSITY_LUT[math.clamp(n_tactile, 0 as i64, 31 as i64)];
-            density_gain += (target_density - density_gain) * density_alpha;
+            target_density_cut : f32 = 1.0 - TACTILE_DENSITY_LUT[math.clamp(n_tactile, 0 as i64, 31 as i64)];
+            density_cut = settle_cut(density_cut, target_density_cut, density_alpha);
 
-            target_pcm_density : f32 = MEL_DENSITY_LUT[math.clamp(n_mel, 0 as i64, 15 as i64)];
-            pcm_density_gain += (target_pcm_density - pcm_density_gain) * density_alpha;
+            target_pcm_density_cut : f32 = 1.0 - MEL_DENSITY_LUT[math.clamp(n_mel, 0 as i64, 15 as i64)];
+            pcm_density_cut = settle_cut(pcm_density_cut, target_pcm_density_cut, density_alpha);
 
             // Automatic musical sidechain ducking + low-mid carve on Music Bed so melodies & foley sit in clarity.
-            target_auto_duck : f32 = 1.0;
+            target_duck_cut : f32 = 0.0;
             if n_mel >= 3 {
-                target_auto_duck = 0.58;
+                target_duck_cut = 0.42;
             } else if n_mel >= 1 {
-                target_auto_duck = if n_shrine > 0 then 0.66 else 0.74;
+                target_duck_cut = if n_shrine > 0 then 0.34 else 0.26;
             } else if cord_active or n_tactile >= 3 {
-                target_auto_duck = 0.80;
+                target_duck_cut = 0.20;
             }
-            duck_a := if target_auto_duck < auto_duck_gain then duck_atk_alpha else duck_rel_alpha;
-            auto_duck_gain += (target_auto_duck - auto_duck_gain) * duck_a;
+            duck_a := if target_duck_cut > duck_cut then duck_atk_alpha else duck_rel_alpha;
+            duck_cut = settle_cut(duck_cut, target_duck_cut, duck_a);
 
-            target_yield : f32 = if n_shrine > 0 then 0.80 else 1.0;
-            yield_a := if target_yield < tactile_yield then yield_atk_alpha else yield_rel_alpha;
-            tactile_yield += (target_yield - tactile_yield) * yield_a;
+            target_yield_cut : f32 = if n_shrine > 0 then 0.20 else 0.0;
+            yield_a := if target_yield_cut > yield_cut then yield_atk_alpha else yield_rel_alpha;
+            yield_cut = settle_cut(yield_cut, target_yield_cut, yield_a);
 
             mus_out : f32 = 0.0;
             if music_active {
-                mus_ducked := mus * auto_duck_gain;
+                mus_ducked := mus * (1.0 - duck_cut);
                 mus_lp_y += (mus_ducked - mus_lp_y) * mus_hp_alpha;
-                carve := math.clamp((1.0 - auto_duck_gain) / 0.42, 0.0 as f32, 1.0 as f32);
+                carve := math.clamp(duck_cut / 0.42, 0.0 as f32, 1.0 as f32);
                 mus_out = mus_ducked - 0.42 * carve * mus_lp_y;
             } else {
                 mus_lp_y = 0.0;
@@ -1710,6 +1820,9 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
                 cord_pan = cord_target_pan;
             }
 
+            pcm_density_gain := 1.0 - pcm_density_cut;
+            density_gain := 1.0 - density_cut;
+            tactile_yield := 1.0 - yield_cut;
             bus_l := mus_out + (mel_l * pcm_density_gain + (foley_l + sfx_l * density_gain + cord_l) * tactile_yield) * sfx_vol;
             bus_r := if ch == 1
                 then bus_l
@@ -1746,12 +1859,10 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
             lim_seq += 1;
 
             win_peak := g_lim_dq_val[dq_head];
-            target_lim : f32 = if win_peak > LIMITER_CEILING then LIMITER_CEILING / win_peak else 1.0;
-            if target_lim < lim_gain {
-                lim_gain += (target_lim - lim_gain) * lim_atk_alpha;
-            } else {
-                lim_gain += (target_lim - lim_gain) * lim_rel_alpha;
-            }
+            target_lim_cut : f32 = if win_peak > LIMITER_CEILING then 1.0 - LIMITER_CEILING / win_peak else 0.0;
+            lim_a := if target_lim_cut > lim_cut then lim_atk_alpha else lim_rel_alpha;
+            lim_cut = settle_cut(lim_cut, target_lim_cut, lim_a);
+            lim_gain := 1.0 - lim_cut;
 
             out_l := safety_guard(del_l * lim_gain);
             out_r := safety_guard(del_r * lim_gain);
@@ -1780,18 +1891,19 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         g_sfx_vol_cur = sfx_vol;
         g_cord_voice = cord_state;
         g_cord_pan_cur = cord_pan;
-        g_density_gain = density_gain;
-        g_pcm_density_gain = pcm_density_gain;
-        g_auto_duck_gain = auto_duck_gain;
-        g_tactile_yield = tactile_yield;
+        g_density_cut = density_cut;
+        g_pcm_density_cut = pcm_density_cut;
+        g_duck_cut = duck_cut;
+        g_yield_cut = yield_cut;
         g_mus_lp_y = mus_lp_y;
         g_cord_lp_y = cord_lp_y;
         g_lim_pos = lim_pos;
-        g_lim_gain = lim_gain;
+        g_lim_cut = lim_cut;
         g_lim_dq_head = dq_head;
         g_lim_dq_tail = dq_tail;
         g_lim_seq = lim_seq;
         g_lim_silent_frames = lim_silent_frames;
+        g_mix_loop = .full;
     }
 
     private enqueue_cmd :: (cmd: CueCmd) -> bool {

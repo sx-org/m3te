@@ -2191,3 +2191,229 @@ private build_sine_wav :: (freq_hz: f64, dur_s: f64, sample_rate: i64) -> []u8 {
     mix_into(buf[0..256 * 2], 256, 2);
     try test.expectEqual(mixer_active_pcm_voices(), 1);
 }
+
+private ref_clink_bipolar :: (state: *u64) -> f64 {
+    s, _ := math.addOverflow(state.*, 0x9E3779B97F4A7C15 as u64);
+    state.* = s;
+    z1, _ := math.mulOverflow(s ^ (s >> 30), 0xBF58476D1CE4E5B9 as u64);
+    z2, _ := math.mulOverflow(z1 ^ (z1 >> 27), 0x94D049BB133111EB as u64);
+    r := z2 ^ (z2 >> 31);
+    ((r >> 11) as f64) * (1.0 / 9007199254740992.0) * 2.0 - 1.0
+}
+
+// The globe clink with each partial read as math.sin(omega * i).
+private ref_sine_globe_clink :: (vn_abs: f32, detune_seed: ?u64, sample_rate: i64, out_stereo: []f32) -> i64 {
+    for *s in out_stereo { s.* = 0.0; }
+    frames := math.min(out_stereo.len / 2, synth_globe_clink_frames(sample_rate));
+    sr := sample_rate as f64;
+
+    det_b6 : f64 = 0.0;
+    det_d7 : f64 = 0.0;
+    if seed := detune_seed {
+        rng := seed;
+        det_b6 = ref_clink_bipolar(*rng) * GLOBE_CLINK_DETUNE_CENTS;
+        det_d7 = ref_clink_bipolar(*rng) * GLOBE_CLINK_DETUNE_CENTS;
+    }
+    f_b6 := GLOBE_CLINK_B6_HZ * math.exp2(det_b6 / 1200.0);
+    f_d7 := GLOBE_CLINK_D7_HZ * math.exp2(det_d7 / 1200.0);
+    nyquist_lim := 0.495 * sr;
+    env : [4]f64;
+    decay_mul : [4]f64;
+    for k in 0..4 {
+        env[k] = GLOBE_CLINK_PARTIAL_LEVELS[k];
+        decay_mul[k] = math.exp(-6.907755278982137 / (GLOBE_CLINK_PARTIAL_T60[k] * sr));
+    }
+    atk_samples := math.max(GLOBE_CLINK_ATTACK_S * sr, 1.0);
+    note0_peak : f64 = 0.0;
+    for i in 0..frames {
+        fi := i as f64;
+        s0 : f64 = 0.0;
+        s1 : f64 = 0.0;
+        for k in 0..4 {
+            fb := f_b6 * GLOBE_CLINK_PARTIAL_RATIOS[k];
+            fd := f_d7 * GLOBE_CLINK_PARTIAL_RATIOS[k];
+            if fb < nyquist_lim { s0 += env[k] * math.sin((math.TAU * fb / sr) * fi); }
+            if fd < nyquist_lim { s1 += env[k] * math.sin((math.TAU * fd / sr) * fi); }
+            env[k] *= decay_mul[k];
+        }
+        atk := math.min(fi / atk_samples, 1.0);
+        s0 *= atk;
+        s1 *= atk;
+        note0_peak = math.max(note0_peak, math.abs(s0));
+        out_stereo[i * 2] = (s0 + s1) as f32;
+    }
+
+    if GLOBE_CLINK_TICK_HZ < 0.45 * sr and note0_peak > 0.0 {
+        w0 := math.TAU * GLOBE_CLINK_TICK_HZ / sr;
+        alpha := math.sin(w0) / (2.0 * GLOBE_CLINK_TICK_Q);
+        a0 := 1.0 + alpha;
+        b0 := alpha / a0;
+        b2 := -alpha / a0;
+        a1 := (-2.0 * math.cos(w0)) / a0;
+        a2 := (1.0 - alpha) / a0;
+        n_tick := math.max(1 as i64, math.round(GLOBE_CLINK_TICK_DUR_S * sr) as i64);
+        n_run := math.min(frames, n_tick + (math.round(0.025 * sr) as i64));
+        tick_seed := (detune_seed ?? 0) ^ 0xA5A5A5A55A5A5A5A;
+        tick_peak : f64 = 0.0;
+        for pass in 0..2 {
+            tick_scale := (note0_peak * math.pow(10.0, GLOBE_CLINK_TICK_DB / 20.0)) / tick_peak;
+            nstate := tick_seed;
+            x1 : f64 = 0.0;
+            x2 : f64 = 0.0;
+            y1 : f64 = 0.0;
+            y2 : f64 = 0.0;
+            for i in 0..n_run {
+                x0 : f64 = 0.0;
+                if i < n_tick {
+                    x0 = ref_clink_bipolar(*nstate) * math.sin(math.PI * (i as f64) * (1.0 / (n_tick as f64)));
+                }
+                y0 := b0 * x0 + b2 * x2 - a1 * y1 - a2 * y2;
+                x2 = x1;
+                x1 = x0;
+                y2 = y1;
+                y1 = y0;
+                if pass == 0 {
+                    tick_peak = math.max(tick_peak, math.abs(y0));
+                } else {
+                    out_stereo[i * 2] = ((out_stereo[i * 2] as f64) + y0 * tick_scale) as f32;
+                }
+            }
+        }
+    }
+
+    total_frames := synth_globe_clink_frames(sample_rate);
+    fade_n := math.min(total_frames, math.max(1 as i64, math.round(0.012 * sr) as i64));
+    fade_start := total_frames - fade_n;
+    raw_peak : f64 = 0.0;
+    for i in 0..frames {
+        v := out_stereo[i * 2] as f64;
+        if i >= fade_start {
+            v *= 0.5 * (1.0 + math.cos(math.PI * ((i - fade_start + 1) as f64) / (fade_n as f64)));
+            out_stereo[i * 2] = v as f32;
+        }
+        raw_peak = math.max(raw_peak, math.abs(v));
+    }
+    scale := math.pow(10.0, (synth_globe_clink_level_db(vn_abs) as f64) / 20.0) / raw_peak;
+    g := synth_pan_gains(GLOBE_CLINK_PAN);
+    for i in 0..frames {
+        m := ((out_stereo[i * 2] as f64) * scale) as f32;
+        out_stereo[i * 2] = ((m as f64) * (g.left as f64)) as f32;
+        out_stereo[i * 2 + 1] = ((m as f64) * (g.right as f64)) as f32;
+    }
+    frames
+}
+
+@test("globe clink partials rendered by phasor rotation match the math.sin formulation") {
+    sr : i64 = 48000;
+    frames := synth_globe_clink_frames(sr);
+    got := context.allocator.alloc(f32, frames * 2);
+    defer context.allocator.free(got);
+    want := context.allocator.alloc(f32, frames * 2);
+    defer context.allocator.free(want);
+
+    try test.expectEqual(synth_render_globe_clink(645.0, true, 12345, sr, got), frames);
+    try test.expectEqual(ref_sine_globe_clink(645.0, 12345, sr, want), frames);
+    worst : f32 = 0.0;
+    for i in 0..frames * 2 {
+        worst = math.max(worst, math.abs(got[i] - want[i]));
+    }
+    print("[audio] clink phasor vs sine: max |diff| = {}\n", worst);
+    try test.expect(worst <= 1e-6);
+}
+
+@test("mixer_silent_frames counts silence again once a cue burst that engaged the limiter has ended") {
+    buf := context.allocator.alloc(i16, 4096 * 2);
+    defer context.allocator.free(buf);
+
+    try test.expect(mixer_load_bank());
+    defer mixer_unload_bank();
+    mixer_set_output_rate(48000);
+    mixer_set_sfx_on(true);
+    mixer_set_music_on(false);
+
+    for _ in 0..6 { mixer_play_cue_scaled(.special_create, 4.0, 0.0); }
+    for _ in 0..4 { mixer_play_cue_scaled(.bomb, 4.0, -0.2); }
+    mixer_play_cue_scaled(.win, 4.0, 0.0);
+    peak : i64 = 0;
+    mixed : i64 = 0;
+    while mixer_silent_frames() == 0 and mixed < 48000 * 20 {
+        mix_into(buf[0..4096 * 2], 4096, 2);
+        for s in buf { peak = math.max(peak, math.abs(s as i64)); }
+        mixed += 4096;
+    }
+    try test.expect(peak > (0.85 * 32767.0) as i64);
+    try test.expectEqual(mixer_total_active_voices(), 0);
+    try test.expect(mixer_silent_frames() > 0);
+}
+
+private BGM_SLICE     :: 256;
+private BGM_CALLBACKS :: 1830;
+private BGM_NOTE_AT   :: 500;
+private BGM_CUE_AT    :: 1770;
+
+private loop_is :: (got: ?MixerLoop, want: MixerLoop) -> bool {
+    if l := got { return l == want; }
+    false
+}
+
+// Mixes BGM, a loud melodic note that ducks the music and engages the limiter, and later a
+// single cue, at 48 kHz stereo. With `hold_full`, a looping cue voice at zero gain keeps
+// every callback in the full loop and adds nothing to the mix.
+private mix_bgm_scenario :: (out: []i16, hold_full: bool, loops: []?MixerLoop) -> !test.TestError {
+    note := context.allocator.alloc(f32, 11025);
+    defer context.allocator.free(note);
+    for i in 0..note.len { note[i] = 0.9 * math.sin((i as f32) * 0.0627); }
+
+    try test.expect(mixer_load_bank());
+    defer mixer_unload_bank();
+    mixer_set_output_rate(48000);
+    mixer_set_sfx_on(true);
+    mixer_set_music_on(true);
+    mixer_set_music_volume(1.0);
+    if hold_full {
+        mixer_set_cue_loop(.tac_tension, true);
+        mixer_play_cue_scaled(.tac_tension, 0.0, 0.0);
+    }
+    for c in 0..BGM_CALLBACKS {
+        if c == BGM_NOTE_AT { try test.expect(mixer_play_pcm_ex(note, 2.0, 0.0, .melodic, 0.0)); }
+        if c == BGM_CUE_AT { mixer_play_cue_scaled(.swap, 1.0, 0.4); }
+        mix_into(out[c * BGM_SLICE * 2..(c + 1) * BGM_SLICE * 2], BGM_SLICE, 2);
+        loops[c] = mixer_last_loop();
+    }
+}
+
+@test("mixer BGM-only loop matches the full loop within 1 LSB through a ducking, limited note, its release, and a cue") {
+    fast := context.allocator.alloc(i16, BGM_CALLBACKS * BGM_SLICE * 2);
+    defer context.allocator.free(fast);
+    full := context.allocator.alloc(i16, BGM_CALLBACKS * BGM_SLICE * 2);
+    defer context.allocator.free(full);
+    fast_loops := context.allocator.alloc(?MixerLoop, BGM_CALLBACKS);
+    defer context.allocator.free(fast_loops);
+    full_loops := context.allocator.alloc(?MixerLoop, BGM_CALLBACKS);
+    defer context.allocator.free(full_loops);
+
+    try mix_bgm_scenario(fast, false, fast_loops);
+    try mix_bgm_scenario(full, true, full_loops);
+
+    first_back : ?i64 = null;
+    for c in BGM_NOTE_AT..BGM_CALLBACKS {
+        if first_back == null and loop_is(fast_loops[c], .bgm_only) { first_back = c; }
+    }
+    print("[audio] BGM-only loop resumes at callback {}\n", first_back);
+    for l in full_loops { try test.expect(loop_is(l, .full)); }
+    try test.expect(loop_is(fast_loops[BGM_NOTE_AT - 1], .bgm_only));
+    try test.expect(loop_is(fast_loops[BGM_NOTE_AT], .full));
+    try test.expect(loop_is(fast_loops[BGM_CUE_AT - 1], .bgm_only));
+    try test.expect(loop_is(fast_loops[BGM_CUE_AT], .full));
+    try test.expect(loop_is(fast_loops[BGM_CALLBACKS - 1], .bgm_only));
+
+    peak : i64 = 0;
+    worst : i64 = 0;
+    for i in 0..fast.len {
+        peak = math.max(peak, math.abs(fast[i] as i64));
+        worst = math.max(worst, math.abs((fast[i] as i64) - (full[i] as i64)));
+    }
+    print("[audio] BGM-only vs full loop: peak={} max |diff|={} LSB\n", peak, worst);
+    try test.expect(peak > (0.85 * 32767.0) as i64);
+    try test.expect(worst <= 1);
+}

@@ -30,6 +30,8 @@
 @import "src/views/board_view.sx";
 @import "src/views/twist_view.sx";
 @import "src/views/menu.sx";
+@import "src/game/overdraw.sx";
+@import "src/game/map_sun.sx";
 @import "tests/helpers.sx";
 @import "modules/ui/surface.sx";
 inline if @host.os == .macos {
@@ -53,6 +55,25 @@ viewsTest :: scope {
         map_w = 768,
         map_h = 3098,
     };
+
+    // The largest channel step between `bands` stacked and `merged` drawn
+    // alone over the rows from `top` to `bottom`, over black, white and a
+    // lilac, read at every quarter row.
+    stack_gap :: (bands: []VBand, merged: []GradientStop, top: f32, bottom: f32) -> f32 {
+        unders : [3]Color = .[ COLOR_BLACK, COLOR_WHITE, Color{ r = 128, g = 96, b = 160, a = 255 } ];
+        worst : f32 = 0.0;
+        y := top + 0.125;
+        while y < bottom {
+            stacked := vbands_at(bands, y, .below);
+            one := ramp_at(merged, (y - top) / (bottom - top));
+            for c in unders {
+                under := Premul.of(c, 1.0);
+                worst = math.max(worst, stacked.over(under).gap(one.over(under)));
+            }
+            y += 0.25;
+        }
+        worst
+    }
 
     // The colour of `p`: a gradient gives its first stop.
     paint_ink :: (tree: *RenderTree, p: NodePaint) -> Color => match p {
@@ -519,6 +540,17 @@ viewsTest :: scope {
     try test.expectEqual(bd_push_clips, 1);
     try test.expectEqual(bd_pop_clips, 1);
 
+    vp_tree := RenderTree.init();
+    defer vp_tree.deinit();
+    vp_rc := RenderContext.init(*vp_tree);
+    vp_bd := BoardBackdrop{ assets = *assets, level = 8, viewport = vp_port };
+    vp_bd.render(*vp_rc, vp_port);
+    vp_clips : i64 = 0;
+    for n in vp_tree.nodes {
+        if n.type == .clipPush or n.type == .clipPop { vp_clips += 1; }
+    }
+    try test.expectEqual(vp_clips, 0);
+
     fb_map_assets := assets;
     fb_map_assets.map_blur_tex = 0;
     fb_map_tree := RenderTree.init();
@@ -546,26 +578,153 @@ viewsTest :: scope {
     fb_blurs : i64 = 0;
     fb_clips_push : i64 = 0;
     fb_clips_pop : i64 = 0;
-    fb_solid_base := false;
-    fb_tint_grad := false;
+    fb_rects : i64 = 0;
+    fb_opaque_grad := false;
     for n in fb_tree.nodes {
         if n.type == .image { fb_imgs += 1; }
         if n.type == .backdropBlur { fb_blurs += 1; }
         if n.type == .clipPush { fb_clips_push += 1; }
         if n.type == .clipPop { fb_clips_pop += 1; }
         if n.type == .rect {
+            fb_rects += 1;
             match n.fill {
-                case .color: |fc| { if fc.a == 255 { fb_solid_base = true; } }
-                case .gradient: |_| { fb_tint_grad = true; }
+                case .gradient: |gi| {
+                    fb_opaque_grad = true;
+                    for st in fb_tree.stopsOf(fb_tree.gradients.items[gi]) {
+                        if st.color.a != 255 { fb_opaque_grad = false; }
+                    }
+                }
                 else: {}
             }
         }
     }
     try test.expectEqual(fb_imgs, 0);
     try test.expectEqual(fb_blurs, 0);
-    try test.expect(fb_solid_base and fb_tint_grad);
+    try test.expectEqual(fb_rects, 1);
+    try test.expect(fb_opaque_grad);
     try test.expectEqual(fb_clips_push, 1);
     try test.expectEqual(fb_clips_pop, 1);
+}
+
+@test("the backdrop wash draws pearl and the zone tint as one gradient within one step of the two stacked") {
+    vp := Frame.make(0.0, 0.0, 390.0, 844.0);
+    tree := RenderTree.init();
+    defer tree.deinit();
+    rc := RenderContext.init(*tree);
+    draw_board_backdrop_wash(*rc, vp, .amethyst_grove, 1.0);
+    try test.expectEqual(tree.nodes.len, 1);
+    merged : []GradientStop = ---;
+    match tree.nodes.items[0].fill {
+        case .gradient: |gi| { merged = tree.stopsOf(tree.gradients.items[gi]); }
+        else: { try test.expect(false); return; }
+    }
+    pearl := .[
+        GradientStop{ at = 0.0,  color = Color{ r = 255, g = 255, b = 255, a = 40 } },
+        GradientStop{ at = 0.45, color = Color{ r = 255, g = 255, b = 255, a = 14 } },
+        GradientStop{ at = 1.0,  color = Color{ r = 255, g = 255, b = 255, a = 18 } },
+    ];
+    tint := .[
+        GradientStop{ at = 0.0,  color = Color{ r = 178, g = 124, b = 246, a = 20 } },
+        GradientStop{ at = 0.52, color = Color{ r = 206, g = 168, b = 250, a = 10 } },
+        GradientStop{ at = 1.0,  color = Color{ r = 120, g = 68,  b = 198, a = 26 } },
+    ];
+    bands := .[
+        VBand{ top = 0.0, bottom = 844.0, stops = pearl[0..3] },
+        VBand{ top = 0.0, bottom = 844.0, stops = tint[0..3] },
+    ];
+    try test.expect(viewsTest.stack_gap(bands[0..2], merged, 0.0, 844.0) <= 1.0);
+}
+
+@test("the velvet gradient holds the sheen within one step of the sheen stacked over the velvet") {
+    merged := sheened_velvet_stops(.ruby_cliffs, 1.0);
+    bands := .[
+        VBand{ top = 0.0, bottom = 400.0, stops = zone_velvet_grad(.ruby_cliffs).stops },
+        VBand{ top = 0.0, bottom = 400.0, stops = BOARD_VELVET_SHEEN.stops },
+    ];
+    try test.expect(viewsTest.stack_gap(bands[0..2], merged.slice(), 0.0, 400.0) <= 1.0);
+
+    board : Board;
+    board.init_level(level(1));
+    view := BoardGridView{ board = *board, grid = BoardLayout{ cell_size = 40.0, origin = Point{ x = 20.0, y = 20.0 } }, zone = .ruby_cliffs };
+    tree := RenderTree.init();
+    defer tree.deinit();
+    rc := RenderContext.init(*tree);
+    scratch := Path.init();
+    defer scratch.deinit();
+    view.draw_board_velvet_frame(*rc, view.grid, *scratch);
+    tray_fills : i64 = 0;
+    for n in tree.nodes {
+        if n.type == .roundedRect and n.strokeWidth == 0.0 { tray_fills += 1; }
+    }
+    try test.expectEqual(tray_fills, 1);
+}
+
+@test("the Map's veil is one gradient that shows the twilight vignette, the zoom wash, an overscroll shade and the Sun's haze stacked in that order") {
+    plate := Frame.make(0.0, 0.0, 402.0, 874.0);
+    haze := MapSkyBand{ top = 240.0, bottom = 760.0, count = 4 };
+    haze.stops[0] = GradientStop{ at = 0.0,  color = Color{ r = 255, g = 180, b = 94,  a = 0 } };
+    haze.stops[1] = GradientStop{ at = 0.45, color = Color{ r = 255, g = 180, b = 94,  a = 56 } };
+    haze.stops[2] = GradientStop{ at = 0.70, color = Color{ r = 255, g = 126, b = 107, a = 31 } };
+    haze.stops[3] = GradientStop{ at = 1.0,  color = Color{ r = 255, g = 126, b = 107, a = 0 } };
+    tree := RenderTree.init();
+    defer tree.deinit();
+    rc := RenderContext.init(*tree);
+    draw_map_veil(*rc, plate, plate, 0.6, .amethyst_grove, 0.4, true, 60.0, 0.0, haze);
+    try test.expectEqual(tree.nodes.len, 1);
+    merged : []GradientStop = ---;
+    match tree.nodes.items[0].fill {
+        case .gradient: |gi| { merged = tree.stopsOf(tree.gradients.items[gi]); }
+        else: { try test.expect(false); return; }
+    }
+
+    mood := .[
+        GradientStop{ at = 0.0,  color = Color{ r = 24, g = 26, b = 46, a = 29 } },
+        GradientStop{ at = 0.34, color = Color{ r = 24, g = 26, b = 46, a = 6 } },
+        GradientStop{ at = 0.68, color = Color{ r = 22, g = 26, b = 44, a = 7 } },
+        GradientStop{ at = 1.0,  color = Color{ r = 18, g = 22, b = 38, a = 32 } },
+    ];
+    lilac := .[ GradientStop{ at = 0.0, color = Color{ r = 242, g = 236, b = 250, a = 255 } } ];
+    tint := .[
+        GradientStop{ at = 0.0,  color = Color{ r = 178, g = 124, b = 246, a = 62 } },
+        GradientStop{ at = 0.52, color = Color{ r = 206, g = 168, b = 250, a = 32 } },
+        GradientStop{ at = 1.0,  color = Color{ r = 120, g = 68,  b = 198, a = 68 } },
+    ];
+    shade := .[
+        GradientStop{ at = 0.0, color = Color{ r = 0, g = 0, b = 0, a = 31 } },
+        GradientStop{ at = 1.0, color = Color{ r = 0, g = 0, b = 0, a = 0 } },
+    ];
+    bands := .[
+        VBand{ top = 0.0, bottom = 874.0, stops = mood[0..4] },
+        VBand{ top = 0.0, bottom = 874.0, stops = lilac[0..1], opacity = 0.4 },
+        VBand{ top = 0.0, bottom = 874.0, stops = tint[0..3], opacity = 0.4 },
+        VBand{ top = 0.0, bottom = 60.0, stops = shade[0..2] },
+        haze.band(0.6),
+    ];
+    try test.expect(viewsTest.stack_gap(bands[0..5], merged, 0.0, 874.0) <= 1.0);
+}
+
+@test("the Map over its viewport pushes no clip") {
+    vp := Frame.make(0.0, 0.0, 402.0, 874.0);
+    sess := Session{};
+    sess.level = 8;
+    ms := MapState{};
+    ms.focus_level(8, vp, false, EdgeInsets.zero(), .{}, *sess);
+    assets := viewsTest.mock_assets();
+    arena := mem.Arena.init(512 * 1024);
+    defer arena.deinit();
+    ident := Identity.init(arena);
+    push .{ allocator = arena, fluentUi = *ident } {
+        tree := RenderTree.init();
+        rc := RenderContext.init(*tree);
+        mv := build_menu(*sess, *ms, *assets, EdgeInsets.zero(), vp, 0.5, false);
+        mv.layout(vp);
+        mv.render(*rc, vp);
+        clips : i64 = 0;
+        for n in tree.nodes.items {
+            if n.type == .clipPush { clips += 1; }
+        }
+        try test.expectEqual(clips, 0);
+    }
 }
 
 @test("mega_cross clear frame emits rectangular 3-layer bezel, 6 starlance lanes, prismatic hairlines, and piece sprites") {

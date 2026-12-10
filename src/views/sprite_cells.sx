@@ -18,27 +18,35 @@ SPRITE_CELL_SEAL  :: SPRITE_CELL_BACK + 1;
 SPRITE_CELL_BEADS :: SPRITE_CELL_SEAL + 1;
 SPRITE_CELL_COUNT :: SPRITE_CELL_BEADS + 1;
 
-// A target `w` × `h` pixels, at `dpi` pixels a point.
+// A target `w` × `h` pixels, at `dpi` pixels a point. The centre of its
+// scene sits `anchor` pixels from its top-left corner.
 SpriteCellTarget :: struct {
     gpu: GPU;
     rt: RenderTargetHandle;
     w: i32;
     h: i32;
     dpi: f32;
+    anchor: Point;
 
-    // The frame of the target centred on `center`, its corners on the
-    // pixel grid.
+    // The frame of the target that puts the centre of its scene on
+    // `center`, to the nearest pixel, its corners on the pixel grid.
     place :: (self: SpriteCellTarget, center: Point) -> Frame {
-        pw := self.w as f32 / self.dpi;
-        ph := self.h as f32 / self.dpi;
-        x := math.round((center.x - pw * 0.5) * self.dpi) / self.dpi;
-        y := math.round((center.y - ph * 0.5) * self.dpi) / self.dpi;
-        Frame.make(x, y, pw, ph)
+        x := math.round(center.x * self.dpi - self.anchor.x) / self.dpi;
+        y := math.round(center.y * self.dpi - self.anchor.y) / self.dpi;
+        Frame.make(x, y, self.w as f32 / self.dpi, self.h as f32 / self.dpi)
     }
 }
 
-// What a cell's target or tree holds: the caller's scene key, the pixel
-// size of the cell and the pixels of a point.
+// The offset, in pixels from 0 to 1, of `center` past the pixel grid of a
+// frame at `dpi` pixels a point.
+sprite_cell_phase :: (center: Point, dpi: f32) -> Point {
+    x := center.x * dpi;
+    y := center.y * dpi;
+    Point{ x = x - math.floor(x), y = y - math.floor(y) }
+}
+
+// The scene of a cell at the pixels of the cell and of a point: the
+// caller's scene key, the pixel size of the cell and the pixels of a point.
 private SpriteCellKey :: struct {
     scene: u64;
     half_w: i32;
@@ -46,30 +54,49 @@ private SpriteCellKey :: struct {
     dpi: f32;
 }
 
-// A scene drawn about the centre of a box `half_w * 2` × `half_h * 2`
-// pixels.
+// A scene of a cell and the phase of the pixel grid it draws at.
+SpriteCellBake :: struct {
+    key: u64;
+    phase: Point;
+}
+
+// A scene drawn about the centre of a box `half_w * 2 + 1` ×
+// `half_h * 2 + 1` pixels, its centre `half_w + phase.x` and
+// `half_h + phase.y` pixels from the top-left corner.
 SpriteCell :: struct {
     target: ?SpriteCellTarget = null;
     // What the target holds.
-    baked: ?u64 = null;
+    baked: ?SpriteCellBake = null;
     // What `tree` holds for the next bake.
-    pending: ?u64 = null;
+    pending: ?SpriteCellBake = null;
     // What the last frame asked the cell to show. A scene records only when
     // two frames in a row ask for it.
-    seen: ?u64 = null;
-    // The key `recording` records `tree` as.
-    wanted: ?u64 = null;
+    seen: ?SpriteCellBake = null;
+    // What `recording` records `tree` as.
+    wanted: ?SpriteCellBake = null;
     half_w: i32 = 0;
     half_h: i32 = 0;
     dpi: f32 = 1.0;
+    phase: Point = .{};
     // The frame asked for the cell.
     used: bool = false;
     tree: RenderTree = RenderTree.init();
 
+    // The size in pixels of the box the scene draws in.
+    width_px :: (self: *SpriteCell) -> i32 => self.half_w * 2 + 1;
+    height_px :: (self: *SpriteCell) -> i32 => self.half_h * 2 + 1;
+
     // The size in points of the box the scene draws in.
     size :: (self: *SpriteCell) -> Size => Size{
-        width = (self.half_w * 2) as f32 / self.dpi,
-        height = (self.half_h * 2) as f32 / self.dpi,
+        width = self.width_px() as f32 / self.dpi,
+        height = self.height_px() as f32 / self.dpi,
+    };
+
+    // The pixel of the box, from its top-left corner, the centre of the
+    // scene sits on.
+    anchor :: (self: *SpriteCell) -> Point => Point{
+        x = self.half_w as f32 + self.phase.x,
+        y = self.half_h as f32 + self.phase.y,
     };
 }
 
@@ -81,10 +108,12 @@ SpriteCellRecording :: struct {
 }
 
 // Small render targets, each holding one scene at the pixels of a point of
-// the frame. The frame draws a baked cell as one quad. A cell records its
-// scene when two frames in a row ask for the same key, bakes it before the
-// next frame, and shows the target from then on until the key changes. A
-// cell no frame asked for lets its target go.
+// the frame. The frame draws a baked cell as one quad on the pixel grid. A
+// cell records its scene when two frames in a row ask for the same key at
+// the same phase of the pixel grid, and records it at that phase, so the
+// quad draws the pixels the frame draws live. The bake runs before the
+// frame draws, and the target shows from the next frame on until the key
+// changes. A cell no frame asked for lets its target go.
 SpriteCells :: struct {
     // Null when the renderer draws with no GPU backend: every scene then
     // draws live.
@@ -110,9 +139,12 @@ SpriteCells :: struct {
     }
 
     // The target of cell `slot` when it holds the scene `scene`, which
-    // draws within `extent` points of its centre each way. Otherwise null,
-    // and the frame draws the scene live.
-    show :: (self: *SpriteCells, slot: i64, scene: u64, extent: Size) -> ?SpriteCellTarget {
+    // draws within `extent` points of its centre each way, its centre on
+    // `center` of the frame. Otherwise null, and the frame draws the scene
+    // live. A target baked at another phase of the pixel grid draws the
+    // scene up to half a pixel off, until two frames in a row put the
+    // scene at one phase and the cell records it there.
+    show :: (self: *SpriteCells, slot: i64, scene: u64, extent: Size, center: Point) -> ?SpriteCellTarget {
         c : *SpriteCell = *self.cells[slot];
         c.used = true;
         c.wanted = null;
@@ -121,27 +153,45 @@ SpriteCells :: struct {
         half_w := math.ceil(extent.width * dpi) as i32;
         half_h := math.ceil(extent.height * dpi) as i32;
         if half_w <= 0 or half_h <= 0 return null;
-        key := mapHashKey(SpriteCellKey{ scene = scene, half_w = half_w, half_h = half_h, dpi = dpi });
-        if t := c.target {
-            if b := c.baked {
-                if b == key return t;
+        want := SpriteCellBake{
+            key = mapHashKey(SpriteCellKey{ scene = scene, half_w = half_w, half_h = half_h, dpi = dpi }),
+            phase = sprite_cell_phase(center, dpi),
+        };
+        if p := c.pending {
+            if p != want {
+                c.pending = null;
+                c.tree.clear();
             }
         }
-        if p := c.pending {
-            if p == key return null;
-            c.pending = null;
-            c.tree.clear();
+        shown : ?SpriteCellTarget = null;
+        if t := c.target {
+            if b := c.baked {
+                if b == want {
+                    c.seen = want;
+                    return t;
+                }
+                if b.key == want.key { shown = t; }
+            }
         }
+        if c.pending != null return shown;
         if s := c.seen {
-            if s == key {
-                c.wanted = key;
+            if s == want {
+                c.wanted = want;
                 c.half_w = half_w;
                 c.half_h = half_h;
                 c.dpi = dpi;
+                c.phase = want.phase;
+                // The bake before the frame draws puts the scene at its
+                // new phase in the target the frame shows.
+                if t := shown {
+                    moved := t;
+                    moved.anchor = c.anchor();
+                    shown = moved;
+                }
             }
         }
-        c.seen = key;
-        null
+        c.seen = want;
+        shown
     }
 
     // Keeps cell `slot` for a frame that draws its scene live a while, as
@@ -154,14 +204,14 @@ SpriteCells :: struct {
     // or null when the cell records nothing.
     recording :: (self: *SpriteCells, slot: i64) -> ?SpriteCellRecording {
         c : *SpriteCell = *self.cells[slot];
-        key := c.wanted ?? return null;
+        want := c.wanted ?? return null;
         c.wanted = null;
-        c.pending = key;
+        c.pending = want;
         c.tree.clear();
-        sz := c.size();
+        a := c.anchor();
         SpriteCellRecording{
             rc = RenderContext.init(*c.tree),
-            center = Point{ x = sz.width * 0.5, y = sz.height * 0.5 },
+            center = Point{ x = a.x / c.dpi, y = a.y / c.dpi },
         }
     }
 
@@ -184,16 +234,17 @@ SpriteCells :: struct {
             }
             c.used = false;
             c.wanted = null;
-            key := c.pending ?? continue;
+            want := c.pending ?? continue;
             gpu := self.gpu ?? continue;
             c.pending = null;
-            rt := self.target_sized(i, gpu, c.half_w * 2, c.half_h * 2, c.dpi) ?? {
+            rt := self.target_sized(i, gpu, c.width_px(), c.height_px(), c.dpi) ?? {
                 c.tree.clear();
                 continue;
             };
             sz := c.size();
             if renderer.renderToTarget(rt, sz.width, sz.height, c.dpi, *c.tree) {
-                c.baked = key;
+                c.baked = want;
+                c.target = SpriteCellTarget{ gpu = gpu, rt = rt, w = c.width_px(), h = c.height_px(), dpi = c.dpi, anchor = c.anchor() };
                 c.tree.clear();
             } else {
                 self.release_all();
@@ -212,7 +263,7 @@ SpriteCells :: struct {
             c.baked = null;
         }
         rt := gpu.createRenderTarget(w, h, .rgba8, .none) ?? return null;
-        c.target = SpriteCellTarget{ gpu = gpu, rt = rt, w = w, h = h, dpi = dpi };
+        c.target = SpriteCellTarget{ gpu = gpu, rt = rt, w = w, h = h, dpi = dpi, anchor = c.anchor() };
         rt
     }
 

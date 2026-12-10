@@ -173,6 +173,12 @@ impl Default for PcmBus {
     default :: (self: *PcmBus) { self.* = .melodic; }
 }
 
+MixerLoop :: enum {
+    silent;
+    bgm_only;
+    full;
+}
+
 cue_max_voices :: (cue: AudioCue) -> i64 => match cue {
     case .cadence_v:       1;
     case .cadence_i:       1;
@@ -426,11 +432,15 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     private g_lim_rel_alpha        : f32 = 0.0;
     private g_cord_coeffs          : CordStretchCoeffs = .{};
     private g_lim_cut              : f32 = 0.0;
+    // The BGM-only loop puts frames into the delay line but not into the lookahead deque.
+    // Each of those frames peaks at or below LIMITER_CEILING, and the limiter acts only on
+    // a window peak above it, so the deque can leave them out.
     private g_lim_dq_val           : [LIMITER_MAX_LOOKAHEAD]f32;
     private g_lim_dq_seq           : [LIMITER_MAX_LOOKAHEAD]i64;
     private g_lim_dq_head          : i64 = 0;
     private g_lim_dq_tail          : i64 = 0;
     private g_lim_seq              : i64 = 0;
+    private g_mix_loop             : ?MixerLoop = null;
 
     private g_cue_q           : [CUE_RING]CueCmd;
     private g_cue_head        : atomic.Atomic(i64) = .{ value = 0 };
@@ -710,6 +720,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         g_yield_cut = 0.0;
         g_mus_lp_y = 0.0;
         g_cord_lp_y = 0.0;
+        g_mix_loop = null;
         g_output_rate.store(MIXER_BASE_RATE, .relaxed);
         reset_limiter_for_rate(MIXER_BASE_RATE);
         g_cue_head.store(0, .relaxed);
@@ -809,6 +820,9 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     // Frames of exact digital silence mixed since the last audible or draining mix, queued sound, or reset.
     mixer_silent_frames :: () -> i64 => g_mixer_silent_frames.load(.acquire);
     mixer_reset_silence :: ()        => g_mixer_silent_frames.store(0, .release);
+
+    // The loop the last mix_into with frames to mix took. Audio callback only.
+    mixer_last_loop :: () -> ?MixerLoop => g_mix_loop;
 
     mixer_set_sfx_on   :: (on: bool) => g_sfx_on.store(if on then 1 else 0, .release);
     mixer_set_music_on :: (on: bool) => g_music_on.store(if on then 1 else 0, .release);
@@ -1458,6 +1472,93 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
             g_cord_lp_y = 0.0;
             g_cord_pan_cur = cord_target_pan;
             g_lim_cut = 0.0;
+            g_mix_loop = .silent;
+            return;
+        }
+
+        steady_track := true;
+        for t in 0..MUSIC_TRACK_COUNT {
+            if track_w[t] != (if t == want_track then 1.0 else 0.0) { steady_track = false; }
+        }
+        // With the duck, density and yield gains at unity, the bus is the music alone, at most
+        // MUSIC_GAIN * FULL_SCALE, below LIMITER_CEILING and SAFETY_KNEE. A limiter cut of 0.0
+        // means that no frame in the lookahead window moves the limiter, so each output sample
+        // is a delayed bus sample.
+        if music_active
+            and act_pcm_n == 0
+            and act_pcm_fade_n == 0
+            and act_voices_n == 0
+            and act_fades_n == 0
+            and !cord_active
+            and !breath_active
+            and steady_track
+            and duck_cut == 0.0
+            and lim_cut == 0.0
+            and density_cut == 0.0
+            and pcm_density_cut == 0.0
+            and yield_cut == 0.0
+            and sfx_vol == target_sfx_vol
+        {
+            tpcm := g_music_tracks[want_track].pcm;
+            ph := music_phases[want_track];
+            step := music_steps[want_track];
+            limit := music_limits[want_track];
+            for i in 0..frames {
+                if music_gain < target_music_gain {
+                    music_gain = math.min(music_gain + music_ramp_step, target_music_gain);
+                } else if music_gain > target_music_gain {
+                    music_gain = math.max(music_gain - music_ramp_step, target_music_gain);
+                }
+                idx0 := (ph >> 16) as i64;
+                idx1 := if idx0 + 1 >= tpcm.len then 0 else idx0 + 1;
+                frac := (ph & 0xFFFF) as i64;
+                s0 := tpcm[idx0] as i64;
+                s1 := tpcm[idx1] as i64;
+                mus := ((s0 + (((s1 - s0) * frac) >> 16)) as f32) * music_gain;
+                ph += step;
+                while ph >= limit { ph -= limit; }
+                mus_lp_y += (mus - mus_lp_y) * mus_hp_alpha;
+
+                if math.abs(mus) <= 1e-6 {
+                    if lim_silent_frames < la { lim_silent_frames += 1; }
+                } else {
+                    lim_silent_frames = 0;
+                }
+                del_l := g_lim_buf_l[lim_pos];
+                del_r := g_lim_buf_r[lim_pos];
+                g_lim_buf_l[lim_pos] = mus;
+                g_lim_buf_r[lim_pos] = mus;
+                lim_pos += 1;
+                if lim_pos >= la { lim_pos = 0; }
+
+                if ch == 1 {
+                    out[i] = del_l as i16;
+                } else {
+                    base := i * ch;
+                    out[base]     = del_l as i16;
+                    out[base + 1] = del_r as i16;
+                    if ch > 2 {
+                        mid := (0.5 * (del_l + del_r)) as i16;
+                        for c in 2..ch {
+                            out[base + c] = mid;
+                        }
+                    }
+                }
+            }
+
+            g_mixer_silent_frames.store(0, .release);
+            g_mix_frame += frames;
+            g_music_phases[want_track] = ph;
+            for t in 0..MUSIC_TRACK_COUNT { g_music_track_w[t] = track_w[t]; }
+            g_music_gain = music_gain;
+            g_sfx_vol_cur = sfx_vol;
+            g_cord_pan_cur = cord_target_pan;
+            g_mus_lp_y = mus_lp_y;
+            g_cord_lp_y = 0.0;
+            g_lim_pos = lim_pos;
+            g_lim_seq = lim_seq + frames;
+            g_lim_silent_frames = lim_silent_frames;
+            g_mix_loop = .bgm_only;
             return;
         }
 
@@ -1802,6 +1903,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         g_lim_dq_tail = dq_tail;
         g_lim_seq = lim_seq;
         g_lim_silent_frames = lim_silent_frames;
+        g_mix_loop = .full;
     }
 
     private enqueue_cmd :: (cmd: CueCmd) -> bool {

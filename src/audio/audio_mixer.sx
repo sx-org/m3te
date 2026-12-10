@@ -548,7 +548,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     private g_music_want   : atomic.Atomic(i64) = .{ value = 0 };
 
     // The frames that the render entry mixed, and the commands that the
-    // last render call took.
+    // last finished render call took.
     private g_mixed        : atomic.Atomic(u64) = .{ value = 0 };
     private g_wake_mixed   : atomic.Atomic(u64) = .{ value = 0 };
     private g_sent         : atomic.Atomic(u64) = .{ value = 0 };
@@ -790,13 +790,14 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
 
     mixer_reset_silence :: () => g_wake_mixed.store(g_mixed.load(.acquire), .release);
 
-    // No cue, clip, string, cord or breath sounded in the last render call,
-    // and that call took every command sent before it. The music does not
-    // count.
+    // No cue, clip, string, cord or breath sounded or waited to sound at the
+    // end of the last render call, and that call took every command sent
+    // before it. The music does not count.
     mixer_sfx_quiet :: () -> bool {
         m := g_mixer ?? return true;
         if g_taken.load(.acquire) != g_sent.load(.acquire) return false;
-        if m.voicesPlaying() != 0 or g_strings.voices_sounding() != 0 return false;
+        if m.voicesPlaying() != 0 return false;
+        if g_strings.voices_sounding() != 0 or g_strings.events_waiting() != 0 return false;
         if g_cord.sounding.load(.relaxed) != 0 or g_breath.sounding.load(.relaxed) != 0 return false;
         for *s in g_shots {
             if s.busy.load(.acquire) != 0 return false;
@@ -825,7 +826,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         m := g_mixer ?? return;
         for c in 0..AUDIO_CUE_COUNT { stop_cue_ids(m, c as AudioCue, 5.0); }
         mixer_stop_pcm();
-        _ = g_strings.silence();
+        if g_strings.silence() { sent(); }
     }
 
     private cue_voice_sounds :: (v: CueVoice, now: u64) -> bool {
@@ -1079,7 +1080,10 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     mixer_pluck_string :: (key: StringKey, hz: f64, velocity: f32 = 0.75, pan: f32 = 0.0, time: StringTime = .after{ 0.0 }) -> bool {
         if g_mixer == null or !g_sfx_on return false;
         ok := g_strings.pluck(.{ key = key, hz = hz, velocity = velocity, pan = finite_clamp(pan, -1.0, 1.0, 0.0), time = time });
-        if ok { mixer_reset_silence(); }
+        if ok {
+            sent();
+            mixer_reset_silence();
+        }
         ok
     }
 
@@ -1089,6 +1093,8 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         if g_mixer == null or !g_sfx_on return false;
         spacing := spacing_ms * g_output_rate.load(.acquire) as f64 / 1000.0;
         ok := g_strings.strum(keys, hz, spacing, velocity, finite_clamp(pan, -1.0, 1.0, 0.0));
+        // A strum that finds the ring full still sent its first plucks.
+        sent();
         if ok { mixer_reset_silence(); }
         ok
     }
@@ -1096,7 +1102,9 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     // A finger rests on the string of `key` and damps it.
     mixer_rest_string :: (key: StringKey) -> bool {
         if g_mixer == null return false;
-        g_strings.rest(key)
+        ok := g_strings.rest(key);
+        if ok { sent(); }
+        ok
     }
 
     mixer_strings_sounding :: () -> i64 {
@@ -1248,15 +1256,18 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     }
 
     // The render entry of the platform callbacks: `host_ns` is the host
-    // time at which the first frame plays.
+    // time at which the first frame plays. The commands sent before the
+    // render call count as taken once the call has published the voices
+    // that they started.
     mix_into :: (out: []i16, frames: i64, ch: i64, host_ns: u64 = 0) {
         m := g_mixer ?? {
             for i in 0..frames * ch { out[i] = 0; }
             return;
         };
-        g_taken.store(g_sent.load(.acquire), .release);
+        taken := g_sent.load(.acquire);
         m.mixIntoI16(out, frames, ch, host_ns);
         g_mixed.fetchAdd(frames as u64, .release);
+        g_taken.store(taken, .release);
     }
 
     mix_into_f32 :: (out: []f32, frames: i64, ch: i64, host_ns: u64 = 0) {
@@ -1264,8 +1275,9 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
             for i in 0..frames * ch { out[i] = 0.0; }
             return;
         };
-        g_taken.store(g_sent.load(.acquire), .release);
+        taken := g_sent.load(.acquire);
         m.mixIntoF32(out, frames, ch, host_ns);
         g_mixed.fetchAdd(frames as u64, .release);
+        g_taken.store(taken, .release);
     }
 }

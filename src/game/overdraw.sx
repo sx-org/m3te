@@ -1,0 +1,273 @@
+// Ways to shade a pixel fewer times: layers drawn one over another worked
+// out as one paint, and clips that hide nothing left out.
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+
+// The largest difference, in 1/255 of a channel, between a merged gradient
+// and the layers it stands for, before its stops round to whole steps.
+private MERGE_TOLERANCE :f32: 0.35;
+// Rows nearer than this are one break.
+private MERGE_ROW_EPS :f32: 0.001;
+
+// A colour with its red, green and blue multiplied by its alpha, each from
+// 0 to 1: what the GPU blends.
+Premul :: struct {
+    r: f32 = 0.0;
+    g: f32 = 0.0;
+    b: f32 = 0.0;
+    a: f32 = 0.0;
+
+    // `c` drawn at `opacity`.
+    of :: (c: Color, opacity: f32) -> Premul {
+        a := c.af() * opacity;
+        Premul{ r = c.rf() * a, g = c.gf() * a, b = c.bf() * a, a = a }
+    }
+
+    scaled :: (self: Premul, k: f32) -> Premul =>
+        Premul{ r = self.r * k, g = self.g * k, b = self.b * k, a = self.a * k };
+
+    // `self` drawn over `under`.
+    over :: (self: Premul, under: Premul) -> Premul {
+        k := 1.0 - self.a;
+        Premul{ r = self.r + under.r * k, g = self.g + under.g * k, b = self.b + under.b * k, a = self.a + under.a * k }
+    }
+
+    lerp :: (self: Premul, to: Premul, t: f32) -> Premul => Premul{
+        r = self.r + (to.r - self.r) * t,
+        g = self.g + (to.g - self.g) * t,
+        b = self.b + (to.b - self.b) * t,
+        a = self.a + (to.a - self.a) * t,
+    };
+
+    // The largest difference of one channel, in 1/255 steps.
+    gap :: (self: Premul, other: Premul) -> f32 {
+        d := math.max(math.abs(self.r - other.r), math.abs(self.g - other.g));
+        d = math.max(d, math.max(math.abs(self.b - other.b), math.abs(self.a - other.a)));
+        d * 255.0
+    }
+
+    // The colour that shows as `self` drawn at `opacity`. Its red, green and
+    // blue are rounded against its rounded alpha.
+    color :: (self: Premul, opacity: f32) -> Color {
+        a8 := math.clamp(math.round(self.a / opacity * 255.0), 0.0, 255.0);
+        if a8 == 0.0 { return Color{ r = 0, g = 0, b = 0, a = 0 }; }
+        k := 255.0 * 255.0 / (a8 * opacity);
+        Color{
+            r = math.clamp(math.round(self.r * k), 0.0, 255.0) as u8,
+            g = math.clamp(math.round(self.g * k), 0.0, 255.0) as u8,
+            b = math.clamp(math.round(self.b * k), 0.0, 255.0) as u8,
+            a = a8 as u8,
+        }
+    }
+}
+
+// What `stops` show at `t`, read as the GPU reads a gradient: each stop
+// sits no earlier than the one before it and no later than 1, and two stops
+// blend with their alphas multiplied in.
+ramp_at :: (stops: []GradientStop, t: f32) -> Premul {
+    if stops.len == 0 { return Premul{}; }
+    at := math.clamp(stops[0].at, 0.0, 1.0);
+    col := Premul.of(stops[0].color, 1.0);
+    for i in 1..stops.len {
+        next := math.max(at, math.min(stops[i].at, 1.0));
+        f := math.clamp((t - at) / math.max(next - at, 0.000001), 0.0, 1.0);
+        col = col.lerp(Premul.of(stops[i].color, 1.0), f);
+        at = next;
+    }
+    col
+}
+
+// The stops of one gradient: at most GRADIENT_STOPS, as many as one holds.
+MergedStops :: struct {
+    stops: [GRADIENT_STOPS]GradientStop = ---;
+    count: i64 = 0;
+
+    // A stop at `at` that shows as `col` in a gradient drawn at `opacity`.
+    add :: (self: *MergedStops, at: f32, col: Premul, opacity: f32) {
+        process.assert(self.count < GRADIENT_STOPS, "a merged gradient needs more stops than GRADIENT_STOPS");
+        self.stops[self.count] = GradientStop{ at = at, color = col.color(opacity) };
+        self.count += 1;
+    }
+
+    slice :: (self: *MergedStops) -> []GradientStop => self.stops[0..self.count];
+}
+
+// A vertical LinearGradient drawn at `opacity` over the rows from `top` to
+// `bottom`: its stops run from the top row to the bottom one. A band shows
+// nothing outside its rows.
+VBand :: struct {
+    top: f32;
+    bottom: f32;
+    stops: []GradientStop;
+    opacity: f32 = 1.0;
+}
+
+// Where a row is read on a row where a band starts or ends: just above it,
+// or just below it.
+RowSide :: enum {
+    above;
+    below;
+}
+
+// What `bands`, drawn first to last over nothing, show at the row `y`.
+vbands_at :: (bands: []VBand, y: f32, side: RowSide) -> Premul {
+    col := Premul{};
+    for band in bands {
+        if band.bottom <= band.top continue;
+        inside := match side {
+            case .above: band.top < y and y <= band.bottom;
+            case .below: band.top <= y and y < band.bottom;
+        };
+        if !inside continue;
+        t := (y - band.top) / (band.bottom - band.top);
+        col = ramp_at(band.stops, t).scaled(band.opacity).over(col);
+    }
+    col
+}
+
+// The first row below `y` and above `bottom` where a band starts, ends or
+// has a stop; `bottom` if there is none.
+private next_vband_break :: (bands: []VBand, y: f32, bottom: f32) -> f32 {
+    next := bottom;
+    for band in bands {
+        span := band.bottom - band.top;
+        if span <= 0.0 continue;
+        if band.top > y + MERGE_ROW_EPS and band.top < next { next = band.top; }
+        if band.bottom > y + MERGE_ROW_EPS and band.bottom < next { next = band.bottom; }
+        for stop in band.stops {
+            row := band.top + math.clamp(stop.at, 0.0, 1.0) * span;
+            if row > y + MERGE_ROW_EPS and row < next { next = row; }
+        }
+    }
+    next
+}
+
+// The pieces the rows from `y` to `next` take to keep a gradient between
+// them within MERGE_TOLERANCE of `bands`.
+private vband_pieces :: (bands: []VBand, y: f32, next: f32) -> f32 {
+    from := vbands_at(bands, y, .below);
+    to := vbands_at(bands, next, .above);
+    bend := vbands_at(bands, 0.5 * (y + next), .below).gap(from.lerp(to, 0.5));
+    math.max(math.ceil(math.sqrt(bend / MERGE_TOLERANCE)), 1.0)
+}
+
+// Whether `bands` change colour at the row `y`: two stops sit on it.
+private vband_steps :: (bands: []VBand, y: f32) -> bool =>
+    vbands_at(bands, y, .below).gap(vbands_at(bands, y, .above)) > MERGE_TOLERANCE;
+
+// The stops of one vertical gradient over the rows from `top` to `bottom`
+// that, drawn at `opacity`, shows what `bands` show drawn first to last at
+// their own opacities, where the bands together are no more opaque than one
+// draw at `opacity` can be. Where the bands' product bends between two
+// breaks, the rows between them are cut into pieces that keep the gradient
+// within MERGE_TOLERANCE of the bands, as far as GRADIENT_STOPS lets them.
+merge_vbands :: (bands: []VBand, top: f32, bottom: f32, opacity: f32) -> MergedStops {
+    stops : f32 = 1.0;
+    cuts : f32 = 0.0;
+    y := top;
+    while y < bottom {
+        next := next_vband_break(bands, y, bottom);
+        stops += if next < bottom and vband_steps(bands, next) then 2.0 else 1.0;
+        cuts += vband_pieces(bands, y, next) - 1.0;
+        y = next;
+    }
+    room := (GRADIENT_STOPS as f32) - stops;
+    share := if cuts > room then math.max(room, 0.0) / cuts else 1.0;
+
+    out := MergedStops{};
+    span := bottom - top;
+    out.add(0.0, vbands_at(bands, top, .below), opacity);
+    y = top;
+    while y < bottom {
+        next := next_vband_break(bands, y, bottom);
+        pieces := 1.0 + math.floor((vband_pieces(bands, y, next) - 1.0) * share);
+        k : f32 = 1.0;
+        while k < pieces {
+            row := y + (next - y) * k / pieces;
+            out.add((row - top) / span, vbands_at(bands, row, .below), opacity);
+            k += 1.0;
+        }
+        out.add((next - top) / span, vbands_at(bands, next, .above), opacity);
+        if next < bottom and vband_steps(bands, next) {
+            out.add((next - top) / span, vbands_at(bands, next, .below), opacity);
+        }
+        y = next;
+    }
+    out
+}
+
+// Draws `bands`, first to last, as one vertical gradient across the columns
+// of `box`, over the rows of `box` the bands cover.
+draw_vbands :: (rc: *RenderContext, box: Frame, bands: []VBand) {
+    top := box.maxY();
+    bottom := box.origin.y;
+    for band in bands {
+        if band.bottom <= band.top continue;
+        top = math.min(top, band.top);
+        bottom = math.max(bottom, band.bottom);
+    }
+    top = math.max(top, box.origin.y);
+    bottom = math.min(bottom, box.maxY());
+    if bottom <= top return;
+    merged := merge_vbands(bands, top, bottom, rc.opacity);
+    rc.addRect(Frame.make(box.origin.x, top, box.size.width, bottom - top), LinearGradient{ stops = merged.slice() });
+}
+
+// A disc around a centre shared with others, filled with `color` at
+// `opacity`.
+Disc :: struct {
+    radius: f32;
+    color: Color;
+    opacity: f32 = 1.0;
+}
+
+// What `discs[0..k + 1]`, drawn first to last over nothing, show inside the
+// disc `k`, with the discs largest first.
+private discs_inside :: (discs: []Disc, k: i64) -> Premul {
+    col := Premul{};
+    for i in 0..k + 1 {
+        col = Premul.of(discs[i].color, discs[i].opacity).over(col);
+    }
+    col
+}
+
+// The stops of one RadialGradient across the first and largest of `discs`
+// that, drawn at `opacity` and cut to that disc, shows what the discs show
+// drawn first to last, each smaller than the one before. Each edge inside
+// the largest disc blends across `edge` points, as the antialiased edge of a
+// disc drawn alone does.
+merge_discs :: (discs: []Disc, edge: f32, opacity: f32) -> MergedStops {
+    out := MergedStops{};
+    big := discs[0].radius;
+    k := discs.len - 1;
+    if k == 0 {
+        out.add(0.0, discs_inside(discs, 0), opacity);
+    }
+    while k >= 1 {
+        r := discs[k].radius;
+        inner := if k + 1 < discs.len then 0.5 * (r + discs[k + 1].radius) else 0.0;
+        outer := 0.5 * (r + discs[k - 1].radius);
+        out.add(math.max(r - 0.5 * edge, inner) / big, discs_inside(discs, k), opacity);
+        out.add(math.min(r + 0.5 * edge, outer) / big, discs_inside(discs, k - 1), opacity);
+        k -= 1;
+    }
+    out
+}
+
+// Whether a clip to `box` with sharp corners hides a pixel that shows
+// without it: one inside the clips in force or, with none in force, inside
+// `viewport`. With neither known, the clip may hide one.
+clip_hides :: (rc: *RenderContext, box: Frame, viewport: ?Frame) -> bool {
+    shown : Frame = ---;
+    if rc.clipCount > 0 {
+        shown = rc.clips[rc.clipCount - 1];
+    } else if v := viewport {
+        shown = v;
+    } else {
+        return true;
+    }
+    shown.origin.x < box.origin.x or shown.origin.y < box.origin.y
+        or shown.maxX() > box.maxX() or shown.maxY() > box.maxY()
+}

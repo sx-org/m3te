@@ -5,6 +5,7 @@
 @import "map_perspective.sx";
 @import "swift3d.sx";
 @import "shrine3d.sx";
+@import "overdraw.sx";
 
 MAP_SUN_TRAIL_U          :f32: 0.86;
 MAP_SUN_V_BASE           :f32: 0.262;
@@ -13,6 +14,9 @@ MAP_SUN_DISC_R_BASE      :f32: 30.0;
 MAP_SUN_DUSK_DISC_SCALE  :f32: 1.18;
 MAP_SUN_HAZE_BAND_H      :f32: 520.0;
 MAP_SUN_HUD_FADE_SPAN    :f32: 90.0;
+// The width, in points, that one bloom ring blends into the next across:
+// about the two device pixels a disc's antialiased edge spans on a 3x screen.
+MAP_SUN_BLOOM_EDGE       :f32: 0.67;
 
 MAP_SUN_DUSK_TINT         :: Color{ r = 0xF6, g = 0xD2, b = 0xB8, a = 255 };
 MAP_SUN_RIM_GLINT_COLOR   :: Color{ r = 0xFF, g = 0xE2, b = 0xA0, a = 255 };
@@ -213,6 +217,58 @@ map_scene_light :: (
     light
 }
 
+// The bands of sky the Sun shades: a vertical gradient over the rows from
+// `top` to `bottom`, its stops held.
+MapSkyBand :: struct {
+    top: f32;
+    bottom: f32;
+    stops: [4]GradientStop = ---;
+    count: i64 = 0;
+
+    // The band drawn at `opacity`.
+    band :: (self: *MapSkyBand, opacity: f32) -> VBand =>
+        VBand{ top = self.top, bottom = self.bottom, stops = self.stops[0..self.count], opacity = opacity };
+}
+
+// How the Sun shades the sky where it shows below the HUD.
+private SunSkyShade :: struct {
+    golden: f32;
+    dusk: f32;
+    sun_k: f32;
+}
+
+private sun_sky_shade :: (light: *MapSceneLight, mask_top: f32, s: f32) -> ?SunSkyShade {
+    if !light.sun_visible or light.golden <= 0.005 or s <= 0.0 return null;
+    hud_fade := sun_smoothstep(mask_top, mask_top + MAP_SUN_HUD_FADE_SPAN * s, light.sun_screen.y);
+    eff_golden := light.golden * hud_fade;
+    if eff_golden <= 0.004 return null;
+    dusk := math.clamp(light.dusk, 0.0, 1.0);
+    base_disc_r := MAP_SUN_DISC_R_BASE * s * math.lerp(1.0, MAP_SUN_DUSK_DISC_SCALE, dusk);
+    sun_k := if base_disc_r > 1e-4 then math.max(0.1, light.disc_r / base_disc_r) else 1.0;
+    SunSkyShade{ golden = eff_golden, dusk = dusk, sun_k = sun_k }
+}
+
+// The horizon haze band centred on the Sun; null while the Sun shows none.
+map_sun_haze :: (light: *MapSceneLight, mask_top: f32, s: f32) -> ?MapSkyBand {
+    shade := sun_sky_shade(light, mask_top, s) ?? return null;
+    dusk := shade.dusk;
+    band_h := MAP_SUN_HAZE_BAND_H * s * math.clamp(shade.sun_k, 0.55, 1.35);
+    haze_hi := sun_color_lerp_rgb(Color.rgb(0xFF, 0xB4, 0x5E), Color.rgb(0xF2, 0xA6, 0x5A), dusk);
+    haze_lo := sun_color_lerp_rgb(Color.rgb(0xFF, 0x7E, 0x6B), Color.rgb(0xB0, 0x62, 0x9A), dusk);
+    dusk_a_mul := math.lerp(1.0, 0.85, dusk);
+    a_hi := sun_alpha_u8(0.22 * shade.golden * dusk_a_mul);
+    a_lo := sun_alpha_u8(0.12 * shade.golden * dusk_a_mul);
+    if a_hi == 0 and a_lo == 0 return null;
+    cy := light.sun_screen.y;
+    haze := MapSkyBand{ top = cy - band_h * 0.5, bottom = cy + band_h * 0.5, count = 4 };
+    haze.stops[0] = GradientStop{ at = 0.00, color = haze_hi.withAlpha(0) };
+    haze.stops[1] = GradientStop{ at = 0.45, color = haze_hi.withAlpha(a_hi) };
+    haze.stops[2] = GradientStop{ at = 0.70, color = haze_lo.withAlpha(a_lo) };
+    haze.stops[3] = GradientStop{ at = 1.00, color = haze_lo.withAlpha(0) };
+    haze
+}
+
+// The coronal bloom as one disc and the sunset disc with its golden rim.
 draw_map_sun_sky :: (
     rc: *RenderContext,
     plate_f: Frame,
@@ -220,57 +276,35 @@ draw_map_sun_sky :: (
     mask_top: f32,
     s: f32,
 ) {
-    if !light.sun_visible or light.golden <= 0.005 return;
-    if plate_f.size.width <= 0.0 or plate_f.size.height <= 0.0 or s <= 0.0 return;
-
-    hud_fade := sun_smoothstep(mask_top, mask_top + MAP_SUN_HUD_FADE_SPAN * s, light.sun_screen.y);
-    eff_golden := light.golden * hud_fade;
-    if eff_golden <= 0.004 return;
-
-    dusk := math.clamp(light.dusk, 0.0, 1.0);
+    if plate_f.size.width <= 0.0 or plate_f.size.height <= 0.0 return;
+    shade := sun_sky_shade(light, mask_top, s) ?? return;
+    dusk := shade.dusk;
+    sun_k := shade.sun_k;
     cx := light.sun_screen.x;
     cy := light.sun_screen.y;
-    base_disc_r := MAP_SUN_DISC_R_BASE * s * math.lerp(1.0, MAP_SUN_DUSK_DISC_SCALE, dusk);
-    sun_k := if base_disc_r > 1e-4 then math.max(0.1, light.disc_r / base_disc_r) else 1.0;
 
-    // Horizon haze band centred on sun_screen.y.
-    band_h := MAP_SUN_HAZE_BAND_H * s * math.clamp(sun_k, 0.55, 1.35);
-    haze_hi := sun_color_lerp_rgb(Color.rgb(0xFF, 0xB4, 0x5E), Color.rgb(0xF2, 0xA6, 0x5A), dusk);
-    haze_lo := sun_color_lerp_rgb(Color.rgb(0xFF, 0x7E, 0x6B), Color.rgb(0xB0, 0x62, 0x9A), dusk);
-    dusk_a_mul := math.lerp(1.0, 0.85, dusk);
-    a_hi := sun_alpha_u8(0.22 * eff_golden * dusk_a_mul);
-    a_lo := sun_alpha_u8(0.12 * eff_golden * dusk_a_mul);
-    if a_hi > 0 or a_lo > 0 {
-        haze_grad := LinearGradient{
-            from = Point{ x = 0.5, y = 0.0 },
-            to = Point{ x = 0.5, y = 1.0 },
-            stops = .[
-                GradientStop{ at = 0.00, color = haze_hi.withAlpha(0) },
-                GradientStop{ at = 0.45, color = haze_hi.withAlpha(a_hi) },
-                GradientStop{ at = 0.70, color = haze_lo.withAlpha(a_lo) },
-                GradientStop{ at = 1.00, color = haze_lo.withAlpha(0) },
-            ],
-        };
-        rc.addRect(Frame.make(plate_f.origin.x, cy - band_h * 0.5, plate_f.size.width, band_h), haze_grad);
-    }
-
-    // 5-ring coronal bloom drawn outer-to-inner.
     bloom_outer := Color.rgb(0xFF, 0xD9, 0x8A);
     bloom_inner := Color.rgb(0xFF, 0xF1, 0xC4);
+    rings : [5]Disc = ---;
+    ring_n := 0;
     for i in 0..5 {
         t := (i as f32) / 4.0;
-        col := sun_color_lerp_rgb(bloom_outer, bloom_inner, t);
         r := BLOOM_RADII[i] * s * sun_k;
-        a := sun_alpha_u8(BLOOM_ALPHAS[i] * eff_golden);
+        a := sun_alpha_u8(BLOOM_ALPHAS[i] * shade.golden);
         if r > 0.5 and a > 0 {
-            rc.addRoundedRect(Frame.make(cx - r, cy - r, r * 2.0, r * 2.0), col.withAlpha(a), r);
+            rings[ring_n] = Disc{ radius = r, color = sun_color_lerp_rgb(bloom_outer, bloom_inner, t).withAlpha(a), opacity = rc.opacity };
+            ring_n += 1;
         }
     }
+    if ring_n > 0 {
+        bloom := merge_discs(rings[0..ring_n], MAP_SUN_BLOOM_EDGE, rc.opacity);
+        big := rings[0].radius;
+        rc.addRoundedRect(Frame.make(cx - big, cy - big, big * 2.0, big * 2.0), RadialGradient{ stops = bloom.slice() }, big);
+    }
 
-    // Luminous sunset disc with golden rim.
     disc_r := light.disc_r;
     disc_col := sun_color_lerp_rgb(Color.rgb(0xFF, 0xF4, 0xD2), Color.rgb(0xFF, 0xB3, 0x6B), dusk);
-    disc_a := sun_alpha_u8(math.lerp(0.95, 0.80, dusk) * eff_golden);
+    disc_a := sun_alpha_u8(math.lerp(0.95, 0.80, dusk) * shade.golden);
     if disc_r > 0.5 and disc_a > 0 {
         rim_col := Color.rgb(0xFF, 0xC5, 0x6B).withAlpha(disc_a);
         rc.addStrokedRect(
@@ -283,45 +317,37 @@ draw_map_sun_sky :: (
     }
 }
 
+// The warm diagonal grade over the plate.
 draw_map_sun_grade :: (
     rc: *RenderContext,
     plate_f: Frame,
     light: *MapSceneLight,
 ) {
     if plate_f.size.width <= 0.0 or plate_f.size.height <= 0.0 return;
+    if light.golden <= 0.005 return;
+    warm_a := sun_alpha_u8(0.10 * light.golden);
+    if warm_a == 0 return;
+    warm_col := Color.rgb(0xFF, 0xC2, 0x7A);
+    warm_grad := LinearGradient{
+        from = Point{ x = 1.0, y = 0.0 },
+        to = Point{ x = 0.0, y = 1.0 },
+        stops = .[
+            GradientStop{ at = 0.0, color = warm_col.withAlpha(warm_a) },
+            GradientStop{ at = 1.0, color = warm_col.withAlpha(0) },
+        ],
+    };
+    rc.addRect(plate_f, warm_grad);
+}
 
-    if light.golden > 0.005 {
-        warm_a := sun_alpha_u8(0.10 * light.golden);
-        if warm_a > 0 {
-            warm_col := Color.rgb(0xFF, 0xC2, 0x7A);
-            warm_grad := LinearGradient{
-                from = Point{ x = 1.0, y = 0.0 },
-                to = Point{ x = 0.0, y = 1.0 },
-                stops = .[
-                    GradientStop{ at = 0.0, color = warm_col.withAlpha(warm_a) },
-                    GradientStop{ at = 1.0, color = warm_col.withAlpha(0) },
-                ],
-            };
-            rc.addRect(plate_f, warm_grad);
-        }
-    }
-
-    if light.dusk > 0.005 {
-        dusk_a := sun_alpha_u8(0.10 * light.dusk);
-        if dusk_a > 0 {
-            dusk_col := Color.rgb(0x6B, 0x4A, 0xA8);
-            dusk_grad := LinearGradient{
-                from = Point{ x = 0.5, y = 0.0 },
-                to = Point{ x = 0.5, y = 1.0 },
-                stops = .[
-                    GradientStop{ at = 0.0, color = dusk_col.withAlpha(dusk_a) },
-                    GradientStop{ at = 1.0, color = dusk_col.withAlpha(0) },
-                ],
-            };
-            rc.addRect(
-                Frame.make(plate_f.origin.x, plate_f.origin.y, plate_f.size.width, plate_f.size.height * 0.45),
-                dusk_grad,
-            );
-        }
-    }
+// The dusk grade down the top of the plate; null while the light shows no
+// dusk.
+map_sun_dusk :: (plate_f: Frame, light: *MapSceneLight) -> ?MapSkyBand {
+    if light.dusk <= 0.005 return null;
+    dusk_a := sun_alpha_u8(0.10 * light.dusk);
+    if dusk_a == 0 return null;
+    dusk_col := Color.rgb(0x6B, 0x4A, 0xA8);
+    band := MapSkyBand{ top = plate_f.origin.y, bottom = plate_f.origin.y + plate_f.size.height * 0.45, count = 2 };
+    band.stops[0] = GradientStop{ at = 0.0, color = dusk_col.withAlpha(dusk_a) };
+    band.stops[1] = GradientStop{ at = 1.0, color = dusk_col.withAlpha(0) };
+    band
 }

@@ -1,0 +1,238 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/test.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/surface.sx";
+@import "src/game/overdraw.sx";
+@import "src/game/map_sun.sx";
+inline if @host.os == .macos {
+    @import "modules/gpu/offscreen_metal.sx";
+}
+
+overdrawTest :: scope {
+    UNDER : [3]Color : .[
+        .{ r = 0, g = 0, b = 0, a = 255 },
+        .{ r = 255, g = 255, b = 255, a = 255 },
+        .{ r = 128, g = 96, b = 160, a = 255 },
+    ];
+
+    // The largest channel step between `bands` stacked and `merged` drawn
+    // alone at `opacity` over the rows from `top` to `bottom`, over each of
+    // UNDER, read at every quarter row.
+    stack_gap :: (bands: []VBand, merged: []GradientStop, top: f32, bottom: f32, opacity: f32) -> f32 {
+        worst : f32 = 0.0;
+        y := top + 0.125;
+        while y < bottom {
+            stacked := vbands_at(bands, y, .below);
+            one := ramp_at(merged, (y - top) / (bottom - top)).scaled(opacity);
+            for c in UNDER {
+                under := Premul.of(c, 1.0);
+                worst = math.max(worst, stacked.over(under).gap(one.over(under)));
+            }
+            y += 0.25;
+        }
+        worst
+    }
+
+    // The Sun of full golden light low enough below the HUD to show whole.
+    golden_sun :: () -> MapSceneLight {
+        light := map_scene_light_neutral();
+        light.golden = 1.0;
+        light.dusk = 0.6;
+        light.sun_visible = true;
+        light.sun_screen = Point{ x = 300.0, y = 420.0 };
+        light.disc_r = MAP_SUN_DISC_R_BASE * math.lerp(1.0, MAP_SUN_DUSK_DISC_SCALE, 0.6);
+        light
+    }
+
+    RING_RADII : [5]f32 : .[ 110.0, 84.0, 62.0, 46.0, 36.0 ];
+    RING_ALPHAS : [5]f32 : .[ 0.05, 0.07, 0.10, 0.14, 0.20 ];
+
+    // The colour of the bloom ring `i` of five, outermost first, at full
+    // golden light.
+    ring_color :: (i: i64) -> Color {
+        t := (i as f32) / 4.0;
+        Color{
+            r = 0xFF,
+            g = math.round(math.lerp(0xD9 as f32, 0xF1 as f32, t)) as u8,
+            b = math.round(math.lerp(0x8A as f32, 0xC4 as f32, t)) as u8,
+            a = math.round(RING_ALPHAS[i] * 255.0) as u8,
+        }
+    }
+
+    MOOD : [4]GradientStop : .[
+        .{ at = 0.0, color = .{ r = 24, g = 26, b = 46, a = 48 } },
+        .{ at = 0.34, color = .{ r = 24, g = 26, b = 46, a = 10 } },
+        .{ at = 0.68, color = .{ r = 22, g = 26, b = 44, a = 12 } },
+        .{ at = 1.0, color = .{ r = 18, g = 22, b = 38, a = 54 } },
+    ];
+}
+
+@test("two bands that bend against each other merge into one gradient within one step of the two stacked") {
+    dark := .[
+        GradientStop{ at = 0.0, color = Color{ r = 0, g = 0, b = 40, a = 0 } },
+        GradientStop{ at = 1.0, color = Color{ r = 0, g = 0, b = 40, a = 255 } },
+    ];
+    light := .[
+        GradientStop{ at = 0.0, color = Color{ r = 255, g = 240, b = 200, a = 255 } },
+        GradientStop{ at = 1.0, color = Color{ r = 255, g = 240, b = 200, a = 0 } },
+    ];
+    bands := .[
+        VBand{ top = 0.0, bottom = 100.0, stops = dark[0..2] },
+        VBand{ top = 0.0, bottom = 100.0, stops = light[0..2] },
+    ];
+    merged := merge_vbands(bands[0..2], 0.0, 100.0, 1.0);
+    try test.expect(merged.count > 2);
+    try test.expect(overdrawTest.stack_gap(bands[0..2], merged.slice(), 0.0, 100.0, 1.0) <= 1.0);
+}
+
+@test("a band that starts on a colour inside the merged rows puts two stops on its first row") {
+    wash := .[ GradientStop{ at = 0.0, color = Color{ r = 40, g = 60, b = 90, a = 60 } } ];
+    flame := .[ GradientStop{ at = 0.0, color = Color{ r = 255, g = 90, b = 40, a = 200 } } ];
+    bands := .[
+        VBand{ top = 0.0, bottom = 100.0, stops = wash[0..1] },
+        VBand{ top = 40.0, bottom = 100.0, stops = flame[0..1] },
+    ];
+    merged := merge_vbands(bands[0..2], 0.0, 100.0, 1.0);
+    stops := merged.slice();
+    on_row : i64 = 0;
+    for st in stops {
+        if math.abs(st.at - 0.4) < 1e-6 { on_row += 1; }
+    }
+    try test.expectEqual(on_row, 2);
+    try test.expect(overdrawTest.stack_gap(bands[0..2], stops, 0.0, 100.0, 1.0) <= 1.0);
+}
+
+@test("bands at opacities of their own merge into stops for the opacity the merged gradient draws at") {
+    haze := .[
+        GradientStop{ at = 0.0, color = Color{ r = 216, g = 194, b = 238, a = 153 } },
+        GradientStop{ at = 1.0, color = Color{ r = 216, g = 194, b = 238, a = 0 } },
+    ];
+    dusk := .[
+        GradientStop{ at = 0.0, color = Color{ r = 107, g = 74, b = 168, a = 128 } },
+        GradientStop{ at = 1.0, color = Color{ r = 107, g = 74, b = 168, a = 0 } },
+    ];
+    bands := .[
+        VBand{ top = 0.0, bottom = 300.0, stops = haze[0..2], opacity = 0.5 },
+        VBand{ top = 0.0, bottom = 380.0, stops = dusk[0..2], opacity = 0.5 },
+    ];
+    merged := merge_vbands(bands[0..2], 0.0, 380.0, 0.5);
+    try test.expect(overdrawTest.stack_gap(bands[0..2], merged.slice(), 0.0, 380.0, 0.5) <= 1.0);
+}
+
+@test("the Map's twilight veil and the Sun's horizon haze merge within one step of the two stacked") {
+    light := overdrawTest.golden_sun();
+    haze_opt := map_sun_haze(*light, 96.0, 1.0);
+    try test.expect(haze_opt != null);
+    haze := haze_opt ?? return;
+    bands := .[
+        VBand{ top = 0.0, bottom = 874.0, stops = overdrawTest.MOOD[0..4] },
+        haze.band(1.0),
+    ];
+    merged := merge_vbands(bands[0..2], 0.0, 874.0, 1.0);
+    try test.expect(merged.count <= 16);
+    try test.expect(overdrawTest.stack_gap(bands[0..2], merged.slice(), 0.0, 874.0, 1.0) <= 1.0);
+}
+
+@test("the Sun's one bloom disc shows the five rings stacked away from their edges") {
+    light := overdrawTest.golden_sun();
+    tree := RenderTree.init();
+    defer tree.deinit();
+    rc := RenderContext.init(*tree);
+    draw_map_sun_sky(*rc, Frame.make(0.0, 0.0, 402.0, 874.0), *light, 96.0, 1.0);
+    try test.expectEqual(tree.nodes.len, 2);
+    bloom := tree.nodes.items[0];
+    try test.expectEqual(bloom.type, .roundedRect);
+    big := bloom.cornerRadius;
+    stops : []GradientStop = ---;
+    match bloom.fill {
+        case .gradient: |gi| { stops = tree.stopsOf(tree.gradients.items[gi]); }
+        else: { try test.expect(false); return; }
+    }
+
+    radii := overdrawTest.RING_RADII;
+    sun_k := light.disc_r / (MAP_SUN_DISC_R_BASE * math.lerp(1.0, MAP_SUN_DUSK_DISC_SCALE, light.dusk));
+    try test.expectApproxEqual(big, radii[0] * sun_k, 1e-3 as f32);
+    rho : f32 = 0.25;
+    while rho < big {
+        near_edge := false;
+        for r in radii {
+            if math.abs(rho - r * sun_k) <= 0.5 * MAP_SUN_BLOOM_EDGE { near_edge = true; }
+        }
+        if !near_edge {
+            rings := Premul{};
+            for i in 0..5 {
+                if rho < radii[i] * sun_k {
+                    rings = Premul.of(overdrawTest.ring_color(i), 1.0).over(rings);
+                }
+            }
+            for c in overdrawTest.UNDER {
+                under := Premul.of(c, 1.0);
+                try test.expect(rings.over(under).gap(ramp_at(stops, rho / big).over(under)) <= 1.0);
+            }
+        }
+        rho += 0.25;
+    }
+}
+
+@test("a clip to the viewport hides nothing and a clip in force decides over the viewport") {
+    tree := RenderTree.init();
+    defer tree.deinit();
+    rc := RenderContext.init(*tree);
+    vp := Frame.make(0.0, 0.0, 402.0, 874.0);
+    try test.expect(!clip_hides(*rc, vp, vp));
+    try test.expect(clip_hides(*rc, vp.expand(-1.0), vp));
+    try test.expect(clip_hides(*rc, vp, null));
+
+    page := Frame.make(0.0, 0.0, 201.0, 874.0);
+    rc.pushClip(page);
+    try test.expect(!clip_hides(*rc, page, vp));
+    try test.expect(!clip_hides(*rc, page, null));
+}
+
+@test("on the GPU the merged Map veil shows what the twilight veil and the Sun's haze show stacked") {
+    inline if @host.os != .macos {
+        try test.skip("the Metal offscreen surface renders on macOS");
+    } else {
+        arena := mem.Arena.init(4 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            surface := context.allocator.make(MetalOffscreen{});
+            if !surface.open(120, 874) { try test.skip("no Metal device on this host"); }
+            s := surface as PixelSurface;
+            box := Frame.make(0.0, 0.0, 120.0, 874.0);
+            light := overdrawTest.golden_sun();
+            haze_opt := map_sun_haze(*light, 96.0, 1.0);
+            try test.expect(haze_opt != null);
+            haze := haze_opt ?? return;
+            bands := .[
+                VBand{ top = 0.0, bottom = 874.0, stops = overdrawTest.MOOD[0..4] },
+                haze.band(1.0),
+            ];
+
+            stacked_tree := RenderTree.init();
+            stacked_rc := RenderContext.init(*stacked_tree);
+            stacked_rc.addRect(box, Color{ r = 128, g = 120, b = 150, a = 255 });
+            stacked_rc.addRect(box, LinearGradient{ stops = overdrawTest.MOOD[0..4] });
+            stacked_rc.addRect(Frame.make(0.0, haze.top, 120.0, haze.bottom - haze.top), LinearGradient{ stops = haze.stops[0..4] });
+            s.render(*stacked_tree);
+            stacked := s.readRgba(context.allocator);
+
+            merged_tree := RenderTree.init();
+            merged_rc := RenderContext.init(*merged_tree);
+            merged_rc.addRect(box, Color{ r = 128, g = 120, b = 150, a = 255 });
+            draw_vbands(*merged_rc, box, bands[0..2]);
+            s.render(*merged_tree);
+            merged := s.readRgba(context.allocator);
+
+            worst : i64 = 0;
+            for i in 0..stacked.len {
+                d := (stacked[i] as i64) - (merged[i] as i64);
+                worst = math.max(worst, if d < 0 then -d else d);
+            }
+            try test.expect(worst <= 2);
+        }
+    }
+}

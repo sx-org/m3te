@@ -7,7 +7,6 @@
 @import "modules/ui/renderer.sx";
 @import "levels.sx";
 @import "board.sx";
-@import "convex_fills.sx";
 
 SWIFT_MAX_SLOTS      :: 8;
 SWIFT_MAP_SLOT       :: 8;
@@ -2150,9 +2149,19 @@ swift_draw_shadow :: (ctx: *RenderContext, board_origin: Point, cs: f32,
 swift_draw_star_glint :: (ctx: *RenderContext, cx: f32, cy: f32, r: f32, color: Color, rot: f32 = 0.0, scratch: ?*Path = null,
                           waist: f32 = 0.22) {
     if r <= 0.5 or color.a == 0 return;
-    c := Point{ x = cx, y = cy };
+    owned : Path = .{};
+    path : *Path = if sp := scratch { sp.reset(); sp } else { owned = Path.init(); *owned };
+    defer { if scratch == null { owned.deinit(); } }
     inner := r * waist;
-    fill_star_kites(ctx, scratch, c, star_ring(c, .[ r, inner, r, inner, r, inner, r, inner ], rot), color);
+    for i in 0..8 {
+        ang := rot + (i as f32) * (math.PI * 0.25);
+        rad := if (i % 2) == 0 then r else inner;
+        px := cx + math.cos(ang) * rad;
+        py := cy + math.sin(ang) * rad;
+        if i == 0 then path.moveTo(px, py) else path.lineTo(px, py);
+    }
+    path.close();
+    ctx.addFill(path, color);
 }
 
 swift_draw_reticle :: (ctx: *RenderContext, board_origin: Point, cs: f32, spec: *SwiftFlightSpec, scratch: ?*Path = null) {
@@ -2319,16 +2328,22 @@ private ribbon_hairpin_at :: (pts: []Point, i: i64) -> ?RibbonTurn {
     RibbonTurn{ into = into, out = out }
 }
 
+// Closes the contour whose left rail holds samples c0..=c1 from path point p0. The right rail mirrors the left rail
+// through each sample, and a zero-width tail tip is already the last left-rail point.
+private ribbon_close_contour :: (path: *Path, pts: []Point, c0: i64, c1: i64, p0: i64, segs: i64) {
+    i := if c1 == segs then c1 - 1 else c1;
+    while i >= c0 {
+        l := path.points.items[p0 + i - c0];
+        path.lineTo(2.0 * pts[i].x - l.x, 2.0 * pts[i].y - l.y);
+        i -= 1;
+    }
+    path.close();
+}
+
 SWIFT_RIBBON_BANDS :: 3;
 
-// The half-width of the ribbon at sample i of a trail with `segs` segments.
-private ribbon_half_width :: (w0: f32, i: i64, segs: i64) -> f32 =>
-    0.5 * w0 * (1.0 - (i as f32) / (segs as f32));
-
-// Fills the trail as up to SWIFT_RIBBON_BANDS tapered bands, each in the solid colour and alpha of its midpoint.
-// Each segment of a band fills as one quad across its two samples, and the last one as a triangle to the zero-width
-// tail tip, so each is one convex contour where the rails do not cross. The quads of a looping trail overlap where it
-// crosses itself, and the segments of an exact hairpin take the normals of their own sides of its tip.
+// Fills the trail as up to SWIFT_RIBBON_BANDS tapered fills, each in the solid colour and alpha of its midpoint.
+// The non-zero fill keeps a band solid where a looping or U-turning trail crosses itself.
 swift_draw_tapered_ribbon :: (ctx: *RenderContext, pts: []Point, w0: f32,
                               col_head: Color, col_tail: Color, a0: f32,
                               scratch: ?*Path = null) {
@@ -2344,6 +2359,11 @@ swift_draw_tapered_ribbon :: (ctx: *RenderContext, pts: []Point, w0: f32,
     for k in 0..bands {
         i0 := (segs * k) / bands;
         i1 := (segs * (k + 1)) / bands;
+        b0 := i0;
+        while b0 < i1 and ribbon_segment_short(pts, b0) { b0 += 1; }
+        if b0 == i1 continue;
+        b1 := i1;
+        while b1 > b0 and ribbon_segment_short(pts, b1 - 1) { b1 -= 1; }
         fm := 0.5 * ((i0 + i1) as f32) * inv_nm1;
         col := Color{
             r = clamp_u8(math.lerp(col_head.r as f32, col_tail.r as f32, fm)),
@@ -2352,27 +2372,29 @@ swift_draw_tapered_ribbon :: (ctx: *RenderContext, pts: []Point, w0: f32,
             a = clamp_u8(a0 * (1.0 - fm) * 255.0),
         };
         if col.a == 0 continue;
-        for j in i0..i1 {
-            if ribbon_segment_short(pts, j) continue;
-            n0 := if t := ribbon_hairpin_at(pts, j) { t.out } else { ribbon_normal_at(pts, j) };
-            n1 := if t := ribbon_hairpin_at(pts, j + 1) { t.into } else { ribbon_normal_at(pts, j + 1) };
-            hw0 := ribbon_half_width(w0, j, segs);
-            hw1 := ribbon_half_width(w0, j + 1, segs);
-            a := pts[j];
-            b := pts[j + 1];
-            quad : [4]Point = .[
-                Point{ x = a.x + n0.x * hw0, y = a.y + n0.y * hw0 },
-                Point{ x = b.x + n1.x * hw1, y = b.y + n1.y * hw1 },
-                Point{ x = b.x - n1.x * hw1, y = b.y - n1.y * hw1 },
-                Point{ x = a.x - n0.x * hw0, y = a.y - n0.y * hw0 },
-            ];
-            if j + 1 == segs {
-                tip : [3]Point = .[ quad[0], b, quad[3] ];
-                fill_polygon(ctx, path, tip[..], col);
-            } else {
-                fill_polygon(ctx, path, quad[..], col);
+        path.reset();
+        c0 := b0;
+        p0 : i64 = 0;
+        for i in b0..=b1 {
+            hw := 0.5 * w0 * (1.0 - (i as f32) * inv_nm1);
+            turn := if i > b0 then ribbon_hairpin_at(pts, i) else null;
+            nrm := if t := turn { t.into } else { ribbon_normal_at(pts, i) };
+            x := pts[i].x + nrm.x * hw;
+            y := pts[i].y + nrm.y * hw;
+            if i == c0 then path.moveTo(x, y) else path.lineTo(x, y);
+            if t := turn {
+                if i < b1 {
+                    // One normal at the tip of an exact hairpin crosses the rails of a segment beside it, and the
+                    // crossed part cancels the fill. The contour ends at the tip, and the next one starts there.
+                    ribbon_close_contour(path, pts, c0, i, p0, segs);
+                    c0 = i;
+                    p0 = path.points.len;
+                    path.moveTo(pts[i].x + t.out.x * hw, pts[i].y + t.out.y * hw);
+                }
             }
         }
+        ribbon_close_contour(path, pts, c0, b1, p0, segs);
+        ctx.addFill(path, col);
     }
 }
 

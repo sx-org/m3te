@@ -1,0 +1,138 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/mem.sx";
+@import "modules/gpu/types.sx";
+@import "modules/gpu/api.sx";
+@import "modules/gpu/offscreen_gles3.sx";
+inline if @host.os == .macos {
+    @import "modules/gpu/offscreen_metal.sx";
+}
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/renderer.sx";
+
+offscreen :: scope {
+    // A frame of an offscreen GPU, drawn at the DPI scale of its renderer.
+    GpuFrame :: interface {
+        renderer :: (self: *Self) -> *UIRenderer;
+        gpu :: (self: *Self) -> GPU;
+        // Draws `tree` into the frame and reads it back, top row first.
+        draw :: (self: *Self, tree: *RenderTree) -> ?[]u8;
+    }
+
+    Gles3Frame :: struct {
+        host: Gles3Offscreen = .{};
+        ui: UIRenderer = .{};
+        w: i32 = 0;
+        h: i32 = 0;
+
+        open :: (self: *Gles3Frame, eglPath: string, w: i32, h: i32, dpi: f32) -> bool {
+            self.w = w;
+            self.h = h;
+            if !self.host.open(eglPath, w, h) return false;
+            self.ui.gpu = self.host.gpu as GPU;
+            self.ui.init();
+            self.ui.dpiScale = dpi;
+            self.ui.makeGles3Shaders()
+        }
+    }
+
+    impl GpuFrame for Gles3Frame {
+        renderer :: (self: *Gles3Frame) -> *UIRenderer => *self.ui;
+        gpu :: (self: *Gles3Frame) -> GPU => self.host.gpu as GPU;
+        draw :: (self: *Gles3Frame, tree: *RenderTree) -> ?[]u8 {
+            if !self.host.gpu.beginFrame(ClearColor.black()) return null;
+            k := self.ui.dpiScale;
+            self.ui.begin(self.w as f32 / k, self.h as f32 / k, 0);
+            self.ui.process(tree);
+            self.ui.flush();
+            self.host.gpu.endFrame(0.0);
+            self.host.gpu.readOffscreen()
+        }
+    }
+
+    // The offscreen frames of `w` × `h` pixels at `dpi` pixels a point that
+    // this host draws: Metal on macOS, and GLES3 where the Android SDK
+    // holds ANGLE.
+    frames :: (w: i32, h: i32, dpi: f32) -> List(GpuFrame) {
+        out : List(GpuFrame) = .{};
+        inline if @host.os == .macos {
+            surface := context.allocator.make(MetalOffscreen{});
+            if surface.open(w, h) {
+                surface.renderer.dpiScale = dpi;
+                out.append(context.allocator.make(MetalFrame{ surface = surface }) as GpuFrame);
+            }
+        }
+        if egl := angleEglPath() {
+            gles3 := context.allocator.make(Gles3Frame{});
+            if gles3.open(egl, w, h, dpi) { out.append(gles3 as GpuFrame); }
+        }
+        out
+    }
+
+    // The largest step of one colour channel between the frames `a` and
+    // `b`. Alpha is left out: on Metal an `.alpha` draw blends alpha as
+    // a·a + dst·(1−a), so the alpha of a live frame falls under each
+    // translucent draw, and the screen does not show it.
+    max_colour_step :: (a: []u8, b: []u8) -> i64 {
+        worst : i64 = 0;
+        for i in 0..a.len {
+            if i % 4 == 3 continue;
+            worst = math.max(worst, math.abs((a[i] as i64) - (b[i] as i64)));
+        }
+        worst
+    }
+
+    // The largest step of one colour channel of `b` out of the range that
+    // channel spans in `a` over the pixel and its 8 neighbours, in frames
+    // `w` pixels wide. A scene that `b` draws up to a pixel off from `a`
+    // keeps each pixel in that range.
+    max_colour_step_off_neighbours :: (a: []u8, b: []u8, w: i64) -> i64 {
+        h := a.len / (w * 4);
+        worst : i64 = 0;
+        for y in 0..h {
+            for x in 0..w {
+                for ch in 0..3 {
+                    lo : i64 = 255;
+                    hi : i64 = 0;
+                    for dy in -1..2 {
+                        for dx in -1..2 {
+                            nx := math.clamp(x + dx, 0, w - 1);
+                            ny := math.clamp(y + dy, 0, h - 1);
+                            v := a[(ny * w + nx) * 4 + ch] as i64;
+                            lo = math.min(lo, v);
+                            hi = math.max(hi, v);
+                        }
+                    }
+                    v := b[(y * w + x) * 4 + ch] as i64;
+                    worst = math.max(worst, math.max(v - hi, lo - v));
+                }
+            }
+        }
+        worst
+    }
+}
+
+inline if @host.os == .macos {
+    MetalFrame :: struct {
+        surface: *MetalOffscreen;
+    }
+
+    impl offscreen.GpuFrame for MetalFrame {
+        renderer :: (self: *MetalFrame) -> *UIRenderer => *self.surface.renderer;
+        gpu :: (self: *MetalFrame) -> GPU => self.surface.gpu as GPU;
+        draw :: (self: *MetalFrame, tree: *RenderTree) -> ?[]u8 {
+            o := self.surface;
+            if !o.gpu.beginFrame(ClearColor.black()) return null;
+            k := o.renderer.dpiScale;
+            o.renderer.begin(o.w as f32 / k, o.h as f32 / k, o.font.textureId());
+            o.renderer.process(tree);
+            o.font.uploadAtlasToGpu();
+            o.renderer.flush();
+            o.gpu.endFrame(0.0);
+            px := mem.alloc(context.allocator, u8, (o.w as i64) * (o.h as i64) * 4);
+            if !o.gpu.readOffscreen(px.ptr) return null;
+            px
+        }
+    }
+}

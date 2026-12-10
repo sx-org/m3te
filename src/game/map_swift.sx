@@ -3594,46 +3594,78 @@ private draw_feather_motes :: (rc: *RenderContext, sw: *MapSwift, input: *MapSwi
     }
 }
 
-private RenderWorldBird :: struct {
+RenderWorldBird :: struct {
     is_pioneer: bool = false;
     level_idx: i64 = 0;
     slot_idx: i64 = 0;
     scale_mul: f32 = 1.0;
     pm: ProjectedMember = .{};
-    sort_y: f32 = 0.0;
+    // The flat map x of the bird's ground point.
+    ground_x: f32 = 0.0;
+    // The level index of the medallion that the bird stands over.
+    perch: ?i64 = null;
+    // The flat map y that the bird stands over: its ground point, or the node of its perch.
+    ground_y: f32 = 0.0;
     sort_z: f32 = 0.0;
     crest_glint: f32 = 0.0;
     wing_phase: f32 = 0.0;
 }
 
-// 3-Pass Coalesced 46-Sparrow World Renderer:
-//   Pass 1: 2D pre-shadows, Pioneer ribbons, and Pioneer amber contour
-//   Pass 2: 3D GPU-skinned birds via inline rc.setBonePalette chunks
-//   Pass 3: 2D post-overlays (Pioneer white rim chrome, slot-2 gold crest sparkles, feather motes)
-map_swift_draw :: (
-    rc: *RenderContext,
+// The flock members on screen in one frame: the Black Pioneer and the level star-sparrows,
+// sorted back to front by their ground point, each with its bones, tints and projection.
+MapSwiftBirds :: struct {
+    vis: [MAP_WORLD_SPARROW_MAX]RenderWorldBird = ---;
+    chunks: [MAP_WORLD_SPARROW_MAX]SwiftChunkBird = ---;
+    count: i64 = 0;
+    pioneer: ?i64 = null;
+    pioneer_lm: SwiftLandmarks = .{};
+    pioneer_flying: bool = false;
+
+    // The flat map y that bird `i` stands over.
+    ground_y :: (self: *MapSwiftBirds, i: i64) -> f32 => self.vis[i].ground_y;
+
+    // The level index of the medallion that bird `i` stands over.
+    perch :: (self: *MapSwiftBirds, i: i64) -> ?i64 => self.vis[i].perch;
+}
+
+// A bird whose ground point lies within this share of a medallion's radius stands over it.
+MAP_SWIFT_PERCH_R :f32: 1.25;
+
+// The frontmost medallion whose disc the flat ground point `g` lies over, as a level index.
+private map_swift_perch :: (input: *MapSwiftInput, g: Point) -> ?i64 {
+    out : ?i64 = null;
+    for lv in 0..LEVEL_COUNT {
+        c := input.node_pts[lv].add(input.med_offsets[lv]);
+        if math.hypot(g.x - c.x, g.y - c.y) > MAP_SWIFT_PERCH_R * input.node_radii[lv] continue;
+        if o := out {
+            if input.node_pts[lv].y <= input.node_pts[o].y continue;
+        }
+        out = lv;
+    }
+    out
+}
+
+// Collects the flock members on screen into `out`. Its bird `i` draws with map_swift_draw_birds.
+map_swift_collect :: (
+    out: *MapSwiftBirds,
     input: *MapSwiftInput,
     frame: *MapSwiftFrame,
     view_w: f32,
     view_h: f32,
     mask_box: Frame,
-    fold_shift: Point,
-    bank: ?*SwiftMeshBank,
     palette: ?*[GPU_MAX_BONES]BoneMatrix,
-    gpu_ready: bool,
-    map_live_out: ?*bool,
-    annotate: bool = false,
     swift: ?*MapSwift = null,
     cam: ?*MapCamera = null,
     light: ?*MapSceneLight = null,
     skip_mask: u32 = 0,
 ) {
-    _ = annotate;
     s := math.max(0.1 as f32, input.scale_s);
     cs := MAP_SWIFT_CELL_S * s;
     vw := math.max(1.0 as f32, view_w);
     vh := math.max(1.0 as f32, view_h);
     cull_pad := 130.0 * s;
+    out.count = 0;
+    out.pioneer = null;
 
     vis : [MAP_WORLD_SPARROW_MAX]RenderWorldBird = ---;
     vis_n : i64 = 0;
@@ -3678,7 +3710,8 @@ map_swift_draw :: (
                         is_pioneer = true,
                         scale_mul = 1.0,
                         pm = pm,
-                        sort_y = pm.cs_eff * pm.pose.gy,
+                        ground_x = cs * p_pose.gx,
+                        ground_y = cs * p_pose.gy,
                         sort_z = pm.pose.z,
                         crest_glint = p_glint,
                         wing_phase = p_wph,
@@ -3741,7 +3774,8 @@ map_swift_draw :: (
                     slot_idx = sl,
                     scale_mul = MAP_LEVEL_SCALES[sl],
                     pm = pm,
-                    sort_y = pm.cs_eff * pm.pose.gy,
+                    ground_x = cs * pose.gx,
+                    ground_y = cs * pose.gy,
                     sort_z = pm.pose.z,
                     crest_glint = glint,
                 };
@@ -3754,18 +3788,24 @@ map_swift_draw :: (
         if sw := swift { sw.last_bird_valid = false; }
         return;
     }
+    for i in 0..vis_n {
+        if p := map_swift_perch(input, Point{ x = vis[i].ground_x, y = vis[i].ground_y }) {
+            vis[i].perch = p;
+            vis[i].ground_y = input.node_pts[p].y;
+        }
+    }
 
-    // 3. Strict weak-order index sort (smaller sort_y or lower z behind; closer/higher in front).
+    // 3. Strict weak-order index sort (a smaller ground y or a lower z behind; closer/higher in front).
     order : [MAP_WORLD_SPARROW_MAX]i64 = ---;
     for i in 0..vis_n { order[i] = i; }
     for i in 1..vis_n {
         ki := order[i];
-        ky := vis[ki].sort_y;
+        ky := vis[ki].ground_y;
         kz := vis[ki].sort_z;
         j := i - 1;
         while j >= 0 {
             oj := order[j];
-            if vis[oj].sort_y > ky or (vis[oj].sort_y == ky and vis[oj].sort_z > kz) {
+            if vis[oj].ground_y > ky or (vis[oj].ground_y == ky and vis[oj].sort_z > kz) {
                 order[j + 1] = oj;
                 j -= 1;
             } else {
@@ -3776,7 +3816,8 @@ map_swift_draw :: (
     }
 
     // 4. Prepare bones, disjoint global rank depth slabs, and cached per-level tints.
-    chunks : [MAP_WORLD_SPARROW_MAX]SwiftChunkBird = ---;
+    for i in 0..vis_n { out.vis[i] = vis[order[i]]; }
+    out.count = vis_n;
     lv_tints_base : [LEVEL_COUNT][SWIFT_MAT_COUNT]Color = ---;
     lv_tints_gold : [LEVEL_COUNT][SWIFT_MAT_COUNT]Color = ---;
     lv_has_base : [LEVEL_COUNT]bool = .[ false, false, false, false, false, false, false, false, false, false, false, false, false, false, false ];
@@ -3785,24 +3826,24 @@ map_swift_draw :: (
     pioneer_idx : ?i64 = null;
     pioneer_lm := SwiftLandmarks{};
     for i in 0..vis_n {
-        rb : *RenderWorldBird = *vis[order[i]];
+        rb : *RenderWorldBird = *out.vis[i];
         pp := swift_proj_params_ranked(Point.zero(), rb.pm.cs_eff, vw, vh, *rb.pm.pose, rb.scale_mul, i, vis_n);
         pp.ax += rb.pm.par_x;
         if sw := swift {
             cache := if rb.is_pioneer then *sw.pioneer_bone_cache else *sw.level_bone_caches[rb.level_idx][rb.slot_idx];
-            cache.fill(*rb.pm.pose, *chunks[i].bones, true);
+            cache.fill(*rb.pm.pose, *out.chunks[i].bones, true);
         } else {
-            swift_fill_bones_local(*rb.pm.pose, *chunks[i].bones, true);
+            swift_fill_bones_local(*rb.pm.pose, *out.chunks[i].bones, true);
         }
-        chunks[i].proj = pp;
+        out.chunks[i].proj = pp;
         if rb.is_pioneer {
-            chunks[i].tints = lit_pioneer_tints(rb.wing_phase, light);
+            out.chunks[i].tints = lit_pioneer_tints(rb.wing_phase, light);
             pioneer_idx = i;
-            pioneer_lm = swift_compute_landmarks(chunks[i].bones[0..SWIFT_BONES_PER_BIRD], pp);
+            pioneer_lm = swift_compute_landmarks(out.chunks[i].bones[0..SWIFT_BONES_PER_BIRD], pp);
             if pal := palette {
                 base_b := SWIFT_MAP_SLOT * SWIFT_BONES_PER_BIRD;
                 for bi in 0..SWIFT_BONES_PER_BIRD {
-                    pal.*[base_b + bi] = chunks[i].bones[bi];
+                    pal.*[base_b + bi] = out.chunks[i].bones[bi];
                 }
             }
             if sw := swift {
@@ -3816,24 +3857,22 @@ map_swift_draw :: (
                     lv_tints_gold[lvi] = lit_level_sparrow_tints(lvi + 1, 2, light);
                     lv_has_gold[lvi] = true;
                 }
-                chunks[i].tints = lv_tints_gold[lvi];
+                out.chunks[i].tints = lv_tints_gold[lvi];
             } else {
                 if !lv_has_base[lvi] {
                     lv_tints_base[lvi] = lit_level_sparrow_tints(lvi + 1, 0, light);
                     lv_has_base[lvi] = true;
                 }
-                chunks[i].tints = lv_tints_base[lvi];
+                out.chunks[i].tints = lv_tints_base[lvi];
             }
         }
     }
     if pioneer_idx == null {
         if sw := swift { sw.last_bird_valid = false; }
     }
+    out.pioneer = pioneer_idx;
+    out.pioneer_lm = pioneer_lm;
 
-    scratch := Path.init();
-    defer scratch.deinit();
-
-    // PASS 1: 2D Pre-Shadows, Pioneer trail ribbon, and Pioneer amber contour.
     pioneer_flying := true;
     if sw := swift {
         if sw.sim_initialized and (sw.pioneer.state == .perched or sw.pioneer.state == .migrate_gem_rest) {
@@ -3841,22 +3880,52 @@ map_swift_draw :: (
         }
     }
     if input.reduce_motion { pioneer_flying = false; }
-    for i in 0..vis_n {
-        rb : *RenderWorldBird = *vis[order[i]];
+    out.pioneer_flying = pioneer_flying;
+}
+
+// Draws birds `from` up to `to` of `birds` in 3 passes:
+//   Pass 1: 2D pre-shadows, Pioneer ribbons, and Pioneer amber contour
+//   Pass 2: 3D GPU-skinned birds via inline rc.setBonePalette chunks
+//   Pass 3: 2D post-overlays (Pioneer white rim chrome, slot-2 gold crest sparkles)
+map_swift_draw_birds :: (
+    rc: *RenderContext,
+    birds: *MapSwiftBirds,
+    from: i64,
+    to: i64,
+    input: *MapSwiftInput,
+    fold_shift: Point,
+    bank: ?*SwiftMeshBank,
+    gpu_ready: bool,
+    map_live_out: ?*bool,
+    swift: ?*MapSwift = null,
+    cam: ?*MapCamera = null,
+    light: ?*MapSceneLight = null,
+) {
+    if to <= from return;
+    s := math.max(0.1 as f32, input.scale_s);
+    cs := MAP_SWIFT_CELL_S * s;
+    pioneer_lm := birds.pioneer_lm;
+
+    scratch := Path.init();
+    defer scratch.deinit();
+
+    // PASS 1: 2D Pre-Shadows, Pioneer trail ribbon, and Pioneer amber contour.
+    for i in from..to {
+        rb : *RenderWorldBird = *birds.vis[i];
         if rb.is_pioneer {
             sh_style := SWIFT_SHADOW_MAP;
             ground_prox := 1.0 - smoothstep(0.04, 0.35, rb.pm.pose.z);
             sh_style.alpha = math.clamp(SWIFT_SHADOW_MAP.alpha * (1.0 + 0.38 * ground_prox), 0.0 as f32, 0.85 as f32);
             swift_draw_shadow_from_bones(rc, Point.zero(), rb.pm.cs_eff, *rb.pm.pose,
-                chunks[i].bones[0..SWIFT_BONES_PER_BIRD], rb.scale_mul, null, sh_style, fold_shift, *scratch);
-            pp := chunks[i].proj;
+                birds.chunks[i].bones[0..SWIFT_BONES_PER_BIRD], rb.scale_mul, null, sh_style, fold_shift, *scratch);
+            pp := birds.chunks[i].proj;
             if sw := swift {
                 draw_pioneer_ribbons(rc, sw, input, cs, Point{ x = pp.ax, y = pp.ay }, cam, *scratch);
             }
             ar := pp.sc * 0.95;
             rc.addRoundedRect(Frame.make(pp.ax - ar, pp.ay - ar * 0.85, ar * 2.0, ar * 1.7),
                 Color.rgba(0xFF, 0xB8, 0x52, 26), ar);
-            if pioneer_flying {
+            if birds.pioneer_flying {
                 swift_draw_contour(rc, *pioneer_lm, Color.rgba(0xFF, 0xB3, 0x47, 130), 1.6 * s * rb.pm.cam_k, *scratch);
             }
         } else {
@@ -3877,32 +3946,38 @@ map_swift_draw :: (
         use_gpu := gpu_ready and mesh_bank.uploaded;
         key_dir := math.Vec3{ x = 0.42, y = 0.55, z = 0.72 };
         if l := light { key_dir = l.key_dir; }
-        swift_draw_chunked_birds(rc, mesh_bank, chunks[0..vis_n], use_gpu, key_dir);
+        swift_draw_chunked_birds(rc, mesh_bank, birds.chunks[from..to], use_gpu, key_dir);
         if use_gpu {
             if ml := map_live_out { ml.* = true; }
         }
     }
 
-    // PASS 3: 2D Post-Overlays (feather motes, Pioneer white rim chrome, slot-2 gold crest sparkles).
-    if sw := swift {
-        draw_feather_motes(rc, sw, input, s, cam, *scratch);
-    }
-    if pi := pioneer_idx {
-        rb : *RenderWorldBird = *vis[order[pi]];
-        swift_draw_chrome(rc, rb.pm.cs_eff, *pioneer_lm, .standard, 0.55, false, *scratch);
-        if rb.crest_glint > 0.01 {
-            swift_draw_star_glint(rc, pioneer_lm.crest_tip.x, pioneer_lm.crest_tip.y,
-                5.0 * s * rb.pm.cam_k * rb.crest_glint,
-                Color.rgba(255, 232, 170, clamp_u8(245.0 * rb.crest_glint)), input.clock * 3.0, *scratch);
+    // PASS 3: 2D Post-Overlays (Pioneer white rim chrome, slot-2 gold crest sparkles).
+    if pi := birds.pioneer {
+        if pi >= from and pi < to {
+            rb : *RenderWorldBird = *birds.vis[pi];
+            swift_draw_chrome(rc, rb.pm.cs_eff, *pioneer_lm, .standard, 0.55, false, *scratch);
+            if rb.crest_glint > 0.01 {
+                swift_draw_star_glint(rc, pioneer_lm.crest_tip.x, pioneer_lm.crest_tip.y,
+                    5.0 * s * rb.pm.cam_k * rb.crest_glint,
+                    Color.rgba(255, 232, 170, clamp_u8(245.0 * rb.crest_glint)), input.clock * 3.0, *scratch);
+            }
         }
     }
-    for i in 0..vis_n {
-        rb : *RenderWorldBird = *vis[order[i]];
+    for i in from..to {
+        rb : *RenderWorldBird = *birds.vis[i];
         if !rb.is_pioneer and rb.crest_glint > 0.08 {
-            tip := swift_crest_tip(chunks[i].bones[0..SWIFT_BONES_PER_BIRD], chunks[i].proj);
+            tip := swift_crest_tip(birds.chunks[i].bones[0..SWIFT_BONES_PER_BIRD], birds.chunks[i].proj);
             swift_draw_star_glint(rc, tip.x, tip.y,
                 3.6 * s * rb.pm.cam_k * rb.crest_glint,
                 Color.rgba(255, 245, 198, clamp_u8(220.0 * rb.crest_glint)), input.clock * 2.8 + (rb.level_idx as f32), *scratch);
         }
     }
+}
+
+// Draws the feather motes that the flock sheds.
+map_swift_draw_motes :: (rc: *RenderContext, input: *MapSwiftInput, swift: *MapSwift, cam: ?*MapCamera = null) {
+    scratch := Path.init();
+    defer scratch.deinit();
+    draw_feather_motes(rc, swift, input, math.max(0.1 as f32, input.scale_s), cam, *scratch);
 }

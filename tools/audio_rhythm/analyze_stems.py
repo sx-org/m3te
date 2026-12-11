@@ -70,6 +70,7 @@ DP_TIGHTNESS = 100.0
 REFINE_SPAN = 96
 REFINE_REACH = 1200
 REFINE_MIN_RATIO = 2.0
+RHYTHMIC_RMS_RATIO = 0.05
 CHROMA_WIN = 4096
 CHROMA_HOP = 2048
 ENVELOPE_RANGE_DB = 36.0
@@ -170,8 +171,12 @@ def read_wav(path: Path) -> tuple[np.ndarray, int]:
     return x, rate
 
 
-def stem_role(path: Path) -> str:
+def stem_role(path: Path, stage_name: str | None = None) -> str:
     name = path.stem.lower()
+    if stage_name is not None:
+        stripped = name.lstrip("0123456789 _-.")
+        if stripped == stage_name.lower():
+            return "mix"
     for role, keywords in STEM_ROLES:
         if any(k in name for k in keywords):
             return role
@@ -199,7 +204,7 @@ def load_stage(folder: Path) -> StageStems:
         x, rate = read_wav(path)
         if rate != RATE:
             raise StemError(f"{path}: {rate} Hz, the stems must be {RATE} Hz")
-        stems.append((stem_role(path), x))
+        stems.append((stem_role(path, folder.name), x))
     if not stems:
         raise StemError(f"{folder}: no WAV stems")
     length = max(len(x) for _, x in stems)
@@ -463,7 +468,7 @@ def analyze_stage(name: str, stems: StageStems) -> RhythmTrack:
     length = stems.length
     drums = stems.group(PULSE_ROLES)
     mix_rms = math.sqrt(float(np.mean(stems.mix ** 2)))
-    rhythmic = drums is not None and math.sqrt(float(np.mean(drums ** 2))) > 1e-3 * mix_rms
+    rhythmic = drums is not None and math.sqrt(float(np.mean(drums ** 2))) > RHYTHMIC_RMS_RATIO * mix_rms
     if rhythmic:
         source = stems.group(PULSE_ROLES + ("bass",))
         beat_source = "drums, percussion and bass"

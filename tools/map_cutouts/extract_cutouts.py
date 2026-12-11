@@ -63,12 +63,12 @@ LANDMARKS: list[LandmarkDef] = [
     # --- Zone 5: Star Summit ---
     # Erased from clean ground and omitted from the cutout atlas; replaced at runtime by the 3D Star Summit Shrine.
     LandmarkDef(
-        "summit_temple", "star_summit", (1216, 2, 1474, 256), 232, 0.000, "C", "summit_temple",
+        "summit_temple", "sky_rapids", (1216, 2, 1474, 256), 232, 0.000, "C", "summit_temple",
         50, 1.20, 1.08, fill_holes=True,
     ),
     # Full unchopped left crystal bouquet spanning x=896..1102
     LandmarkDef(
-        "summit_crystal_l", "star_summit", (892, 578, 1106, 862), 846, 0.000, "L", "poly",
+        "summit_crystal_l", "sky_rapids", (892, 578, 1106, 862), 846, 0.000, "L", "poly",
         45, 0.65, 1.15,
         poly=[
             (1040, 584), (1060, 645), (1044, 742), (1066, 724), (1098, 708), (1098, 754),
@@ -79,7 +79,7 @@ LANDMARKS: list[LandmarkDef] = [
     ),
     # Full unchopped right crystal cluster spanning x=1580..1765 (bottom smoothly feathered into ruby cliff rock!)
     LandmarkDef(
-        "summit_crystal_r", "star_summit", (1576, 598, 1772, 902), 886, 0.000, "R", "poly",
+        "summit_crystal_r", "sky_rapids", (1576, 598, 1772, 902), 886, 0.000, "R", "poly",
         45, 0.65, 1.15,
         poly=[
             (1646, 604), (1688, 650), (1708, 744), (1718, 722), (1736, 710), (1746, 748),
@@ -90,24 +90,24 @@ LANDMARKS: list[LandmarkDef] = [
     ),
     # Soft feathered inner golden cloud crests framing the starry lavender sky.
     LandmarkDef(
-        "summit_cloud_l", "star_summit", _sbox(0, 260, 232, 576), 548, 0.014, "L", "summit_cloud",
+        "summit_cloud_l", "sky_rapids", _sbox(0, 260, 232, 576), 548, 0.014, "L", "summit_cloud",
         15, 1.80, 0.85,
     ),
     LandmarkDef(
-        "summit_cloud_r", "star_summit", _sbox(544, 270, 768, 594), 564, 0.014, "R", "summit_cloud",
+        "summit_cloud_r", "sky_rapids", _sbox(544, 270, 768, 594), 564, 0.014, "R", "summit_cloud",
         15, 1.80, 0.85,
     ),
     # Wing Star Summit crystals
     LandmarkDef(
-        "wing_summit_crystal_fl", "star_summit", (42, 606, 224, 822), 808, 0.000, "L", "summit_wing_crystal",
+        "wing_summit_crystal_fl", "sky_rapids", (42, 606, 224, 822), 808, 0.000, "L", "summit_wing_crystal",
         45, 0.65, 1.15, fill_holes=True,
     ),
     LandmarkDef(
-        "wing_summit_crystal_ml", "star_summit", (264, 646, 348, 754), 744, 0.000, "L", "summit_wing_crystal",
+        "wing_summit_crystal_ml", "sky_rapids", (264, 646, 348, 754), 744, 0.000, "L", "summit_wing_crystal",
         40, 0.60, 1.08, fill_holes=True,
     ),
     LandmarkDef(
-        "wing_summit_crystal_mr", "star_summit", (1724, 486, 1894, 704), 686, 0.000, "R", "poly",
+        "wing_summit_crystal_mr", "sky_rapids", (1724, 486, 1894, 704), 686, 0.000, "R", "poly",
         42, 0.65, 1.15,
         poly=[
             (1766, 490), (1792, 526), (1790, 646), (1822, 578), (1856, 558), (1860, 594),
@@ -116,13 +116,13 @@ LANDMARKS: list[LandmarkDef] = [
         ],
     ),
     LandmarkDef(
-        "wing_summit_crystal_fr", "star_summit", (2460, 456, 2624, 668), 656, 0.000, "R", "summit_wing_crystal",
+        "wing_summit_crystal_fr", "sky_rapids", (2460, 456, 2624, 668), 656, 0.000, "R", "summit_wing_crystal",
         45, 0.65, 1.15, fill_holes=True,
     ),
 
     # --- Zone 4: Ruby Cliffs ---
     LandmarkDef(
-        "ruby_crystal_top_l", "ruby_cliffs", _sbox(192, 896, 246, 954), 948, 0.000, "L", "poly",
+        "ruby_crystal_top_l", "autumn_terraces", _sbox(192, 896, 246, 954), 948, 0.000, "L", "poly",
         40, 0.60, 1.08,
         poly=_spoly([
             (204, 900), (218, 916), (222, 932), (232, 924), (242, 936),
@@ -130,7 +130,7 @@ LANDMARKS: list[LandmarkDef] = [
         ]),
     ),
     LandmarkDef(
-        "ruby_crystal_amber_l", "ruby_cliffs", _sbox(142, 1006, 224, 1142), 1134, 0.000, "L", "poly",
+        "ruby_crystal_amber_l", "autumn_terraces", _sbox(142, 1006, 224, 1142), 1134, 0.000, "L", "poly",
         45, 0.65, 1.14,
         poly=_spoly([
             (164, 1012), (186, 1040), (188, 1084), (206, 1068), (210, 1096),
@@ -139,7 +139,7 @@ LANDMARKS: list[LandmarkDef] = [
         ]),
     ),
     LandmarkDef(
-        "ruby_crystal_r1", "ruby_cliffs", _sbox(534, 1292, 588, 1348), 1342, 0.000, "R", "poly",
+        "ruby_crystal_r1", "autumn_terraces", _sbox(534, 1292, 588, 1348), 1342, 0.000, "R", "poly",
         40, 0.60, 1.08,
         poly=_spoly([
             (572, 1296), (582, 1316), (570, 1342), (550, 1344),
@@ -147,7 +147,7 @@ LANDMARKS: list[LandmarkDef] = [
         ]),
     ),
     LandmarkDef(
-        "ruby_crystal_r2", "ruby_cliffs", _sbox(476, 1380, 526, 1432), 1426, 0.000, "R", "poly",
+        "ruby_crystal_r2", "autumn_terraces", _sbox(476, 1380, 526, 1432), 1426, 0.000, "R", "poly",
         40, 0.60, 1.08,
         poly=_spoly([
             (512, 1384), (522, 1404), (512, 1426), (492, 1426),
@@ -155,7 +155,7 @@ LANDMARKS: list[LandmarkDef] = [
         ]),
     ),
     LandmarkDef(
-        "ruby_arch_l", "ruby_cliffs", _sbox(32, 1262, 224, 1458), 1446, 0.000, "L", "poly",
+        "ruby_arch_l", "autumn_terraces", _sbox(32, 1262, 224, 1458), 1446, 0.000, "L", "poly",
         55, 0.65, 1.22,
         poly=_spoly([
             (126, 1268), (160, 1300), (184, 1328), (184, 1376), (204, 1358),
@@ -168,43 +168,43 @@ LANDMARKS: list[LandmarkDef] = [
     ),
     # Wing Ruby Cliffs crystals
     LandmarkDef(
-        "wing_ruby_amber_ml", "ruby_cliffs", (568, 1160, 680, 1280), 1270, 0.000, "L", "ruby_wing_amber",
+        "wing_ruby_amber_ml", "autumn_terraces", (568, 1160, 680, 1280), 1270, 0.000, "L", "ruby_wing_amber",
         45, 0.65, 1.14, fill_holes=True,
     ),
     LandmarkDef(
-        "wing_ruby_magenta_ml", "ruby_cliffs", (690, 1054, 766, 1126), 1120, 0.000, "L", "ruby_wing_magenta",
+        "wing_ruby_magenta_ml", "autumn_terraces", (690, 1054, 766, 1126), 1120, 0.000, "L", "ruby_wing_magenta",
         45, 0.60, 1.10, fill_holes=True,
     ),
     LandmarkDef(
-        "wing_ruby_creek_r", "ruby_cliffs", (1758, 1276, 1848, 1352), 1344, 0.000, "R", "ruby_wing_magenta",
+        "wing_ruby_creek_r", "autumn_terraces", (1758, 1276, 1848, 1352), 1344, 0.000, "R", "ruby_wing_magenta",
         45, 0.60, 1.12, fill_holes=True,
     ),
     LandmarkDef(
-        "wing_ruby_cliff_fr", "ruby_cliffs", (2476, 1178, 2600, 1278), 1268, 0.000, "R", "ruby_wing_magenta",
+        "wing_ruby_cliff_fr", "autumn_terraces", (2476, 1178, 2600, 1278), 1268, 0.000, "R", "ruby_wing_magenta",
         45, 0.65, 1.16, fill_holes=True,
     ),
 
     # --- Zone 3: Amethyst Grove ---
     # Split left/right fern bouquets so each individual fern sways organically without empty box gaps!
     LandmarkDef(
-        "amethyst_fern_l", "amethyst_grove", (956, 1668, 1140, 1802), 1792, 0.026, "L", "amethyst_fern_wide",
+        "amethyst_fern_l", "summer_orchard", (956, 1668, 1140, 1802), 1792, 0.026, "L", "amethyst_fern_wide",
         70, 0.70, 1.08, fill_holes=False,
     ),
     LandmarkDef(
-        "wing_amethyst_fern_l2", "amethyst_grove", (740, 1668, 956, 1802), 1792, 0.026, "L", "amethyst_fern_wide",
+        "wing_amethyst_fern_l2", "summer_orchard", (740, 1668, 956, 1802), 1792, 0.026, "L", "amethyst_fern_wide",
         70, 0.70, 1.08, fill_holes=False,
     ),
     LandmarkDef(
-        "amethyst_fern_r", "amethyst_grove", (1568, 1678, 1732, 1806), 1796, 0.026, "R", "amethyst_fern_wide",
+        "amethyst_fern_r", "summer_orchard", (1568, 1678, 1732, 1806), 1796, 0.026, "R", "amethyst_fern_wide",
         70, 0.70, 1.08, fill_holes=False,
     ),
     LandmarkDef(
-        "wing_amethyst_fern_r2", "amethyst_grove", (1742, 1692, 1922, 1808), 1798, 0.026, "R", "amethyst_fern_wide",
+        "wing_amethyst_fern_r2", "summer_orchard", (1742, 1692, 1922, 1808), 1798, 0.026, "R", "amethyst_fern_wide",
         70, 0.70, 1.08, fill_holes=False,
     ),
     # Full unchopped fg amethyst tree L (canopy wraps cleanly to x=924)
     LandmarkDef(
-        "amethyst_tree_fg_l", "amethyst_grove", (920, 1452, 1118, 1742), 1726, 0.020, "L", "poly",
+        "amethyst_tree_fg_l", "summer_orchard", (920, 1452, 1118, 1742), 1726, 0.020, "L", "poly",
         50, 0.65, 1.20,
         poly=[
             (922, 1528), (944, 1524), (962, 1528), (966, 1492), (982, 1466), (1014, 1490),
@@ -220,7 +220,7 @@ LANDMARKS: list[LandmarkDef] = [
     ),
     # Full unchopped fg amethyst tree R (canopy wraps cleanly to x=1760)
     LandmarkDef(
-        "amethyst_tree_fg_r", "amethyst_grove", (1576, 1456, 1764, 1748), 1734, 0.020, "R", "poly",
+        "amethyst_tree_fg_r", "summer_orchard", (1576, 1456, 1764, 1748), 1734, 0.020, "R", "poly",
         50, 0.65, 1.20,
         poly=[
             (1654, 1462), (1694, 1502), (1714, 1490), (1730, 1516), (1750, 1542),
@@ -234,7 +234,7 @@ LANDMARKS: list[LandmarkDef] = [
         ],
     ),
     LandmarkDef(
-        "amethyst_tree_bg_l", "amethyst_grove", _sbox(134, 1462, 252, 1676), 1666, 0.015, "L", "poly",
+        "amethyst_tree_bg_l", "summer_orchard", _sbox(134, 1462, 252, 1676), 1666, 0.015, "L", "poly",
         30, 0.75, 1.08,
         poly=_spoly([
             (186, 1466), (218, 1504), (240, 1490), (246, 1516), (236, 1536),
@@ -245,7 +245,7 @@ LANDMARKS: list[LandmarkDef] = [
         holes=[_spoly([(188, 1588), (202, 1586), (188, 1604)])],
     ),
     LandmarkDef(
-        "amethyst_tree_bg_r", "amethyst_grove", _sbox(530, 1484, 638, 1694), 1684, 0.015, "R", "poly",
+        "amethyst_tree_bg_r", "summer_orchard", _sbox(530, 1484, 638, 1694), 1684, 0.015, "R", "poly",
         30, 0.75, 1.08,
         poly=_spoly([
             (606, 1488), (632, 1510), (632, 1604), (612, 1616), (608, 1688),
@@ -255,7 +255,7 @@ LANDMARKS: list[LandmarkDef] = [
         holes=[_spoly([(594, 1606), (608, 1606), (602, 1622)])],
     ),
     LandmarkDef(
-        "amethyst_crystal_r", "amethyst_grove", _sbox(542, 1762, 648, 1882), 1872, 0.000, "R", "poly",
+        "amethyst_crystal_r", "summer_orchard", _sbox(542, 1762, 648, 1882), 1872, 0.000, "R", "poly",
         70, 0.65, 1.16,
         poly=_spoly([
             (602, 1766), (618, 1794), (614, 1822), (636, 1804), (642, 1824),
@@ -264,12 +264,12 @@ LANDMARKS: list[LandmarkDef] = [
         ]),
     ),
     LandmarkDef(
-        "amethyst_crystal_l", "amethyst_grove", _sbox(38, 1862, 160, 1986), 1974, 0.000, "L", "amethyst_crystal",
+        "amethyst_crystal_l", "summer_orchard", _sbox(38, 1862, 160, 1986), 1974, 0.000, "L", "amethyst_crystal",
         70, 0.65, 1.16, fill_holes=True,
     ),
     # Wing Amethyst Grove trees & crystals
     LandmarkDef(
-        "wing_amethyst_tree_l2", "amethyst_grove", (748, 1452, 922, 1742), 1726, 0.020, "L", "poly",
+        "wing_amethyst_tree_l2", "summer_orchard", (748, 1452, 922, 1742), 1726, 0.020, "L", "poly",
         48, 0.65, 1.20,
         poly=[
             (840, 1458), (874, 1508), (912, 1496), (918, 1542), (918, 1612), (880, 1624),
@@ -279,33 +279,33 @@ LANDMARKS: list[LandmarkDef] = [
         holes=[[(846, 1614), (866, 1614), (854, 1638)]],
     ),
     LandmarkDef(
-        "wing_amethyst_tree_ml", "amethyst_grove", (616, 1462, 756, 1756), 1744, 0.018, "L", "amethyst_wing_tree",
+        "wing_amethyst_tree_ml", "summer_orchard", (616, 1462, 756, 1756), 1744, 0.018, "L", "amethyst_wing_tree",
         38, 0.70, 1.15, fill_holes=True,
     ),
     LandmarkDef(
-        "wing_amethyst_cryst_fl", "amethyst_grove", (480, 1858, 608, 1998), 1984, 0.000, "L", "amethyst_crystal",
+        "wing_amethyst_cryst_fl", "summer_orchard", (480, 1858, 608, 1998), 1984, 0.000, "L", "amethyst_crystal",
         70, 0.65, 1.16, fill_holes=True,
     ),
     LandmarkDef(
-        "wing_amethyst_cryst_l2", "amethyst_grove", (760, 1862, 882, 1986), 1974, 0.000, "L", "amethyst_crystal",
+        "wing_amethyst_cryst_l2", "summer_orchard", (760, 1862, 882, 1986), 1974, 0.000, "L", "amethyst_crystal",
         70, 0.65, 1.16, fill_holes=True,
     ),
     LandmarkDef(
-        "wing_amethyst_tree_fr", "amethyst_grove", (2260, 1460, 2462, 1826), 1812, 0.020, "R", "amethyst_wing_tree",
+        "wing_amethyst_tree_fr", "summer_orchard", (2260, 1460, 2462, 1826), 1812, 0.020, "R", "amethyst_wing_tree",
         48, 0.70, 1.20, fill_holes=True,
     ),
 
     # --- Zone 2: Clover Glade ---
     LandmarkDef(
-        "clover_crystal_top_l", "clover_glade", _sbox(94, 2118, 160, 2206), 2196, 0.000, "L", "emerald_crystal",
+        "clover_crystal_top_l", "sakura_bend", _sbox(94, 2118, 160, 2206), 2196, 0.000, "L", "emerald_crystal",
         65, 0.60, 1.12, fill_holes=True,
     ),
     LandmarkDef(
-        "clover_crystal_r", "clover_glade", _sbox(544, 2138, 652, 2254), 2244, 0.000, "R", "emerald_crystal",
+        "clover_crystal_r", "sakura_bend", _sbox(544, 2138, 652, 2254), 2244, 0.000, "R", "emerald_crystal",
         70, 0.65, 1.18, fill_holes=True,
     ),
     LandmarkDef(
-        "clover_crystal_fg_l", "clover_glade", _sbox(40, 2230, 160, 2358), 2348, 0.000, "L", "poly",
+        "clover_crystal_fg_l", "sakura_bend", _sbox(40, 2230, 160, 2358), 2348, 0.000, "L", "poly",
         70, 0.65, 1.20,
         poly=_spoly([
             (84, 2234), (112, 2262), (120, 2296), (146, 2272), (154, 2294),
@@ -315,7 +315,7 @@ LANDMARKS: list[LandmarkDef] = [
     ),
     # Full complete rounded mossy clover hill spanning both sides of x=960 (soft bottom crease into meadow!)
     LandmarkDef(
-        "clover_hill_l", "clover_glade", (704, 2136, 1216, 2290), 2274, 0.000, "L", "poly",
+        "clover_hill_l", "sakura_bend", (704, 2136, 1216, 2290), 2274, 0.000, "L", "poly",
         40, 0.90, 0.96,
         poly=[
             (960, 2146), (1012, 2144), (1064, 2166), (1100, 2194), (1120, 2220),
@@ -328,7 +328,7 @@ LANDMARKS: list[LandmarkDef] = [
     ),
     # Right mossy clover hills softly feathered into the broad right clover meadow (ZERO sharp vertical/bottom edge!)
     LandmarkDef(
-        "clover_hill_r", "clover_glade", (1516, 2142, 1800, 2298), 2286, 0.000, "R", "poly",
+        "clover_hill_r", "sakura_bend", (1516, 2142, 1800, 2298), 2286, 0.000, "R", "poly",
         40, 0.90, 0.96,
         poly=[
             (1796, 2152), (1730, 2148), (1670, 2150), (1624, 2178), (1602, 2224),
@@ -339,7 +339,7 @@ LANDMARKS: list[LandmarkDef] = [
         feather_bottom_px=24,
     ),
     LandmarkDef(
-        "clover_hill_low_r", "clover_glade", (1534, 2278, 1876, 2418), 2406, 0.000, "R", "poly",
+        "clover_hill_low_r", "sakura_bend", (1534, 2278, 1876, 2418), 2406, 0.000, "R", "poly",
         40, 0.90, 0.96,
         poly=[
             (1872, 2348), (1830, 2306), (1760, 2284), (1678, 2284), (1620, 2306),
@@ -351,34 +351,34 @@ LANDMARKS: list[LandmarkDef] = [
     ),
     # Wing Clover Glade emerald crystals
     LandmarkDef(
-        "wing_clover_cryst_fl", "clover_glade", (88, 2116, 166, 2212), 2202, 0.000, "L", "emerald_crystal",
+        "wing_clover_cryst_fl", "sakura_bend", (88, 2116, 166, 2212), 2202, 0.000, "L", "emerald_crystal",
         65, 0.60, 1.12, fill_holes=True,
     ),
     LandmarkDef(
-        "wing_clover_cryst_ml1", "clover_glade", (234, 2178, 328, 2288), 2278, 0.000, "L", "emerald_crystal",
+        "wing_clover_cryst_ml1", "sakura_bend", (234, 2178, 328, 2288), 2278, 0.000, "L", "emerald_crystal",
         70, 0.65, 1.16, fill_holes=True,
     ),
     LandmarkDef(
-        "wing_clover_cryst_ml2", "clover_glade", (594, 2166, 696, 2270), 2260, 0.000, "L", "emerald_crystal",
+        "wing_clover_cryst_ml2", "sakura_bend", (594, 2166, 696, 2270), 2260, 0.000, "L", "emerald_crystal",
         70, 0.65, 1.16, fill_holes=True,
     ),
     LandmarkDef(
-        "wing_clover_cryst_l_top", "clover_glade", (758, 2118, 826, 2206), 2196, 0.000, "L", "emerald_crystal",
+        "wing_clover_cryst_l_top", "sakura_bend", (758, 2118, 826, 2206), 2196, 0.000, "L", "emerald_crystal",
         65, 0.60, 1.12, fill_holes=True,
     ),
     LandmarkDef(
-        "wing_clover_cryst_fr", "clover_glade", (2484, 2132, 2598, 2266), 2256, 0.000, "R", "emerald_crystal",
+        "wing_clover_cryst_fr", "sakura_bend", (2484, 2132, 2598, 2266), 2256, 0.000, "R", "emerald_crystal",
         70, 0.65, 1.18, fill_holes=True,
     ),
 
     # --- Zone 1: Dewdrop Shore ---
     # Complete unchopped rock islands, full coral clusters, and full crystal spires across x=960 and x=1728!
     LandmarkDef(
-        "dewdrop_rock_u_l", "dewdrop_shore", (748, 2594, 1154, 2750), 2722, 0.000, "L", "dewdrop_rock",
+        "dewdrop_rock_u_l", "winter_gorge", (748, 2594, 1154, 2750), 2722, 0.000, "L", "dewdrop_rock",
         70, 0.80, 1.04, fill_holes=True,
     ),
     LandmarkDef(
-        "dewdrop_rock_u_r", "dewdrop_shore", (1576, 2586, 1796, 2766), 2742, 0.000, "R", "poly",
+        "dewdrop_rock_u_r", "winter_gorge", (1576, 2586, 1796, 2766), 2742, 0.000, "R", "poly",
         70, 0.75, 1.04,
         poly=[
             (1646, 2592), (1672, 2608), (1686, 2650), (1704, 2624), (1716, 2616),
@@ -388,16 +388,16 @@ LANDMARKS: list[LandmarkDef] = [
         ],
     ),
     LandmarkDef(
-        "dewdrop_coral_u_l", "dewdrop_shore", (788, 2480, 1128, 2660), 2642, 0.028, "L", "coral_peach",
+        "dewdrop_coral_u_l", "winter_gorge", (788, 2480, 1128, 2660), 2642, 0.028, "L", "coral_peach",
         50, 0.65, 1.16, fill_holes=False,
     ),
     LandmarkDef(
-        "dewdrop_coral_u_r", "dewdrop_shore", (1570, 2498, 1762, 2662), 2648, 0.028, "R", "coral_lavender",
+        "dewdrop_coral_u_r", "winter_gorge", (1570, 2498, 1762, 2662), 2648, 0.028, "R", "coral_lavender",
         50, 0.65, 1.16, fill_holes=False,
     ),
     # Full upper-left blue crystal (ends naturally at x=948, zero vertical clip!)
     LandmarkDef(
-        "dewdrop_crystal_u_l", "dewdrop_shore", (946, 2386, 1076, 2528), 2514, 0.000, "L", "poly",
+        "dewdrop_crystal_u_l", "winter_gorge", (946, 2386, 1076, 2528), 2514, 0.000, "L", "poly",
         30, 0.65, 1.16,
         poly=[
             (988, 2390), (1018, 2416), (1022, 2464), (1032, 2438), (1054, 2428),
@@ -407,7 +407,7 @@ LANDMARKS: list[LandmarkDef] = [
     ),
     # Companion left crystal on the upper-left island (x=830..960)
     LandmarkDef(
-        "wing_dewdrop_cryst_ul", "dewdrop_shore", (830, 2466, 962, 2616), 2604, 0.000, "L", "poly",
+        "wing_dewdrop_cryst_ul", "winter_gorge", (830, 2466, 962, 2616), 2604, 0.000, "L", "poly",
         30, 0.65, 1.14,
         poly=[
             (880, 2472), (912, 2504), (914, 2544), (946, 2512), (958, 2536), (944, 2594),
@@ -416,7 +416,7 @@ LANDMARKS: list[LandmarkDef] = [
     ),
     # Full upper-right blue crystal (ends naturally at x=1746, zero vertical clip!)
     LandmarkDef(
-        "dewdrop_crystal_u_r", "dewdrop_shore", (1634, 2414, 1748, 2540), 2530, 0.000, "R", "poly",
+        "dewdrop_crystal_u_r", "winter_gorge", (1634, 2414, 1748, 2540), 2530, 0.000, "R", "poly",
         30, 0.65, 1.16,
         poly=[
             (1708, 2418), (1726, 2450), (1742, 2462), (1744, 2488), (1724, 2520),
@@ -426,7 +426,7 @@ LANDMARKS: list[LandmarkDef] = [
     ),
     # Companion turquoise crystal on upper-right island (x=1750..1846)
     LandmarkDef(
-        "wing_dewdrop_cryst_ur", "dewdrop_shore", (1748, 2562, 1848, 2692), 2680, 0.000, "R", "poly",
+        "wing_dewdrop_cryst_ur", "winter_gorge", (1748, 2562, 1848, 2692), 2680, 0.000, "R", "poly",
         35, 0.65, 1.14,
         poly=[
             (1796, 2566), (1818, 2598), (1818, 2634), (1842, 2608), (1844, 2648),
@@ -435,11 +435,11 @@ LANDMARKS: list[LandmarkDef] = [
     ),
     # Lower-left coral & twin crystals (complete across x=960!)
     LandmarkDef(
-        "dewdrop_coral_d_l", "dewdrop_shore", (754, 2824, 1128, 3046), 3032, 0.028, "L", "coral_peach",
+        "dewdrop_coral_d_l", "winter_gorge", (754, 2824, 1128, 3046), 3032, 0.028, "L", "coral_peach",
         50, 0.65, 1.16, fill_holes=False,
     ),
     LandmarkDef(
-        "dewdrop_crystal_d_l", "dewdrop_shore", (946, 2774, 1076, 2916), 2902, 0.000, "L", "poly",
+        "dewdrop_crystal_d_l", "winter_gorge", (946, 2774, 1076, 2916), 2902, 0.000, "L", "poly",
         30, 0.65, 1.16,
         poly=[
             (988, 2776), (1018, 2802), (1022, 2850), (1032, 2826), (1054, 2814),
@@ -449,15 +449,15 @@ LANDMARKS: list[LandmarkDef] = [
     ),
     # Lower-right corals (split into pink-lavender center coral + tall cool-violet wing coral branch!)
     LandmarkDef(
-        "dewdrop_coral_d_r", "dewdrop_shore", (1572, 2890, 1738, 3048), 3036, 0.028, "R", "coral_lavender",
+        "dewdrop_coral_d_r", "winter_gorge", (1572, 2890, 1738, 3048), 3036, 0.028, "R", "coral_lavender",
         50, 0.65, 1.16, fill_holes=False,
     ),
     LandmarkDef(
-        "wing_dewdrop_coral_dr", "dewdrop_shore", (1730, 2748, 1924, 2978), 2966, 0.028, "R", "coral_violet",
+        "wing_dewdrop_coral_dr", "winter_gorge", (1730, 2748, 1924, 2978), 2966, 0.028, "R", "coral_violet",
         50, 0.65, 1.18, fill_holes=False,
     ),
     LandmarkDef(
-        "dewdrop_crystal_d_r", "dewdrop_shore", (1634, 2800, 1738, 2924), 2912, 0.000, "R", "poly",
+        "dewdrop_crystal_d_r", "winter_gorge", (1634, 2800, 1738, 2924), 2912, 0.000, "R", "poly",
         30, 0.65, 1.16,
         poly=[
             (1706, 2802), (1724, 2834), (1732, 2898), (1678, 2916), (1646, 2898),
@@ -467,11 +467,11 @@ LANDMARKS: list[LandmarkDef] = [
     ),
     # Wing Dewdrop Shore outer lagoon islets
     LandmarkDef(
-        "wing_dewdrop_islet_fl", "dewdrop_shore", (560, 2896, 704, 3052), 3038, 0.012, "L", "dewdrop_islet",
+        "wing_dewdrop_islet_fl", "winter_gorge", (560, 2896, 704, 3052), 3038, 0.012, "L", "dewdrop_islet",
         55, 0.70, 1.12, fill_holes=False,
     ),
     LandmarkDef(
-        "wing_dewdrop_islet_fr", "dewdrop_shore", (2352, 2850, 2682, 3080), 3066, 0.016, "R", "dewdrop_islet",
+        "wing_dewdrop_islet_fr", "winter_gorge", (2352, 2850, 2682, 3080), 3066, 0.016, "R", "dewdrop_islet",
         55, 0.70, 1.15, fill_holes=False,
     ),
 ]
@@ -922,7 +922,7 @@ def build_summit_shrine_cloud(
     alpha = np.clip(alpha_f * 238.0, 0, 255).astype(np.uint8)
 
     lm = LandmarkDef(
-        "summit_shrine_cloud", "star_summit", (gx0, gy0, gx1, gy1), base_y, 0.008, "C", "summit_cloud",
+        "summit_shrine_cloud", "sky_rapids", (gx0, gy0, gx1, gy1), base_y, 0.008, "C", "summit_cloud",
         15, 2.20, 0.72,
     )
     return (lm, rgb, alpha, (gx0, gy0, gx1, gy1))

@@ -1,6 +1,7 @@
 @import "modules/std.sx";
 @import "modules/std/math.sx";
 @import "modules/std/process.sx";
+@import "modules/std/strconv.sx";
 @import "src/game/levels.sx";
 @import "src/game/board.sx";
 @import "src/game/bot.sx";
@@ -107,10 +108,109 @@ private run_discovery :: () -> i32 {
     0
 }
 
+private CalStats :: struct {
+    c_wins: i64;
+    e_wins: i64;
+    e_2star_wins: i64;
+    p50: i64;
+    p80: i64;
+}
+
+private cal_stats :: (lv: LevelSpec, lvl_id: i64, scores: *List(i64)) -> CalStats {
+    base_seed := CAL_SEED_SALT ^ lvl_id;
+    scores.clear();
+    out := CalStats{};
+    for g in 0..CALIBRATE_SEEDS {
+        sim := lv;
+        sim.seed = base_seed + g * 997;
+        rc := bot_play_level(sim, .casual, base_seed + 100003 + g * 43, false);
+        if rc.won { out.c_wins += 1; }
+        re := bot_play_level(sim, .expert, base_seed + 200003 + g * 47, false);
+        if re.won {
+            out.e_wins += 1;
+            if re.stars >= 2 { out.e_2star_wins += 1; }
+        }
+        scores.append(re.score);
+    }
+    sort_i64(scores.items);
+    out.p50 = round50(pct_val(scores.items, 50));
+    out.p80 = round50(pct_val(scores.items, 80));
+    out
+}
+
+// Searches the move budget of each level whose casual and expert win rates sit nearest the middle of
+// their bands, then settles t2, t3 and the move bonus on the expert P50 and P80 at that budget.
+private run_tune :: (only: ?i64, scan: bool) -> i32 {
+    scores := List(i64){};
+    defer scores.deinit();
+    for lvl_id in 1..=LEVEL_COUNT {
+        if o := only { if o != lvl_id continue; }
+        lv := level(lvl_id);
+        best_mv : ?i64 = null;
+        best_colors : i64 = lv.colors;
+        best_err : i64 = 0;
+        other := if lv.colors == 5 then 6 else 5;
+        for colors in .[ lv.colors, other ] {
+            if best_mv != null break;
+            for mv in 4..=32 {
+                sim := lv;
+                sim.moves = mv;
+                sim.colors = colors;
+                st := cal_stats(sim, lvl_id, *scores);
+                if scan {
+                    print("   L{} colors={} moves={}: cas={} exp={}\n", lvl_id, colors, mv, st.c_wins, st.e_wins);
+                }
+                ok_cas := 35 * CALIBRATE_SEEDS <= st.c_wins * 100 <= 55 * CALIBRATE_SEEDS;
+                ok_exp := 70 * CALIBRATE_SEEDS <= st.e_wins * 100 <= 85 * CALIBRATE_SEEDS;
+                if !ok_cas or !ok_exp continue;
+                err := math.abs(st.c_wins * 100 - 45 * CALIBRATE_SEEDS) + math.abs(st.e_wins * 100 - 77 * CALIBRATE_SEEDS);
+                if best_mv == null or err < best_err {
+                    best_mv = mv;
+                    best_colors = colors;
+                    best_err = err;
+                }
+            }
+        }
+        mv := best_mv ?? {
+            print("L{}: no move budget fits both win bands\n", lvl_id);
+            continue;
+        };
+        sim := lv;
+        sim.moves = mv;
+        sim.colors = best_colors;
+        st := cal_stats(sim, lvl_id, *scores);
+        for _ in 0..6 {
+            sim.t2 = st.p50;
+            sim.t3 = math.max(st.p50 + 50, st.p80);
+            sim.move_bonus = compute_move_bonus(sim.t2, mv);
+            st = cal_stats(sim, lvl_id, *scores);
+        }
+        print("L{}: colors = {}, moves = {}, t2 = {}, t3 = {}, move_bonus = {} | P50={} P80={} cas={} exp={} exp2*={}\n",
+            lvl_id, sim.colors, mv, sim.t2, sim.t3, sim.move_bonus, st.p50, st.p80, st.c_wins, st.e_wins, st.e_2star_wins);
+    }
+    0
+}
+
 main :: () -> i32 {
     if cal := process.env("M3TE_CALIBRATE") {
         defer context.allocator.free(cal);
         if cal == "1" return run_discovery();
+        if cal == "tune" {
+            only : ?i64 = null;
+            if one := process.env("M3TE_TUNE_LEVEL") {
+                defer context.allocator.free(one);
+                only = strconv.parseInt(i64, one) catch {
+                    print("M3TE_TUNE_LEVEL is not a level number\n");
+                    return 1;
+                };
+            }
+            scan := false;
+            if sc := process.env("M3TE_TUNE_SCAN") {
+                defer context.allocator.free(sc);
+                scan = sc == "1";
+            }
+            return run_tune(only, scan);
+        }
     }
 
     print("Verifying {} levels ({} seeds/level x casual, expert)...\n",

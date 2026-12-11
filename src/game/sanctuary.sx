@@ -1,0 +1,260 @@
+// The Stars stage: the star-pool sanctuary above the Shrine, open once the Guardian falls. It holds no
+// stone, no quest, no HUD and no fail state. 5 constellation wires carry the 250 notes of Fur Elise in
+// score order. A drag along a wire plays each note that the finger passes, so the piece runs at the
+// speed of the finger, and the camera trails the finger. Pioneer and Mate answer each played note in
+// canon, perch on the wire where the player last played, and roost when the player rests.
+
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/ui/types.sx";
+@import "stages.sx";
+@import "stage_tiles.sx";
+@import "map_zoom.sx";
+@import "shrine3d.sx";
+@import "river_sections.sx";
+@import "sparrow_sim.sx";
+
+SANCTUARY_WIRES      :: 5;
+SANCTUARY_WIRE_NOTES :: FUR_ELISE_LEN / SANCTUARY_WIRES;
+
+// The stars of the constellation, normalized on the map like the river stones. Wire `w` runs from star
+// `w` to star `w + 1`.
+SANCTUARY_STARS : [SANCTUARY_WIRES + 1]Point : .[
+    .{ x = 0.22, y = 0.135 },
+    .{ x = 0.36, y = 0.095 },
+    .{ x = 0.50, y = 0.128 },
+    .{ x = 0.64, y = 0.082 },
+    .{ x = 0.78, y = 0.118 },
+    .{ x = 0.62, y = 0.038 },
+];
+
+// A bar of Fur Elise is 6 sixteenths. Pioneer enters one bar after the player, an octave above, and Mate
+// one bar after Pioneer, an octave below.
+SANCTUARY_SIXTEENTH_S :f32: 0.15;
+SANCTUARY_BAR_S       :f32: 6.0 * SANCTUARY_SIXTEENTH_S;
+SANCTUARY_ROOST_S     :f32: 8.0;
+SANCTUARY_CAMERA_TAU  :f32: 0.6;
+SANCTUARY_CANON_MAX   :: 64;
+// A finger within this distance of a wire, in corridor pixels, holds the wire.
+SANCTUARY_HOLD_R      :f32: 36.0;
+// The two birds perch this far apart along the wire, in units of the wire.
+SANCTUARY_PERCH_GAP_U :f32: 0.04;
+
+SanctuaryVoice :: enum {
+    pioneer;
+    mate;
+}
+
+// A note that a bird sings at `at` seconds on the sanctuary clock.
+SanctuaryCanonNote :: struct {
+    voice: SanctuaryVoice;
+    midi: i64;
+    at: f32;
+}
+
+SanctuaryHit :: struct {
+    wire: i64;
+    u: f32;
+}
+
+// The score notes a drag passed, in the order the finger passed them: `first` to `last`, down the
+// score when the finger runs back.
+SanctuaryNotes :: struct {
+    first: i64;
+    last: i64;
+
+    count :: (self: SanctuaryNotes) -> i64 => math.abs(self.last - self.first) + 1;
+
+    at :: (self: SanctuaryNotes, k: i64) -> i64 => if self.last >= self.first then self.first + k else self.first - k;
+}
+
+// The section of the score that wire `w` carries.
+sanctuary_wire_section :: (w: i64) -> RiverSection =>
+    RiverSection{ start = math.clamp(w, 0, SANCTUARY_WIRES - 1) * SANCTUARY_WIRE_NOTES, len = SANCTUARY_WIRE_NOTES };
+
+// The map point at `u` along wire `w`.
+sanctuary_wire_point :: (w: i64, u: f32) -> Point {
+    a := SANCTUARY_STARS[w];
+    b := SANCTUARY_STARS[w + 1];
+    Point{ x = math.lerp(a.x, b.x, u), y = math.lerp(a.y, b.y, u) }
+}
+
+// Where note `i` of wire `w` hangs along the wire, from 0 to 1, by the rhythm of the score.
+sanctuary_note_u :: (w: i64, i: i64) -> f32 => section_note_u(sanctuary_wire_section(w), i);
+
+// The note of wire `w` whose length along the wire holds `u`, from 0.
+sanctuary_note_at :: (w: i64, u: f32) -> i64 {
+    sec := sanctuary_wire_section(w);
+    for i in 1..sec.len {
+        mid_prev := section_note_u(sec, i - 1);
+        mid := section_note_u(sec, i);
+        if u < 0.5 * (mid_prev + mid) return i - 1;
+    }
+    sec.len - 1
+}
+
+// The point of wire `w` nearest the map point `p`, measured in corridor pixels.
+private wire_project :: (w: i64, p: Point) -> SanctuaryHit {
+    a := map_corridor_px(SANCTUARY_STARS[w]);
+    d := map_corridor_px(SANCTUARY_STARS[w + 1]).sub(a);
+    q := map_corridor_px(p).sub(a);
+    u := math.clamp((q.x * d.x + q.y * d.y) / (d.x * d.x + d.y * d.y), 0.0, 1.0);
+    SanctuaryHit{ wire = w, u = u }
+}
+
+// The wire under the map point `p`, the nearest one when two are near.
+sanctuary_wire_hit :: (p: Point) -> ?SanctuaryHit {
+    best : ?SanctuaryHit = null;
+    best_d : f32 = SANCTUARY_HOLD_R;
+    for w in 0..SANCTUARY_WIRES {
+        h := wire_project(w, p);
+        d := map_corridor_px(sanctuary_wire_point(w, h.u)).distance(map_corridor_px(p));
+        if d <= best_d {
+            best = h;
+            best_d = d;
+        }
+    }
+    best
+}
+
+// Whether the map height `v` lies in the Stars stage.
+sanctuary_holds_v :: (v: f32) -> bool => stage_of_v(v) == STARS_STAGE;
+
+// The map HUD fades out over this many map heights below the Stars stage.
+SANCTUARY_HUD_FADE_V :f32: 0.02;
+
+// The opacity of the map HUD while the middle of the view is at map height `view_v`: none in the
+// Stars stage.
+sanctuary_hud_alpha :: (view_v: f32) -> f32 {
+    floor_v := stage_v_span(STARS_STAGE)[1];
+    math.clamp((view_v - floor_v) / SANCTUARY_HUD_FADE_V, 0.0, 1.0)
+}
+
+SanctuaryBird :: struct {
+    body: SparrowBody = .{};
+    perch: ?Point = null;
+}
+
+SanctuaryState :: struct {
+    clock: f32 = 0.0;
+    // The seconds since the player last played a note.
+    idle: f32 = 0.0;
+    // The wire and the note the held finger last passed.
+    held: ?SanctuaryHit = null;
+    held_note: i64 = 0;
+    // The score note the player played last, and where on its wire.
+    last_note: ?i64 = null;
+    last_hit: ?SanctuaryHit = null;
+    canon: [SANCTUARY_CANON_MAX]SanctuaryCanonNote = ---;
+    canon_n: i64 = 0;
+    camera: Point = .{ x = 0.5, y = 0.1 };
+    camera_target: ?Point = null;
+    pioneer: SanctuaryBird = .{};
+    mate: SanctuaryBird = .{};
+
+    // A finger lands at the map point `p` while the map point `view` is at the middle of the view.
+    // Answers the note it plays when it lands on a wire.
+    begin_drag :: (self: *SanctuaryState, p: Point, view: Point) -> ?SanctuaryNotes {
+        h := sanctuary_wire_hit(p) ?? return null;
+        n := sanctuary_note_at(h.wire, h.u);
+        self.held = h;
+        self.held_note = n;
+        self.camera = view;
+        start := sanctuary_wire_section(h.wire).start;
+        self.played(start + n, h);
+        self.camera_target = sanctuary_wire_point(h.wire, h.u);
+        SanctuaryNotes{ first = start + n, last = start + n }
+    }
+
+    // The held finger moves to the map point `p` along its wire. Answers the notes it passed.
+    drag :: (self: *SanctuaryState, p: Point) -> ?SanctuaryNotes {
+        held := self.held ?? return null;
+        h := wire_project(held.wire, p);
+        self.held = h;
+        self.camera_target = sanctuary_wire_point(h.wire, h.u);
+        n := sanctuary_note_at(h.wire, h.u);
+        if n == self.held_note return null;
+        start := sanctuary_wire_section(h.wire).start;
+        step : i64 = if n > self.held_note then 1 else -1;
+        notes := SanctuaryNotes{ first = start + self.held_note + step, last = start + n };
+        for k in 0..notes.count() { self.played(notes.at(k), h); }
+        self.held_note = n;
+        notes
+    }
+
+    end_drag :: (self: *SanctuaryState) {
+        self.held = null;
+    }
+
+    is_last_note :: (self: *SanctuaryState, note: i64) -> bool {
+        last := self.last_note ?? return false;
+        last == note
+    }
+
+    played :: (self: *SanctuaryState, note: i64, h: SanctuaryHit) {
+        self.idle = 0.0;
+        self.last_note = note;
+        self.last_hit = h;
+        midi := FUR_ELISE_SCORE[note].midi;
+        self.queue(.pioneer, midi + 12, self.clock + SANCTUARY_BAR_S);
+        self.queue(.mate, midi - 12, self.clock + 2.0 * SANCTUARY_BAR_S);
+        shrine := map_corridor_px(Point{ x = SHRINE_TRAIL_X, y = SHRINE_MAP_V });
+        if self.pioneer.perch == null { self.pioneer.body.pos = shrine; }
+        if self.mate.perch == null { self.mate.body.pos = shrine; }
+        self.pioneer.perch = sanctuary_wire_point(h.wire, math.clamp(h.u - SANCTUARY_PERCH_GAP_U, 0.0, 1.0));
+        self.mate.perch = sanctuary_wire_point(h.wire, math.clamp(h.u + SANCTUARY_PERCH_GAP_U, 0.0, 1.0));
+    }
+
+    queue :: (self: *SanctuaryState, voice: SanctuaryVoice, midi: i64, at: f32) {
+        if self.canon_n >= SANCTUARY_CANON_MAX {
+            for i in 1..self.canon_n { self.canon[i - 1] = self.canon[i]; }
+            self.canon_n -= 1;
+        }
+        self.canon[self.canon_n] = SanctuaryCanonNote{ voice = voice, midi = midi, at = at };
+        self.canon_n += 1;
+    }
+
+    // Whether Pioneer and Mate roost: the player rested for `SANCTUARY_ROOST_S`.
+    roosting :: (self: *SanctuaryState) -> bool => self.idle >= SANCTUARY_ROOST_S;
+
+    // Advances the sanctuary by `dt` seconds. Writes the canon notes that fall due into `out` and
+    // answers how many.
+    tick :: (self: *SanctuaryState, dt: f32, out: []SanctuaryCanonNote) -> i64 {
+        if !math.isFinite(dt) or dt <= 0.0 return 0;
+        self.clock += dt;
+        if self.held == null { self.idle += dt; }
+        due : i64 = 0;
+        keep : i64 = 0;
+        for i in 0..self.canon_n {
+            c := self.canon[i];
+            if c.at <= self.clock and due < out.len {
+                out[due] = c;
+                due += 1;
+            } else {
+                self.canon[keep] = c;
+                keep += 1;
+            }
+        }
+        self.canon_n = keep;
+        if t := self.camera_target {
+            a := 1.0 - math.exp(-dt / SANCTUARY_CAMERA_TAU);
+            self.camera = Point{ x = math.lerp(self.camera.x, t.x, a), y = math.lerp(self.camera.y, t.y, a) };
+        }
+        self.step_bird(*self.pioneer, dt);
+        self.step_bird(*self.mate, dt);
+        due
+    }
+
+    step_bird :: (self: *SanctuaryState, bird: *SanctuaryBird, dt: f32) {
+        perch := bird.perch ?? return;
+        at := map_corridor_px(perch);
+        if self.roosting() {
+            sparrow_step_sleeping(*bird.body, at, 0.0, 0.0, dt);
+            return;
+        }
+        if bird.body.land_phase == .none or bird.body.land_phase == .sleeping {
+            sparrow_begin_landing(*bird.body, at, 0.0);
+        }
+        _ = sparrow_step_landing(*bird.body, sparrow_profile_pioneer(), at, Point.zero(), 0.0, 0.0, false, 1.0, 1.0, dt);
+    }
+}

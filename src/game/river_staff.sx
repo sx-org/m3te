@@ -1,21 +1,51 @@
-// The floating 5-wire staff above the river. Its wires are the treble staff lines E4, G4, B4, D5
-// and F5, strung between 5-peg stone posts. The staff plane leans over the river, each wire sags,
-// and a higher note sits higher above the water.
+// The floating 5-wire staff above the river: treble lines E4, G4, B4, D5, and F5
+// strung between biome anchors along the river centerline in a shared `MapStand` frame.
 
 @import "modules/std.sx";
 @import "modules/std/math.sx";
 @import "modules/ui/types.sx";
 @import "map_perspective.sx";
+@import "levels.sx";
+@import "map_zoom.sx";
+@import "river_path_data.sx";
 
 STAFF_WIRES       :: 5;
-// The staff plane leans this far from upright, over the river.
+// The staff plane leans this far from upright in standalone chord mode.
 STAFF_LEAN_DEG    :f32: 40.0;
-// A wire sags this share of its span at its middle.
-STAFF_SAG_FRAC    :f32: 0.03;
-STAFF_SAG_MIN     :f32: 0.02;
-STAFF_SAG_MAX     :f32: 0.04;
-// The height of the bottom wire (E4) above the water, in wire gaps.
-STAFF_BASE_GAPS   :f32: 2.5;
+// A wire sags this share of its span at its middle in standalone chord mode.
+STAFF_SAG_FRAC    :f32: 0.065;
+STAFF_SAG_MIN     :f32: 0.008;
+STAFF_SAG_MAX     :f32: 0.14;
+STAFF_RIVER_SAG   :f32: 0.013;
+// Height of the bottom wire (E4) above water in chord mode, in wire gaps.
+STAFF_BASE_GAPS   :f32: 5.4;
+// Hermite smooth-entry transition length at each end of a painted river span.
+STAFF_END_ZONE_U  :f32: 0.24;
+// Shared 24-segment knot table for rendering, wire hit-testing, and strum crossing:
+// 6 segments in each end zone [0..0.24] and [0.76..1.0], 12 segments in [0.24..0.76].
+STAFF_POLY_SEGS   :: 24;
+STAFF_HIT_SEGMENTS :: STAFF_POLY_SEGS;
+// Depth chunks per curved river span; end chunks (0 and 3) sort behind their anchor.
+STAFF_DEPTH_CHUNKS :: 4;
+
+// Non-uniform parameter knots in [0, 1], 6 segments per depth chunk.
+STAFF_KNOT_U : [STAFF_POLY_SEGS + 1]f32 : .[
+    0.000000, 0.040000, 0.080000, 0.120000, 0.160000, 0.200000, 0.240000,
+    0.283333, 0.326667, 0.370000, 0.413333, 0.456667, 0.500000,
+    0.543333, 0.586667, 0.630000, 0.673333, 0.716667, 0.760000,
+    0.800000, 0.840000, 0.880000, 0.920000, 0.960000, 1.000000,
+];
+
+private staff_smoothstep :: (edge0: f32, edge1: f32, x: f32) -> f32 {
+    if edge1 <= edge0 return if x >= edge1 then 1.0 else 0.0;
+    t := math.clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+private staff_h00 :: (t: f32) -> f32 {
+    om := 1.0 - t;
+    (1.0 + 2.0 * t) * om * om
+}
 
 // The diatonic step of each natural note name from C.
 private STAFF_STEP_OF_PC : [12]i64 : .[ 0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6 ];
@@ -47,45 +77,273 @@ staff_wire_of :: (pos: i64) -> ?i64 {
     pos / 2
 }
 
-// One span of the staff between two posts on the river bank, on the ground plane.
+StaffCenterPt :: struct {
+    pos: Point;
+    tx: f32;
+    ty: f32;
+    half_w: f32;
+    ribbon_scale: f32;
+    arc_len: f32;
+}
+
+// One staff span between two river anchors (`path_idx = null` uses chord mode).
 StaffSpan :: struct {
     a: Point;
     b: Point;
-    // The gap between two wires along the leaned staff plane.
     gap: f32;
     sag_frac: f32 = STAFF_SAG_FRAC;
-    // +1 leans the staff to the right of a->b, -1 to the left.
+    // +1 leans right of a->b, -1 leans left (chord mode).
     lean_side: f32 = 1.0;
+    bow: f32 = 0.0;
+    sway: f32 = 0.0;
+    // Camera-pan inertia offset at span midpoint (0 at u=0 and u=1).
+    wind: Point = .{};
     dip: ?StaffDip = null;
 
-    // The ground point and height of staff position `pos` at `u` along the span.
+    path_idx: ?i64 = null;
+    path_cx: f32 = 0.0;
+    col_w: f32 = 1.0;
+    art_y: f32 = 0.0;
+    art_h: f32 = 1.0;
+    seat_a_flat: Point = .{};
+    seat_b_flat: Point = .{};
+    // Screen-space displacement from rest for rocks A and B, blended linearly along u.
+    da: Point = .{};
+    db: Point = .{};
+    // Flat-unit tie heights above each rock seat at pos = 0 (E4) and pos = 8 (F5).
+    h_a0: f32 = 18.0;
+    h_a8: f32 = 40.0;
+    h_b0: f32 = 18.0;
+    h_b8: f32 = 40.0;
+    // Normal side sign (+1 or -1) for equal-thickness spacing along the span.
+    lat_sign: f32 = 1.0;
+    u_end: f32 = 1.0;
+
+    // Precomputed affine-in-pos Hermite end-lock offsets populated by `lock_ends`.
+    has_end_lock: bool = false;
+    d_ta0: Point = .{};
+    d_ta8: Point = .{};
+    d_tb0: Point = .{};
+    d_tb8: Point = .{};
+
+    // Flat-ground river centerline at `u in [0, 1]`, corrected to hit `seat_a_flat` and `seat_b_flat`.
+    centerline :: (self: *StaffSpan, u_raw: f32) -> StaffCenterPt {
+        u := math.clamp(u_raw, 0.0, 1.0);
+        if pidx := self.path_idx {
+            idx := math.clamp(pidx, 0, LEVEL_COUNT - 1);
+            f := u * (RIVER_SPAN_SEGS as f32);
+            i := math.clamp(math.floor(f) as i64, 0, RIVER_SPAN_SEGS - 1);
+            t := f - (i as f32);
+            k0 := RIVER_SPAN_PATHS[idx].knots[i];
+            k1 := RIVER_SPAN_PATHS[idx].knots[i + 1];
+
+            arc_corr := RIVER_SPAN_PATHS[idx].arc_len_corr;
+            ds := arc_corr / (RIVER_SPAN_SEGS as f32);
+            t2 := t * t;
+            t3 := t2 * t;
+            h00 := 2.0 * t3 - 3.0 * t2 + 1.0;
+            h10 := t3 - 2.0 * t2 + t;
+            h01 := -2.0 * t3 + 3.0 * t2;
+            h11 := t3 - t2;
+
+            x_corr := h00 * k0.x + h10 * ds * k0.tx + h01 * k1.x + h11 * ds * k1.tx;
+            y0_iso := k0.v * MAP_ASPECT;
+            y1_iso := k1.v * MAP_ASPECT;
+            y_iso := h00 * y0_iso + h10 * ds * k0.ty + h01 * y1_iso + h11 * ds * k1.ty;
+            v_map := y_iso / MAP_ASPECT;
+
+            dh00 := 6.0 * t2 - 6.0 * t;
+            dh10 := 3.0 * t2 - 4.0 * t + 1.0;
+            dh01 := -6.0 * t2 + 6.0 * t;
+            dh11 := 3.0 * t2 - 2.0 * t;
+            dx_iso := dh00 * k0.x + dh10 * ds * k0.tx + dh01 * k1.x + dh11 * ds * k1.tx;
+            dy_iso := dh00 * y0_iso + dh10 * ds * k0.ty + dh01 * y1_iso + dh11 * ds * k1.ty;
+            tl := math.max(1e-5, math.hypot(dx_iso, dy_iso));
+
+            ks := RIVER_SPAN_PATHS[idx].knots[0];
+            ke := RIVER_SPAN_PATHS[idx].knots[RIVER_SPAN_SEGS];
+            c0_x := self.path_cx + (ks.x - 0.5) * self.col_w;
+            c0_y := self.art_y + ks.v * self.art_h;
+            c1_x := self.path_cx + (ke.x - 0.5) * self.col_w;
+            c1_y := self.art_y + ke.v * self.art_h;
+
+            pos := Point{
+                x = self.path_cx + (x_corr - 0.5) * self.col_w
+                    + (1.0 - u) * (self.seat_a_flat.x - c0_x) + u * (self.seat_b_flat.x - c1_x),
+                y = self.art_y + v_map * self.art_h
+                    + (1.0 - u) * (self.seat_a_flat.y - c0_y) + u * (self.seat_b_flat.y - c1_y),
+            };
+            return StaffCenterPt{
+                pos = pos,
+                tx = dx_iso / tl,
+                ty = dy_iso / tl,
+                half_w = math.lerp(k0.half_w, k1.half_w, t) * self.col_w,
+                ribbon_scale = math.lerp(k0.ribbon_scale, k1.ribbon_scale, t),
+                arc_len = arc_corr * self.col_w,
+            };
+        }
+        d := self.b.sub(self.a);
+        len := math.max(1e-4, math.hypot(d.x, d.y));
+        StaffCenterPt{
+            pos = Point{ x = self.a.x + d.x * u, y = self.a.y + d.y * u },
+            tx = d.x / len,
+            ty = d.y / len,
+            half_w = self.gap * 8.0,
+            ribbon_scale = 1.0,
+            arc_len = len,
+        }
+    }
+
+    // Rest geometry of staff position `pos` at `u in [0, 1]`.
+    // River spans offset along `N = lat_sign * (ty, -tx)` with `lambda = 1.13 * (1 - lat_sign * tx)`
+    // so wire spacing stays uniform across all headings.
     point :: (self: *StaffSpan, pos: f32, u: f32) -> StaffPoint {
+        if self.path_idx != null {
+            cp := self.centerline(u);
+            s_lat := self.lat_sign;
+            nx := s_lat * cp.ty;
+            ny := -s_lat * cp.tx;
+            e_fan := staff_smoothstep(0.0, STAFF_END_ZONE_U, u) * staff_smoothstep(0.0, STAFF_END_ZONE_U, 1.0 - u);
+            e_h := staff_smoothstep(0.0, 0.30, u) * staff_smoothstep(0.0, 0.30, 1.0 - u);
+
+            w_rel := (pos - 4.0) * 0.5;
+            lam := 0.28 * math.max(0.0 as f32, -cp.ty) * w_rel * self.gap * e_fan;
+            sin_u := math.sin(math.PI * u);
+            sway_lat := self.sway * sin_u * e_fan;
+            lat := lam + sway_lat;
+
+            wire_flex := (0.78 + 0.11 * math.clamp(pos * 0.5, 0.0 as f32, 4.0 as f32)) * sin_u * e_fan;
+            wind_gx := self.wind.x * wire_flex;
+            wind_gy := self.wind.y * 0.42 * wire_flex;
+            wind_h := -self.wind.y * 0.58 * wire_flex;
+
+            t_pos := pos * 0.125;
+            h_a := self.h_a0 + (self.h_a8 - self.h_a0) * t_pos;
+            h_b := self.h_b0 + (self.h_b8 - self.h_b0) * t_pos;
+            h0_mid := 0.5 * (self.h_a0 + self.h_b0);
+            h_mid := h0_mid + 0.5 * pos * self.gap;
+            h_nom := math.lerp(math.lerp(h_a, h_b, u), h_mid, e_h);
+
+            arc := 4.0 * u * (1.0 - u);
+            sag_max := math.min(self.gap * 0.72, h0_mid * 0.34);
+            sag := math.min(STAFF_RIVER_SAG * cp.arc_len, sag_max) * arc;
+            if dp := self.dip {
+                if pos == (dp.wire * 2) as f32 { sag += dp.depth * math.sin(math.PI * u); }
+            }
+            return StaffPoint{
+                ground = Point{ x = cp.pos.x + nx * lat + wind_gx, y = cp.pos.y + ny * lat + wind_gy },
+                h = math.max(0.0, h_nom - sag + wind_h),
+            };
+        }
+
+        // Chord mode (`path_idx == null`).
         d := self.b.sub(self.a);
         len := math.max(1e-4, math.hypot(d.x, d.y));
         nx := -d.y / len * self.lean_side;
         ny := d.x / len * self.lean_side;
         lean := STAFF_LEAN_DEG * math.DEG2RAD;
         up := (STAFF_BASE_GAPS + pos * 0.5) * self.gap;
-        sag := math.clamp(self.sag_frac, STAFF_SAG_MIN, STAFF_SAG_MAX) * len * 4.0 * u * (1.0 - u);
+        arc := 4.0 * u * (1.0 - u);
+        sag := math.clamp(self.sag_frac, STAFF_SAG_MIN, STAFF_SAG_MAX) * len * arc;
         if dp := self.dip {
             if pos == (dp.wire * 2) as f32 { sag += dp.depth * math.sin(math.PI * u); }
         }
+        lat := self.bow * (arc + 0.24 * math.sin(math.TAU * u)) + self.sway * math.sin(math.PI * u);
         StaffPoint{
             ground = Point{
-                x = self.a.x + d.x * u + nx * up * math.sin(lean),
-                y = self.a.y + d.y * u + ny * up * math.sin(lean),
+                x = self.a.x + d.x * u + nx * (up * math.sin(lean) + lat),
+                y = self.a.y + d.y * u + ny * (up * math.sin(lean) + lat),
             },
             h = math.max(0.0, up * math.cos(lean) - sag),
         }
     }
 
-    // The screen point of staff position `pos` at `u` along the span.
+    // Base `MapStand`-projected curve `L(pos, u)` before Hermite end lock.
+    base_screen :: (self: *StaffSpan, cam: *MapCamera, pos: f32, u: f32) -> MapProjPt {
+        sp := self.point(pos, u);
+        st := cam.stand(sp.ground);
+        if !st.visible return MapProjPt{ pos = sp.ground, k = 0.0, visible = false };
+        pt := st.at(0.0, sp.h);
+        uc := math.clamp(u, 0.0, 1.0);
+        MapProjPt{
+            pos = Point{
+                x = pt.x + (1.0 - uc) * self.da.x + uc * self.db.x,
+                y = pt.y + (1.0 - uc) * self.da.y + uc * self.db.y,
+            },
+            k = st.k,
+            visible = true,
+        }
+    }
+
+    // Precomputes C1 Hermite end-lock offsets so `screen(cam, pos, 0)` equals `lerp(ta0, ta8, pos/8)`
+    // and `screen(cam, pos, 1)` equals `lerp(tb0, tb8, pos/8)` while following the natural river tangent.
+    lock_ends :: (self: *StaffSpan, cam: *MapCamera, ta0: Point, ta8: Point, tb0: Point, tb8: Point) {
+        if self.path_idx == null {
+            self.has_end_lock = false;
+            return;
+        }
+        l0_0 := self.base_screen(cam, 0.0, 0.0);
+        l8_0 := self.base_screen(cam, 8.0, 0.0);
+        l0_1 := self.base_screen(cam, 0.0, 1.0);
+        l8_1 := self.base_screen(cam, 8.0, 1.0);
+        if !l0_0.visible or !l8_0.visible or !l0_1.visible or !l8_1.visible {
+            self.has_end_lock = false;
+            return;
+        }
+
+        self.d_ta0 = ta0.sub(l0_0.pos);
+        self.d_ta8 = ta8.sub(l8_0.pos);
+        self.d_tb0 = tb0.sub(l0_1.pos);
+        self.d_tb8 = tb8.sub(l8_1.pos);
+        self.has_end_lock = true;
+    }
+
+    // The screen point of staff position `pos` at `u in [0, 1]` along the span.
     screen :: (self: *StaffSpan, cam: *MapCamera, pos: f32, u: f32) -> MapProjPt {
+        if self.path_idx != null {
+            base := self.base_screen(cam, pos, u);
+            if !base.visible or !self.has_end_lock return base;
+            uh := STAFF_END_ZONE_U;
+            uc := math.clamp(u, 0.0, 1.0);
+            if uc >= uh and uc <= 1.0 - uh return base;
+            tp := pos * 0.125;
+            px := base.pos.x;
+            py := base.pos.y;
+            if uc < uh {
+                w0 := staff_h00(uc / uh);
+                dx := self.d_ta0.x + (self.d_ta8.x - self.d_ta0.x) * tp;
+                dy := self.d_ta0.y + (self.d_ta8.y - self.d_ta0.y) * tp;
+                px += w0 * dx;
+                py += w0 * dy;
+            }
+            if uc > 1.0 - uh {
+                w0 := staff_h00((1.0 - uc) / uh);
+                dx := self.d_tb0.x + (self.d_tb8.x - self.d_tb0.x) * tp;
+                dy := self.d_tb0.y + (self.d_tb8.y - self.d_tb0.y) * tp;
+                px += w0 * dx;
+                py += w0 * dy;
+            }
+            return MapProjPt{ pos = .{ x = px, y = py }, k = base.k, visible = true };
+        }
         sp := self.point(pos, u);
         cam.project(sp.ground, sp.h)
     }
 
-    // The sun-skewed shadow of a staff point on the water: its ground point moved away from the sun by its height.
+    // Water-surface reflection point mirrored across the river along `st.eh`.
+    reflect_screen :: (self: *StaffSpan, cam: *MapCamera, pos: f32, u: f32, freeboard: f32 = 10.0) -> ?Point {
+        f := self.screen(cam, pos, u);
+        if !f.visible return null;
+        sp := self.point(pos, u);
+        st := cam.stand(sp.ground);
+        if !st.visible return null;
+        h_eff := (sp.h + freeboard) * 0.62;
+        Point{
+            x = f.pos.x - 2.0 * h_eff * st.eh.x * 0.5,
+            y = f.pos.y - 2.0 * h_eff * st.eh.y,
+        }
+    }
+
+    // The sun-skewed shadow of a staff point on the water.
     shadow :: (self: *StaffSpan, pos: f32, u: f32, sun_dir: Point, sun_elev_tan: f32) -> Point {
         sp := self.point(pos, u);
         reach := sp.h / math.max(0.05, sun_elev_tan);
@@ -112,35 +370,45 @@ private staff_segments_cross :: (p0: Point, p1: Point, q0: Point, q1: Point) -> 
     (d1 * d2 < 0.0) and (d3 * d4 < 0.0)
 }
 
-STAFF_HIT_SEGMENTS :: 12;
-
-// A bit set of the wires that the screen segment `s0..s1` crosses, wire `k` at bit `k`.
+// Bit set of the wires crossed by screen segment `s0..s1`, wire `k` at bit `k`.
 staff_crossed_wires :: (span: *StaffSpan, cam: *MapCamera, s0: Point, s1: Point) -> u8 {
     out : u8 = 0;
+    u_lim := math.clamp(span.u_end, 0.0, 1.0);
+    if u_lim <= 1e-4 return 0;
     for k in 0..STAFF_WIRES {
         pos := (k * 2) as f32;
         prev := span.screen(cam, pos, 0.0).pos;
-        for i in 1..(STAFF_HIT_SEGMENTS + 1) {
-            cur := span.screen(cam, pos, (i as f32) / (STAFF_HIT_SEGMENTS as f32)).pos;
+        for i in 1..(STAFF_POLY_SEGS + 1) {
+            u1 := math.min(u_lim, STAFF_KNOT_U[i]);
+            if u1 <= STAFF_KNOT_U[i - 1] + 1e-5 break;
+            cur := span.screen(cam, pos, u1).pos;
             if staff_segments_cross(s0, s1, prev, cur) {
                 out |= ((1 as u8) << (k as u8));
                 break;
             }
             prev = cur;
+            if u1 >= u_lim break;
         }
     }
     out
 }
 
-// The nearest wire to screen point `p` within `radius`, with its unit screen tangent there.
-staff_wire_hit :: (span: *StaffSpan, cam: *MapCamera, p: Point, radius: f32) -> ?StaffWireHit {
+// Nearest wire to `p` within `radius`; `u_pad` excludes end stubs inside anchors.
+staff_wire_hit :: (span: *StaffSpan, cam: *MapCamera, p: Point, radius: f32, u_pad: f32 = 0.0) -> ?StaffWireHit {
     best : ?StaffWireHit = null;
     best_d := radius;
+    u_lo := math.clamp(u_pad, 0.0, 0.45);
+    u_hi := math.min(math.clamp(span.u_end, 0.0, 1.0), 1.0 - u_lo);
+    if u_hi <= u_lo + 1e-4 return null;
     for k in 0..STAFF_WIRES {
         pos := (k * 2) as f32;
-        prev := span.screen(cam, pos, 0.0).pos;
-        for i in 1..(STAFF_HIT_SEGMENTS + 1) {
-            u1 := (i as f32) / (STAFF_HIT_SEGMENTS as f32);
+        prev_u := u_lo;
+        prev := span.screen(cam, pos, prev_u).pos;
+        for i in 1..(STAFF_POLY_SEGS + 1) {
+            ku := STAFF_KNOT_U[i];
+            if ku <= u_lo + 1e-5 continue;
+            u1 := math.min(ku, u_hi);
+            if u1 <= prev_u + 1e-5 break;
             cur := span.screen(cam, pos, u1).pos;
             seg := cur.sub(prev);
             l2 := seg.x * seg.x + seg.y * seg.y;
@@ -151,10 +419,12 @@ staff_wire_hit :: (span: *StaffSpan, cam: *MapCamera, p: Point, radius: f32) -> 
                 if d <= best_d {
                     best_d = d;
                     l := math.sqrt(l2);
-                    best = StaffWireHit{ wire = k, u = u1 - (1.0 - t) / (STAFF_HIT_SEGMENTS as f32), tangent = seg.scale(1.0 / l) };
+                    best = StaffWireHit{ wire = k, u = math.lerp(prev_u, u1, t), tangent = seg.scale(1.0 / l) };
                 }
             }
             prev = cur;
+            prev_u = u1;
+            if u1 >= u_hi break;
         }
     }
     best

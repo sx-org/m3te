@@ -1,6 +1,6 @@
 // The streamed ground of the 6 map stages. A stage's ground is 4096x2048 px as 2 tiles of
-// 2048x2048, with its own RGBA cutout atlas. Only the visible stage and the 1 adjacent stage
-// nearer to the view stay resident. A stage whose files are not present draws the procedural map.
+// 2048x2048, with its own RGBA cutout atlas. At most 4 stages stay resident: the visible stage,
+// both neighbours, and a 2-step lookahead. A stage whose files are not present draws the procedural map.
 
 @import "modules/std.sx";
 @import "modules/std/math.sx";
@@ -10,7 +10,9 @@ STAGE_TILES_PER_STAGE :: 2;
 STAGE_TILE_PX         :: 2048;
 STAGE_GROUND_W_PX     :: STAGE_TILE_PX * STAGE_TILES_PER_STAGE;
 STAGE_GROUND_H_PX     :: STAGE_TILE_PX;
-STAGE_MAX_RESIDENT    :: 2;
+// Resident stages: visible stage, both neighbours, plus 2-step lookahead in pan direction.
+STAGE_MAX_RESIDENT    :: 4;
+STAGE_HYSTERESIS_V    :f32: 0.025;
 
 STAGE_TILE_PATHS : [STAGE_COUNT][STAGE_TILES_PER_STAGE]string : .[
     .[ "assets/map/stage_1_ground_0.jpg", "assets/map/stage_1_ground_1.jpg" ],
@@ -44,11 +46,13 @@ StageTextures :: struct {
 StagePlan :: struct {
     visible: i64;
     adjacent: i64;
+    far_adjacent: i64;
+    prefetch: i64;
 }
 
 StageChanges :: struct {
-    evict: [STAGE_MAX_RESIDENT]?i64 = .[ null, null ];
-    load: [STAGE_MAX_RESIDENT]?i64 = .[ null, null ];
+    evict: [STAGE_MAX_RESIDENT]?i64 = .[ null, null, null, null ];
+    load: [STAGE_MAX_RESIDENT]?i64 = .[ null, null, null, null ];
 }
 
 // The stage under map height `v` (0 at the top of the map, 1 at the bottom). Stage 0 is at the bottom.
@@ -64,19 +68,31 @@ stage_v_span :: (stage: i64) -> [2]f32 {
     .[ 1.0 - (s + 1.0) / n, 1.0 - s / n ]
 }
 
-// The visible stage and its neighbour on the side of the view focus.
-stage_plan :: (focus_v: f32) -> StagePlan {
-    vis := stage_of_v(focus_v);
+// The 4 resident stages for `vis` at `focus_v`: visible, nearer neighbour, other neighbour,
+// and a 2-step lookahead toward `focus_v`, falling back inward near map ends.
+stage_plan_for :: (vis: i64, focus_v: f32) -> StagePlan {
+    v_clamped := math.clamp(vis, 0, STAGE_COUNT - 1);
+    if v_clamped == 0 {
+        return StagePlan{ visible = 0, adjacent = 1, far_adjacent = 2, prefetch = 3 };
+    }
+    if v_clamped >= STAGE_COUNT - 1 {
+        return StagePlan{ visible = STAGE_COUNT - 1, adjacent = STAGE_COUNT - 2, far_adjacent = STAGE_COUNT - 3, prefetch = STAGE_COUNT - 4 };
+    }
     pos := (1.0 - math.clamp(focus_v, 0.0, 1.0)) * (STAGE_COUNT as f32);
-    up := pos - (vis as f32) >= 0.5;
-    adj := if up then vis + 1 else vis - 1;
-    if adj < 0 { adj = vis + 1; }
-    if adj >= STAGE_COUNT { adj = vis - 1; }
-    StagePlan{ visible = vis, adjacent = adj }
+    up := pos - (v_clamped as f32) >= 0.5;
+    adj := if up then v_clamped + 1 else v_clamped - 1;
+    far := if up then v_clamped - 1 else v_clamped + 1;
+    pref : i64 = if up {
+        if v_clamped + 2 < STAGE_COUNT then v_clamped + 2 else v_clamped - 2
+    } else {
+        if v_clamped - 2 >= 0 then v_clamped - 2 else v_clamped + 2
+    };
+    StagePlan{ visible = v_clamped, adjacent = adj, far_adjacent = far, prefetch = pref }
 }
 
 StageTiles :: struct {
     ground: [STAGE_COUNT]?StageGround;
+    focus_stage: ?i64 = null;
 
     resident_count :: (self: *StageTiles) -> i64 {
         n : i64 = 0;
@@ -86,22 +102,36 @@ StageTiles :: struct {
         n
     }
 
-    // The stages to evict first and to load after, so that the visible and the adjacent stage are resident.
+    // Stages to evict first and load after, with boundary hysteresis to avoid thrashing across passes.
     step :: (self: *StageTiles, focus_v: f32) -> StageChanges {
-        plan := stage_plan(focus_v);
+        vis := stage_of_v(focus_v);
+        if prev := self.focus_stage {
+            if prev != vis {
+                span := stage_v_span(prev);
+                if focus_v >= span[0] - STAGE_HYSTERESIS_V and focus_v <= span[1] + STAGE_HYSTERESIS_V {
+                    vis = prev;
+                }
+            }
+        }
+        self.focus_stage = vis;
+        plan := stage_plan_for(vis, focus_v);
         out := StageChanges{};
         ne : i64 = 0;
         for s in 0..STAGE_COUNT {
-            if self.ground[s] == null or s == plan.visible or s == plan.adjacent continue;
-            out.evict[ne] = s;
-            ne += 1;
+            if self.ground[s] == null or s == plan.visible or s == plan.adjacent or s == plan.far_adjacent or s == plan.prefetch continue;
+            if ne < STAGE_MAX_RESIDENT {
+                out.evict[ne] = s;
+                ne += 1;
+            }
         }
         nl : i64 = 0;
-        wanted : [2]i64 = .[ plan.visible, plan.adjacent ];
+        wanted : [STAGE_MAX_RESIDENT]i64 = .[ plan.visible, plan.adjacent, plan.far_adjacent, plan.prefetch ];
         for w in wanted {
             if self.ground[w] != null continue;
-            out.load[nl] = w;
-            nl += 1;
+            if nl < STAGE_MAX_RESIDENT {
+                out.load[nl] = w;
+                nl += 1;
+            }
         }
         out
     }

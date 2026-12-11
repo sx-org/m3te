@@ -220,6 +220,26 @@ class AnalyzeStemsTest(unittest.TestCase):
         self.assertEqual(t.name, "Friendship")
         az.check_track(t)
 
+    def test_numbered_stage_mix_and_quiet_drum_bleed_stay_clean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "Breathe"
+            folder.mkdir()
+            beats = drumless_fixture(folder)
+            guitar, _ = az.read_wav(folder / "Guitar.wav")
+            strings, _ = az.read_wav(folder / "Strings.wav")
+            full_mix = np.clip(guitar + strings, -1.0, 1.0)
+            write_wav(folder / "0 Breathe.wav", full_mix)
+            # Simulate -40 dB stem-separator bleed in Drums/Percussion.
+            write_wav(folder / "10 Drums.wav", 0.005 * full_mix)
+            stems = az.load_stage(folder)
+            self.assertIn("mix", stems.roles)
+            self.assertNotIn("other", stems.roles)
+            self.assertAlmostEqual(float(np.max(np.abs(stems.mix - full_mix))), 0.0, delta=1e-3)
+            t = az.analyze_stage("Breathe", stems)
+            self.assertEqual(t.beat_source, "guitar and strings")
+            self.assertEqual(max(t.pulse), 0)
+            self.assert_beats(t.beats, beats, 240)
+
     def test_the_generated_sx_holds_each_table_as_written(self):
         text = az.emit_sx(self.tracks)
         self.assertEqual(text.count("{"), text.count("}"))
@@ -246,7 +266,10 @@ class AnalyzeStemsTest(unittest.TestCase):
         frame = t.beats[10] + 5
         with tempfile.TemporaryDirectory() as tmp:
             audio = Path(tmp) / "audio"
+            game = Path(tmp) / "game"
             shutil.copytree(ROOT / "src" / "audio", audio)
+            game.mkdir()
+            shutil.copy2(ROOT / "src" / "game" / "stages.sx", game / "stages.sx")
             (audio / "rhythm_tables.sx").write_text(az.emit_sx(self.tracks))
             (audio / "probe.test.sx").write_text(
                 '@import "modules/std.sx";\n'

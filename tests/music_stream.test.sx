@@ -1,0 +1,280 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/fs.sx";
+@import "modules/std/slice.sx";
+@import "modules/std/test.sx";
+@import "modules/std/audio/mixer.sx";
+@import "modules/std/audio/opus.sx";
+@import "src/audio/audio.sx";
+@import "src/audio/audio_mixer.sx";
+@import "tools/audio_rhythm/encode_tracks.sx";
+@import "tests/music_fixtures.sx";
+
+private RATE :: 48000;
+private BLOCK :: 512;
+
+// The samples of the Ogg Opus stream `data` from its first frame to its
+// last, owned, from `context.allocator`.
+private decode_all :: (data: string) -> []f32 {
+    s := opus.Stream.open(data) catch { @panic("no Ogg Opus stream"); };
+    defer s.deinit();
+    out := context.allocator.alloc(f32, s.frames * s.channels());
+    _ = s.read(out) catch { @panic("the stream does not read"); };
+    out
+}
+
+// The ratio in dB of the power of `want` to that of `got - want`.
+private snr :: (want: []f32, got: []f32) -> f64 {
+    signal : f64 = 0.0;
+    noise : f64 = 0.0;
+    for i in 0..want.len {
+        d := (got[i] - want[i]) as f64;
+        signal += want[i] as f64 * want[i] as f64;
+        noise += d * d;
+    }
+    return 10.0 * math.log10(signal / math.max(noise, 1e-30));
+}
+
+// `frames` stereo frames of `music`, read `chunk` frames at a time, each
+// read whole, owned, from `context.allocator`.
+private read_music :: (music: *MusicStream, frames: i64, chunk: i64) -> ([]f32, !test.TestError) {
+    out := context.allocator.alloc(f32, 2 * frames);
+    done : i64 = 0;
+    while done < frames {
+        n := math.min(chunk, frames - done);
+        got := (music.readFrames(out[2 * done .. 2 * (done + n)]) catch { @panic("the track does not read"); }) ?? @panic("the track ended");
+        try test.expectEqual(got as i64, n);
+        done += n;
+    }
+    out
+}
+
+// Renders `frames` frames into `out` in blocks, with the game thread's tick
+// before each block.
+private render :: (out: []f32, frames: i64) {
+    done : i64 = 0;
+    while done < frames {
+        n := math.min(BLOCK, frames - done);
+        mixer_tick();
+        mix_into_f32(out[done * 2 .. (done + n) * 2], n, 2, 0);
+        done += n;
+    }
+}
+
+private start_music :: () -> !test.TestError {
+    try test.expect(mixer_load_bank(.pump));
+    mixer_set_output_rate(RATE);
+    mixer_set_sfx_on(true);
+    mixer_set_music_volume(1.0);
+}
+
+@test("a WAV mix reads as stereo from 16-bit, 24-bit and float samples, and a mono mix plays on both channels") {
+    stereo : [8]f32 = .[0.5, -0.25, 0.125, -1.0, 0.0, 0.75, -0.5, 0.25];
+    kinds : [3]WavSamples = .[.pcm16, .pcm24, .float32];
+    for kind in kinds {
+        wav := wav_mix(stereo[..], 2, kind);
+        defer context.allocator.free(wav);
+        got := read_wav_mix(wav) catch { try test.fail("the stereo mix does not read"); return; };
+        defer context.allocator.free(got);
+        try test.expectEqual(got.len, 8);
+        for i in 0..8 { try test.expectEqual(got[i], stereo[i]); }
+    }
+    mono : [4]f32 = .[0.5, -0.25, 0.125, -1.0];
+    wav := wav_mix(mono[..], 1);
+    defer context.allocator.free(wav);
+    got := read_wav_mix(wav) catch { try test.fail("the mono mix does not read"); return; };
+    defer context.allocator.free(got);
+    try test.expectEqual(got.len, 8);
+    for i in 0..4 {
+        try test.expectEqual(got[2 * i], mono[i]);
+        try test.expectEqual(got[2 * i + 1], mono[i]);
+    }
+}
+
+@test("a WAV mix at 44.1 kHz does not encode") {
+    pcm := stereo_tones(440.0, 440.0, 0.5, 4410);
+    defer context.allocator.free(pcm);
+    wav := wav_mix(pcm, 2, .pcm16, 44100);
+    defer context.allocator.free(wav);
+    _, failure := encode_track(wav);
+    try test.expectError(failure, TrackError.Rate);
+}
+
+@test("encode_tracks writes a stereo track of the length of each WAV mix in the source directory") {
+    tmp := try test.tmpDir();
+    defer tmp.deinit();
+    src := pathJoin(tmp.path, "tracks");
+    defer context.allocator.free(src);
+    out := pathJoin(tmp.path, "music");
+    defer context.allocator.free(out);
+    fs.createDirAll(src) catch { try test.fail("no source directory"); return; };
+
+    a := stereo_tones(300.0, 450.0, 0.5, 30000);
+    defer context.allocator.free(a);
+    a_wav := wav_mix(a, 2);
+    defer context.allocator.free(a_wav);
+    b := stereo_tones(600.0, 600.0, 0.5, 20000);
+    defer context.allocator.free(b);
+    mono := context.allocator.alloc(f32, 20000);
+    defer context.allocator.free(mono);
+    for i in 0..20000 { mono[i] = b[2 * i]; }
+    b_wav := wav_mix(mono, 1, .float32);
+    defer context.allocator.free(b_wav);
+    files : [3]string = .[pathJoin(src, "a.wav"), pathJoin(src, "b.WAV"), pathJoin(src, "notes.txt")];
+    defer for f in files { context.allocator.free(f); };
+    contents : [3]string = .[a_wav, b_wav, "not a mix"];
+    for i in 0..3 { fs.writeFile(files[i], contents[i]) catch { try test.fail("no source file"); return; }; }
+
+    done := encode_tracks(src, out) catch { try test.fail("the mixes do not encode"); return; };
+    defer done.deinit();
+    try test.expectEqual(done.items.len, 2);
+    names := fs.listDir(out) catch { try test.fail("no output directory"); return; };
+    defer {
+        for n in names { context.allocator.free(n); }
+        context.allocator.free(names);
+    }
+    slice.sort(names);
+    try test.expectEqual(names.len, 2);
+    try test.expect(names[0] == "a.opus" and names[1] == "b.opus");
+    lengths : [2]i64 = .[30000, 20000];
+    for i in 0..2 {
+        path := pathJoin(out, names[i]);
+        defer context.allocator.free(path);
+        data := fs.readFile(path) catch { try test.fail("no track"); return; };
+        defer context.allocator.free(data);
+        s := opus.Stream.open(data) catch { try test.fail("the track is not Ogg Opus"); return; };
+        defer s.deinit();
+        try test.expectEqual(s.frames, lengths[i]);
+        try test.expectEqual(s.channels(), 2);
+    }
+}
+
+@test("each stage streams a bundled 48 kHz stereo Ogg Opus track") {
+    for k in 0..MUSIC_TRACK_COUNT {
+        data := try test.expectNonNull(assets.read(MUSIC_STAGES[k].path));
+        music := MusicStream.open(data, true) catch {
+            context.allocator.free(data);
+            try test.fail("the stage track does not open");
+            return;
+        };
+        defer music.close();
+        try test.expectEqual(music.stream.channels(), 2);
+        try test.expect(music.frames() > 60 * RATE);
+    }
+}
+
+@test("a stage track starts again at its first frame in the same read, sample-exactly and with no seam") {
+    // 300 Hz and 450 Hz end their last cycles on the last frame of 1 s.
+    frames := RATE;
+    data := stage_track(300.0, 450.0, 0.5, frames);
+    defer context.allocator.free(data);
+    full := decode_all(data);
+    defer context.allocator.free(full);
+    music := MusicStream.open(data, false) catch { try test.fail("the track does not open"); return; };
+    defer music.close();
+
+    total := 5 * frames / 2;
+    got := try read_music(music, total, 1531);
+    defer context.allocator.free(got);
+    for i in 0..2 * total { try test.expectEqual(got[i], full[i % (2 * frames)]); }
+
+    // The tones hold across the 20 ms that straddle the seam, within the
+    // codec's noise: a gap or a click there takes them far below it.
+    ideal := stereo_tones(300.0, 450.0, 0.5, total);
+    defer context.allocator.free(ideal);
+    seam := 2 * (frames - 480);
+    try test.expect(snr(ideal[seam .. seam + 1920], got[seam .. seam + 1920]) > 20.0);
+}
+
+@test("a seek to a bar less the pre-roll lands on its frame sample-exactly, past the end of the track as well") {
+    // A chirp on each channel, which a shift of one frame changes.
+    frames := 3 * RATE;
+    pcm := context.allocator.alloc(f32, 2 * frames);
+    defer context.allocator.free(pcm);
+    for i in 0..frames {
+        t := i as f64 / RATE as f64;
+        pcm[2 * i] = (0.4 * math.sin(math.TAU * (200.0 * t + 400.0 * t * t))) as f32;
+        pcm[2 * i + 1] = (0.4 * math.sin(math.TAU * (3000.0 * t - 300.0 * t * t))) as f32;
+    }
+    wav := wav_mix(pcm, 2);
+    defer context.allocator.free(wav);
+    data := encode_track(wav) catch { try test.fail("the mix does not encode"); return; };
+    defer context.allocator.free(data);
+    full := decode_all(data);
+    defer context.allocator.free(full);
+    music := MusicStream.open(data, false) catch { try test.fail("the track does not open"); return; };
+    defer music.close();
+
+    // At 120 bpm in 4/4 a bar is 96000 frames, and the pre-roll is 80 ms.
+    n :: 4800;
+    targets : [3]i64 = .[96000 - 3840, 2000, 2 * frames + 96000 - 3840];
+    for target in targets {
+        music.seek(target as u64) catch { try test.fail("the seek fails"); return; };
+        got := try read_music(music, n, n);
+        defer context.allocator.free(got);
+        at := target % frames;
+        here := snr(full[2 * at .. 2 * (at + n)], got);
+        before := snr(full[2 * (at - 1) .. 2 * (at - 1 + n)], got);
+        after := snr(full[2 * (at + 1) .. 2 * (at + 1 + n)], got);
+        try test.expect(here > 30.0 and here > before and here > after);
+    }
+}
+
+@test("the music renders and refills with no allocation across the loop, whatever the size of the later packets") {
+    // A quiet tone with clicks from 0.5 s on: in VBR the clicks take more
+    // bytes a packet than the tone of the first page.
+    frames := RATE;
+    pcm := stereo_tones(300.0, 450.0, 0.1, frames);
+    defer context.allocator.free(pcm);
+    for k in 0..8 {
+        at := RATE / 2 + k * 2400;
+        for i in 0..16 {
+            pcm[2 * (at + i)] += 0.8;
+            pcm[2 * (at + i) + 1] -= 0.8;
+        }
+    }
+    data := opus.encodeOgg(pcm, .{ stereo = true, bitrate = 96000, vbr = true }) catch { try test.fail("no VBR track"); return; };
+    defer context.allocator.free(data);
+    out := context.allocator.alloc(f32, 2 * BLOCK);
+    defer context.allocator.free(out);
+
+    tracker := mem.TrackingAllocator.init();
+    push .{ allocator = tracker } {
+        try start_music();
+        defer mixer_unload_bank();
+        mixer_set_stage_bytes(.stage1, data, null);
+        mixer_set_music_on(true);
+        render(out, BLOCK);
+        try test.expect(mixer_music_lead() == .stage1);
+        opened := tracker.allocCount.load(.relaxed);
+        for _ in 0..7 * frames / 2 / BLOCK { render(out, BLOCK); }
+        try test.expectEqual(tracker.allocCount.load(.relaxed), opened);
+    }
+}
+
+@test("the bank frees each allocation of the stage music when it unloads") {
+    tempo := mixer.Tempo{ bpm = 120.0 };
+    a := stage_track(200.0, 200.0, 0.5, RATE);
+    defer context.allocator.free(a);
+    b := stage_track(2000.0, 2000.0, 0.5, RATE);
+    defer context.allocator.free(b);
+    out := context.allocator.alloc(f32, 2 * 200000);
+    defer context.allocator.free(out);
+
+    tracker := mem.TrackingAllocator.init();
+    push .{ allocator = tracker } {
+        try start_music();
+        mixer_set_stage_bytes(.stage1, a, tempo);
+        mixer_set_stage_bytes(.stage2, b, tempo);
+        mixer_set_music_on(true);
+        render(out, 150000);
+        mixer_set_music_track(.stage2);
+        render(out, 200000);
+        mixer_set_music_track(.stage1);
+        render(out, 200000);
+        try test.expect(tracker.leakCount() > 0);
+        mixer_unload_bank();
+        try test.expectEqual(tracker.leakCount(), 0);
+    }
+}

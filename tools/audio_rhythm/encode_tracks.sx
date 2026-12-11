@@ -1,0 +1,206 @@
+// Encodes the WAV mixes of the stage music into the Ogg Opus files that
+// `MusicStream` (src/audio/audio_mixer.sx) streams.
+//
+//     sx build tools/audio_rhythm/encode_tracks.sx -o sx-out/encode_tracks
+//     sx-out/encode_tracks [--src DIR] [--out DIR] [--bitrate BPS]
+//
+// Each `<name>.wav` in DIR (default `assets/audio/tracks`) becomes
+// `<name>.opus` in the output directory (default `assets/audio/music`): 48 kHz
+// stereo CELT at BPS bits per second (default 96000), with a final granule
+// position that gives the mix's exact length. A mix is 16-bit or 24-bit PCM
+// or 32-bit float at 48 kHz. A mono mix plays on both channels. The source
+// directory stays out of every bundle (build.sx).
+
+@import "modules/std.sx";
+@import "modules/std/fs.sx";
+@import "modules/std/cli.sx";
+@import "modules/std/slice.sx";
+@import "modules/std/endian.sx";
+@import "modules/std/strconv.sx";
+@import "modules/std/audio/opus.sx";
+
+TRACK_RATE :: 48000;
+TRACK_BITRATE :: 96000;
+TRACK_SOURCE_DIR :: "assets/audio/tracks";
+TRACK_OUTPUT_DIR :: "assets/audio/music";
+
+TrackError :: error {
+    Wav;       // the bytes are not a RIFF WAVE file with a fmt and a data chunk
+    Format;    // the samples are not 16-bit or 24-bit PCM or 32-bit float
+    Channels;  // the mix has other than 1 or 2 channels
+    Rate;      // the mix is not at 48 kHz
+    Encode;    // the Opus encoder refused the bit rate
+    Read;      // the source directory or a mix in it did not read
+    Write;     // the output directory or a track in it did not write
+}
+
+private WAVE_PCM        :: 1;
+private WAVE_FLOAT      :: 3;
+private WAVE_EXTENSIBLE :: 0xfffe;
+
+private chunk_is :: (bytes: string, at: i64, id: string) -> bool =>
+    bytes[at] == id[0] and bytes[at + 1] == id[1] and bytes[at + 2] == id[2] and bytes[at + 3] == id[3];
+
+// The interleaved stereo samples of a WAV mix at 48 kHz, owned, from
+// `context.allocator`.
+read_wav_mix :: (bytes: string) -> ([]f32, !TrackError) {
+    if bytes.len < 12 or !chunk_is(bytes, 0, "RIFF") or !chunk_is(bytes, 8, "WAVE") { raise .Wav; }
+    format : ?i64 = null;
+    channels : i64 = 0;
+    rate : i64 = 0;
+    bits : i64 = 0;
+    data : ?string = null;
+    at : i64 = 12;
+    while at + 8 <= bytes.len {
+        size := endian.read(u32, bytes[at + 4..], .little) as i64;
+        body := at + 8;
+        if body + size > bytes.len { raise .Wav; }
+        if chunk_is(bytes, at, "fmt ") {
+            if size < 16 { raise .Wav; }
+            tag := endian.read(u16, bytes[body..], .little) as i64;
+            // The format code of an extensible header is the first two
+            // bytes of its sub-format GUID.
+            if tag == WAVE_EXTENSIBLE {
+                if size < 40 { raise .Wav; }
+                tag = endian.read(u16, bytes[body + 24..], .little) as i64;
+            }
+            format = tag;
+            channels = endian.read(u16, bytes[body + 2..], .little) as i64;
+            rate = endian.read(u32, bytes[body + 4..], .little) as i64;
+            bits = endian.read(u16, bytes[body + 14..], .little) as i64;
+        } else if chunk_is(bytes, at, "data") {
+            data = bytes[body .. body + size];
+        }
+        at = body + size + (size & 1);
+    }
+    tag := format ?? { raise .Wav; };
+    samples := data ?? { raise .Wav; };
+    if !(tag == WAVE_PCM and (bits == 16 or bits == 24)) and !(tag == WAVE_FLOAT and bits == 32) { raise .Format; }
+    if channels != 1 and channels != 2 { raise .Channels; }
+    if rate != TRACK_RATE { raise .Rate; }
+    width := bits / 8;
+    frames := samples.len / (width * channels);
+    out := context.allocator.alloc(f32, 2 * frames);
+    for f in 0..frames {
+        for c in 0..2 {
+            p := (f * channels + (if channels == 2 then c else 0)) * width;
+            out[2 * f + c] = if tag == WAVE_FLOAT then endian.read(f32, samples[p..], .little)
+                else if bits == 16 then endian.read(u16, samples[p..], .little) as i16 as f32 / 32768.0
+                else ((((samples[p] as i32) << 8) | ((samples[p + 1] as i32) << 16) | ((samples[p + 2] as i32) << 24)) >> 8) as f32 / 8388608.0;
+        }
+    }
+    out
+}
+
+// The Ogg Opus stream of a WAV mix at `bitrate` bits per second, owned,
+// from `context.allocator`.
+encode_track :: (wav: string, bitrate: i64 = TRACK_BITRATE) -> ([]u8, !TrackError) {
+    samples := try read_wav_mix(wav);
+    defer context.allocator.free(samples);
+    return opus.encodeOgg(samples, .{ stereo = true, bitrate = bitrate }) catch { raise .Encode; };
+}
+
+// A track that `encode_tracks` wrote.
+EncodedTrack :: struct {
+    // The path of the track, owned, from `context.allocator`.
+    path: string;
+    frames: i64;
+    bytes: i64;
+}
+
+EncodedTracks :: struct {
+    items: List(EncodedTrack) = .{};
+
+    deinit :: (self: *EncodedTracks) {
+        for t in self.items.items { context.allocator.free(t.path); }
+        self.items.deinit();
+    }
+}
+
+private is_wav :: (name: string) -> bool {
+    if name.len < 5 or name[0] == '.' return false;
+    ext := name[name.len - 4 ..];
+    ext[0] == '.' and (ext[1] | 0x20) == 'w' and (ext[2] | 0x20) == 'a' and (ext[3] | 0x20) == 'v'
+}
+
+// Encodes each WAV mix in `src` into a track of the same name in `out`, in
+// the order of the names.
+encode_tracks :: (src: string, out: string, bitrate: i64 = TRACK_BITRATE) -> (EncodedTracks, !TrackError) {
+    names := fs.listDir(src) catch { raise .Read; };
+    defer {
+        for n in names { context.allocator.free(n); }
+        context.allocator.free(names);
+    }
+    slice.sort(names);
+    fs.createDirAll(out) catch { raise .Write; };
+    done := EncodedTracks{};
+    for name in names {
+        if !is_wav(name) continue;
+        path := pathJoin(src, name);
+        defer context.allocator.free(path);
+        wav := fs.readFile(path) catch {
+            done.deinit();
+            raise .Read;
+        };
+        defer context.allocator.free(wav);
+        samples := read_wav_mix(wav) catch |e| {
+            done.deinit();
+            raise e;
+        };
+        defer context.allocator.free(samples);
+        track := opus.encodeOgg(samples, .{ stereo = true, bitrate = bitrate }) catch {
+            done.deinit();
+            raise .Encode;
+        };
+        defer context.allocator.free(track);
+        file := format("{}.opus", name[0 .. name.len - 4]);
+        defer context.allocator.free(file);
+        dest := pathJoin(out, file);
+        fs.writeFile(dest, track) catch {
+            context.allocator.free(dest);
+            done.deinit();
+            raise .Write;
+        };
+        done.items.append(EncodedTrack{ path = dest, frames = samples.len / 2, bytes = track.len });
+    }
+    done
+}
+
+private usage :: () -> i32 {
+    print("usage: encode_tracks [--src DIR] [--out DIR] [--bitrate BPS]\n");
+    2
+}
+
+main :: () -> i32 {
+    args := cli.osArgs();
+    defer context.allocator.free(args);
+    src := TRACK_SOURCE_DIR;
+    out := TRACK_OUTPUT_DIR;
+    bitrate : i64 = TRACK_BITRATE;
+    i : i64 = 1;
+    while i < args.len {
+        if i + 1 >= args.len return usage();
+        value := args[i + 1];
+        if args[i] == "--src" {
+            src = value;
+        } else if args[i] == "--out" {
+            out = value;
+        } else if args[i] == "--bitrate" {
+            bitrate = strconv.parseInt(i64, value) catch { return usage(); };
+        } else {
+            return usage();
+        }
+        i += 2;
+    }
+    done := encode_tracks(src, out, bitrate) catch |e| {
+        print("encode_tracks: {}\n", e);
+        return 1;
+    };
+    defer done.deinit();
+    for t in done.items.items {
+        seconds := t.frames as f64 / TRACK_RATE as f64;
+        print("{}: {:.1f} s, {} bytes, {:.1f} kbps\n", t.path, seconds, t.bytes, t.bytes as f64 * 8.0 / seconds / 1000.0);
+    }
+    if done.items.len == 0 { print("encode_tracks: no WAV mix in {}\n", src); }
+    0
+}

@@ -1,6 +1,105 @@
 @import "modules/std.sx";
+@import "modules/std/slice.sx";
 @import "modules/build.sx";
 @import "modules/platform/bundle.sx";
+
+// The asset directories of raw sources, which no bundle carries: the WAV
+// mixes that tools/audio_rhythm/encode_tracks.sx encodes into
+// `assets/audio/music`.
+SOURCE_ASSET_DIRS :: .["assets/audio/tracks"];
+
+// The asset directories that the bundles carry, and the files that no
+// bundle can carry: a bundle takes a directory whole, so a file beside a
+// source directory is in none.
+BundleAssets :: struct {
+    dirs: List(string) = .{};
+    loose: List(string) = .{};
+
+    deinit :: (self: *BundleAssets) {
+        for d in self.dirs.items { context.allocator.free(d); }
+        for f in self.loose.items { context.allocator.free(f); }
+        self.dirs.deinit();
+        self.loose.deinit();
+    }
+}
+
+BundleError :: error {
+    List;  // a directory of the asset tree does not list
+}
+
+private holds_source :: (dir: string, sources: []string) -> bool {
+    for src in sources {
+        if src.len > dir.len and slice.startsWith(src, dir) and src[dir.len] == '/' return true;
+    }
+    false
+}
+
+private is_source :: (path: string, sources: []string) -> bool {
+    for src in sources {
+        if src == path return true;
+    }
+    false
+}
+
+private is_dir :: (path: string) -> bool {
+    names := fs.listDir(path) catch { return false; };
+    for n in names { context.allocator.free(n); }
+    context.allocator.free(names);
+    true
+}
+
+// Adds the entries of `dir`, which holds a source directory, to `assets`.
+// Hidden entries stay out.
+private add_bundle_entries :: (dir: string, sources: []string, assets: *BundleAssets) -> !BundleError {
+    names := fs.listDir(dir) catch { raise .List; };
+    defer {
+        for n in names { context.allocator.free(n); }
+        context.allocator.free(names);
+    }
+    slice.sort(names);
+    for name in names {
+        if name[0] == '.' continue;
+        path := pathJoin(dir, name);
+        if is_source(path, sources) {
+            context.allocator.free(path);
+        } else if holds_source(path, sources) {
+            defer context.allocator.free(path);
+            try add_bundle_entries(path, sources, assets);
+        } else if is_dir(path) {
+            assets.dirs.append(path);
+        } else {
+            assets.loose.append(path);
+        }
+    }
+}
+
+// The asset directories under `root` that the bundles carry, each whole:
+// `root` when it holds no source directory. Else, at each level down to the
+// source directories, each directory that neither is one nor holds one.
+bundle_assets :: (root: string, sources: []string) -> (BundleAssets, !BundleError) {
+    assets := BundleAssets{};
+    if !holds_source(root, sources) {
+        assets.dirs.append(context.allocator.clone(root));
+        return assets;
+    }
+    add_bundle_entries(root, sources, *assets) catch |e| {
+        assets.deinit();
+        raise e;
+    };
+    assets
+}
+
+// Adds the asset directories of `assets/` that a bundle carries. A file
+// beside a source directory stops the build.
+private add_bundle_assets :: (opts: *@BuildOptions) {
+    assets := bundle_assets("assets", SOURCE_ASSET_DIRS) catch { @panic("build: the assets directory does not list"); };
+    for f in assets.loose.items { print("error: {} is in no bundle: move it into a directory beside the source directories\n", f); }
+    if assets.loose.len > 0 { @panic("build: a file sits beside a source asset directory"); }
+    for d in assets.dirs.items { opts.addAssetDir(d, d); }
+    // The build options keep the paths until the build ends.
+    assets.dirs.deinit();
+    assets.loose.deinit();
+}
 
 configure_build :: () {
     opts := @buildOptions();
@@ -17,7 +116,9 @@ configure_build :: () {
             opts.addLinkFlag("-sUSE_SDL=3");
             opts.addLinkFlag("-sMAX_WEBGL_VERSION=2");
             opts.addLinkFlag("-sFULL_ES3=1");
+            // The packager of emscripten leaves out the source directories.
             opts.addLinkFlag("--preload-file assets");
+            for src in SOURCE_ASSET_DIRS { opts.addLinkFlag(format("--exclude-file {}", src)); }
             opts.addLinkFlag("-sALLOW_MEMORY_GROWTH=1");
             opts.addLinkFlag("-sSTACK_SIZE=1048576");
         }
@@ -29,7 +130,7 @@ configure_build :: () {
             opts.addLinkFlag("-lSDL3");
             opts.addFramework("Metal");
             opts.addFramework("QuartzCore");
-            opts.addAssetDir("assets", "assets");
+            add_bundle_assets(opts);
         }
         case .ios: {
             opts.outputPath = "sx-out/ios/M3te";
@@ -58,7 +159,7 @@ configure_build :: () {
             opts.addFramework("AudioToolbox");
             // CoreMotion gravity and rotation rate for hanging charm physics.
             opts.addFramework("CoreMotion");
-            opts.addAssetDir("assets", "assets");
+            add_bundle_assets(opts);
         }
         case .android: {
             // AAudio requires API 26+; libandroid provides NDK ASensorManager.
@@ -67,7 +168,7 @@ configure_build :: () {
             opts.manifestPath = "android/AndroidManifest.xml";
             opts.addLinkFlag("-laaudio");
             opts.addLinkFlag("-landroid");
-            opts.addAssetDir("assets", "assets");
+            add_bundle_assets(opts);
         }
         else: {}
     }

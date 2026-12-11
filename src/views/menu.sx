@@ -49,8 +49,6 @@
 @import "board_view.sx";
 @import "sprite_cells.sx";
 
-// Scaled vertical aspect for the 768x3098 center trail corridor inside the 2688x3098 panoramic map.
-MAP_ASPECT        :f32: 4.85;
 MAP_PANO_MULT     :f32: MAP_PANO_MULT_ZOOM;
 MAP_PORTRAIT_ZOOM :f32: 1.12;
 MAP_TOP_PAD       :f32: 128.0;
@@ -838,6 +836,13 @@ MapState :: struct {
             self.arrival_vel[i] = 0.0;
             self.arrival_delay[i] = 0.0;
         }
+    }
+
+    // The scroll that puts the Shrine at the middle of `frame`.
+    shrine_scroll :: (self: *MapState, frame: Frame, safe: EdgeInsets = .{}, fold: FoldInfo = .{}) -> f32 {
+        spec := self.resolve_layout(frame, safe, fold);
+        m := map_metrics_for_spec(spec, frame, self.pan.x);
+        math.clamp(m.top_pad + SHRINE_MAP_V * m.art_h - frame.size.height * 0.5, 0.0, m.max_scroll)
     }
 
     focus_level :: (
@@ -2257,13 +2262,14 @@ map_med_scale :: (frame: Frame, safe: EdgeInsets = .{}, fold: FoldInfo = .{}) ->
     solve_map_layout(frame.size.width, frame.size.height, safe, fold).scale_s
 }
 
-private node_screen_pos :: (lv: i64, m: MapMetrics, frame: Frame, scroll_y: f32) -> Point {
-    n := level_map_norm(lv);
+private node_screen_pos :: (lv: i64, m: MapMetrics, frame: Frame, scroll_y: f32) -> Point =>
+    map_norm_screen_pos(level_map_norm(lv), m, frame, scroll_y);
+
+private map_norm_screen_pos :: (n: Point, m: MapMetrics, frame: Frame, scroll_y: f32) -> Point =>
     Point{
         x = m.path_cx + (n.x - 0.5) * m.col_w,
         y = frame.origin.y + m.top_pad + n.y * m.art_h - scroll_y,
-    }
-}
+    };
 
 map_node_is_current :: (session: *Session, lv: i64) -> bool {
     if session == null return lv == 1;
@@ -2529,16 +2535,16 @@ MapPluckRing :: struct {
     since: f32;
 }
 
-// The staff span from stone `lv` to stone `lv + 1`, on the flat ground of the map.
+// The staff span of stone `lv`, on the flat ground of the map: from the stone to the end of its wire.
 map_staff_span :: (lv: i64, m: MapMetrics, frame: Frame, scroll_y: f32) -> StaffSpan =>
     StaffSpan{
         a = node_screen_pos(lv, m, frame, scroll_y),
-        b = node_screen_pos(lv + 1, m, frame, scroll_y),
+        b = map_norm_screen_pos(map_span_end_norm(lv), m, frame, scroll_y),
         gap = MAP_STAFF_GAP * m.scale_s,
     };
 
-// The staff spans the player discovered: one from each unlocked stone to the next stone.
-map_staff_span_count :: (unlocked: i64) -> i64 => math.clamp(unlocked, 0, LEVEL_COUNT - 1);
+// The staff spans the player discovered: the span of each unlocked stone.
+map_staff_span_count :: (unlocked: i64) -> i64 => math.clamp(unlocked, 0, LEVEL_COUNT);
 
 // The Pioneer perches on the top wire of a span, at its middle.
 MAP_PERCH_WIRE :: STAFF_WIRES - 1;
@@ -2609,15 +2615,38 @@ map_strum_keys :: (
     n
 }
 
-// The river keys of the section notes of stone `lv` that the player discovered: the whole section of
-// an unlocked stone, the first note of a locked one.
-map_section_keys :: (lv: i64, unlocked: i64, out: *[STRING_VOICES]StringKey) -> i64 {
+// The wire ids of the strings of the harmony and the swallow choir of a stone's span.
+MAP_HARMONY_WIRE :: 1 << 22;
+MAP_CHOIR_WIRE   :: 1 << 23;
+
+// The river keys of the melody of stone `lv` with `stars`: the whole section of a cleared stone, the
+// first note of one that is not cleared.
+map_section_keys :: (lv: i64, stars: u8, out: *[STRING_VOICES]StringKey) -> i64 {
     sec := river_section(lv);
-    n := if lv <= unlocked then math.min(sec.len, STRING_VOICES) else 1;
+    n := if river_tier(stars) != .hidden then math.min(sec.len, STRING_VOICES) else 1;
     for i in 0..n {
         midi := river_section_note(lv, i);
         out.*[i] = StringKey{ wire = river_wire_for(midi), note = midi };
     }
+    n
+}
+
+// The river keys of the left-hand harmony under stone `lv` with `stars`: none below 2 stars.
+map_harmony_keys :: (lv: i64, stars: u8, out: *[STRING_VOICES]StringKey) -> i64 {
+    tier := river_tier(stars);
+    if tier != .harmony and tier != .choir return 0;
+    notes : [STRING_VOICES]i64 = ---;
+    n := section_harmony_notes(river_section(lv), notes[..]);
+    for i in 0..n { out.*[i] = StringKey{ wire = MAP_HARMONY_WIRE, note = notes[i] }; }
+    n
+}
+
+// The river keys of the swallow choir over stone `lv` with `stars`: none below 3 stars.
+map_choir_keys :: (lv: i64, stars: u8, out: *[STRING_VOICES]StringKey) -> i64 {
+    if river_tier(stars) != .choir return 0;
+    notes : [STRING_VOICES]i64 = ---;
+    n := section_choir_notes(river_section(lv), notes[..]);
+    for i in 0..n { out.*[i] = StringKey{ wire = MAP_CHOIR_WIRE, note = notes[i] }; }
     n
 }
 
@@ -2632,21 +2661,26 @@ map_river_x_norm :: (v0: f32, v1: f32) -> f32 {
     sum / (samples as f32)
 }
 
-// The river's offset from the trail center at map height `v`, along the stones.
+// The river's offset from the trail center at map height `v`: along the stones, through the gate passes
+// and up to the Shrine.
 map_river_x_at :: (v: f32) -> f32 {
-    first := MAP_NODE_NORMS[0];
-    last := MAP_NODE_NORMS[LEVEL_COUNT - 1];
-    if v >= first.y return first.x - 0.5;
-    if v <= last.y return last.x - 0.5;
-    for i in 0..(LEVEL_COUNT - 1) {
-        a := MAP_NODE_NORMS[i];
-        b := MAP_NODE_NORMS[i + 1];
-        if v <= a.y and v >= b.y {
-            t := (a.y - v) / math.max(1e-4, a.y - b.y);
-            return math.lerp(a.x, b.x, t) - 0.5;
+    prev := MAP_NODE_NORMS[0];
+    if v >= prev.y return prev.x - 0.5;
+    for lv in 1..=LEVEL_COUNT {
+        end := map_span_end_norm(lv);
+        stone := MAP_NODE_NORMS[lv - 1];
+        legs : [2][2]Point = .[ .[ prev, stone ], .[ stone, end ] ];
+        for leg in legs {
+            a := leg[0];
+            b := leg[1];
+            if v <= a.y and v >= b.y {
+                t := (a.y - v) / math.max(1e-4, a.y - b.y);
+                return math.lerp(a.x, b.x, t) - 0.5;
+            }
         }
+        prev = end;
     }
-    0.0
+    prev.x - 0.5
 }
 
 private focus_scroll_for_metrics :: (level_id: i64, m: MapMetrics, frame: Frame) -> f32 {
@@ -3141,7 +3175,7 @@ private map_staff_polyline :: (path: *Path, span: *StaffSpan, cam: *MapCamera, p
 // One span of the floating staff: the wire reflections on the water, the sun-skewed wire shadows, the 5-peg
 // posts, the 5 glowing wires, and the section notes of stone `lv` as beads, drops and ledger stubs.
 private draw_staff_span :: (
-    rc: *RenderContext, cam: *MapCamera, span: *StaffSpan, lv: i64, m: MapMetrics, sun: MapSun2D, path: *Path,
+    rc: *RenderContext, cam: *MapCamera, span: *StaffSpan, lv: i64, stars: u8, m: MapMetrics, sun: MapSun2D, path: *Path,
 ) {
     s := m.scale_s;
     a := cam.project(span.a);
@@ -3178,12 +3212,20 @@ private draw_staff_span :: (
         rc.addStroke(path, Color{ r = 255, g = 250, b = 232, a = 210 }, StrokeStyle{ width = 0.9 * s, cap = .round, join = .round });
     }
 
+    tier := river_tier(stars);
+    if tier == .hidden return;
     sec := river_section(lv);
     n := sec.len;
     for i in 0..n {
         midi := river_section_note(lv, i);
         pos := staff_position(midi);
-        u := ((i as f32) + 0.5) / (n as f32);
+        u := river_note_u(lv, i);
+        if tier != .melody {
+            glow := span.screen(cam, pos as f32, u);
+            gr := (if tier == .choir then 5.2 as f32 else 3.8 as f32) * s * glow.k;
+            halo := if tier == .choir then Color{ r = 255, g = 222, b = 120, a = 70 } else Color{ r = 196, g = 214, b = 255, a = 56 };
+            rc.addRoundedRect(Frame.make(glow.pos.x - gr, glow.pos.y - gr, 2.0 * gr, 2.0 * gr), halo, gr);
+        }
         match staff_note_form(pos) {
             case .bead: {
                 c := span.screen(cam, pos as f32, u);
@@ -4898,7 +4940,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
             for i in 0..LEVEL_COUNT { q.push(MAP_NODE_NORMS[i].y, .stone(i + 1)); }
             if river_live {
                 for lv in 1..(map_staff_span_count(unlocked) + 1) {
-                    q.push(math.max(MAP_NODE_NORMS[lv - 1].y, MAP_NODE_NORMS[lv].y), .wire_span(lv));
+                    q.push(math.max(MAP_NODE_NORMS[lv - 1].y, map_span_end_norm(lv).y), .wire_span(lv));
                 }
                 map_depth_push_gates(q, (eff_scroll_y + b.size.height * 0.5 - m.top_pad) / math.max(1.0, m.art_h));
             }
@@ -5002,7 +5044,8 @@ private WorldMapCanvas :: @OpenVariant(View) {
                     case .wire_span: |lv| {
                         span := map_staff_span(lv, m, b, eff_scroll_y);
                         if self.map_state != null { span.dip = map_staff_dip(*self.map_state.swift, lv, *cam, s); }
-                        draw_staff_span(rc, *cam, *span, lv, m, sun, scratch_path);
+                        lv_stars : u8 = if self.session != null then save_level_stars(self.session.save, lv) else 0;
+                        draw_staff_span(rc, *cam, *span, lv, lv_stars, m, sun, scratch_path);
                     }
                     case .mist: |gi| {
                         draw_map_gate_mist(rc, *cam, gi, m, art_y, plate_f, map_gate_mist_alpha(map_gate_crest_t(map_gate_v(gi), focus_v)));

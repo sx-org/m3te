@@ -35,7 +35,11 @@ MAP_SWIFT_FAMILY_MAX       :: 4;
 MAP_SWIFT_TRAIL_MAX        :: 14;
 MAP_SWIFT_TRAIL_DT         :f32: 0.015;
 SWIFT_FEATHER_MOTE_MAX     :: 18;
-SWIFT_PERCH_MAX            :: 20;
+// The staff spans between the stones: span `lv` runs from stone `lv` to stone `lv + 1`.
+MAP_WIRE_SPANS             :: LEVEL_COUNT - 1;
+// The perch ids: the medallion rims, the 4 crossing gems, the summit ledge, then a wire perch of each span.
+SWIFT_WIRE_PERCH_BASE      :: LEVEL_COUNT + 5;
+SWIFT_PERCH_MAX            :: SWIFT_WIRE_PERCH_BASE + MAP_WIRE_SPANS;
 MAP_SWIFT_NOTE_HIST_MAX    :: 8;
 MAP_SWIFT_NOTE_PRUNE_S     :f32: 3.2;
 MAP_SWIFT_NOTE_WINDOW_S    :f32: 3.0;
@@ -77,6 +81,13 @@ MapGemPop :: struct {
     motes_age: ?f32 = null;
 }
 
+// The point on a staff wire where the Pioneer perches, on the ground plane under the screen point of the wire,
+// and the screen slope of the wire there in radians, screen y down.
+MapWirePerch :: struct {
+    pos: Point;
+    slope: f32;
+}
+
 MapSwiftInput :: struct {
     node_pts: *[LEVEL_COUNT]Point;
     node_radii: *[LEVEL_COUNT]f32;
@@ -113,6 +124,8 @@ MapSwiftInput :: struct {
     view_bot_y: f32 = 874.0;
     view_left_x: f32 = 0.0;
     view_right_x: f32 = 402.0;
+    // The wire perch of each discovered staff span, at index `lv - 1`.
+    wire_perches: [MAP_WIRE_SPANS]?MapWirePerch = .[ null, null, null, null, null, null, null, null, null, null, null, null, null, null ];
 }
 
 MapSwiftFrame :: struct {
@@ -202,6 +215,7 @@ SwiftPerchKind :: enum {
     medallion_rim;
     crossing_gem;
     summit_ledge;
+    staff_wire;
 }
 
 ShrineRecruit :: struct {
@@ -217,6 +231,8 @@ SwiftPerch :: struct {
     outlook_yaw: f32 = 0.0;
     medallion_lv: ?i64 = null;
     preferred_lv: i64 = 1;
+    // The screen slope of the line the feet grip, in radians, screen y down.
+    slope: f32 = 0.0;
 }
 
 PioneerState :: enum {
@@ -338,6 +354,12 @@ LevelSparrow :: struct {
     shrine_shy_cd: f32 = 0.0;
 }
 
+MapWirePluck :: struct {
+    // The staff span: from stone `lv` to stone `lv + 1`.
+    lv: i64;
+    velocity: f32;
+}
+
 MapSwiftEvents :: struct {
     arrived: bool = false;
     gem_pass: bool = false;
@@ -350,6 +372,8 @@ MapSwiftEvents :: struct {
     flutter_chirp: bool = false;
     flutter_bird_idx: i64 = 0;
     dance_started: SwiftDanceKind = .none;
+    // The Pioneer lands on the wire of a staff span: the wire sounds a soft pluck.
+    wire_pluck: ?MapWirePluck = null;
 
     push_star :: (self: *MapSwiftEvents, ordinal: i64) {
         if self.star_lit_count < 3 {
@@ -425,6 +449,9 @@ MapSwift :: struct {
     level_flocks: [LEVEL_COUNT][MAP_LEVEL_FLOCK_SLOTS]LevelSparrow;
     pioneer_bone_cache: SwiftBoneCache = .{};
     pioneer_hero: HeroDynamics = .{};
+    // The first mode of the staff wire the Pioneer last landed on, and its span.
+    wire_dip: WireDip = .{};
+    wire_dip_lv: ?i64 = null;
     // The Pioneer's beat-keyed figures in a harmonic dance with live music.
     pioneer_dance: ?SwallowDance = null;
     level_bone_caches: [LEVEL_COUNT][MAP_LEVEL_FLOCK_SLOTS]SwiftBoneCache;
@@ -1122,7 +1149,7 @@ MapSwift :: struct {
             self.dance_started_event = .none;
         }
 
-        swift_step_world(self, input, scroll_y, step);
+        swift_step_world(self, input, scroll_y, step, *ev);
 
         if self.pending_gem_ev {
             self.pending_gem_ev = false;
@@ -1726,15 +1753,17 @@ private end_harmonic_dance :: (self: *MapSwift, now_s: f32) {
     }
 }
 
-private eval_perch_by_id :: (
-    pid: i64,
-    pts: *[LEVEL_COUNT]Point,
-    radii: *[LEVEL_COUNT]f32,
-    med_offsets: *[LEVEL_COUNT]Point,
-    scroll_y: f32,
-    s: f32,
-) -> ?SwiftPerch {
+// The staff span of wire perch `pid`, or null for a perch of another kind.
+map_wire_perch_lv :: (pid: i64) -> ?i64 {
+    if pid < SWIFT_WIRE_PERCH_BASE or pid >= SWIFT_PERCH_MAX return null;
+    pid - SWIFT_WIRE_PERCH_BASE + 1
+}
+
+private eval_perch_by_id :: (pid: i64, input: *MapSwiftInput, scroll_y: f32, s: f32) -> ?SwiftPerch {
     if pid < 0 or pid >= SWIFT_PERCH_MAX return null;
+    pts := input.node_pts;
+    radii := input.node_radii;
+    med_offsets := *input.med_offsets;
     if pid < LEVEL_COUNT {
         c := Point{ x = pts[pid].x + med_offsets[pid].x, y = pts[pid].y + med_offsets[pid].y + scroll_y };
         r := radii[pid];
@@ -1765,29 +1794,36 @@ private eval_perch_by_id :: (
             preferred_lv = seg + 2,
         };
     }
-    top := Point{ x = pts[LEVEL_COUNT - 1].x, y = pts[LEVEL_COUNT - 1].y + scroll_y };
+    if pid < SWIFT_WIRE_PERCH_BASE {
+        top := Point{ x = pts[LEVEL_COUNT - 1].x, y = pts[LEVEL_COUNT - 1].y + scroll_y };
+        return SwiftPerch{
+            id = pid,
+            kind = .summit_ledge,
+            pos = Point{ x = top.x - 42.0 * s, y = top.y - 78.0 * s },
+            z = 0.24,
+            outlook_yaw = 20.0 * DEG,
+            medallion_lv = null,
+            preferred_lv = LEVEL_COUNT,
+        };
+    }
+    lv := map_wire_perch_lv(pid) ?? return null;
+    w := input.wire_perches[lv - 1] ?? return null;
     SwiftPerch{
         id = pid,
-        kind = .summit_ledge,
-        pos = Point{ x = top.x - 42.0 * s, y = top.y - 78.0 * s },
-        z = 0.24,
-        outlook_yaw = 20.0 * DEG,
+        kind = .staff_wire,
+        pos = Point{ x = w.pos.x, y = w.pos.y + scroll_y },
+        z = 0.14,
+        outlook_yaw = 0.0,
         medallion_lv = null,
-        preferred_lv = LEVEL_COUNT,
+        preferred_lv = lv,
+        slope = w.slope,
     }
 }
 
-private build_perch_catalog :: (
-    pts: *[LEVEL_COUNT]Point,
-    radii: *[LEVEL_COUNT]f32,
-    med_offsets: *[LEVEL_COUNT]Point,
-    scroll_y: f32,
-    s: f32,
-    out: *[SWIFT_PERCH_MAX]SwiftPerch,
-) -> i64 {
+private build_perch_catalog :: (input: *MapSwiftInput, scroll_y: f32, s: f32, out: *[SWIFT_PERCH_MAX]SwiftPerch) -> i64 {
     n : i64 = 0;
     for pid in 0..SWIFT_PERCH_MAX {
-        if pr := eval_perch_by_id(pid, pts, radii, med_offsets, scroll_y, s) {
+        if pr := eval_perch_by_id(pid, input, scroll_y, s) {
             out[n] = pr;
             n += 1;
         }
@@ -2331,6 +2367,7 @@ private step_pioneer :: (
     s: f32,
     cs: f32,
     dt: f32,
+    ev: *MapSwiftEvents,
 ) {
     p : *PioneerSparrow = *self.pioneer;
     prof := sparrow_profile_pioneer();
@@ -2525,7 +2562,7 @@ private step_pioneer :: (
         case .landing: {
             pr_opt : ?SwiftPerch = null;
             if tid := p.target_perch_id {
-                pr_opt = eval_perch_by_id(tid, input.node_pts, input.node_radii, *input.med_offsets, scroll_y, s);
+                pr_opt = eval_perch_by_id(tid, input, scroll_y, s);
             }
             if pr_opt == null or p.state_age > 7.5 {
                 p.target_perch_id = null;
@@ -2548,6 +2585,10 @@ private step_pioneer :: (
                     p.target_perch_id = null;
                     p.state = .perched;
                     p.state_age = 0.0;
+                    if lv := map_wire_perch_lv(pr.id) {
+                        self.wire_dip_lv = lv;
+                        ev.wire_pluck = MapWirePluck{ lv = lv, velocity = self.wire_dip.touch_down(p.body.speed) };
+                    }
                 }
             }
         }
@@ -2558,7 +2599,7 @@ private step_pioneer :: (
             outlook : f32 = 0.0;
             p_vel := Point.zero();
             if pid := p.perch_id {
-                if pr := eval_perch_by_id(pid, input.node_pts, input.node_radii, *input.med_offsets, scroll_y, s) {
+                if pr := eval_perch_by_id(pid, input, scroll_y, s) {
                     perch_pos = pr.pos;
                     perch_z = pr.z;
                     outlook = pr.outlook_yaw;
@@ -2582,7 +2623,7 @@ private step_pioneer :: (
 
         case .startle_stiffen: {
             if pid := p.perch_id {
-                if pr := eval_perch_by_id(pid, input.node_pts, input.node_radii, *input.med_offsets, scroll_y, s) {
+                if pr := eval_perch_by_id(pid, input, scroll_y, s) {
                     p.body.pos = Point{ x = pr.pos.x + p.body.hop_off_cur.x, y = pr.pos.y + p.body.hop_off_cur.y };
                 }
             }
@@ -2599,7 +2640,7 @@ private step_pioneer :: (
 
         case .takeoff: {
             if pid := p.perch_id {
-                if pr := eval_perch_by_id(pid, input.node_pts, input.node_radii, *input.med_offsets, scroll_y, s) {
+                if pr := eval_perch_by_id(pid, input, scroll_y, s) {
                     p.body.pos = Point{ x = pr.pos.x + p.body.hop_off_cur.x, y = pr.pos.y + p.body.hop_off_cur.y };
                 }
             }
@@ -2741,7 +2782,7 @@ private step_pioneer :: (
                     p.body.stamina = math.max(0.0 as f32, p.body.stamina - 0.075 * dt);
                     if !input.all_cleared and p.perch_cd <= 0.0 and p.body.stamina <= 0.22 {
                         perches : [SWIFT_PERCH_MAX]SwiftPerch = ---;
-                        perch_n := build_perch_catalog(input.node_pts, input.node_radii, *input.med_offsets, scroll_y, s, *perches);
+                        perch_n := build_perch_catalog(input, scroll_y, s, *perches);
                         best_id : ?i64 = null;
                         best_score : f32 = 0.0;
                         for pid in 0..perch_n {
@@ -2790,7 +2831,7 @@ private step_pioneer :: (
             want_guide := input.frontier == 1 and !input.all_cleared and input.guide_dip > 0.5 * s and p.perch_cd <= 0.0;
             if !input.all_cleared and ((p.perch_cd <= 0.0 and p.body.stamina <= 0.24) or want_guide) {
                 perches : [SWIFT_PERCH_MAX]SwiftPerch = ---;
-                perch_n := build_perch_catalog(input.node_pts, input.node_radii, *input.med_offsets, scroll_y, s, *perches);
+                perch_n := build_perch_catalog(input, scroll_y, s, *perches);
                 best_id : ?i64 = null;
                 best_score : f32 = 0.0;
                 pref_lv := if input.all_cleared then LEVEL_COUNT else math.clamp(input.frontier, 1, LEVEL_COUNT);
@@ -3210,7 +3251,7 @@ private step_level_sparrows :: (
     }
 }
 
-private swift_step_world :: (self: *MapSwift, input: *MapSwiftInput, scroll_y: f32, dt: f32) {
+private swift_step_world :: (self: *MapSwift, input: *MapSwiftInput, scroll_y: f32, dt: f32, ev: *MapSwiftEvents) {
     s := math.max(0.1 as f32, input.scale_s);
     cs := MAP_SWIFT_CELL_S * s;
     node0_map_x := input.node_pts[0].x;
@@ -3223,7 +3264,14 @@ private swift_step_world :: (self: *MapSwift, input: *MapSwiftInput, scroll_y: f
     }
 
     step_motes(self, dt, s);
-    step_pioneer(self, input, scroll_y, s, cs, dt);
+    step_pioneer(self, input, scroll_y, s, cs, dt, ev);
+    p := *self.pioneer;
+    on_wire := false;
+    if pid := p.perch_id {
+        on_wire = (p.state == .perched or p.state == .startle_stiffen) and map_wire_perch_lv(pid) != null;
+    }
+    if !on_wire and self.wire_dip.load > 0.0 { self.wire_dip.lift_off(); }
+    self.wire_dip.step(dt);
     step_level_sparrows(self, input, scroll_y, s, cs, dt);
     self.prev_med_offsets = input.med_offsets;
 }
@@ -3891,7 +3939,7 @@ map_swift_collect :: (
                 sw.last_bird_pt = Point{ x = pp.ax, y = pp.ay };
                 sw.last_bird_valid = true;
             }
-            out.pioneer_hero = map_pioneer_hero(swift, *rb.pm.pose, pp, input.clock, rb.pm.cs_eff, i);
+            out.pioneer_hero = map_pioneer_hero(swift, input, *rb.pm.pose, pp, rb.pm.cs_eff, i);
         } else {
             lvi := rb.level_idx;
             if rb.slot_idx >= 2 {
@@ -3925,21 +3973,26 @@ map_swift_collect :: (
     out.pioneer_flying = pioneer_flying;
 }
 
-// The Pioneer on the hero rig at `pose`: its springs stepped to `clock`, and
-// while it perches its feet grip the stone under it.
-private map_pioneer_hero :: (swift: ?*MapSwift, pose: *SwiftPose, proj: SwiftProjParams, clock: f32, cs: f32, index: i64) -> HeroFlockBird {
+// The Pioneer on the hero rig at `pose`: its springs stepped to the input
+// clock, and while it perches its feet grip the stone or the staff wire under it.
+private map_pioneer_hero :: (swift: ?*MapSwift, input: *MapSwiftInput, pose: *SwiftPose, proj: SwiftProjParams, cs: f32, index: i64) -> HeroFlockBird {
     still := HeroDynamics{};
     dyn : *HeroDynamics = *still;
-    perched := false;
+    slope : f32 = 0.0;
     if sw := swift {
         dyn = *sw.pioneer_hero;
-        perched = sw.pioneer.state == .perched or sw.pioneer.state == .migrate_gem_rest or sw.pioneer.state == .shrine_hosted;
-        dyn.advance_to(pose, clock, perched);
+        perched := sw.pioneer.state == .perched or sw.pioneer.state == .migrate_gem_rest or sw.pioneer.state == .shrine_hosted;
+        dyn.advance_to(pose, input.clock, perched);
+        if pid := sw.pioneer.perch_id {
+            if lv := map_wire_perch_lv(pid) {
+                if w := input.wire_perches[lv - 1] { slope = w.slope; }
+            }
+        }
     }
     hp := hero_pose_from_swift(pose, dyn, true);
     if dyn.legs_down >= 1.0 {
-        stone := Point{ x = proj.ax, y = proj.ay + 0.42 * cs * pose.z };
-        hero_grip_perch(*hp, proj, stone, 0.0, 0.0);
+        ground := Point{ x = proj.ax, y = proj.ay + 0.42 * cs * pose.z };
+        hero_grip_perch(*hp, proj, ground, slope, 0.0);
     }
     HeroFlockBird{ index = index, palette = hero_palette(*hp) }
 }

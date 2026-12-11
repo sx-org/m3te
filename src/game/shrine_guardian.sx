@@ -4,14 +4,19 @@
 @import "modules/ui/types.sx";
 @import "modules/ui/path.sx";
 @import "modules/ui/render.sx";
+@import "src/audio/audio_mixer.sx";
+@import "src/audio/rhythm_meta.sx";
 @import "swift3d.sx";
+@import "hero_rig.sx";
+@import "guardian_rig.sx";
 @import "shrine3d.sx";
 @import "map_perspective.sx";
 @import "levels.sx";
 
 GUARDIAN_SLOT           :: 4;
 GUARDIAN_BONE_BASE      :: GUARDIAN_SLOT * SWIFT_BONES_PER_BIRD;
-GUARDIAN_CYCLE_DUR      :f32: 16.0;
+// The Guardian's cycle in half-bars of the Duel: GUARDIAN_CYCLE_BEATS beats.
+GUARDIAN_CYCLE_HALF_BARS :f32: 16.0;
 GUARDIAN_WINGSPAN_U     :f32: 0.48;
 GUARDIAN_SCALE          :f32: GUARDIAN_WINGSPAN_U * 0.5;
 SHRINE_FIGHT_START_IDX  :: 4;
@@ -1212,7 +1217,7 @@ ShrineChoirState :: struct {
         }
         if self.awaken_swoop_active {
             // Steer Guardian physically through the awakening swoop within SHRINE_GUARDIAN_V_MAX (zero lerp warps).
-            cer := guardian_sample_cycle(aw_ch.guardian_swoop_t, clock, false);
+            cer := guardian_sample_cycle(aw_ch.guardian_swoop_t, guardian_duel_half_bars(clock, null), false);
             g_sw.join_state = .flying;
             g_sw.land_phase = .none;
             g_sw.alpha = 1.0;
@@ -1662,6 +1667,8 @@ ShrineDrawConfig :: struct {
     view_h: f32 = 874.0;
     clock: f32 = 0.0;
     dt: f32 = 0.0;
+    // The live rhythm: while the Duel plays, the Guardian locks to its beat.
+    duel: ?StageRhythm = null;
     reduce_motion: bool = false;
     landscape_t: f32 = 0.0;
     sensor_roll: f32 = 0.0;
@@ -5837,7 +5844,7 @@ private guardian_path_eval :: (t: f32, out_pos: *math.Vec3, out_vel: *math.Vec3)
         return;
     }
 
-    dur := GUARDIAN_CYCLE_DUR - FLARE_MID_T;
+    dur := GUARDIAN_CYCLE_HALF_BARS - FLARE_MID_T;
     s := (t - FLARE_MID_T) / dur;
     out_pos.* = hermite_pos(f_mid, v_mid, p_orb0, v_orb0, dur, s);
     out_vel.* = hermite_vel(f_mid, v_mid, p_orb0, v_orb0, dur, s);
@@ -5860,11 +5867,13 @@ private guardian_sample_cycle :: (t: f32, flap_clock: f32, pass_edge: bool) -> G
     tuck := tuck_in * tuck_out;
     wings_tucked := t >= 11.20 and t <= 12.80;
 
-    phrase_t := fmod_pos(flap_clock, 1.60);
+    // One bar of the Duel is 2 half-bars: the glide phrase spans the bar,
+    // and the deep stroke starts on each beat.
+    phrase_t := fmod_pos(flap_clock, 2.0) * 0.8;
     glide_env := 1.0 - smoothstep(1.20, 1.28, phrase_t) * (1.0 - smoothstep(1.54, 1.60, phrase_t));
     flap_env := glide_env * (1.0 - tuck);
 
-    ph := flap_clock * 3.2;
+    ph := flap_clock * 2.0;
     f_in := swift_asym_flap(ph);
     f_out := swift_asym_flap(ph - 0.14);
 
@@ -5916,6 +5925,8 @@ private guardian_sample_cycle :: (t: f32, flap_clock: f32, pass_edge: bool) -> G
     }
 }
 
+// The Guardian at `clock` half-bars of the Duel into its cycle, `dt`
+// half-bars after the last sample (guardian_duel_half_bars).
 guardian_sample :: (clock: f32, dt: f32 = 0.0, reduce_motion: bool = false) -> GuardianSample {
     if reduce_motion {
         perch_pos := v3(-0.52, 0.27, 0.86);
@@ -5951,10 +5962,10 @@ guardian_sample :: (clock: f32, dt: f32 = 0.0, reduce_motion: bool = false) -> G
         };
     }
 
-    t := fmod_pos(clock, GUARDIAN_CYCLE_DUR);
+    t := fmod_pos(clock, GUARDIAN_CYCLE_HALF_BARS);
     pass_edge := false;
-    if dt > 0.0 and dt < GUARDIAN_CYCLE_DUR * 0.5 {
-        prev_t := fmod_pos(clock - dt, GUARDIAN_CYCLE_DUR);
+    if dt > 0.0 and dt < GUARDIAN_CYCLE_HALF_BARS * 0.5 {
+        prev_t := fmod_pos(clock - dt, GUARDIAN_CYCLE_HALF_BARS);
         pass_edge = crossed_cycle_mark(prev_t, t, GUARDIAN_SWOOP_PASS_T);
     }
     guardian_sample_cycle(t, clock, pass_edge)
@@ -6021,6 +6032,43 @@ guardian_sample_awakening :: (
 guardian_orient_mat :: (vel: math.Vec3, bank: f32) -> math.Mat4 =>
     guardian_orient_mat_pitched(vel, bank, 0.0);
 
+// The bird frame of the Guardian at `sample`: its place, its heading and
+// bank, and its scale, under `root_rot`.
+guardian_bird_mat :: (sample: *GuardianSample, root_rot: math.Mat4) -> math.Mat4 =>
+    root_rot
+        .mul(math.Mat4.translate(sample.pos.x, sample.pos.y, sample.pos.z))
+        .mul(guardian_orient_mat(sample.vel, sample.bank))
+        .mul(math.Mat4.scale(GUARDIAN_SCALE, GUARDIAN_SCALE, GUARDIAN_SCALE));
+
+// The Guardian drawn on its own rig, which skins against its own palette,
+// then `restore` for the draws after it. With no GPU mesh it draws the
+// 8-bone swallow from `bones` on the CPU.
+guardian_draw_rigged :: (
+    ctx: *RenderContext,
+    bank: *SwiftMeshBank,
+    sample: *GuardianSample,
+    root_rot: math.Mat4,
+    bones: []BoneMatrix,
+    proj: SwiftProjParams,
+    tints: [SWIFT_MAT_COUNT]Color,
+    use_gpu: bool,
+    key_dir: math.Vec3,
+    beat_half_bars: f32,
+    restore: ?[]BoneMatrix,
+) {
+    if !use_gpu {
+        swift_draw_mesh_tinted(ctx, bank, bones, proj, GUARDIAN_SLOT, tints, false, key_dir);
+        return;
+    }
+    art := sample.pose;
+    art.yaw = 0.0;
+    art.pitch = 0.0;
+    art.roll = 0.0;
+    pose := guardian_rig_pose(*art, mat4_to_bone(guardian_bird_mat(sample, root_rot)), (2.0 * beat_half_bars) as f64);
+    palette := guardian_rig_palette(*pose);
+    guardian_rig_draw(ctx, *palette, proj, tints, restore);
+}
+
 guardian_fill_bones_local :: (
     sample: *GuardianSample,
     root_rot: math.Mat4,
@@ -6033,10 +6081,7 @@ guardian_fill_bones_local :: (
     local : [SWIFT_BONES_PER_BIRD]BoneMatrix = ---;
     swift_fill_bones_local(*art, *local, false);
 
-    m_bird := root_rot
-        .mul(math.Mat4.translate(sample.pos.x, sample.pos.y, sample.pos.z))
-        .mul(guardian_orient_mat(sample.vel, sample.bank))
-        .mul(math.Mat4.scale(GUARDIAN_SCALE, GUARDIAN_SCALE, GUARDIAN_SCALE));
+    m_bird := guardian_bird_mat(sample, root_rot);
 
     for i in 0..SWIFT_BONES_PER_BIRD {
         out.*[i] = mat4_to_bone(m_bird.mul(bone_to_mat4(local[i])));
@@ -6142,7 +6187,8 @@ shrine_guardian_draw :: (
     use_choir := choir != null;
     gs := GuardianSample{};
     if !use_choir {
-        gs = guardian_sample_awakening(cfg.clock, cfg.dt, cfg.reduce_motion, *ch, null);
+        gs = guardian_sample_awakening(guardian_duel_half_bars(cfg.clock, cfg.duel), guardian_duel_half_bars_in(cfg.dt),
+            cfg.reduce_motion, *ch, null);
     }
 
     local_anim := ShrineAnimState{};
@@ -6211,9 +6257,11 @@ shrine_guardian_draw :: (
         bank_up := if b := swift_bank { b.uploaded } else { false };
         mesh_up := if m := shrine_mesh { m.uploaded } else { false };
         use_gpu := gpu_ready and has_pal and bank_up and mesh_up;
+        restore_pal : ?[]BoneMatrix = null;
         if use_gpu {
             if pal := palette {
                 ctx.setBonePalette(pal.*[0..GPU_MAX_BONES]);
+                restore_pal = pal.*[0..GPU_MAX_BONES];
             }
         }
 
@@ -6223,8 +6271,8 @@ shrine_guardian_draw :: (
 
         if gs.layer == GUARDIAN_LAYER_BEHIND {
             if b := swift_bank {
-                swift_draw_mesh_tinted(ctx, b, guard_bones[0..SWIFT_BONES_PER_BIRD], rig.proj_params,
-                    GUARDIAN_SLOT, eff_guardian_tints, use_gpu, eff_key_dir);
+                guardian_draw_rigged(ctx, b, *gs, rig.root_rot, guard_bones[0..SWIFT_BONES_PER_BIRD], rig.proj_params,
+                    eff_guardian_tints, use_gpu, eff_key_dir, guardian_duel_half_bars(cfg.clock, cfg.duel), restore_pal);
             }
         }
         if m := shrine_mesh {
@@ -6243,8 +6291,8 @@ shrine_guardian_draw :: (
         }
         if gs.layer == GUARDIAN_LAYER_ARCH {
             if b := swift_bank {
-                swift_draw_mesh_tinted(ctx, b, guard_bones[0..SWIFT_BONES_PER_BIRD], rig.proj_params,
-                    GUARDIAN_SLOT, eff_guardian_tints, use_gpu, eff_key_dir);
+                guardian_draw_rigged(ctx, b, *gs, rig.root_rot, guard_bones[0..SWIFT_BONES_PER_BIRD], rig.proj_params,
+                    eff_guardian_tints, use_gpu, eff_key_dir, guardian_duel_half_bars(cfg.clock, cfg.duel), restore_pal);
             }
         }
         if m := shrine_mesh {
@@ -6253,8 +6301,8 @@ shrine_guardian_draw :: (
         }
         if gs.layer == GUARDIAN_LAYER_FRONT {
             if b := swift_bank {
-                swift_draw_mesh_tinted(ctx, b, guard_bones[0..SWIFT_BONES_PER_BIRD], rig.proj_params,
-                    GUARDIAN_SLOT, eff_guardian_tints, use_gpu, eff_key_dir);
+                guardian_draw_rigged(ctx, b, *gs, rig.root_rot, guard_bones[0..SWIFT_BONES_PER_BIRD], rig.proj_params,
+                    eff_guardian_tints, use_gpu, eff_key_dir, guardian_duel_half_bars(cfg.clock, cfg.duel), restore_pal);
             }
         }
 

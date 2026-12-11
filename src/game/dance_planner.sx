@@ -1,0 +1,204 @@
+// The lookahead dance planner: it reads the rhythm of a stage several beats
+// ahead and keys a flight spline whose apexes land on downbeats. The Stage 6
+// duet is one shared figure, and symmetry operations make the second voice.
+
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "src/audio/audio_mixer.sx";
+@import "src/audio/rhythm_meta.sx";
+@import "flight_spline.sx";
+
+// A beat of the lookahead, on the beat clock of the sample it came from.
+DanceBeat :: struct {
+    beat: f64;
+    downbeat: bool;
+    // The energy the planner keys on, 0 to 1.
+    energy: f32;
+}
+
+// The stages with no drum stem: the planner keys them on the swell of the
+// strings and the guitar.
+dance_drumless :: (track: MusicTrack) -> bool => track == .stage4 or track == .stage6;
+
+// The lookahead beats of `sample` on its beat clock. The energy of a beat is
+// the swell there on a drumless stage, and the larger of the pulse and the
+// climax on the others.
+dance_lookahead :: (track: MusicTrack, sample: *RhythmSample) -> [RHYTHM_LOOKAHEAD]DanceBeat {
+    t := rhythm_track(track);
+    first := math.floor(sample.beat_clock) + 1.0;
+    drumless := dance_drumless(track);
+    out : [RHYTHM_LOOKAHEAD]DanceBeat = ---;
+    for k in 0..RHYTHM_LOOKAHEAD {
+        b := sample.lookahead[k];
+        at := rhythm_sample(t, b.frame as f64);
+        energy := if drumless then at.swell else math.max(at.pulse, at.climax);
+        out[k] = DanceBeat{ beat = first + k as f64, downbeat = b.downbeat, energy = energy };
+    }
+    out
+}
+
+// The space a figure flies in, in the flight frame (x east, y north, h up).
+DanceSpace :: struct {
+    center: math.Vec3;
+    // The radius of the orbit the figure keys around the centre.
+    radius: f32;
+    // The height of a full-energy apex above the centre.
+    lift: f32;
+    // +1 for an anticlockwise orbit seen from above, -1 for clockwise.
+    dir: f32 = 1.0;
+    // The orbit angle of the first lookahead beat.
+    angle0: f32 = 0.0;
+}
+
+// The least energy of a downbeat that the planner flies an apex on.
+DANCE_APEX_ENERGY :f32: 0.2;
+// The height of an off-apex beat, below the centre, as a share of `lift`.
+DANCE_TROUGH :f32: 0.3;
+// A lookahead beat nearer than this to now is not keyed.
+DANCE_MIN_LEAD :f64: 1.0;
+
+// A barrel roll of `turns` whole turns from beat `from` to beat `to`.
+DanceRoll :: struct {
+    from: f64;
+    to: f64;
+    turns: f32;
+}
+
+// The least energy of an apex that the figure rolls into.
+DANCE_ROLL_ENERGY :f32: 0.75;
+
+DancePlan :: struct {
+    spline: FlightSpline;
+    // The beats of the apexes, ascending.
+    apex: [RHYTHM_LOOKAHEAD]f64 = ---;
+    apex_h: [RHYTHM_LOOKAHEAD]f32 = ---;
+    apex_count: i64 = 0;
+    // A roll through the beat before the first apex with DANCE_ROLL_ENERGY,
+    // ending on its downbeat.
+    roll: ?DanceRoll = null;
+}
+
+// The orbit point of lookahead beat `k` of `space`.
+private orbit_at :: (space: *DanceSpace, k: i64, h: f32) -> math.Vec3 {
+    a := space.angle0 + space.dir * (k as f32) * (math.TAU as f32) / 8.0;
+    math.Vec3{ x = space.center.x + space.radius * math.cos(a), y = space.center.y + space.radius * math.sin(a), z = h }
+}
+
+// The level velocity along the orbit at lookahead beat `k`, per beat.
+private orbit_tangent :: (space: *DanceSpace, k: i64) -> math.Vec3 {
+    w := space.dir * (math.TAU as f32) / 8.0;
+    a := space.angle0 + w * (k as f32);
+    math.Vec3{ x = -space.radius * w * math.sin(a), y = space.radius * w * math.cos(a), z = 0.0 }
+}
+
+// A figure from `now` at beat `now_beat` through `beats`: an apex on each
+// downbeat with enough energy, its height rising with the energy, and the
+// beats between at the trough height. The figure ends level along the
+// orbit. Null when no beat lies far enough ahead of `now_beat` to key.
+dance_plan :: (beats: []DanceBeat, now_beat: f64, now: FlightSplineSample, space: DanceSpace) -> ?DancePlan {
+    keys : [FLIGHT_SPLINE_KEYS]FlightKey = ---;
+    keys[0] = FlightKey{ beat = now_beat, pos = now.pos };
+    n : i64 = 1;
+    plan := DancePlan{ spline = .{} };
+    sp := space;
+    trough := space.center.z - DANCE_TROUGH * space.lift;
+    last_k : i64 = 0;
+    for b, k in beats, 0.. {
+        if b.beat - now_beat < DANCE_MIN_LEAD continue;
+        if n >= FLIGHT_SPLINE_KEYS break;
+        h := trough;
+        if b.downbeat and b.energy >= DANCE_APEX_ENERGY {
+            h = space.center.z + space.lift * (0.5 + 0.5 * math.clamp(b.energy, 0.0 as f32, 1.0 as f32));
+            plan.apex[plan.apex_count] = b.beat;
+            plan.apex_h[plan.apex_count] = h;
+            plan.apex_count += 1;
+            if plan.roll == null and b.energy >= DANCE_ROLL_ENERGY and b.beat - 1.0 >= now_beat {
+                plan.roll = DanceRoll{ from = b.beat - 1.0, to = b.beat, turns = space.dir };
+            }
+        }
+        keys[n] = FlightKey{ beat = b.beat, pos = orbit_at(*sp, k, h) };
+        n += 1;
+        last_k = k;
+    }
+    if n < 2 return null;
+    plan.spline = flight_spline(keys[0..n], now.vel, orbit_tangent(*sp, last_k)) ?? return null;
+    plan
+}
+
+// ── Duet ─────────────────────────────────────────────────────────────────
+
+DuetOp :: enum {
+    // The second voice flies the figure mirrored in a plane.
+    mirror;
+    // The second voice flies the figure half its period later.
+    half_phase;
+    // The second voice flies the figure 1 beat later.
+    canon;
+}
+
+// The second voice of a shared figure.
+DuetVoice :: struct {
+    op: DuetOp;
+    // The mirror plane of `.mirror`: the points p with p . normal = plane.
+    normal: math.Vec3 = .{ x = 1.0, y = 0.0, z = 0.0 };
+    plane: f32 = 0.0;
+    // The beats the voice trails the figure by.
+    lag: f64 = 0.0;
+    // The offset the voice keeps from the figure.
+    offset: math.Vec3 = .{ x = 0.0, y = 0.0, z = 0.0 };
+}
+
+// The voice's point for the figure point `p`, `p` taken `voice.lag` beats
+// before.
+duet_voice_of :: (voice: *DuetVoice, p: math.Vec3) -> math.Vec3 {
+    q := p;
+    if voice.op == .mirror {
+        q = q.sub(voice.normal.scale(2.0 * (q.dot(voice.normal) - voice.plane)));
+    }
+    q.add(voice.offset)
+}
+
+duet_voice_pos :: (fig: *FlightSpline, voice: *DuetVoice, beat: f64) -> math.Vec3 =>
+    duet_voice_of(voice, fig.sample(beat - voice.lag).pos);
+
+// The step of the spacing checks, in beats.
+DUET_CHECK_STEP :f64: 1.0 / 32.0;
+
+// The least distance between the figure and `voice` from `from` to `to`.
+duet_min_separation :: (fig: *FlightSpline, voice: *DuetVoice, from: f64, to: f64) -> f32 {
+    least : f32 = 3.0e38;
+    b := from;
+    while b <= to {
+        d := fig.sample(b).pos.distance(duet_voice_pos(fig, voice, b));
+        least = math.min(least, d);
+        b += DUET_CHECK_STEP;
+    }
+    least
+}
+
+// The second voice of `fig` by `op`, held at least `spacing` from the first
+// voice over [from, to]. A mirror voice reflects the figure in the plane
+// normal to `side` that lies `spacing / 2` short of the figure's least point
+// along `side`. A phase or canon voice trails the figure and keeps an offset
+// along `side`, widened until the spacing holds. `period` is the figure's
+// period in beats.
+duet_voice :: (fig: *FlightSpline, op: DuetOp, spacing: f32, side: math.Vec3, period: f64, from: f64, to: f64) -> DuetVoice {
+    dir := side.normalize();
+    if op == .mirror {
+        least : f32 = 3.0e38;
+        b := from;
+        while b <= to {
+            least = math.min(least, fig.sample(b).pos.dot(dir));
+            b += DUET_CHECK_STEP;
+        }
+        return DuetVoice{ op = .mirror, normal = dir, plane = least - 0.5 * spacing };
+    }
+    lag := if op == .half_phase then 0.5 * period else 1.0;
+    voice := DuetVoice{ op = op, lag = lag, offset = dir.scale(spacing) };
+    for _ in 0..8 {
+        least := duet_min_separation(fig, *voice, from, to);
+        if least >= spacing break;
+        voice.offset = voice.offset.add(dir.scale(spacing - least + 0.01 * spacing));
+    }
+    voice
+}

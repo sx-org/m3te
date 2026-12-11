@@ -4,7 +4,7 @@
 // The control thread sends plucks and rests into a lock-free ring, and
 // `render` takes them at the start of its call. A string is keyed by
 // `(wire, note)`: a pluck of a key that sounds excites the same string
-// again, and a rest of the key damps it.
+// again, and a rest of the key damps it and fades it to silence.
 //
 // The bank counts the frames that it rendered. It starts at mix frame 0 on
 // a bus that the mixer never pauses, so its count is the mix frame, and an
@@ -55,6 +55,14 @@ StringPluck :: struct {
 private StringRest :: struct {
     key: StringKey;
     time: StringTime;
+    // The string is silent this many seconds after the rest.
+    fade_s: f64;
+}
+
+// A linear fade of a voice to silence: `left` of its `frames` frames remain.
+private StringFade :: struct {
+    left: i64;
+    frames: i64;
 }
 
 private StringEvent :: enum {
@@ -129,6 +137,7 @@ private StringVoice :: struct {
     gain_r: f32 = 1.0;
     level: f32 = 0.0;
     damped: bool = false;
+    fade: ?StringFade = null;
 }
 
 StringBank :: struct {
@@ -171,8 +180,9 @@ StringBank :: struct {
     // False when the event ring is full.
     pluck :: (self: *StringBank, p: StringPluck) -> bool => self.events.push(.pluck{ ..p });
 
-    rest :: (self: *StringBank, key: StringKey, time: StringTime = .after{ 0.0 }) -> bool =>
-        self.events.push(.rest{ key = key, time = time });
+    // A rest of `key`: its string damps and is silent `fade_s` seconds after the rest.
+    rest :: (self: *StringBank, key: StringKey, fade_s: f64, time: StringTime = .after{ 0.0 }) -> bool =>
+        self.events.push(.rest{ key = key, time = time, fade_s = fade_s });
 
     silence :: (self: *StringBank) -> bool => self.events.push(.silence);
 
@@ -230,7 +240,7 @@ StringBank :: struct {
                 frac := if whole == i then (local - whole as f64) as f32 else 0.0;
                 match p.event {
                     case .pluck: |e| self.start(e, frac);
-                    case .rest: |e| self.damp(e.key);
+                    case .rest: |e| self.damp(e.key, e.fade_s);
                     case .silence: {
                         for vi in 0..self.voices.len {
                             if self.voices[vi].active { self.damp_voice((*self.voices[vi]) as *StringVoice); }
@@ -255,9 +265,12 @@ StringBank :: struct {
         return null;
     }
 
-    damp :: (self: *StringBank, key: StringKey) {
+    damp :: (self: *StringBank, key: StringKey, fade_s: f64) {
         i := self.find(key) ?? return;
-        self.damp_voice((*self.voices[i]) as *StringVoice);
+        v := (*self.voices[i]) as *StringVoice;
+        self.damp_voice(v);
+        frames := math.max(1 as i64, math.round(fade_s * self.rate as f64) as i64);
+        v.fade = StringFade{ left = frames, frames = frames };
     }
 
     damp_voice :: (self: *StringBank, v: *StringVoice) {
@@ -279,6 +292,7 @@ StringBank :: struct {
         self.excite(v, p.hz, p.velocity, keep);
         v.active = true;
         v.damped = false;
+        v.fade = null;
         v.frac = frac;
         v.attack = 0;
         g := mixer.panGains(p.pan);
@@ -401,6 +415,15 @@ StringBank :: struct {
                 s := d as f32;
                 o := s + (v.prev - s) * v.frac;
                 v.prev = s;
+                if fd := v.fade {
+                    left := fd.left - 1;
+                    o *= left as f32 / fd.frames as f32;
+                    if left == 0 {
+                        v.active = false;
+                        break;
+                    }
+                    v.fade = StringFade{ left = left, frames = fd.frames };
+                }
                 out[2 * i] += o * v.gain_l;
                 out[2 * i + 1] += o * v.gain_r;
                 a := if o < 0.0 then -o else o;

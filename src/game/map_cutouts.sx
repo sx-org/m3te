@@ -164,7 +164,7 @@ map_cutout_pose :: (
         };
     }
 
-    proj := cam.project(Point{ x = flat_mid_x, y = flat_base_y }, 0.0);
+    proj := cam.project(Point{ x = flat_mid_x, y = flat_base_y });
     if !proj.visible or proj.k <= 0.0 {
         return CutoutPose{ visible = false };
     }
@@ -182,7 +182,8 @@ map_cutout_pose :: (
 
     rel_x := (proj.pos.x - cam.vp_x) / math.max(1.0, eff_col_w);
     vp_lean := rel_x * 0.16 * cam.sin_p;
-    sensor_lean := cam.roll_parallax_px / 44.0;
+    // The roll moves a row d above the base by roll_shift(d / MAP_PERSP_PARALLAX_H) at most.
+    sensor_lean := cam.roll_shift(1.0) / math.max(above_frac * h_scr, MAP_PERSP_PARALLAX_H);
     sway : f32 = if reduce_motion or prop.wind_amp <= 0.0
         then 0.0
         else math.sin(clock * 1.15 + prop.phase) * prop.wind_amp;
@@ -306,70 +307,61 @@ private draw_cast_shadow :: (
     rc.popOpacity(prev_op);
 }
 
-draw_map_cutouts :: (
-    rc: *RenderContext,
-    cam: *MapCamera,
-    cutouts_tex: u32,
-    col_x: f32,
-    col_w: f32,
-    art_y: f32,
-    art_h: f32,
-    view_y0: f32,
-    view_y1: f32,
-    s: f32,
-    clock: f32,
-    reduce_motion: bool,
-    top_over: f32 = 0.0,
-    bot_over: f32 = 0.0,
-    band_h: f32 = 0.0,
-    pano_x: ?f32 = null,
-    pano_w: ?f32 = null,
-    light: ?*MapSceneLight = null,
-) {
-    if cutouts_tex == 0 or col_w <= 1e-4 or art_h <= 1e-4 or s <= 0.0 return;
+// The view that the map cutouts draw into, with the culls of the frame.
+MapCutoutView :: struct {
+    cam: *MapCamera;
+    col_x: f32;
+    col_w: f32;
+    art_y: f32;
+    art_h: f32;
+    s: f32;
+    clock: f32;
+    reduce_motion: bool;
+    top_over: f32;
+    bot_over: f32;
+    band_h: f32;
+    pano_x: ?f32;
+    pano_w: ?f32;
+    light: ?*MapSceneLight;
+    cull_top: f32;
+    cull_bot: f32;
+    eff_x0: f32;
+    eff_x1: f32;
+    tex_w: f32;
+    y_cull_lo: f32;
+    y_cull_hi: f32;
+    sun_golden: f32;
 
-    cull_top := view_y0 - 40.0 * s;
-    cull_bot := view_y1 + 60.0 * s;
-    eff_x0 := if cam.active and cam.col_w > 0.0 then cam.col_x else col_x;
-    eff_col_w := if cam.active and cam.col_w > 0.0 then cam.col_w else col_w;
-    eff_x1 := eff_x0 + eff_col_w;
-    base_tex_w := pano_w ?? (if cam.tex_w > 0.0 then cam.tex_w else eff_col_w);
-    tex_w := base_tex_w * (if cam.active then cam.overscan else 1.0);
-    sun_golden : f32 = 0.0;
-    if l := light {
-        sun_golden = l.golden;
-    }
-
-    y_cull_lo : f32 = cull_top - 120.0 * s;
-    y_cull_hi : f32 = cull_bot + 120.0 * s;
-    if cam.active {
-        u_top := cam.unproject(Point{ x = eff_x0 + eff_col_w * 0.5, y = cull_top });
-        u_bot := cam.unproject(Point{ x = eff_x0 + eff_col_w * 0.5, y = cull_bot });
-        y_cull_lo = math.min(u_top.y, u_bot.y) - 220.0 * s - top_over;
-        y_cull_hi = math.max(u_top.y, u_bot.y) + 220.0 * s + bot_over;
-    }
-
-    for i in 0..MAP_CUTOUT_COUNT {
+    // Whether cutout `i` can reach the view on the flat map. A cutout that cannot draws nothing.
+    near :: (self: *MapCutoutView, i: i64) -> bool {
+        if self.col_w <= 1e-4 or self.art_h <= 1e-4 or self.s <= 0.0 return false;
         prop := MAP_CUTOUTS[i];
-        est_y0 := art_y + prop.v0 * art_h;
-        est_y1 := art_y + prop.v1 * art_h;
-        if est_y1 < y_cull_lo or est_y0 > y_cull_hi continue;
+        est_y0 := self.art_y + prop.v0 * self.art_h;
+        est_y1 := self.art_y + prop.v1 * self.art_h;
+        est_y1 >= self.y_cull_lo and est_y0 <= self.y_cull_hi
+    }
+
+    // Draws cutout `i` from atlas `tex`: its cast shadow, its paper rim and the cutout.
+    draw :: (self: *MapCutoutView, rc: *RenderContext, tex: u32, i: i64) {
+        if tex == 0 or !self.near(i) return;
+        prop := MAP_CUTOUTS[i];
+        s := self.s;
         pose := map_cutout_pose(
-            prop, cam, col_x, col_w, art_y, art_h, clock, reduce_motion,
-            top_over, bot_over, band_h, pano_x, pano_w, light, s,
+            prop, self.cam, self.col_x, self.col_w, self.art_y, self.art_h, self.clock, self.reduce_motion,
+            self.top_over, self.bot_over, self.band_h, self.pano_x, self.pano_w, self.light, s,
         );
-        if !pose.visible continue;
-        if pose.bot_y + pose.shadow_h < cull_top or pose.top_y > cull_bot continue;
+        if !pose.visible return;
+        if pose.bot_y + pose.shadow_h < self.cull_top or pose.top_y > self.cull_bot return;
 
         // Horizontal frustum cull against the visible map plate.
         half_span := pose.w_scr * 0.5 + math.abs(pose.lean_shear) * pose.h_scr
             + 0.5 * math.abs(pose.shadow_skew) * pose.shadow_h + 16.0 * s;
-        if pose.base_screen.x + half_span < eff_x0 or pose.base_screen.x - half_span > eff_x1 continue;
+        if pose.base_screen.x + half_span < self.eff_x0 or pose.base_screen.x - half_span > self.eff_x1 return;
 
-        lift_eff := if sun_golden > 0.005 then math.max(pose.lift_t, 0.55 * sun_golden) else pose.lift_t;
+        lift_eff := if self.sun_golden > 0.005 then math.max(pose.lift_t, 0.55 * self.sun_golden) else pose.lift_t;
         if lift_eff > 0.01 {
             // 1. Soft valley-floor cast silhouette shadow (single smooth quad, zero strip banding).
-            draw_cast_shadow(rc, cutouts_tex, prop, pose, tex_w, art_h, light);
+            draw_cast_shadow(rc, tex, prop, pose, self.tex_w, self.art_h, self.light);
         }
 
         if pose.lift_t > 0.01 {
@@ -386,7 +378,7 @@ draw_map_cutouts :: (
                 ) {
                     prev_op := rc.opacity;
                     rc.pushOpacity(edge_a);
-                    rc.addQuadUv(q.corners, cutouts_tex, q.uvs);
+                    rc.addQuadUv(q.corners, tex, q.uvs);
                     rc.popOpacity(prev_op);
                 }
             }
@@ -400,7 +392,70 @@ draw_map_cutouts :: (
             pose.lean_shear,
             Point{ x = prop.au0, y = prop.av0 }, Point{ x = prop.au1, y = prop.av1 },
         ) {
-            rc.addQuadUv(q.corners, cutouts_tex, q.uvs);
+            rc.addQuadUv(q.corners, tex, q.uvs);
         }
+    }
+}
+
+map_cutout_view :: (
+    cam: *MapCamera,
+    col_x: f32,
+    col_w: f32,
+    art_y: f32,
+    art_h: f32,
+    view_y0: f32,
+    view_y1: f32,
+    s: f32,
+    clock: f32,
+    reduce_motion: bool,
+    top_over: f32 = 0.0,
+    bot_over: f32 = 0.0,
+    band_h: f32 = 0.0,
+    pano_x: ?f32 = null,
+    pano_w: ?f32 = null,
+    light: ?*MapSceneLight = null,
+) -> MapCutoutView {
+    cull_top := view_y0 - 40.0 * s;
+    cull_bot := view_y1 + 60.0 * s;
+    eff_x0 := if cam.active and cam.col_w > 0.0 then cam.col_x else col_x;
+    eff_col_w := if cam.active and cam.col_w > 0.0 then cam.col_w else col_w;
+    base_tex_w := pano_w ?? (if cam.tex_w > 0.0 then cam.tex_w else eff_col_w);
+    sun_golden : f32 = 0.0;
+    if l := light {
+        sun_golden = l.golden;
+    }
+
+    y_cull_lo : f32 = cull_top - 120.0 * s;
+    y_cull_hi : f32 = cull_bot + 120.0 * s;
+    if cam.active {
+        u_top := cam.unproject(Point{ x = eff_x0 + eff_col_w * 0.5, y = cull_top });
+        u_bot := cam.unproject(Point{ x = eff_x0 + eff_col_w * 0.5, y = cull_bot });
+        y_cull_lo = math.min(u_top.y, u_bot.y) - 220.0 * s - top_over;
+        y_cull_hi = math.max(u_top.y, u_bot.y) + 220.0 * s + bot_over;
+    }
+
+    MapCutoutView{
+        cam = cam,
+        col_x = col_x,
+        col_w = col_w,
+        art_y = art_y,
+        art_h = art_h,
+        s = s,
+        clock = clock,
+        reduce_motion = reduce_motion,
+        top_over = top_over,
+        bot_over = bot_over,
+        band_h = band_h,
+        pano_x = pano_x,
+        pano_w = pano_w,
+        light = light,
+        cull_top = cull_top,
+        cull_bot = cull_bot,
+        eff_x0 = eff_x0,
+        eff_x1 = eff_x0 + eff_col_w,
+        tex_w = base_tex_w * (if cam.active then cam.overscan else 1.0),
+        y_cull_lo = y_cull_lo,
+        y_cull_hi = y_cull_hi,
+        sun_golden = sun_golden,
     }
 }

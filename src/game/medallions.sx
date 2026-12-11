@@ -21,9 +21,7 @@ MED_FIXED_DT        :f32: 1.0 / 240.0;
 MED_MAX_SUBSTEPS    :: 8;
 
 MED_TAP_SLOP          :f32: 10.0;
-MED_LAUNCH_MIN_HOLD_S :f32: 0.057;
 MED_GRIP_TIME         :f32: 0.180;
-MED_CONE_TAN        :f32: 0.70;
 MED_CATCH_VEL       :f32: 80.0;
 MED_HIT_PAD         :f32: 6.0;
 MED_HIT_MIN_R       :f32: 28.0;
@@ -109,8 +107,8 @@ MedMoveOutcome :: struct {
 
 MedUpOutcome :: enum {
     none;
-    launch: i64;
-    note_tap: i64;
+    // A press released on an unlocked stone. The map gesture arbiter decides whether it opens the preview crest or launches.
+    tap: i64;
     locked_shake: i64;
     pull_released: i64;
 }
@@ -596,25 +594,8 @@ MedallionSim :: struct {
         }
 
         map_pos := Point{ x = screen_pos.x, y = screen_pos.y + scroll_y };
-        count := math.min(LEVEL_COUNT, math.min(node_anchors_map.len, node_radii.len));
-        best_idx : ?i64 = null;
-        best_dist : f32 = 0.0;
-        for i in 0..count {
-            self.nodes[i].radius = node_radii[i];
-            if self.is_level_held(i + 1) continue;
-            center_map := node_anchors_map[i].add(self.nodes[i].u);
-            hit_r := med_hit_radius(node_radii[i], scale);
-            d := map_pos.distance(center_map);
-            if d <= hit_r {
-                if best_idx == null or d < best_dist {
-                    best_idx = i;
-                    best_dist = d;
-                }
-            }
-        }
-
-        idx := best_idx ?? return .not_medallion;
-        lv := idx + 1;
+        lv := self.hit_level(screen_pos, scroll_y, node_anchors_map, node_radii, scale) ?? return .not_medallion;
+        idx := lv - 1;
         node : *MedNodeAnim = *self.nodes[idx];
         node.anchor_map = node_anchors_map[idx];
         node.pressed = true;
@@ -640,6 +621,57 @@ MedallionSim :: struct {
         };
         self.sync_summary(true);
         .claimed_press(lv)
+    }
+
+    // The free stone nearest to `screen_pos` within its hit radius.
+    hit_level :: (
+        self: *MedallionSim,
+        screen_pos: Point,
+        scroll_y: f32,
+        node_anchors_map: []Point,
+        node_radii: []f32,
+        scale: f32 = 1.0,
+    ) -> ?i64 {
+        map_pos := Point{ x = screen_pos.x, y = screen_pos.y + scroll_y };
+        count := math.min(LEVEL_COUNT, math.min(node_anchors_map.len, node_radii.len));
+        best_idx : ?i64 = null;
+        best_dist : f32 = 0.0;
+        for i in 0..count {
+            self.nodes[i].radius = node_radii[i];
+            if self.is_level_held(i + 1) continue;
+            center_map := node_anchors_map[i].add(self.nodes[i].u);
+            d := map_pos.distance(center_map);
+            if d <= med_hit_radius(node_radii[i], scale) {
+                if best_idx == null or d < best_dist {
+                    best_idx = i;
+                    best_dist = d;
+                }
+            }
+        }
+        lv := best_idx ?? return null;
+        lv + 1
+    }
+
+    // A pressed stone that the finger left as a flick: the stone recoils and the pointer scrolls the map.
+    flick_to_scroll :: (self: *MedallionSim, pointer: u64, screen_pos: Point, scale: f32 = 1.0) -> MedMoveOutcome {
+        slot_idx := self.find_slot(pointer) ?? return .{};
+        slot : *MedDragSlot = *self.drags[slot_idx];
+        lv := slot.level ?? return .{};
+        if slot.phase != .press and slot.phase != .gripped return .{};
+        node : *MedNodeAnim = *self.nodes[lv - 1];
+        node.pressed = false;
+        node.gripped = false;
+        sim_start_recoil(self, lv, scale, false);
+        slot.phase = .scroll_handoff;
+        slot.level = null;
+        slot.last_screen = screen_pos;
+        self.sync_summary(false);
+        MedMoveOutcome{
+            kind = .handoff_to_scroll,
+            total_dx = screen_pos.x - slot.grab_screen.x,
+            total_dy = screen_pos.y - slot.grab_screen.y,
+            press_elapsed = slot.press_elapsed,
+        }
     }
 
     on_pointer_move :: (
@@ -676,24 +708,6 @@ MedallionSim :: struct {
                 if math.hypot(sdx, sdy) < slop {
                     self.sync_summary(false);
                     return MedMoveOutcome{ kind = .pressing, level = lv };
-                }
-
-                // Within 35° of vertical before grip timeout: hand off whole travel to map scroll.
-                if math.abs(sdx) <= MED_CONE_TAN * math.abs(sdy) {
-                    node : *MedNodeAnim = *self.nodes[lv - 1];
-                    node.pressed = false;
-                    node.gripped = false;
-                    sim_start_recoil(self, lv, scale, false);
-                    slot.phase = .scroll_handoff;
-                    slot.level = null;
-                    pe := slot.press_elapsed;
-                    self.sync_summary(false);
-                    return MedMoveOutcome{
-                        kind = .handoff_to_scroll,
-                        total_dx = sdx,
-                        total_dy = sdy,
-                        press_elapsed = pe,
-                    };
                 }
 
                 sim_enter_pull(self, slot, lv, screen_pos, scroll_y, scale)
@@ -811,7 +825,6 @@ MedallionSim :: struct {
         slot_idx := self.find_slot(pointer) ?? return .none;
         prev_phase := self.drags[slot_idx].phase;
         prev_lv := self.drags[slot_idx].level;
-        prev_elapsed := self.drags[slot_idx].press_elapsed;
         self.drags[slot_idx] = .{};
         self.sync_summary(true);
 
@@ -823,12 +836,7 @@ MedallionSim :: struct {
             if math.hypot(node.u.x, node.u.y) > 1e-4 {
                 sim_start_recoil(self, lv, scale, false);
             }
-            if lv <= unlocked_level {
-                if prev_elapsed < MED_LAUNCH_MIN_HOLD_S {
-                    return .note_tap(lv);
-                }
-                return .launch(lv);
-            }
+            if lv <= unlocked_level return .tap(lv);
             if !reduce_motion {
                 node.shaking = true;
                 node.shake_age = 0.0;

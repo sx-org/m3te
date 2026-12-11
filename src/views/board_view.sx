@@ -1,6 +1,9 @@
 @import "modules/std.sx";
 @import "modules/std/math.sx";
 @import "modules/std/map.sx";
+inline if @host.os != .wasm {
+    @import "modules/std/thread.sx";
+}
 @import "modules/ffi/opengl.sx";
 @import "vendors/stb_image/stb_image.sx";
 @import "modules/gpu/api.sx";
@@ -34,6 +37,7 @@
 @import "src/game/map_zoom.sx";
 @import "src/game/sparrow_handoff.sx";
 @import "src/game/overdraw.sx";
+@import "src/game/stages.sx";
 @import "src/game/stage_tiles.sx";
 @import "src/platform/hinge.sx";
 @import "foresight_view.sx";
@@ -1540,6 +1544,8 @@ BoardAssets :: struct {
     map_bot_ext_tex: u32 = 0;
     map_blur_tex: u32 = 0;
     chrome_tex: u32 = 0;
+    rocks_tex: u32 = 0;
+    anchors_tex: u32 = 0;
     map_w: i32 = 0;
     map_h: i32 = 0;
     map_top_ext_aspect: f32 = 1512.0 / 2688.0;
@@ -1567,10 +1573,12 @@ BoardAssets :: struct {
         }
         self.map_blur_tex = load_texture("assets/map/world_map_blur.jpg", gpu, .{ moody_grade = true, mipmapped = true }) ?? 0;
         self.chrome_tex = load_texture("assets/ui/chrome.png", gpu, .{ mipmapped = true }) ?? 0;
+        self.rocks_tex = load_texture("assets/map/river_rocks.png", gpu, .{ moody_grade = true, mipmapped = true }) ?? 0;
+        self.anchors_tex = load_texture("assets/map/river_anchors.png", gpu, .{ moody_grade = true, mipmapped = true }) ?? 0;
     }
 
     deinit :: (self: *BoardAssets, gpu: ?GPU) {
-        ids : [8]*u32 = .[
+        ids : [10]*u32 = .[
             *self.gems_tex,
             *self.specials_tex,
             *self.map_tex,
@@ -1579,6 +1587,8 @@ BoardAssets :: struct {
             *self.map_bot_ext_tex,
             *self.map_blur_tex,
             *self.chrome_tex,
+            *self.rocks_tex,
+            *self.anchors_tex,
         ];
         for ptr in ids {
             id := ptr.*;
@@ -1629,26 +1639,41 @@ private upload_rgba :: (pixels: [*]u8, w: i32, h: i32, gpu: ?GPU, mipmapped: boo
     tex
 }
 
-// Perceptual Rec.709 desaturation + subtle cool twilight shadow curve for a moody storybook world map.
-private apply_moody_map_grade :: (pixels: [*]u8, w: i32, h: i32) {
+private MOODY_LUT_MAX :: 1024;
+private MOODY_LUT_LEN :: MOODY_LUT_MAX + 1;
+private MOODY_HALF_Q36 :i64: 34359738368;
+
+// Rec.709 desaturation and twilight curve using stack gamma LUTs and fixed-point arithmetic.
+apply_moody_map_grade :: (pixels: [*]u8, w: i32, h: i32) {
+    if pixels == null or w <= 0 or h <= 0 return;
+    lut_r : [MOODY_LUT_LEN]u8;
+    lut_g : [MOODY_LUT_LEN]u8;
+    lut_b : [MOODY_LUT_LEN]u8;
+    inv_n : f32 = 1.0 / (MOODY_LUT_MAX as f32);
+    for k in 0..MOODY_LUT_LEN {
+        x := (k as f32) * inv_n;
+        lut_r[k] = clamp_u8(math.pow(x, 1.09 as f32) * 255.0);
+        lut_g[k] = clamp_u8(math.pow(x, 1.08 as f32) * 255.0);
+        lut_b[k] = clamp_u8(math.pow(x, 1.04 as f32) * 255.0);
+    }
     total := (w as i64) * (h as i64);
-    sat : f32 = 0.56;
     for i in 0..total {
         off := i * 4;
         if pixels[off + 3] == 0 continue;
-        r := (pixels[off + 0] as f32) / 255.0;
-        g := (pixels[off + 1] as f32) / 255.0;
-        b := (pixels[off + 2] as f32) / 255.0;
-        luma := 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        dr := math.lerp(luma, r, sat) * 0.85;
-        dg := math.lerp(luma, g, sat) * 0.88;
-        db := math.lerp(luma, b, sat) * 0.95;
-        cr := math.pow(math.clamp(dr, 0.0 as f32, 1.0 as f32), 1.09 as f32);
-        cg := math.pow(math.clamp(dg, 0.0 as f32, 1.0 as f32), 1.08 as f32);
-        cb := math.pow(math.clamp(db, 0.0 as f32, 1.0 as f32), 1.04 as f32);
-        pixels[off + 0] = clamp_u8(cr * 255.0);
-        pixels[off + 1] = clamp_u8(cg * 255.0);
-        pixels[off + 2] = clamp_u8(cb * 255.0);
+        r := pixels[off + 0] as i64;
+        g := pixels[off + 1] as i64;
+        b := pixels[off + 2] as i64;
+        luma := 2126 * r + 7152 * g + 722 * b;
+        luma44 := 44 * luma;
+        mr := luma44 + 560000 * r;
+        mg := luma44 + 560000 * g;
+        mb := luma44 + 560000 * b;
+        ir := (mr * 234562 + MOODY_HALF_Q36) >> 36;
+        ig := (mg * 242841 + MOODY_HALF_Q36) >> 36;
+        ib := (mb * 262158 + MOODY_HALF_Q36) >> 36;
+        pixels[off + 0] = lut_r[if ir > MOODY_LUT_MAX then MOODY_LUT_MAX else ir];
+        pixels[off + 1] = lut_g[if ig > MOODY_LUT_MAX then MOODY_LUT_MAX else ig];
+        pixels[off + 2] = lut_b[if ib > MOODY_LUT_MAX then MOODY_LUT_MAX else ib];
     }
 }
 
@@ -1657,9 +1682,25 @@ TextureLoad :: struct {
     mipmapped: bool = false;
 }
 
-load_texture_dims :: (path: string, gpu: ?GPU, how: TextureLoad = .{}) -> ?LoadedTexture {
+STAGE_ASSET_COUNT :: STAGE_TILES_PER_STAGE + 1;
+private STAGE_ALL_ASSETS_MASK :u32: ((1 as u32) << (STAGE_ASSET_COUNT as u32)) - 1;
+
+DecodedTexture :: struct {
+    pixels: [*]u8 = null;
+    w: i32 = 0;
+    h: i32 = 0;
+    mipmapped: bool = false;
+}
+
+stage_asset_path :: (stage: i64, idx: i64) -> string {
+    if idx < STAGE_TILES_PER_STAGE return STAGE_TILE_PATHS[stage][idx];
+    STAGE_CUTOUT_PATHS[stage]
+}
+
+// Decodes and optionally grades one texture file on the calling thread; caller frees `pixels` via `stbi_image_free`.
+decode_texture_file :: (path: string, how: TextureLoad = .{}, warn_missing: bool = true) -> ?DecodedTexture {
     bytes := assets.read(path) ?? {
-        print("WARNING: could not load texture: {}\n", path);
+        if warn_missing { print("WARNING: could not load texture: {}\n", path); }
         return null;
     };
     defer context.allocator.free(bytes);
@@ -1668,34 +1709,426 @@ load_texture_dims :: (path: string, gpu: ?GPU, how: TextureLoad = .{}) -> ?Loade
     ch : i32 = 0;
     pixels := stb_image.stbi_load_from_memory(bytes.ptr, bytes.len as i32, *w, *h, *ch, 4);
     if pixels == null {
-        print("WARNING: could not load texture: {}\n", path);
+        if warn_missing { print("WARNING: could not load texture: {}\n", path); }
         return null;
     }
-    defer stb_image.stbi_image_free(pixels);
-
     if how.moody_grade and w > 0 and h > 0 {
         apply_moody_map_grade(pixels, w, h);
     }
-    tex := upload_rgba(pixels, w, h, gpu, how.mipmapped) ?? {
+    DecodedTexture{ pixels = pixels, w = w, h = h, mipmapped = how.mipmapped }
+}
+
+load_texture_dims :: (path: string, gpu: ?GPU, how: TextureLoad = .{}) -> ?LoadedTexture {
+    dec := decode_texture_file(path, how, true) ?? return null;
+    defer stb_image.stbi_image_free(dec.pixels);
+    tex := upload_rgba(dec.pixels, dec.w, dec.h, gpu, dec.mipmapped) ?? {
         print("WARNING: could not upload texture: {}\n", path);
         return null;
     };
-    LoadedTexture{ id = tex, w = w, h = h }
+    LoadedTexture{ id = tex, w = dec.w, h = dec.h }
 }
 
-// The ground of `stage` from its files, or the procedural map when the bundle holds no ground for it.
+// The ground of `stage` from its files, or the procedural map when absent.
 load_stage_ground :: (stage: i64, gpu: ?GPU) -> StageGround {
-    probe := assets.read(STAGE_TILE_PATHS[stage][0]) ?? return .procedural;
-    context.allocator.free(probe);
-    ids : [STAGE_TILES_PER_STAGE + 1]u32 = ---;
-    paths : [STAGE_TILES_PER_STAGE + 1]string = .[ STAGE_TILE_PATHS[stage][0], STAGE_TILE_PATHS[stage][1], STAGE_CUTOUT_PATHS[stage] ];
-    for i in 0..paths.len {
-        ids[i] = load_texture(paths[i], gpu, .{ moody_grade = true, mipmapped = i < STAGE_TILES_PER_STAGE }) ?? {
+    ids : [STAGE_ASSET_COUNT]u32 = .[ 0, 0, 0 ];
+    for i in 0..STAGE_ASSET_COUNT {
+        dec := decode_texture_file(
+            stage_asset_path(stage, i),
+            .{ moody_grade = true, mipmapped = i < STAGE_TILES_PER_STAGE },
+            i > 0,
+        ) ?? {
+            for j in 0..i { destroy_texture(ids[j], gpu); }
+            return .procedural;
+        };
+        tex := upload_rgba(dec.pixels, dec.w, dec.h, gpu, dec.mipmapped);
+        stb_image.stbi_image_free(dec.pixels);
+        ids[i] = tex ?? {
             for j in 0..i { destroy_texture(ids[j], gpu); }
             return .procedural;
         };
     }
     .tiles(StageTextures{ ground = .[ ids[0], ids[1] ], cutouts = ids[2] })
+}
+
+StageStreamSlot :: struct {
+    active: bool = false;
+    gen: u64 = 0;
+    prio: i64 = 0;
+    failed: bool = false;
+    decoded_mask: u32 = 0;
+    decoded_next: i64 = 0;
+    decoded: [STAGE_ASSET_COUNT]DecodedTexture;
+    // Main-thread GPU upload state; the worker thread does not access these fields.
+    uploaded_mask: u32 = 0;
+    tex_ids: [STAGE_ASSET_COUNT]u32;
+}
+
+StageStreamReady :: struct {
+    stage: i64;
+    ground: StageGround;
+}
+
+private stage_streamer_free_decoded :: (slot: *StageStreamSlot) {
+    for k in 0..STAGE_ASSET_COUNT {
+        bit := (1 as u32) << (k as u32);
+        if (slot.decoded_mask & bit) != 0 and slot.decoded[k].pixels != null {
+            stb_image.stbi_image_free(slot.decoded[k].pixels);
+        }
+        slot.decoded[k] = .{};
+    }
+    slot.decoded_mask = 0;
+}
+
+private stage_streamer_release_partial_gpu :: (slot: *StageStreamSlot, gpu: ?GPU) {
+    for k in 0..STAGE_ASSET_COUNT {
+        bit := (1 as u32) << (k as u32);
+        if (slot.uploaded_mask & bit) != 0 and slot.tex_ids[k] != 0 {
+            destroy_texture(slot.tex_ids[k], gpu);
+        }
+        slot.tex_ids[k] = 0;
+    }
+    slot.uploaded_mask = 0;
+}
+
+inline if @host.os != .wasm {
+    private StageStreamerSync :: struct {
+        mu: thread.Mutex = .{};
+        cv: thread.Cond = .{};
+        worker: thread.Thread = .{};
+    }
+
+    private stage_streamer_run :: (s: *StageGroundStreamer) {
+        while true {
+            s.sync.mu.lock();
+            best_st : ?i64 = null;
+            best_prio : i64 = 0;
+            st : i64 = 0;
+            while st < STAGE_COUNT {
+                sl : *StageStreamSlot = *s.slots[st];
+                if sl.active and !sl.failed and sl.decoded_next < STAGE_ASSET_COUNT {
+                    if best_st == null or sl.prio < best_prio {
+                        best_prio = sl.prio;
+                        best_st = st;
+                    }
+                }
+                st += 1;
+            }
+            chosen := best_st ?? {
+                if s.stop {
+                    s.sync.mu.unlock();
+                    break;
+                }
+                s.sync.cv.wait(*s.sync.mu);
+                s.sync.mu.unlock();
+                continue;
+            };
+            sl : *StageStreamSlot = *s.slots[chosen];
+            job_idx := sl.decoded_next;
+            job_gen := sl.gen;
+            sl.decoded_next = job_idx + 1;
+            s.sync.mu.unlock();
+
+            dec := decode_texture_file(
+                stage_asset_path(chosen, job_idx),
+                .{ moody_grade = true, mipmapped = job_idx < STAGE_TILES_PER_STAGE },
+                false,
+            );
+
+            old_px : [*]u8 = null;
+            s.sync.mu.lock();
+            sl2 : *StageStreamSlot = *s.slots[chosen];
+            stale := s.stop;
+            if !sl2.active { stale = true; }
+            if sl2.gen != job_gen { stale = true; }
+            if stale {
+                if d := dec { old_px = d.pixels; }
+            } else if d := dec {
+                bit := (1 as u32) << (job_idx as u32);
+                if (sl2.decoded_mask & bit) != 0 and sl2.decoded[job_idx].pixels != null {
+                    old_px = sl2.decoded[job_idx].pixels;
+                }
+                sl2.decoded[job_idx] = d;
+                sl2.decoded_mask |= bit;
+            } else {
+                sl2.failed = true;
+                sl2.decoded_next = STAGE_ASSET_COUNT;
+            }
+            s.sync.mu.unlock();
+            if old_px != null { stb_image.stbi_image_free(old_px); }
+        }
+    }
+
+    private stage_streamer_worker :: (arg: *void) -> *void @abi(.c) {
+        stage_streamer_run(arg as *StageGroundStreamer);
+        return null;
+    }
+} else {
+    private StageStreamerSync :: struct {
+        dummy: u8 = 0;
+    }
+}
+
+// Decodes off-screen stage tiles on a worker thread and uploads at most one texture per frame.
+// Must remain at a stable address until `deinit`.
+StageGroundStreamer :: struct {
+    slots: [STAGE_COUNT]StageStreamSlot;
+    threaded: bool = false;
+    started: bool = false;
+    stop: bool = false;
+    sync: StageStreamerSync = .{};
+
+    setup :: (self: *StageGroundStreamer) {
+        if self.started return;
+        self.stop = false;
+        self.threaded = false;
+        for st in 0..STAGE_COUNT { self.slots[st] = .{}; }
+        inline if @host.os != .wasm {
+            ok_mu := true;
+            self.sync.mu.setup() catch { ok_mu = false; };
+            if ok_mu {
+                ok_cv := true;
+                self.sync.cv.setup() catch { ok_cv = false; };
+                if ok_cv {
+                    t, err := thread.Thread.spawn(stage_streamer_worker, self as *void);
+                    if !err {
+                        self.sync.worker = t;
+                        self.threaded = true;
+                        self.started = true;
+                        return;
+                    }
+                    self.sync.cv.deinit();
+                }
+                self.sync.mu.deinit();
+            }
+        }
+        self.started = true;
+    }
+
+    deinit :: (self: *StageGroundStreamer, gpu: ?GPU) {
+        if !self.started return;
+        inline if @host.os != .wasm {
+            if self.threaded {
+                self.sync.mu.lock();
+                self.stop = true;
+                for st in 0..STAGE_COUNT {
+                    self.slots[st].active = false;
+                    self.slots[st].gen += 1;
+                }
+                self.sync.cv.broadcast();
+                self.sync.mu.unlock();
+                self.sync.worker.join();
+                self.sync.cv.deinit();
+                self.sync.mu.deinit();
+                self.threaded = false;
+            }
+        }
+        for st in 0..STAGE_COUNT {
+            stage_streamer_free_decoded(*self.slots[st]);
+            stage_streamer_release_partial_gpu(*self.slots[st], gpu);
+            self.slots[st] = .{};
+        }
+        self.started = false;
+    }
+
+    cancel :: (self: *StageGroundStreamer, stage: i64, gpu: ?GPU) {
+        if stage < 0 or stage >= STAGE_COUNT return;
+        sl : *StageStreamSlot = *self.slots[stage];
+        stage_streamer_release_partial_gpu(sl, gpu);
+        stolen : [STAGE_ASSET_COUNT][*]u8 = .[ null, null, null ];
+        inline if @host.os != .wasm {
+            if self.threaded { self.sync.mu.lock(); }
+        }
+        dirty := sl.active;
+        if sl.decoded_mask != 0 { dirty = true; }
+        if sl.failed { dirty = true; }
+        if dirty {
+            sl.active = false;
+            sl.gen += 1;
+            sl.failed = false;
+            sl.decoded_next = 0;
+            for k in 0..STAGE_ASSET_COUNT {
+                bit := (1 as u32) << (k as u32);
+                if (sl.decoded_mask & bit) != 0 {
+                    stolen[k] = sl.decoded[k].pixels;
+                }
+                sl.decoded[k] = .{};
+            }
+            sl.decoded_mask = 0;
+        }
+        inline if @host.os != .wasm {
+            if self.threaded { self.sync.mu.unlock(); }
+        }
+        for k in 0..STAGE_ASSET_COUNT {
+            if stolen[k] != null { stb_image.stbi_image_free(stolen[k]); }
+        }
+    }
+
+    // Cancels in-flight work for stages whose bit is clear in `wanted_mask`.
+    sync_wanted :: (self: *StageGroundStreamer, wanted_mask: u32, gpu: ?GPU) {
+        for st in 0..STAGE_COUNT {
+            if (wanted_mask & ((1 as u32) << (st as u32))) == 0 {
+                self.cancel(st, gpu);
+            }
+        }
+    }
+
+    // Schedules `stage` for decode or updates its priority when already active.
+    request :: (self: *StageGroundStreamer, stage: i64, prio: i64) {
+        if stage < 0 or stage >= STAGE_COUNT return;
+        inline if @host.os != .wasm {
+            if self.threaded { self.sync.mu.lock(); }
+        }
+        sl : *StageStreamSlot = *self.slots[stage];
+        if sl.active {
+            sl.prio = prio;
+        } else {
+            sl.active = true;
+            sl.gen += 1;
+            sl.prio = prio;
+            sl.failed = false;
+            sl.decoded_mask = 0;
+            sl.decoded_next = 0;
+            inline if @host.os != .wasm {
+                if self.threaded { self.sync.cv.signal(); }
+            }
+        }
+        inline if @host.os != .wasm {
+            if self.threaded { self.sync.mu.unlock(); }
+        }
+    }
+
+    // Uploads at most one decoded texture on the main thread and returns the completed stage.
+    pump_one :: (self: *StageGroundStreamer, gpu: ?GPU) -> ?StageStreamReady {
+        pick_st : ?i64 = null;
+        pick_prio : i64 = 0;
+        pick_failed := false;
+        pick_idx : ?i64 = null;
+        pick_img := DecodedTexture{};
+        pick_gen : u64 = 0;
+        stolen : [STAGE_ASSET_COUNT][*]u8 = .[ null, null, null ];
+
+        inline if @host.os != .wasm {
+            if self.threaded { self.sync.mu.lock(); }
+        }
+        for st in 0..STAGE_COUNT {
+            sl : *StageStreamSlot = *self.slots[st];
+            if !sl.active continue;
+            if !sl.failed and sl.decoded_mask == 0 continue;
+            if pick_st == null or sl.prio < pick_prio {
+                pick_prio = sl.prio;
+                pick_st = st;
+            }
+        }
+        if pst := pick_st {
+            sl : *StageStreamSlot = *self.slots[pst];
+            pick_gen = sl.gen;
+            if sl.failed {
+                pick_failed = true;
+                sl.active = false;
+                sl.gen += 1;
+                sl.failed = false;
+                sl.decoded_next = 0;
+                for k in 0..STAGE_ASSET_COUNT {
+                    bit := (1 as u32) << (k as u32);
+                    if (sl.decoded_mask & bit) != 0 { stolen[k] = sl.decoded[k].pixels; }
+                    sl.decoded[k] = .{};
+                }
+                sl.decoded_mask = 0;
+            } else {
+                for k in 0..STAGE_ASSET_COUNT {
+                    bit := (1 as u32) << (k as u32);
+                    if (sl.decoded_mask & bit) != 0 {
+                        pick_idx = k;
+                        pick_img = sl.decoded[k];
+                        sl.decoded[k] = .{};
+                        sl.decoded_mask &= ~bit;
+                        break;
+                    }
+                }
+            }
+        }
+        inline if @host.os != .wasm {
+            if self.threaded { self.sync.mu.unlock(); }
+        }
+
+        if pick_failed {
+            pst := pick_st ?? return null;
+            for k in 0..STAGE_ASSET_COUNT {
+                if stolen[k] != null { stb_image.stbi_image_free(stolen[k]); }
+            }
+            stage_streamer_release_partial_gpu(*self.slots[pst], gpu);
+            return StageStreamReady{ stage = pst, ground = .procedural };
+        }
+
+        // Single-threaded fallback (WASM or thread spawn failure) decodes one asset per frame.
+        if pick_st == null and !self.threaded {
+            best_st : ?i64 = null;
+            best_prio : i64 = 0;
+            for st in 0..STAGE_COUNT {
+                sl : *StageStreamSlot = *self.slots[st];
+                if !sl.active continue;
+                if sl.failed or sl.decoded_next >= STAGE_ASSET_COUNT continue;
+                if best_st == null or sl.prio < best_prio {
+                    best_prio = sl.prio;
+                    best_st = st;
+                }
+            }
+            chosen := best_st ?? return null;
+            sl : *StageStreamSlot = *self.slots[chosen];
+            idx := sl.decoded_next;
+            sl.decoded_next = idx + 1;
+            dec := decode_texture_file(
+                stage_asset_path(chosen, idx),
+                .{ moody_grade = true, mipmapped = idx < STAGE_TILES_PER_STAGE },
+                false,
+            ) ?? {
+                sl.active = false;
+                sl.gen += 1;
+                sl.failed = false;
+                sl.decoded_next = 0;
+                stage_streamer_release_partial_gpu(sl, gpu);
+                return StageStreamReady{ stage = chosen, ground = .procedural };
+            };
+            pick_st = chosen;
+            pick_idx = idx;
+            pick_img = dec;
+            pick_gen = sl.gen;
+        }
+
+        pst := pick_st ?? return null;
+        pidx := pick_idx ?? return null;
+        if pick_img.pixels == null return null;
+
+        tex_opt := upload_rgba(pick_img.pixels, pick_img.w, pick_img.h, gpu, pick_img.mipmapped);
+        stb_image.stbi_image_free(pick_img.pixels);
+        sl : *StageStreamSlot = *self.slots[pst];
+        tex := tex_opt ?? {
+            self.cancel(pst, gpu);
+            return StageStreamReady{ stage = pst, ground = .procedural };
+        };
+        sl.tex_ids[pidx] = tex;
+        sl.uploaded_mask |= (1 as u32) << (pidx as u32);
+        if sl.uploaded_mask != STAGE_ALL_ASSETS_MASK return null;
+
+        inline if @host.os != .wasm {
+            if self.threaded { self.sync.mu.lock(); }
+        }
+        if sl.active and sl.gen == pick_gen {
+            sl.active = false;
+            sl.gen += 1;
+            sl.decoded_next = 0;
+        }
+        inline if @host.os != .wasm {
+            if self.threaded { self.sync.mu.unlock(); }
+        }
+        ground := StageGround.tiles(StageTextures{
+            ground = .[ sl.tex_ids[0], sl.tex_ids[1] ],
+            cutouts = sl.tex_ids[2],
+        });
+        sl.uploaded_mask = 0;
+        sl.tex_ids = .[ 0, 0, 0 ];
+        StageStreamReady{ stage = pst, ground = ground }
+    }
 }
 
 release_stage_ground :: (ground: StageGround, gpu: ?GPU) {
@@ -2123,7 +2556,7 @@ BoardBackdrop :: @OpenVariant(View) {
                 map_spec := solve_map_layout(frame.size.width, frame.size.height, self.safe, self.fold);
                 trail_w := 402.0 * map_spec.scale_s * 1.12;
                 pano_w := trail_w * MAP_PANO_MULT_ZOOM;
-                art_h := trail_w * 4.85;
+                art_h := trail_w * MAP_ASPECT;
                 zf = settled_board_zoom(frame, foc, self.level, pano_w, art_h);
                 c.valid = true;
                 c.frame = frame;

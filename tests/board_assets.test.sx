@@ -1,6 +1,10 @@
 @import "modules/std.sx";
+@import "modules/std/c.sx";
+@import "modules/std/math.sx";
 @import "modules/std/mem.sx";
 @import "modules/std/test.sx";
+@import "src/game/stages.sx";
+@import "src/game/stage_tiles.sx";
 @import "modules/gpu/types.sx";
 @import "modules/gpu/api.sx";
 @import "modules/gpu/offscreen_gles3.sx";
@@ -41,6 +45,7 @@ boardAssetsTest :: scope {
     // Hands out one texture handle per create call and records the handles made with a mip chain.
     MipRecordingGpu :: struct {
         handles: u32 = 0;
+        destroyed: u32 = 0;
         mipmapped: List(TextureHandle) = .{};
 
         next :: (self: *MipRecordingGpu, mips: bool) -> TextureHandle {
@@ -82,7 +87,9 @@ boardAssetsTest :: scope {
         destroyShader :: (self: *MipRecordingGpu, sh: ShaderHandle) {}
         destroyBuffer :: (self: *MipRecordingGpu, buf: BufferHandle) {}
         destroyIndexBuffer :: (self: *MipRecordingGpu, buf: IndexHandle) {}
-        destroyTexture :: (self: *MipRecordingGpu, tex: TextureHandle) {}
+        destroyTexture :: (self: *MipRecordingGpu, tex: TextureHandle) {
+            if tex != 0 { self.destroyed += 1; }
+        }
         destroyRenderTarget :: (self: *MipRecordingGpu, rt: RenderTargetHandle) {}
         beginPass :: (self: *MipRecordingGpu, rt: RenderTargetHandle, clear: ?ClearColor) -> bool => false;
         endPass :: (self: *MipRecordingGpu) {}
@@ -269,4 +276,108 @@ inline if @host.os == .macos {
         }
         if backends == 0 { try test.skip("no Metal device and no ANGLE GLES3 on this host"); }
     }
+}
+
+@test("apply_moody_map_grade integer LUT matches perceptual Rec.709 twilight formula within 1 LSB and preserves transparent pixels") {
+    samples : [5]u8 = .[ 0, 64, 128, 192, 255 ];
+    n := 5 * 5 * 5 + 1;
+    buf : [504]u8;
+    idx : i64 = 0;
+    for ri in 0..5 {
+        for gi in 0..5 {
+            for bi in 0..5 {
+                off := idx * 4;
+                buf[off + 0] = samples[ri];
+                buf[off + 1] = samples[gi];
+                buf[off + 2] = samples[bi];
+                buf[off + 3] = 255;
+                idx += 1;
+            }
+        }
+    }
+    buf[idx * 4 + 0] = 211;
+    buf[idx * 4 + 1] = 137;
+    buf[idx * 4 + 2] = 79;
+    buf[idx * 4 + 3] = 0;
+
+    apply_moody_map_grade(*buf[0], n as i32, 1);
+
+    check := 0;
+    for ri in 0..5 {
+        for gi in 0..5 {
+            for bi in 0..5 {
+                off := check * 4;
+                r := (samples[ri] as f32) / 255.0;
+                g := (samples[gi] as f32) / 255.0;
+                b := (samples[bi] as f32) / 255.0;
+                luma := 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                er := (math.pow(math.clamp(math.lerp(luma, r, 0.56 as f32) * 0.85, 0.0 as f32, 1.0 as f32), 1.09 as f32) * 255.0) as i64;
+                eg := (math.pow(math.clamp(math.lerp(luma, g, 0.56 as f32) * 0.88, 0.0 as f32, 1.0 as f32), 1.08 as f32) * 255.0) as i64;
+                eb := (math.pow(math.clamp(math.lerp(luma, b, 0.56 as f32) * 0.95, 0.0 as f32, 1.0 as f32), 1.04 as f32) * 255.0) as i64;
+                try test.expect(math.abs((buf[off + 0] as i64) - er) <= 1);
+                try test.expect(math.abs((buf[off + 1] as i64) - eg) <= 1);
+                try test.expect(math.abs((buf[off + 2] as i64) - eb) <= 1);
+                try test.expectEqual(buf[off + 3], 255);
+                check += 1;
+            }
+        }
+    }
+    try test.expectEqual(buf[idx * 4 + 0], 211);
+    try test.expectEqual(buf[idx * 4 + 1], 137);
+    try test.expectEqual(buf[idx * 4 + 2], 79);
+    try test.expectEqual(buf[idx * 4 + 3], 0);
+}
+
+@test("StageGroundStreamer decodes off the main thread and uploads at most one GPU texture per frame") {
+    gpu := context.allocator.make(boardAssetsTest.MipRecordingGpu{});
+    defer {
+        gpu.mipmapped.deinit();
+        context.allocator.free(gpu);
+    }
+    streamer := context.allocator.make(StageGroundStreamer{});
+    streamer.setup();
+    defer {
+        streamer.deinit(gpu as GPU);
+        context.allocator.free(streamer);
+    }
+    inline if @host.os != .wasm {
+        try test.expect(streamer.threaded);
+    }
+
+    streamer.request(0, 0);
+    completed : ?StageStreamReady = null;
+    upload_frames : i64 = 0;
+    tries : i64 = 0;
+    while completed == null and tries < 2000 {
+        prev_h := gpu.handles;
+        completed = streamer.pump_one(gpu as GPU);
+        delta := gpu.handles - prev_h;
+        try test.expect(delta <= 1);
+        if delta == 1 { upload_frames += 1; }
+        if completed == null { c.usleep(2000); }
+        tries += 1;
+    }
+
+    ready := try test.expectNonNull(completed);
+    try test.expectEqual(ready.stage, 0);
+    try test.expectEqual(upload_frames, STAGE_ASSET_COUNT);
+    match ready.ground {
+        case .tiles: |tx| {
+            try test.expect(tx.ground[0] != 0 and gpu.has_mips(tx.ground[0]));
+            try test.expect(tx.ground[1] != 0 and gpu.has_mips(tx.ground[1]));
+            try test.expect(tx.cutouts != 0 and !gpu.has_mips(tx.cutouts));
+        }
+        case .procedural: {
+            try test.expect(false);
+        }
+    }
+    release_stage_ground(ready.ground, gpu as GPU);
+    try test.expectEqual(gpu.destroyed, gpu.handles);
+
+    streamer.request(1, 1);
+    c.usleep(5000);
+    _ = streamer.pump_one(gpu as GPU);
+    streamer.sync_wanted(0, gpu as GPU);
+    streamer.deinit(gpu as GPU);
+    try test.expectEqual(gpu.destroyed, gpu.handles);
 }

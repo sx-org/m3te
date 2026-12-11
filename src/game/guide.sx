@@ -253,6 +253,10 @@ GuideMapContext :: struct {
     map_settled: bool = false;
     level1_current: bool = false;
     total_stars: i64 = 0;
+    // Stone that keeps the map sun beam anchored while panning or scrolling.
+    persistent_target_level: ?i64 = null;
+    // Normalized [0..1] forward scroll distance past the sun beam focus.
+    pan_away: f32 = 0.0;
 }
 
 GuideTickResult :: struct {
@@ -310,6 +314,9 @@ GuideState :: struct {
 
     map_idle_timer: f32 = 0.0;
     map_yielded_once: bool = false;
+    map_target_level: i64 = 1;
+    map_persistent: bool = false;
+    map_pan_away: f32 = 0.0;
     board_settled: bool = false;
     board_settle_timer: f32 = 0.0;
     board_idle_timer: f32 = 0.0;
@@ -381,6 +388,31 @@ GuideState :: struct {
         self.board_settled = false;
         self.map_idle_timer = 0.0;
         self.map_yielded_once = false;
+    }
+
+    // Seeds the persistent map sun beam at full steady intensity on map return.
+    seed_map_beam_instant :: (self: *GuideState, target_lv: ?i64, pan_away: f32) {
+        lv := target_lv ?? {
+            self.on_map_entered();
+            return;
+        };
+        self.active = .map_start;
+        self.map_persistent = true;
+        self.map_target_level = lv;
+        self.map_pan_away = math.clamp(pan_away, 0.0, 1.0);
+        self.elapsed = BEAM_SWEEP_DUR;
+        self.yielding = false;
+        self.yield_kind = .none;
+        self.yield_elapsed = 0.0;
+        self.yield_start_alpha = 0.0;
+        self.yield_start_light_mul = 1.0;
+        self.closing = false;
+        self.close_elapsed = 0.0;
+        self.close_start_alpha = 0.0;
+        self.board_settled = false;
+        self.map_idle_timer = DELAY_MAP_START;
+        self.map_yielded_once = false;
+        self.effective_veil_alpha = compute_active_veil_alpha(self);
     }
 
     on_board_unsettled :: (self: *GuideState) {
@@ -626,8 +658,20 @@ GuideState :: struct {
             return GuideTickResult{ active = self.active };
         }
 
-        eligible := ctx.map_visible and ctx.map_settled and ctx.level1_current
-            and ctx.total_stars == 0 and !tip_seen(seen_tips.*, TIP_MAP_START);
+        persistent := ctx.persistent_target_level != null;
+        self.map_persistent = persistent;
+        if lv := ctx.persistent_target_level {
+            self.map_target_level = lv;
+            self.map_pan_away = math.clamp(ctx.pan_away, 0.0, 1.0);
+        } else {
+            self.map_target_level = 1;
+            self.map_pan_away = 0.0;
+        }
+
+        eligible := if persistent
+            then ctx.map_visible
+            else (ctx.map_visible and ctx.map_settled and ctx.level1_current
+                and ctx.total_stars == 0 and !tip_seen(seen_tips.*, TIP_MAP_START));
 
         if !eligible {
             self.map_idle_timer = 0.0;
@@ -2300,22 +2344,93 @@ draw_tip_veil_mask :: (
 private beam_local_pt :: (target: Point, ux: f32, uy: f32, px: f32, py: f32, d: f32, w: f32) -> Point =>
     Point{ x = target.x + d * ux + w * px, y = target.y + d * uy + w * py };
 
+private sun_gold_a :: (a: f32) -> Color =>
+    Color{ r = 255, g = 242, b = 200, a = math.clamp(math.round(a * 255.0) as i64, 0, 255) as u8 };
+
+private sun_core_a :: (a: f32) -> Color =>
+    Color{ r = 255, g = 252, b = 232, a = math.clamp(math.round(a * 255.0) as i64, 0, 255) as u8 };
+
+private draw_sun_ray_shaft :: (
+    rc: *RenderContext,
+    target: Point,
+    ux: f32,
+    uy: f32,
+    px: f32,
+    py: f32,
+    len: f32,
+    end_d: f32,
+    lat_off: f32,
+    hw_top: f32,
+    hw_bot: f32,
+    peak_a: f32,
+    core_tint: bool,
+) {
+    if peak_a <= 0.002 return;
+    quad := Path.init();
+    defer quad.deinit();
+
+    p_tl := beam_local_pt(target, ux, uy, px, py, -len, lat_off - hw_top);
+    p_tr := beam_local_pt(target, ux, uy, px, py, -len, lat_off + hw_top);
+    p_br := beam_local_pt(target, ux, uy, px, py, end_d, lat_off + hw_bot);
+    p_bl := beam_local_pt(target, ux, uy, px, py, end_d, lat_off - hw_bot);
+    quad.moveTo(p_tl.x, p_tl.y);
+    quad.lineTo(p_tr.x, p_tr.y);
+    quad.lineTo(p_br.x, p_br.y);
+    quad.lineTo(p_bl.x, p_bl.y);
+    quad.close();
+
+    qb := quad.bounds() ?? return;
+    if qb.size.width <= 0.01 or qb.size.height <= 0.01 return;
+
+    p_top := beam_local_pt(target, ux, uy, px, py, -len, lat_off);
+    p_bot := beam_local_pt(target, ux, uy, px, py, end_d, lat_off);
+    c_top := if core_tint then sun_core_a(peak_a * 0.72) else sun_gold_a(peak_a * 0.72);
+    c_hi  := if core_tint then sun_core_a(peak_a)        else sun_gold_a(peak_a);
+    c_mid := if core_tint then sun_core_a(peak_a * 0.58) else sun_gold_a(peak_a * 0.62);
+    c_low := if core_tint then sun_core_a(peak_a * 0.18) else sun_gold_a(peak_a * 0.22);
+    c_end := if core_tint then sun_core_a(0.0)           else sun_gold_a(0.0);
+
+    grad := LinearGradient{
+        from = Point{
+            x = (p_top.x - qb.origin.x) / qb.size.width,
+            y = (p_top.y - qb.origin.y) / qb.size.height,
+        },
+        to = Point{
+            x = (p_bot.x - qb.origin.x) / qb.size.width,
+            y = (p_bot.y - qb.origin.y) / qb.size.height,
+        },
+        stops = .[
+            GradientStop{ at = 0.00, color = c_top },
+            GradientStop{ at = 0.24, color = c_hi },
+            GradientStop{ at = 0.72, color = c_mid },
+            GradientStop{ at = 0.90, color = c_low },
+            GradientStop{ at = 1.00, color = c_end },
+        ],
+    };
+    rc.addFill(*quad, grad);
+}
+
+// Parallel sun rays illuminating `target` at full length, scaled in intensity by `intensity_t * alpha_mul`.
 draw_tip_beam :: (
     rc: *RenderContext,
     bounds: Frame,
     target: Point,
     target_diameter: f32,
-    sweep_t: f32,
+    intensity_t: f32,
     alpha_mul: f32 = 1.0,
     clip_disc_r: ?f32 = null,
+    clock: f32 = 0.0,
 ) {
-    st := math.clamp(sweep_t, 0.0, 1.0);
+    _ = clip_disc_r;
+    it := math.clamp(intensity_t, 0.0, 1.0);
     am := math.clamp(alpha_mul, 0.0, 1.0);
-    if st <= 0.01 or am <= 0.005 or target_diameter <= 0.5 return;
+    strength := it * am;
+    if strength <= 0.004 or target_diameter <= 0.5 return;
+    if target.y + target_diameter * 1.5 < bounds.origin.y return;
 
-    sy := bounds.origin.y - 24.0;
-    dy := math.max(24.0, target.y - sy);
-    ang : f32 = 18.0 * math.DEG2RAD;
+    sy := math.min(bounds.origin.y - 40.0, target.y - 120.0);
+    dy := math.max(120.0, target.y - sy);
+    ang : f32 = 17.5 * math.DEG2RAD;
     sx := target.x - dy * math.tan(ang);
 
     vx := target.x - sx;
@@ -2327,106 +2442,47 @@ draw_tip_beam :: (
     px := -uy;
     py := ux;
 
-    ex := sx + vx * st;
-    ey := sy + vy * st;
+    r := 0.5 * target_diameter;
 
-    hw0 := 0.5 * 0.35 * target_diameter;
-    hw1_full := 0.5 * 0.90 * target_diameter;
-    hw1 := math.lerp(hw0, hw1_full, st);
+    draw_sun_ray_shaft(rc, target, ux, uy, px, py, len, r * 0.55, 0.0, r * 1.12, r * 1.18, 0.022 * strength, false);
 
-    quad := Path.init();
-    defer quad.deinit();
+    ray_offs : [5]f32 = .[ -0.96, -0.46,  0.00,  0.46,  0.94 ];
+    ray_hws  : [5]f32 = .[  0.052, 0.092, 0.084, 0.088, 0.048 ];
+    ray_ends : [5]f32 = .[ -0.10,  0.44,  0.74,  0.38, -0.06 ];
+    ray_amps : [5]f32 = .[  0.58,  0.94,  1.00,  0.84,  0.52 ];
+    ray_freq : [5]f32 = .[  0.83,  1.11,  0.71,  1.27,  0.95 ];
+    ray_ph   : [5]f32 = .[  0.4,   1.9,   3.5,   5.0,   2.7 ];
 
-    clipped := false;
-    ARC_STEPS :: 24;
-    if cr := clip_disc_r {
-        if cr > 0.0 {
-            // Inflate arc radius by 1/cos(half-step) + 0.25 pt so straight chords stay strictly outside r <= cr.
-            max_half_step := (math.PI / (ARC_STEPS as f32)) * 0.5;
-            r_clip := cr / math.cos(max_half_step) + 0.25;
-            if len <= r_clip return;
-
-            d_end := (st - 1.0) * len;
-            if d_end > -r_clip {
-                k := (hw1_full - hw0) / len;
-                p_tl := beam_local_pt(target, ux, uy, px, py, -len, -hw0);
-                p_tr := beam_local_pt(target, ux, uy, px, py, -len, hw0);
-                quad.moveTo(p_tl.x, p_tl.y);
-                quad.lineTo(p_tr.x, p_tr.y);
-
-                corner_r2 := d_end * d_end + hw1 * hw1;
-                if corner_r2 <= r_clip * r_clip {
-                    a_q := 1.0 + k * k;
-                    b_q := 2.0 * k * hw1_full;
-                    c_q := hw1_full * hw1_full - r_clip * r_clip;
-                    disc := math.max(0.0, b_q * b_q - 4.0 * a_q * c_q);
-                    d_hit := math.clamp((-b_q - math.sqrt(disc)) / (2.0 * a_q), -len, d_end);
-                    w_hit := math.max(0.0, hw1_full + k * d_hit);
-                    theta := math.atan2(w_hit, -d_hit);
-
-                    p_rh := beam_local_pt(target, ux, uy, px, py, d_hit, w_hit);
-                    quad.lineTo(p_rh.x, p_rh.y);
-                    for step in 1..ARC_STEPS {
-                        frac := (step as f32) / (ARC_STEPS as f32);
-                        a_ang := math.lerp(theta, -theta, frac);
-                        pa := beam_local_pt(target, ux, uy, px, py,
-                            -r_clip * math.cos(a_ang), r_clip * math.sin(a_ang));
-                        quad.lineTo(pa.x, pa.y);
-                    }
-                    p_lh := beam_local_pt(target, ux, uy, px, py, d_hit, -w_hit);
-                    quad.lineTo(p_lh.x, p_lh.y);
-                } else {
-                    w_cap := math.sqrt(math.max(0.0, r_clip * r_clip - d_end * d_end));
-                    theta := math.atan2(w_cap, -d_end);
-
-                    p_br := beam_local_pt(target, ux, uy, px, py, d_end, hw1);
-                    p_rc := beam_local_pt(target, ux, uy, px, py, d_end, w_cap);
-                    quad.lineTo(p_br.x, p_br.y);
-                    quad.lineTo(p_rc.x, p_rc.y);
-                    for step in 1..ARC_STEPS {
-                        frac := (step as f32) / (ARC_STEPS as f32);
-                        a_ang := math.lerp(theta, -theta, frac);
-                        pa := beam_local_pt(target, ux, uy, px, py,
-                            -r_clip * math.cos(a_ang), r_clip * math.sin(a_ang));
-                        quad.lineTo(pa.x, pa.y);
-                    }
-                    p_lc := beam_local_pt(target, ux, uy, px, py, d_end, -w_cap);
-                    p_bl := beam_local_pt(target, ux, uy, px, py, d_end, -hw1);
-                    quad.lineTo(p_lc.x, p_lc.y);
-                    quad.lineTo(p_bl.x, p_bl.y);
-                }
-                quad.close();
-                clipped = true;
-            }
-        }
+    for i in 0..5 {
+        shimmer : f32 = if clock > 0.0
+            then 0.90 + 0.10 * math.sin(clock * ray_freq[i] + ray_ph[i])
+            else 1.0;
+        lat := ray_offs[i] * r;
+        w_shaft := ray_hws[i] * r;
+        w_halo := w_shaft * 1.55;
+        w_needle := w_shaft * 0.44;
+        end_d := ray_ends[i] * r;
+        amp := ray_amps[i] * shimmer * strength;
+        draw_sun_ray_shaft(rc, target, ux, uy, px, py, len, end_d + r * 0.12, lat, w_halo * 0.96, w_halo * 1.02, 0.046 * amp, false);
+        draw_sun_ray_shaft(rc, target, ux, uy, px, py, len, end_d, lat, w_shaft * 0.96, w_shaft * 1.02, 0.105 * amp, false);
+        draw_sun_ray_shaft(rc, target, ux, uy, px, py, len, end_d - r * 0.06, lat, w_needle * 0.96, w_needle * 1.01, 0.110 * amp, true);
     }
 
-    if !clipped {
-        quad.moveTo(sx - px * hw0, sy - py * hw0);
-        quad.lineTo(sx + px * hw0, sy + py * hw0);
-        quad.lineTo(ex + px * hw1, ey + py * hw1);
-        quad.lineTo(ex - px * hw1, ey - py * hw1);
-        quad.close();
-    }
-
-    qb := quad.bounds() ?? return;
-    if qb.size.width <= 0.01 or qb.size.height <= 0.01 return;
-
-    grad := LinearGradient{
-        from = Point{
-            x = (sx - qb.origin.x) / qb.size.width,
-            y = (sy - qb.origin.y) / qb.size.height,
-        },
-        to = Point{
-            x = (ex - qb.origin.x) / qb.size.width,
-            y = (ey - qb.origin.y) / qb.size.height,
-        },
+    pool_r := r * 1.38;
+    pool_grad := RadialGradient{
+        center = Point{ x = 0.5, y = 0.5 },
+        radius = Size{ width = 0.5, height = 0.5 },
         stops = .[
-            GradientStop{ at = 0.0, color = white_a(0.0) },
-            GradientStop{ at = 1.0, color = white_a(0.22 * st * am) },
+            GradientStop{ at = 0.00, color = sun_core_a(0.16 * strength) },
+            GradientStop{ at = 0.45, color = sun_gold_a(0.09 * strength) },
+            GradientStop{ at = 1.00, color = sun_gold_a(0.0) },
         ],
     };
-    rc.addFill(*quad, grad);
+    rc.addRoundedRect(
+        Frame.make(target.x - pool_r, target.y - pool_r, pool_r * 2.0, pool_r * 2.0),
+        pool_grad,
+        pool_r,
+    );
 }
 
 private append_lens :: (p: *Path, cx: f32, cy: f32, half_len: f32, half_w: f32, ang: f32) {
@@ -2562,6 +2618,58 @@ draw_tip_wisp :: (
     rc.addRoundedRect(Frame.make(head.x - cr, head.y - cr, cr * 2.0, cr * 2.0), white_a(0.98 * am), cr);
 }
 
+// Normalized forward scroll distance toward locked stages (`scroll_y < home_y`); 0 at or behind `home_y`.
+guide_map_forward_dim :: (scroll_y: f32, home_y: f32, view_h: f32) -> f32 {
+    if view_h <= 1.0 return 0.0;
+    forward := home_y - scroll_y;
+    if forward <= 0.0 return 0.0;
+    math.clamp(forward / (view_h * 0.48), 0.0, 1.0)
+}
+
+// Twilight veil alpha in [0, 0.78] as a function of forward `pan_away`.
+guide_map_distance_dark_alpha :: (pan_away: f32) -> f32 {
+    away := math.clamp(pan_away, 0.0, 1.0);
+    if away <= 0.002 return 0.0;
+    smooth := away * away * (3.0 - 2.0 * away);
+    math.clamp(smooth * 0.78, 0.0, 0.78)
+}
+
+private draw_sunbeam_distance_veil :: (
+    rc: *RenderContext,
+    bounds: Frame,
+    cx: f32,
+    cy: f32,
+    hole_r: f32,
+    near_alpha: f32,
+    far_alpha: f32,
+    feather: f32,
+) {
+    if far_alpha <= 0.002 or bounds.size.width <= 0.0 or bounds.size.height <= 0.0 return;
+    far_r := math.max(hole_r * 2.6, math.max(bounds.size.width, bounds.size.height) * 0.92);
+    f := math.clamp(feather, 0.0, hole_r);
+    t_clear := math.clamp((hole_r - f) / far_r, 0.0, 0.90);
+    t_rim := math.clamp(hole_r / far_r, t_clear + 0.01, 0.95);
+    t_mid := math.lerp(t_rim, 1.0, 0.42);
+    mid_alpha := math.lerp(near_alpha, far_alpha, 0.58);
+    grad := RadialGradient{
+        center = Point{
+            x = (cx - bounds.origin.x) / bounds.size.width,
+            y = (cy - bounds.origin.y) / bounds.size.height,
+        },
+        radius = Size{
+            width = far_r / bounds.size.width,
+            height = far_r / bounds.size.height,
+        },
+        stops = .[
+            GradientStop{ at = t_clear, color = veil_color(0.0) },
+            GradientStop{ at = t_rim,   color = veil_color(near_alpha) },
+            GradientStop{ at = t_mid,   color = veil_color(mid_alpha) },
+            GradientStop{ at = 1.0,     color = veil_color(far_alpha) },
+        ],
+    };
+    rc.addRect(bounds, grad);
+}
+
 guide_draw_map_overlay :: (
     rc: *RenderContext,
     state: *GuideState,
@@ -2577,17 +2685,25 @@ guide_draw_map_overlay :: (
 
     s := if scale > 0.0 then scale else guide_scale(bounds);
     hole := guide_map_start_hole(level1_pos, s);
-    draw_single_circle_veil(rc, bounds, hole.cx, hole.cy, hole.r, a, 22.0 * s);
+    if state.map_persistent {
+        far_a := guide_map_distance_dark_alpha(state.map_pan_away) * state.light_alpha_mul();
+        if far_a > 0.002 {
+            draw_sunbeam_distance_veil(rc, bounds, hole.cx, hole.cy, hole.r, far_a * 0.32, far_a, 24.0 * s);
+        }
+    } else {
+        draw_single_circle_veil(rc, bounds, hole.cx, hole.cy, hole.r, a, 22.0 * s);
+    }
 
     light_mul := state.light_alpha_mul();
+    intensity_t := ease_out_cubic(math.clamp(state.elapsed / BEAM_SWEEP_DUR, 0.0, 1.0));
     if state.reduce_motion {
+        draw_tip_beam(rc, bounds, level1_pos, level1_r * 2.0, intensity_t, light_mul, level1_r, 0.0);
         draw_tip_glint_static(rc, level1_pos.x + level1_r * 0.78, level1_pos.y - level1_r * 0.58,
             12.0 * s, GUIDE_GOLD_TINT, light_mul);
         return;
     }
 
-    sweep_t := ease_out_cubic(math.clamp(state.elapsed / BEAM_SWEEP_DUR, 0.0, 1.0));
-    draw_tip_beam(rc, bounds, level1_pos, level1_r * 2.0, sweep_t, light_mul, level1_r);
+    draw_tip_beam(rc, bounds, level1_pos, level1_r * 2.0, intensity_t, light_mul, level1_r, state.elapsed);
 
     tc := fmod_pos(state.elapsed, CYCLE_MAP_START);
 

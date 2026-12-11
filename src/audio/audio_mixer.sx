@@ -101,10 +101,11 @@ impl Default for MusicTrack {
 
 MUSIC_TRACK_COUNT :: @typeInfo(MusicTrack).enum.fields.len;
 
-// The stage of the furthest unlocked stone `frontier`, from 1, and the
-// sixth stage once every stone is cleared.
-music_stage_for_progress :: (frontier: i64, all_cleared: bool) -> MusicTrack {
-    if all_cleared return .stage6;
+// The stage track for progress: Winter..Autumn by frontier stone, Duel (stage5) in Sky while the
+// Guardian stands, and Breathe (stage6) once the Mate is reunited in Stars.
+music_stage_for_progress :: (frontier: i64, all_cleared: bool, mate_unlocked: bool = false) -> MusicTrack {
+    if mate_unlocked return .stage6;
+    if all_cleared return .stage5;
     stage_of_stone(frontier) as MusicTrack
 }
 
@@ -596,6 +597,8 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     private g_stage_tempo  : [MUSIC_TRACK_COUNT]?mixer.Tempo;
     private g_music_lead   : ?MusicTrack = null;
     private g_music_want   : atomic.Atomic(i64) = .{ value = 0 };
+    private g_music_playlist : bool = false;
+    private g_music_lead_frames : i64 = 0;
 
     // The frames that the render entry mixed, the frames of its longest
     // call, and the commands that the last finished render call took.
@@ -733,6 +736,8 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         g_breath = BreathVoice{};
         g_music_lead = null;
         g_music_want.store(0, .relaxed);
+        g_music_playlist = false;
+        g_music_lead_frames = 0;
         g_worker.store(false, .relaxed);
         g_mixed.store(0, .relaxed);
         g_render_max.store(0, .relaxed);
@@ -1187,6 +1192,9 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         g_breath_omega_q16.store(math.round((w as f64) * 65536.0) as i64, .release);
     }
 
+    // Mix frame at or ahead of the next callback's StringBank.take().
+    mixer_string_take_frame :: () -> u64 => take_frame();
+
     // Plucks the string of `key` at `hz`, at once or at `time`.
     mixer_pluck_string :: (key: StringKey, hz: f64, velocity: f32 = 0.75, pan: f32 = 0.0, time: StringTime = .after{ 0.0 }, warmth: f32 = 0.0) -> bool {
         if g_mixer == null or !g_sfx_on return false;
@@ -1218,6 +1226,22 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         ok
     }
 
+    // Schedules a damper release of `key` at `time`.
+    mixer_rest_string_at :: (key: StringKey, fade_ms: f64, time: StringTime) -> bool {
+        if g_mixer == null return false;
+        ok := g_strings.rest(key, fade_ms / 1000.0, time);
+        if ok { sent(); }
+        ok
+    }
+
+    // Damps active river strings and drops any earlier queued string events.
+    mixer_silence_strings :: () -> bool {
+        if g_mixer == null return false;
+        ok := g_strings.silence();
+        if ok { sent(); }
+        ok
+    }
+
     mixer_strings_sounding :: () -> i64 {
         if g_mixer == null return 0;
         g_strings.voices_sounding()
@@ -1227,6 +1251,18 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         g_music_want.store(track as i64, .release);
         music_sync();
     }
+
+    // Enables or disables the post-Guardian full-playlist cycle starting from Breathe (stage6).
+    mixer_set_music_playlist :: (on: bool) {
+        if on == g_music_playlist return;
+        g_music_playlist = on;
+        if on {
+            g_music_want.store(MusicTrack.stage6 as i64, .release);
+            music_sync();
+        }
+    }
+
+    mixer_music_playlist :: () -> bool => g_music_playlist;
 
     mixer_music_track :: () -> MusicTrack => g_music_want.load(.acquire) as MusicTrack;
 
@@ -1260,12 +1296,30 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     }
 
     // Starts the wanted track in a free stream slot: a crossfade on the
-    // next bar from the lead, or a fade-in. A track that finds no free slot
-    // waits for the next sync.
+    // next bar from the lead, or a fade-in. In playlist mode, advances to
+    // the next stage track from frame 0 as the current track nears its end.
     private music_sync :: () {
         m := g_mixer ?? return;
         if !g_music_on return;
         want := g_music_want.load(.acquire) as MusicTrack;
+        if g_music_playlist {
+            if lead := g_music_lead {
+                if track_id(lead) == track_id(want) and g_music_lead_frames > 0 {
+                    if p := m.position() {
+                        if p.track == track_id(lead) {
+                            xf_frames := ((MUSIC_XFADE_MS * (MUSIC_RATE as f64)) / 1000.0) as u64;
+                            len_u := g_music_lead_frames as u64;
+                            trigger := if len_u > xf_frames then len_u - xf_frames else len_u / 2;
+                            if p.songFrame >= trigger {
+                                next := (((lead as i64) + 1) % MUSIC_TRACK_COUNT) as MusicTrack;
+                                g_music_want.store(next as i64, .release);
+                                want = next;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if lead := g_music_lead {
             if track_id(lead) == track_id(want) {
                 g_music_lead = want;
@@ -1285,14 +1339,16 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         f := open_feed(want) ?? {
             mx_log("[sx] audio: music stage load failed");
             g_music_lead = want;
+            g_music_lead_frames = 0;
             return;
         };
-        start := resume_start(m, want, MUSIC_RATE);
+        start : mixer.Start = if g_music_playlist then .begin else resume_start(m, want, MUSIC_RATE);
         track := mixer.Track{ id = track_id(want), bus = mixer.music, tempo = stage_tempo(want) };
         m.load(s, f.*, track, start) catch {
             mx_log("[sx] audio: music stage load failed");
             f.close();
             g_music_lead = want;
+            g_music_lead_frames = 0;
             return;
         };
         g_feeds[s][k] = f;
@@ -1306,6 +1362,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         }
         sent();
         g_music_lead = want;
+        g_music_lead_frames = f.frames();
     }
 
     // A worker thread refills the stream rings now.

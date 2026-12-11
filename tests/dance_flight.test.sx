@@ -1,0 +1,199 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/test.sx";
+@import "modules/ui/types.sx";
+@import "src/audio/audio_mixer.sx";
+@import "src/audio/rhythm_meta.sx";
+@import "src/game/flight_spline.sx";
+@import "src/game/sparrow_sim.sx";
+@import "src/game/dance_planner.sx";
+
+v3 :: (x: f32, y: f32, z: f32) -> math.Vec3 => math.Vec3{ x = x, y = y, z = z };
+
+bar_beats :: (energy: f32) -> [RHYTHM_LOOKAHEAD]DanceBeat {
+    out : [RHYTHM_LOOKAHEAD]DanceBeat = ---;
+    for k in 0..RHYTHM_LOOKAHEAD {
+        b := (k + 1) as f64;
+        out[k] = DanceBeat{ beat = b, downbeat = (k + 1) % 4 == 0, energy = energy };
+    }
+    out
+}
+
+SPACE :: DanceSpace{ center = .{ x = 200.0, y = -300.0, z = 60.0 }, radius = 70.0, lift = 40.0 };
+
+now_at :: (p: math.Vec3) -> FlightSplineSample => FlightSplineSample{ pos = p, vel = v3(0.0, 60.0, 0.0), acc = v3(0.0, 0.0, 0.0) };
+
+@test("a flight spline passes through its keys, starts at its given velocity, and is C2 at each interior key") {
+    keys : [5]FlightKey = .[
+        .{ beat = 0.0, pos = .{ x = 0.0, y = 0.0, z = 0.0 } },
+        .{ beat = 1.0, pos = .{ x = 40.0, y = 30.0, z = 20.0 } },
+        .{ beat = 2.5, pos = .{ x = 90.0, y = -10.0, z = 5.0 } },
+        .{ beat = 3.0, pos = .{ x = 100.0, y = -40.0, z = 30.0 } },
+        .{ beat = 4.0, pos = .{ x = 60.0, y = -80.0, z = 10.0 } },
+    ];
+    start := v3(30.0, 10.0, 0.0);
+    sp := try test.expectNonNull(flight_spline(keys[0..5], start));
+    try test.expectApproxEqual(sp.sample(0.0).vel.distance(start), 0.0 as f32, 0.001 as f32);
+    for k in keys {
+        try test.expectApproxEqual(sp.sample(k.beat).pos.distance(k.pos), 0.0 as f32, 0.001 as f32);
+    }
+    eps : f64 = 1.0e-4;
+    for i in 1..4 {
+        a := sp.sample(keys[i].beat - eps);
+        b := sp.sample(keys[i].beat + eps);
+        try test.expect(a.pos.distance(b.pos) < 0.05);
+        try test.expect(a.vel.distance(b.vel) < 0.5);
+        try test.expect(a.acc.distance(b.acc) < 2.0);
+    }
+    try test.expectNull(flight_spline(keys[0..1]));
+    unordered : [2]FlightKey = .[ keys[1], keys[0] ];
+    try test.expectNull(flight_spline(unordered[0..2]));
+}
+
+@test("the planner puts each apex on a downbeat at its key height and the spline peaks on that beat") {
+    beats := bar_beats(0.8);
+    plan := try test.expectNonNull(dance_plan(beats[0..RHYTHM_LOOKAHEAD], 0.0, now_at(v3(260.0, -300.0, 50.0)), SPACE));
+    try test.expectEqual(plan.apex_count, 2);
+    try test.expectEqual(plan.apex[0], 4.0 as f64);
+    try test.expectEqual(plan.apex[1], 8.0 as f64);
+    for a in 0..plan.apex_count {
+        apex := plan.apex[a];
+        try test.expectApproxEqual(plan.spline.sample(apex).pos.z, plan.apex_h[a], 0.001 as f32);
+        best := apex - 1.0;
+        best_h : f32 = -3.0e38;
+        b := apex - 1.0;
+        while b <= apex + 1.0 {
+            h := plan.spline.sample(b).pos.z;
+            if h > best_h { best_h = h; best = b; }
+            b += 1.0 / 64.0;
+        }
+        try test.expect(math.abs(best - apex) <= 0.125);
+    }
+    quiet := bar_beats(0.1);
+    calm := try test.expectNonNull(dance_plan(quiet[0..RHYTHM_LOOKAHEAD], 0.0, now_at(v3(260.0, -300.0, 50.0)), SPACE));
+    try test.expectEqual(calm.apex_count, 0);
+}
+
+@test("the lookahead keys Endure and Breathe on the swell and the drum stages on pulse and climax") {
+    try test.expect(dance_drumless(.stage4) and dance_drumless(.stage6));
+    try test.expect(!dance_drumless(.stage5));
+    endure := rhythm_sample_at(.stage4, 300000.0);
+    ahead := dance_lookahead(.stage4, *endure);
+    for b, k in ahead, 0.. {
+        try test.expectEqual(b.downbeat, endure.lookahead[k].downbeat);
+        try test.expectEqual(b.energy, rhythm_sample_at(.stage4, endure.lookahead[k].frame as f64).swell);
+        try test.expectEqual(b.beat, math.floor(endure.beat_clock) + 1.0 + k as f64);
+    }
+    duel := rhythm_sample_at(.stage5, 300000.0);
+    d := dance_lookahead(.stage5, *duel);
+    at := rhythm_sample_at(.stage5, duel.lookahead[0].frame as f64);
+    try test.expectEqual(d[0].energy, math.max(at.pulse, at.climax));
+}
+
+@test("the body quaternion stays unit and turns smoothly through a loop, inverted at its top") {
+    keys : [9]FlightKey = ---;
+    for k in 0..9 {
+        a := (k as f32) * (math.TAU as f32) / 8.0;
+        keys[k] = FlightKey{ beat = (k as f64) * 0.5, pos = v3(0.0, 80.0 * math.sin(a), 80.0 - 80.0 * math.cos(a)) };
+    }
+    w : f32 = (math.TAU as f32) / 4.0;
+    sp := try test.expectNonNull(flight_spline(keys[0..9], v3(0.0, 80.0 * w, 0.0), v3(0.0, 80.0 * w, 0.0)));
+    q := flight_orient(sp.sample(0.0).vel, sp.sample(0.0).acc, 20.0, math.Quat.identity());
+    b : f64 = 0.0;
+    top_up : f32 = 1.0;
+    while b <= 4.0 {
+        s := sp.sample(b);
+        next := flight_orient(s.vel, s.acc, 20.0, q);
+        try test.expectApproxEqual(next.length(), 1.0 as f32, 0.0001 as f32);
+        try test.expect(quat_dot(q, next) > 0.995);
+        q = next;
+        if math.abs(b - 2.0) < 1.0e-9 { top_up = q.rotate(FLIGHT_AXIS_Z).z; }
+        b += 1.0 / 96.0;
+    }
+    try test.expect(top_up < -0.9);
+    try test.expect(q.rotate(FLIGHT_AXIS_Z).z > 0.9);
+}
+
+@test("a barrel roll turns the body once about its forward axis with no flip between steps") {
+    keys : [2]FlightKey = .[
+        .{ beat = 0.0, pos = .{ x = 0.0, y = 0.0, z = 40.0 } },
+        .{ beat = 4.0, pos = .{ x = 0.0, y = 400.0, z = 40.0 } },
+    ];
+    sp := try test.expectNonNull(flight_spline(keys[0..2], v3(0.0, 100.0, 0.0), v3(0.0, 100.0, 0.0)));
+    f := spline_flight_begin(sp, 0.0, 2.0);
+    f.roll_from = 1.0;
+    f.roll_to = 3.0;
+    f.roll_turns = 1.0;
+    prev := f.body();
+    mid_up : f32 = 1.0;
+    while f.beat() < 4.0 {
+        f.step(2.0, 0.0);
+        q := f.body();
+        try test.expectApproxEqual(q.length(), 1.0 as f32, 0.0001 as f32);
+        try test.expect(math.abs(quat_dot(prev, q)) > 0.995);
+        try test.expect(q.rotate(FLIGHT_AXIS_Y).y > 0.999);
+        if f.clock.step == 2 * FLIGHT_STEPS_PER_BEAT { mid_up = q.rotate(FLIGHT_AXIS_Z).z; }
+        prev = q;
+    }
+    try test.expect(mid_up < -0.99);
+    try test.expect(prev.rotate(FLIGHT_AXIS_Z).z > 0.999);
+}
+
+@test("music-time steps give the same flight however the frames divide the beats, with each flap starting on the beat") {
+    beats := bar_beats(0.7);
+    plan := try test.expectNonNull(dance_plan(beats[0..RHYTHM_LOOKAHEAD], 0.0, now_at(v3(260.0, -300.0, 50.0)), SPACE));
+    one := spline_flight_begin(plan.spline, 0.0, 2.1);
+    many := one;
+    one.advance(7.3, 2.1, 0.3);
+    b : f64 = 0.0;
+    k : i64 = 0;
+    while b < 7.3 {
+        b = math.min(b + 0.011 + 0.007 * ((k % 5) as f64), 7.3);
+        many.advance(b, 2.1, 0.3);
+        if many.clock.at_beat_start() and many.flaps_per_beat > 0 {
+            try test.expectEqual(many.wing_phase(), 0.0 as f32);
+        }
+        k += 1;
+    }
+    try test.expectEqual(one.clock.step, many.clock.step);
+    try test.expectEqual(one.clock.step, (7.3 * FLIGHT_STEPS_PER_BEAT as f64) as i64);
+    try test.expectEqual(one.orient.x, many.orient.x);
+    try test.expectEqual(one.orient.y, many.orient.y);
+    try test.expectEqual(one.orient.z, many.orient.z);
+    try test.expectEqual(one.orient.w, many.orient.w);
+    try test.expectEqual(one.sample.pos.x, many.sample.pos.x);
+    try test.expectEqual(one.flaps_per_beat, many.flaps_per_beat);
+}
+
+@test("a sinking flight glides and a climbing flight flaps whole flaps a beat") {
+    sink : [2]FlightKey = .[
+        .{ beat = 0.0, pos = .{ x = 0.0, y = 0.0, z = 200.0 } },
+        .{ beat = 4.0, pos = .{ x = 0.0, y = 300.0, z = 0.0 } },
+    ];
+    down := spline_flight_begin(try test.expectNonNull(flight_spline(sink[0..2])), 0.0, 2.0);
+    down.advance(2.0, 2.0, 0.0);
+    try test.expectEqual(down.flaps_per_beat, 0);
+    climb : [2]FlightKey = .[
+        .{ beat = 0.0, pos = .{ x = 0.0, y = 0.0, z = 0.0 } },
+        .{ beat = 4.0, pos = .{ x = 0.0, y = 300.0, z = 200.0 } },
+    ];
+    up := spline_flight_begin(try test.expectNonNull(flight_spline(climb[0..2])), 0.0, 2.0);
+    up.advance(2.0, 2.0, 0.0);
+    try test.expect(up.flaps_per_beat >= 1 and up.flaps_per_beat <= SPLINE_FLAPS_MAX);
+    try test.expectEqual(spline_flaps_per_beat(SWALLOW_FLAP_HZ_CRUISE, 2.0), 3);
+}
+
+@test("each duet voice of a shared figure keeps the wingtip spacing from the first voice") {
+    beats := bar_beats(0.9);
+    plan := try test.expectNonNull(dance_plan(beats[0..RHYTHM_LOOKAHEAD], 0.0, now_at(v3(270.0, -300.0, 50.0)), SPACE));
+    spacing : f32 = 46.0;
+    for op in .[DuetOp.mirror, DuetOp.half_phase, DuetOp.canon] {
+        voice := duet_voice(*plan.spline, op, spacing, v3(0.0, 0.0, 1.0), 8.0, 1.0, 8.0);
+        try test.expect(duet_min_separation(*plan.spline, *voice, 1.0, 8.0) >= spacing * 0.99);
+    }
+    mirror := duet_voice(*plan.spline, .mirror, spacing, v3(0.0, 0.0, 1.0), 8.0, 1.0, 8.0);
+    p := plan.spline.sample(5.0).pos;
+    m := duet_voice_pos(*plan.spline, *mirror, 5.0);
+    try test.expectApproxEqual(p.x - mirror.axis, mirror.axis - m.x, 0.001 as f32);
+    try test.expectEqual(p.z, m.z);
+}

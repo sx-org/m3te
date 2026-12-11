@@ -1,0 +1,246 @@
+// Choreographed swallow flight in music time: C2 cubic splines in (x, y, h)
+// keyed in beats, the body orientation as a quaternion from the velocity and
+// the lift, and a fixed music-time step clock.
+//
+// The flight frame is right-handed: x east, y north, h up. The bird model
+// looks along +y with its back along +z, so a body quaternion takes the model
+// axes (x right, y forward, z up) into the flight frame.
+
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+
+// The most keys a spline holds: a figure keys at most one key on each beat
+// of the planner's lookahead, plus its start.
+FLIGHT_SPLINE_KEYS :: 12;
+
+// The fixed steps of one beat. Step k of a flight is at beat k / 96 exactly.
+FLIGHT_STEPS_PER_BEAT :: 96;
+
+FlightKey :: struct {
+    beat: f64;
+    pos: math.Vec3;
+}
+
+FlightSplineSample :: struct {
+    pos: math.Vec3;
+    // Per beat.
+    vel: math.Vec3;
+    // Per beat squared.
+    acc: math.Vec3;
+}
+
+// A C2 cubic spline through `count` keys in ascending beat order. Each end
+// is clamped to a given velocity or natural (no curvature). Outside the keys
+// the spline goes on in a straight line at its end velocity.
+FlightSpline :: struct {
+    count: i64 = 0;
+    beats: [FLIGHT_SPLINE_KEYS]f64 = ---;
+    pos: [FLIGHT_SPLINE_KEYS]math.Vec3 = ---;
+    // The second derivative at each key, per beat squared.
+    curv: [FLIGHT_SPLINE_KEYS]math.Vec3 = ---;
+
+    first_beat :: (self: *FlightSpline) -> f64 => self.beats[0];
+    last_beat :: (self: *FlightSpline) -> f64 => self.beats[self.count - 1];
+
+    sample :: (self: *FlightSpline, beat: f64) -> FlightSplineSample {
+        n := self.count;
+        if beat <= self.beats[0] {
+            s := self.segment(0, self.beats[0]);
+            d := (beat - self.beats[0]) as f32;
+            return FlightSplineSample{ pos = s.pos.add(s.vel.scale(d)), vel = s.vel, acc = math.Vec3.zero() };
+        }
+        if beat >= self.beats[n - 1] {
+            s := self.segment(n - 2, self.beats[n - 1]);
+            d := (beat - self.beats[n - 1]) as f32;
+            return FlightSplineSample{ pos = s.pos.add(s.vel.scale(d)), vel = s.vel, acc = math.Vec3.zero() };
+        }
+        i : i64 = 0;
+        while i + 2 < n and beat >= self.beats[i + 1] { i += 1; }
+        self.segment(i, beat)
+    }
+
+    // The spline on segment `i`, from key i to key i + 1, at `beat`.
+    segment :: (self: *FlightSpline, i: i64, beat: f64) -> FlightSplineSample {
+        h := (self.beats[i + 1] - self.beats[i]) as f32;
+        a := (self.beats[i + 1] - beat) as f32;
+        b := (beat - self.beats[i]) as f32;
+        m0 := self.curv[i];
+        m1 := self.curv[i + 1];
+        y0 := self.pos[i];
+        y1 := self.pos[i + 1];
+        c0 := y0.scale(1.0 / h).sub(m0.scale(h / 6.0));
+        c1 := y1.scale(1.0 / h).sub(m1.scale(h / 6.0));
+        pos := m0.scale(a * a * a / (6.0 * h))
+            .add(m1.scale(b * b * b / (6.0 * h)))
+            .add(c0.scale(a))
+            .add(c1.scale(b));
+        vel := m0.scale(-a * a / (2.0 * h))
+            .add(m1.scale(b * b / (2.0 * h)))
+            .sub(c0)
+            .add(c1);
+        acc := m0.scale(a / h).add(m1.scale(b / h));
+        FlightSplineSample{ pos = pos, vel = vel, acc = acc }
+    }
+}
+
+// The spline through `keys`. A null end velocity leaves that end natural.
+// Null when there are fewer than 2 keys, more than FLIGHT_SPLINE_KEYS, or
+// two keys whose beats do not ascend.
+flight_spline :: (keys: []FlightKey, start_vel: ?math.Vec3 = null, end_vel: ?math.Vec3 = null) -> ?FlightSpline {
+    n := keys.len;
+    if n < 2 or n > FLIGHT_SPLINE_KEYS return null;
+    for i in 1..n {
+        if !(keys[i].beat > keys[i - 1].beat) return null;
+    }
+
+    sp := FlightSpline{ count = n };
+    for k, i in keys, 0.. {
+        sp.beats[i] = k.beat;
+        sp.pos[i] = k.pos;
+    }
+
+    // Tridiagonal system in the key curvatures: sub[i] M[i-1] + diag[i] M[i] + sup[i] M[i+1] = rhs[i].
+    sub : [FLIGHT_SPLINE_KEYS]f32 = ---;
+    diag : [FLIGHT_SPLINE_KEYS]f32 = ---;
+    sup : [FLIGHT_SPLINE_KEYS]f32 = ---;
+    rhs : [FLIGHT_SPLINE_KEYS]math.Vec3 = ---;
+    h : [FLIGHT_SPLINE_KEYS]f32 = ---;
+    slope : [FLIGHT_SPLINE_KEYS]math.Vec3 = ---;
+    for i in 0..n - 1 {
+        h[i] = (keys[i + 1].beat - keys[i].beat) as f32;
+        slope[i] = keys[i + 1].pos.sub(keys[i].pos).scale(1.0 / h[i]);
+    }
+
+    sub[0] = 0.0;
+    if v := start_vel {
+        diag[0] = 2.0 * h[0];
+        sup[0] = h[0];
+        rhs[0] = slope[0].sub(v).scale(6.0);
+    } else {
+        diag[0] = 1.0;
+        sup[0] = 0.0;
+        rhs[0] = math.Vec3.zero();
+    }
+    for i in 1..n - 1 {
+        sub[i] = h[i - 1];
+        diag[i] = 2.0 * (h[i - 1] + h[i]);
+        sup[i] = h[i];
+        rhs[i] = slope[i].sub(slope[i - 1]).scale(6.0);
+    }
+    sup[n - 1] = 0.0;
+    if v := end_vel {
+        sub[n - 1] = h[n - 2];
+        diag[n - 1] = 2.0 * h[n - 2];
+        rhs[n - 1] = v.sub(slope[n - 2]).scale(6.0);
+    } else {
+        sub[n - 1] = 0.0;
+        diag[n - 1] = 1.0;
+        rhs[n - 1] = math.Vec3.zero();
+    }
+
+    for i in 1..n {
+        w := sub[i] / diag[i - 1];
+        diag[i] -= w * sup[i - 1];
+        rhs[i] = rhs[i].sub(rhs[i - 1].scale(w));
+    }
+    sp.curv[n - 1] = rhs[n - 1].scale(1.0 / diag[n - 1]);
+    i := n - 2;
+    while i >= 0 {
+        sp.curv[i] = rhs[i].sub(sp.curv[i + 1].scale(sup[i])).scale(1.0 / diag[i]);
+        i -= 1;
+    }
+    sp
+}
+
+// The rotation that takes the model axes x, y, z to `right`, `fwd`, `up`,
+// an orthonormal right-handed basis.
+flight_basis_quat :: (right: math.Vec3, fwd: math.Vec3, up: math.Vec3) -> math.Quat {
+    m00 := right.x; m01 := fwd.x; m02 := up.x;
+    m10 := right.y; m11 := fwd.y; m12 := up.y;
+    m20 := right.z; m21 := fwd.z; m22 := up.z;
+    tr := m00 + m11 + m22;
+    q : math.Quat = ---;
+    if tr > 0.0 {
+        s := math.sqrt(tr + 1.0) * 2.0;
+        q = math.Quat{ w = 0.25 * s, x = (m21 - m12) / s, y = (m02 - m20) / s, z = (m10 - m01) / s };
+    } else if m00 > m11 and m00 > m22 {
+        s := math.sqrt(1.0 + m00 - m11 - m22) * 2.0;
+        q = math.Quat{ w = (m21 - m12) / s, x = 0.25 * s, y = (m01 + m10) / s, z = (m02 + m20) / s };
+    } else if m11 > m22 {
+        s := math.sqrt(1.0 + m11 - m00 - m22) * 2.0;
+        q = math.Quat{ w = (m02 - m20) / s, x = (m01 + m10) / s, y = 0.25 * s, z = (m12 + m21) / s };
+    } else {
+        s := math.sqrt(1.0 + m22 - m00 - m11) * 2.0;
+        q = math.Quat{ w = (m10 - m01) / s, x = (m02 + m20) / s, y = (m12 + m21) / s, z = 0.25 * s };
+    }
+    q.normalize()
+}
+
+quat_dot :: (a: math.Quat, b: math.Quat) -> f32 => a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+
+// `q`, or `-q`, whichever lies on the side of `near`: the same rotation with
+// no sign flip between two frames.
+quat_hemisphere :: (q: math.Quat, near: math.Quat) -> math.Quat =>
+    if quat_dot(q, near) < 0.0 then math.Quat{ x = -q.x, y = -q.y, z = -q.z, w = -q.w } else q;
+
+// Normalized linear blend on the shorter arc.
+quat_nlerp :: (a: math.Quat, b: math.Quat, t: f32) -> math.Quat {
+    c := quat_hemisphere(b, a);
+    math.Quat{
+        x = a.x + (c.x - a.x) * t,
+        y = a.y + (c.y - a.y) * t,
+        z = a.z + (c.z - a.z) * t,
+        w = a.w + (c.w - a.w) * t,
+    }.normalize()
+}
+
+FLIGHT_AXIS_X :: math.Vec3{ x = 1.0, y = 0.0, z = 0.0 };
+FLIGHT_AXIS_Y :: math.Vec3{ x = 0.0, y = 1.0, z = 0.0 };
+FLIGHT_AXIS_Z :: math.Vec3{ x = 0.0, y = 0.0, z = 1.0 };
+
+// The body orientation of a bird flying at `vel` with acceleration `acc`:
+// forward along the velocity, the back along the lift `acc + gravity * z`
+// less its forward part, which banks the bird into a turn and rolls it on its
+// back at the top of a loop. A lift along the velocity keeps the back of
+// `prev` carried onto the new forward, and a bird at rest keeps `prev`. The
+// result lies on the side of `prev`.
+flight_orient :: (vel: math.Vec3, acc: math.Vec3, gravity: f32, prev: math.Quat) -> math.Quat {
+    speed := vel.length();
+    if speed < 1e-5 return prev;
+    fwd := vel.scale(1.0 / speed);
+    lift := acc.add(FLIGHT_AXIS_Z.scale(gravity));
+    up := lift.sub(fwd.scale(lift.dot(fwd)));
+    if up.length() <= 1e-3 * math.max(lift.length(), 1.0 as f32) {
+        back := prev.rotate(FLIGHT_AXIS_Z);
+        up = back.sub(fwd.scale(back.dot(fwd)));
+        if up.length() <= 1e-5 {
+            ahead := prev.rotate(FLIGHT_AXIS_Y);
+            up = ahead.sub(fwd.scale(ahead.dot(fwd))).negate();
+        }
+    }
+    up = up.normalize();
+    right := fwd.cross(up);
+    quat_hemisphere(flight_basis_quat(right, fwd, up), prev)
+}
+
+// `q` rolled by `roll` about its own forward axis.
+flight_roll :: (q: math.Quat, roll: f32) -> math.Quat => q.mul(math.Quat.fromAxisAngle(FLIGHT_AXIS_Y, roll)).normalize();
+
+// A fixed music-time clock: step k is at beat k / FLIGHT_STEPS_PER_BEAT, so
+// the steps that reach a beat do not depend on how the frames divide the
+// time.
+MusicStepClock :: struct {
+    step: i64 = 0;
+
+    beat :: (self: *MusicStepClock) -> f64 => self.step as f64 / FLIGHT_STEPS_PER_BEAT as f64;
+
+    // The steps from the clock's step to the last step at or before `beat`.
+    due :: (self: *MusicStepClock, beat: f64) -> i64 =>
+        math.max(math.floor(beat * FLIGHT_STEPS_PER_BEAT as f64) as i64 - self.step, 0);
+
+    at_beat_start :: (self: *MusicStepClock) -> bool => self.step % FLIGHT_STEPS_PER_BEAT == 0;
+}
+
+// The clock that starts at the last step at or before `beat`.
+music_step_clock_at :: (beat: f64) -> MusicStepClock =>
+    MusicStepClock{ step = math.floor(beat * FLIGHT_STEPS_PER_BEAT as f64) as i64 };

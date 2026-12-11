@@ -2,6 +2,7 @@
 @import "modules/std/math.sx";
 @import "modules/ui/types.sx";
 @import "swift3d.sx";
+@import "flight_spline.sx";
 
 private DEG :f32: math.DEG2RAD;
 private DOWNSTROKE_FRAC :f32: 0.40;
@@ -1303,4 +1304,155 @@ sparrow_body_to_pose :: (b: *SparrowBody, screen_offset: Point, cs: f32) -> Swif
         wing_asym = b.wing_asym,
         tail_roll = b.tail_roll,
     }
+}
+
+// ── Choreographed spline flight in music time ───────────────────────────
+
+// The gravity a choreographed swallow banks and loops against, in logical
+// points a second squared.
+SPLINE_GRAVITY :f32: 620.0;
+// The most flaps a beat holds.
+SPLINE_FLAPS_MAX :: 8;
+// A climb under this share of SWALLOW_VZ_MIN, in logical points a second,
+// glides.
+SPLINE_GLIDE_SINK :f32: -45.0;
+// A string swell over this glides when the flight does not speed up.
+SPLINE_GLIDE_SWELL :f32: 0.62;
+
+// The whole flaps a beat that come nearest to `hz` at `beats_per_sec`.
+spline_flaps_per_beat :: (hz: f32, beats_per_sec: f32) -> i64 =>
+    math.clamp(math.round(hz / math.max(beats_per_sec, 0.1 as f32)) as i64, 1, SPLINE_FLAPS_MAX);
+
+// The flap rate a flight asks for: cruise, more for a climb or a push, the
+// floor for a sink. `vel` and `acc` are per second.
+spline_flap_hz :: (vel: math.Vec3, acc: math.Vec3) -> f32 {
+    speed := vel.length();
+    fwd := if speed > 1e-4 then vel.scale(1.0 / speed) else FLIGHT_AXIS_Y;
+    thrust := acc.dot(fwd) / SWALLOW_A_TAN_MAX;
+    climb := vel.z / SWALLOW_V_CRUISE;
+    demand := math.clamp(0.4 + 0.8 * climb + 0.6 * thrust, 0.0 as f32, 1.0 as f32);
+    math.lerp(SWALLOW_FLAP_HZ_MIN, SWALLOW_FLAP_HZ_MAX, demand)
+}
+
+// A swallow flying a spline in music time. The clock steps the flight in
+// fixed steps of beat time; the flap count of a beat is chosen on the beat,
+// so each downstroke starts on a whole fraction of the beat.
+SplineFlight :: struct {
+    spline: FlightSpline;
+    clock: MusicStepClock = .{};
+    orient: math.Quat = .{ x = 0.0, y = 0.0, z = 0.0, w = 1.0 };
+    sample: FlightSplineSample = .{ pos = .{ x = 0.0, y = 0.0, z = 0.0 }, vel = .{ x = 0.0, y = 1.0, z = 0.0 }, acc = .{ x = 0.0, y = 0.0, z = 0.0 } };
+    // 0 while gliding.
+    flaps_per_beat: i64 = 2;
+    // A barrel roll of `roll_turns` whole turns from `roll_from` to `roll_to`.
+    roll_from: f64 = 0.0;
+    roll_to: f64 = 0.0;
+    roll_turns: f32 = 0.0;
+
+    beat :: (self: *SplineFlight) -> f64 => self.clock.beat();
+
+    // The roll of the barrel roll at `beat`, eased in and out.
+    roll_at :: (self: *SplineFlight, beat: f64) -> f32 {
+        if self.roll_turns == 0.0 or self.roll_to <= self.roll_from return 0.0;
+        t := math.clamp(((beat - self.roll_from) / (self.roll_to - self.roll_from)) as f32, 0.0 as f32, 1.0 as f32);
+        self.roll_turns * (math.TAU as f32) * t * t * (3.0 - 2.0 * t)
+    }
+
+    // The body orientation: the flight orientation and the barrel roll.
+    body :: (self: *SplineFlight) -> math.Quat => flight_roll(self.orient, self.roll_at(self.beat()));
+
+    // The wing phase at the clock's beat: whole flaps a beat from the beat
+    // start, or the glide hold.
+    wing_phase :: (self: *SplineFlight) -> f32 {
+        if self.flaps_per_beat == 0 return 0.55;
+        b := self.beat() * self.flaps_per_beat as f64;
+        (b - math.floor(b)) as f32
+    }
+
+    // One fixed step at `beats_per_sec` with the string swell `swell`.
+    step :: (self: *SplineFlight, beats_per_sec: f32, swell: f32) {
+        self.clock.step += 1;
+        b := self.clock.beat();
+        s := self.spline.sample(b);
+        g := SPLINE_GRAVITY / (beats_per_sec * beats_per_sec);
+        self.orient = flight_orient(s.vel, s.acc, g, self.orient);
+        self.sample = s;
+        if self.clock.at_beat_start() {
+            vel := s.vel.scale(beats_per_sec);
+            acc := s.acc.scale(beats_per_sec * beats_per_sec);
+            speed := vel.length();
+            surge := if speed > 1e-4 then acc.dot(vel) / speed else 0.0;
+            glide := vel.z < SPLINE_GLIDE_SINK or (swell > SPLINE_GLIDE_SWELL and surge <= 0.0);
+            self.flaps_per_beat = if glide then 0 else spline_flaps_per_beat(spline_flap_hz(vel, acc), beats_per_sec);
+        }
+    }
+
+    // Steps the flight to the last step at or before `beat`.
+    advance :: (self: *SplineFlight, beat: f64, beats_per_sec: f32, swell: f32) {
+        n := self.clock.due(beat);
+        for _ in 0..n { self.step(beats_per_sec, swell); }
+    }
+}
+
+// A flight on `spline` from `beat`, its body along the spline there.
+spline_flight_begin :: (spline: FlightSpline, beat: f64, beats_per_sec: f32) -> SplineFlight {
+    f := SplineFlight{ spline = spline, clock = music_step_clock_at(beat) };
+    s := spline.sample(f.clock.beat());
+    f.sample = s;
+    g := SPLINE_GRAVITY / (beats_per_sec * beats_per_sec);
+    level := flight_orient(s.vel, math.Vec3.zero(), g, math.Quat.identity());
+    f.orient = flight_orient(s.vel, s.acc, g, level);
+    f
+}
+
+// The yaw, pitch and roll (Z, then X, then Y) of `q`.
+SplineEuler :: struct {
+    yaw: f32;
+    pitch: f32;
+    roll: f32;
+}
+
+spline_euler :: (q: math.Quat) -> SplineEuler {
+    m01 := 2.0 * (q.x * q.y - q.w * q.z);
+    m11 := 1.0 - 2.0 * (q.x * q.x + q.z * q.z);
+    m21 := 2.0 * (q.y * q.z + q.w * q.x);
+    m20 := 2.0 * (q.x * q.z - q.w * q.y);
+    m22 := 1.0 - 2.0 * (q.x * q.x + q.y * q.y);
+    SplineEuler{
+        yaw = math.atan2(-m01, m11),
+        pitch = math.asin(math.clamp(m21, -1.0 as f32, 1.0 as f32)),
+        roll = math.atan2(-m20, m22),
+    }
+}
+
+// Puts the flight on `b`: the flight frame (x east, y north, h up) on the
+// screen (y down), `z_scale` points to a unit of `b.z`, the body orientation,
+// and the wings on the phase-locked stroke or the glide.
+spline_flight_apply :: (f: *SplineFlight, b: *SparrowBody, beats_per_sec: f32, z_scale: f32) {
+    s := f.sample;
+    vel := s.vel.scale(beats_per_sec);
+    b.pos = Point{ x = s.pos.x, y = -s.pos.y };
+    b.z = s.pos.z / z_scale;
+    b.vel = Point{ x = vel.x, y = -vel.y };
+    b.vz = vel.z / z_scale;
+    b.speed = vel.length();
+    e := spline_euler(f.body());
+    b.heading = e.yaw;
+    b.pitch = e.pitch;
+    b.roll = e.roll;
+    b.flap_hz = (f.flaps_per_beat as f32) * beats_per_sec;
+    if f.flaps_per_beat == 0 {
+        b.wing_phase = 0.55;
+        b.win_flap = 4.0 * DEG;
+        b.wout_flap = -3.0 * DEG;
+        b.win_sweep = 8.0 * DEG;
+        b.wout_sweep = 4.0 * DEG;
+        b.win_twist = 0.0;
+        b.glide_spread = 1.0;
+        return;
+    }
+    ph := f.wing_phase();
+    b.wing_phase = ph;
+    b.glide_spread = 0.0;
+    eval_flight_wings(b, 1.0, 0.0);
 }

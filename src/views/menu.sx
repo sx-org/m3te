@@ -39,6 +39,7 @@
 @import "src/game/stages.sx";
 @import "src/game/river_staff.sx";
 @import "src/game/river_sections.sx";
+@import "src/game/sanctuary.sx";
 @import "src/audio/strings.sx";
 @import "src/platform/hinge.sx";
 @import "src/save/save.sx";
@@ -652,6 +653,9 @@ MapTransitionState :: struct {
 MapState :: struct {
     scroll_y: f32 = 0.0;
     scroll_vel: f32 = 0.0;
+    sanctuary: SanctuaryState = .{};
+    // The pointer that scrubs a constellation wire of the sanctuary.
+    sanctuary_pointer: ?u64 = null;
     // The horizontal axis of the 2D pan: `pan.x` is the scroll_x of the map.
     pan: MapPanRail = .{};
     follow: MapNoteFollow = .{};
@@ -838,6 +842,29 @@ MapState :: struct {
         }
     }
 
+    // The canon of the sanctuary sounds as it falls due, and the map trails the finger that scrubs a wire.
+    tick_sanctuary :: (self: *MapState, dt: f32, frame: Frame, m: MapMetrics, sfx_on: bool) {
+        due : [SANCTUARY_CANON_MAX]SanctuaryCanonNote = ---;
+        n := self.sanctuary.tick(dt, due[..]);
+        if sfx_on {
+            for i in 0..n {
+                c := due[i];
+                match c.voice {
+                    case .pioneer: audio_pluck_river(MAP_PIONEER_WIRE, c.midi, 0.42, -0.3, 1.0);
+                    case .mate:    audio_pluck_river(MAP_MATE_WIRE, c.midi, 0.42, 0.3, 1.0);
+                }
+            }
+        }
+        if self.sanctuary_pointer != null {
+            self.scroll_y = math.clamp(m.top_pad + self.sanctuary.camera.y * m.art_h - frame.size.height * 0.5, 0.0, m.max_scroll);
+            self.scroll_vel = 0.0;
+        }
+    }
+
+    // The map point at the middle of `frame`.
+    view_norm :: (self: *MapState, frame: Frame, m: MapMetrics) -> Point =>
+        Point{ x = 0.5, y = (self.scroll_y + frame.size.height * 0.5 - m.top_pad) / math.max(1.0, m.art_h) };
+
     // The scroll that puts the Shrine at the middle of `frame`.
     shrine_scroll :: (self: *MapState, frame: Frame, safe: EdgeInsets = .{}, fold: FoldInfo = .{}) -> f32 {
         spec := self.resolve_layout(frame, safe, fold);
@@ -905,6 +932,9 @@ MapState :: struct {
         self.sync_layout_cache();
         spec := self.trans.disp_spec;
         m := map_metrics_for_spec(spec, frame, self.pan.x);
+        if session != null and session.shrine_mate_unlocked() {
+            self.tick_sanctuary(step, frame, m, session.save.sfx_on);
+        }
         if self.scroll_metrics_valid {
             metrics_changed := math.abs(m.art_h - self.last_scroll_art_h) > 0.01
                 or math.abs(m.top_pad - self.last_scroll_top_pad) > 0.01
@@ -2271,6 +2301,13 @@ private map_norm_screen_pos :: (n: Point, m: MapMetrics, frame: Frame, scroll_y:
         y = frame.origin.y + m.top_pad + n.y * m.art_h - scroll_y,
     };
 
+// The map point under the flat map point `flat`.
+map_flat_norm :: (flat: Point, m: MapMetrics, frame: Frame, scroll_y: f32) -> Point =>
+    Point{
+        x = (flat.x - m.path_cx) / math.max(1.0, m.col_w) + 0.5,
+        y = (flat.y - frame.origin.y - m.top_pad + scroll_y) / math.max(1.0, m.art_h),
+    };
+
 map_node_is_current :: (session: *Session, lv: i64) -> bool {
     if session == null return lv == 1;
     lv == session.frontier() and save_level_stars(session.save, lv) == 0
@@ -2615,9 +2652,13 @@ map_strum_keys :: (
     n
 }
 
-// The wire ids of the strings of the harmony and the swallow choir of a stone's span.
-MAP_HARMONY_WIRE :: 1 << 22;
-MAP_CHOIR_WIRE   :: 1 << 23;
+// The wire ids of the strings of the harmony and the swallow choir of a stone's span, of the
+// constellation wires and of the canon of Pioneer and Mate.
+MAP_HARMONY_WIRE   :: 1 << 22;
+MAP_CHOIR_WIRE     :: 1 << 23;
+MAP_SANCTUARY_WIRE :: 1 << 24;
+MAP_PIONEER_WIRE   :: 1 << 25;
+MAP_MATE_WIRE      :: 1 << 26;
 
 // The river keys of the melody of stone `lv` with `stars`: the whole section of a cleared stone, the
 // first note of one that is not cleared.
@@ -3257,6 +3298,101 @@ private draw_map_water_rows :: (rc: *RenderContext, cam: *MapCamera, f: Frame, m
         uv := map_tex_uv_rect(cam, row, m, art_y);
         rc.addWaterSurface(row, .texture(map_tex), water, uv[0], uv[1]);
     }
+}
+
+// The flat map point of the map point `n`.
+private map_norm_flat :: (n: Point, m: MapMetrics, art_y: f32) -> Point =>
+    Point{ x = m.path_cx + (n.x - 0.5) * m.col_w, y = art_y + n.y * m.art_h };
+
+private SANCTUARY_POOL_C  : Point : .{ x = 0.5, y = 0.09 };
+private SANCTUARY_POOL_RX :f32: 0.42;
+private SANCTUARY_POOL_RV :f32: 0.068;
+private SANCTUARY_POOL_STEPS :: 48;
+private SANCTUARY_GLINTS :: 36;
+
+// The still star-pool of the Stars stage: the pool, its constellation, the beads of the 250 notes, and
+// Pioneer and Mate on the wire where the player last played.
+private draw_map_sanctuary :: (rc: *RenderContext, cam: *MapCamera, sanc: *SanctuaryState, m: MapMetrics, art_y: f32, clock: f32, path: *Path) {
+    s := m.scale_s;
+    path.reset();
+    for i in 0..(SANCTUARY_POOL_STEPS + 1) {
+        a := math.TAU * (i as f32) / (SANCTUARY_POOL_STEPS as f32);
+        n := Point{ x = SANCTUARY_POOL_C.x + SANCTUARY_POOL_RX * math.cos(a), y = SANCTUARY_POOL_C.y + SANCTUARY_POOL_RV * math.sin(a) };
+        p := cam.project(map_norm_flat(n, m, art_y)).pos;
+        if i == 0 { path.moveTo(p.x, p.y); } else { path.lineTo(p.x, p.y); }
+    }
+    path.close();
+    rc.addFill(path, LinearGradient{
+        from = Point{ x = 0.5, y = 0.0 },
+        to = Point{ x = 0.5, y = 1.0 },
+        stops = .[
+            GradientStop{ at = 0.0, color = Color{ r = 14,  g = 11, b = 42, a = 238 } },
+            GradientStop{ at = 0.55, color = Color{ r = 27, g = 42, b = 92, a = 230 } },
+            GradientStop{ at = 1.0, color = Color{ r = 14,  g = 48, b = 70, a = 236 } },
+        ],
+    });
+
+    for k in 0..SANCTUARY_GLINTS {
+        a := (k as f32) * 2.399;
+        rr := math.sqrt(((k as f32) + 0.5) / (SANCTUARY_GLINTS as f32));
+        n := Point{ x = SANCTUARY_POOL_C.x + 0.9 * SANCTUARY_POOL_RX * rr * math.cos(a), y = SANCTUARY_POOL_C.y + 0.9 * SANCTUARY_POOL_RV * rr * math.sin(a) };
+        g := cam.project(map_norm_flat(n, m, art_y));
+        twinkle := 0.35 + 0.25 * math.sin(clock * 0.7 + (k as f32) * 1.3);
+        r := 0.9 * s * g.k;
+        rc.addRoundedRect(Frame.make(g.pos.x - r, g.pos.y - r, 2.0 * r, 2.0 * r), Color{ r = 220, g = 230, b = 255, a = map_alpha_u8(255, twinkle) }, r);
+    }
+
+    for w in 0..SANCTUARY_WIRES {
+        a := cam.project(map_norm_flat(SANCTUARY_STARS[w], m, art_y)).pos;
+        b := cam.project(map_norm_flat(SANCTUARY_STARS[w + 1], m, art_y)).pos;
+        path.reset();
+        path.moveTo(a.x, a.y);
+        path.lineTo(b.x, b.y);
+        rc.addStroke(path, Color{ r = 168, g = 196, b = 255, a = 60 }, StrokeStyle{ width = 3.6 * s, cap = .round });
+        rc.addStroke(path, Color{ r = 236, g = 242, b = 255, a = 210 }, StrokeStyle{ width = 0.9 * s, cap = .round });
+        start := sanctuary_wire_section(w).start;
+        for i in 0..SANCTUARY_WIRE_NOTES {
+            note := start + i;
+            c := cam.project(map_norm_flat(sanctuary_wire_point(w, sanctuary_note_u(w, i)), m, art_y));
+            last := sanc.is_last_note(note);
+            r := (if last then 3.0 as f32 else 1.4 as f32) * s * c.k;
+            col := if last then Color{ r = 255, g = 255, b = 255, a = 255 }
+                else if note >= STARS_SECTION.start then Color{ r = 255, g = 224, b = 138, a = 235 }
+                else Color{ r = 207, g = 224, b = 255, a = 215 };
+            rc.addRoundedRect(Frame.make(c.pos.x - r, c.pos.y - r, 2.0 * r, 2.0 * r), col, r);
+        }
+    }
+
+    for star in SANCTUARY_STARS {
+        c := cam.project(map_norm_flat(star, m, art_y));
+        gr := 6.0 * s * c.k;
+        cr := 2.4 * s * c.k;
+        rc.addRoundedRect(Frame.make(c.pos.x - gr, c.pos.y - gr, 2.0 * gr, 2.0 * gr), Color{ r = 196, g = 214, b = 255, a = 70 }, gr);
+        rc.addRoundedRect(Frame.make(c.pos.x - cr, c.pos.y - cr, 2.0 * cr, 2.0 * cr), Color{ r = 255, g = 252, b = 240, a = 255 }, cr);
+    }
+
+    draw_sanctuary_bird(rc, cam, *sanc.pioneer, m, art_y, Color{ r = 26, g = 26, b = 46, a = 255 }, path);
+    draw_sanctuary_bird(rc, cam, *sanc.mate, m, art_y, Color{ r = 246, g = 235, b = 208, a = 255 }, path);
+}
+
+// A bird of the sanctuary: a body with its wings beating in flight, folded on the perch, and tucked
+// round when it roosts.
+private draw_sanctuary_bird :: (rc: *RenderContext, cam: *MapCamera, bird: *SanctuaryBird, m: MapMetrics, art_y: f32, col: Color, path: *Path) {
+    if bird.perch == null return;
+    n := Point{ x = bird.body.pos.x / MAP_CORRIDOR_W, y = bird.body.pos.y / MAP_CORRIDOR_H };
+    c := cam.project(map_norm_flat(n, m, art_y));
+    k := m.scale_s * c.k;
+    if bird.body.land_phase == .sleeping {
+        rc.addRoundedRect(Frame.make(c.pos.x - 4.2 * k, c.pos.y - 3.4 * k, 8.4 * k, 6.8 * k), col, 3.4 * k);
+        return;
+    }
+    rc.addRoundedRect(Frame.make(c.pos.x - 4.6 * k, c.pos.y - 2.0 * k, 9.2 * k, 4.0 * k), col, 2.0 * k);
+    lift := if bird.body.land_phase == .perched then 0.6 else math.sin(bird.body.wing_phase * math.TAU);
+    path.reset();
+    path.moveTo(c.pos.x - 8.0 * k, c.pos.y - 4.0 * k * lift);
+    path.lineTo(c.pos.x, c.pos.y);
+    path.lineTo(c.pos.x + 8.0 * k, c.pos.y - 4.0 * k * lift);
+    rc.addStroke(path, col, StrokeStyle{ width = 1.6 * k, cap = .round, join = .round });
 }
 
 // The river under the discovered staff spans, flowing, and the pluck rings that spread on it and fade.
@@ -4637,6 +4773,11 @@ private WorldMapCanvas :: @OpenVariant(View) {
             river_unlocked := if self.session != null then self.session.unlocked() else 1;
             draw_map_river_water(rc, *cam, self.map_state, m, b, art_y, eff_scroll_y, river_unlocked, self.clock, river_map_tex);
         }
+        if self.map_state != null and !zoom_active and scene_alpha > 0.002 and self.session != null and self.session.shrine_mate_unlocked() {
+            sanc_path := Path.init();
+            defer sanc_path.deinit();
+            draw_map_sanctuary(rc, *cam, *self.map_state.sanctuary, m, art_y, self.clock, *sanc_path);
+        }
 
         draw_map_veil(
             rc, plate_f, b, scene_alpha,
@@ -5274,6 +5415,9 @@ build_menu :: (
     }
 
     chrome_alpha : f32 = 1.0;
+    if session != null and session.shrine_mate_unlocked() {
+        chrome_alpha = sanctuary_hud_alpha((scroll_y + frame.size.height * 0.5 - m.top_pad) / math.max(1.0, m.art_h));
+    }
     guide_alpha : f32 = 1.0;
     l1_pos := Point.zero();
     l1_r : f32 = MED_R_CURRENT;

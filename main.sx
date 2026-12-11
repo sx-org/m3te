@@ -518,6 +518,7 @@ inline match @host.os {
 @import "src/game/stages.sx";
 @import "src/game/river_staff.sx";
 @import "src/game/river_sections.sx";
+@import "src/game/sanctuary.sx";
 @import "src/audio/strings.sx";
 @import "src/game/swipe_back.sx";
 @import "src/game/app_input.sx";
@@ -1674,6 +1675,53 @@ private map_gesture_ns :: (event_ns: i64) -> i64 => if event_ns > 0 then event_n
 MapUpResult :: struct {
     screen_changed: bool = false;
     to_ui: bool = true;
+}
+
+// The map point under the screen point `screen` of the map at rest.
+private map_sanctuary_point :: (screen: Point, root_frame: Frame, m: MapMetrics) -> Point {
+    flat := app_map_unproject_screen_point(
+        screen, *g_map_state.persp, root_frame,
+        m.plate_x, m.plate_w, m.pano_x, m.pano_w, m.art_h, m.top_pad, m.path_cx,
+        g_map_state.scroll_y, null);
+    map_flat_norm(flat, m, root_frame, g_map_state.scroll_y)
+}
+
+private play_sanctuary_notes :: (notes: SanctuaryNotes, pan: f32) {
+    if !g_session.save.sfx_on or g_capture return;
+    for k in 0..notes.count() {
+        note := notes.at(k);
+        audio_pluck_river(MAP_SANCTUARY_WIRE, FUR_ELISE_SCORE[note].midi, 0.7, pan, river_warmth(river_phrase_of_note(note)));
+    }
+    haptic_soft(0.12);
+}
+
+// A pointer that lands on a constellation wire of the open sanctuary scrubs the piece from the note
+// under it.
+private map_sanctuary_down :: (d: PointerEvent, root_frame: Frame, m: MapMetrics) -> bool {
+    if g_trans_dir != .idle or !g_session.shrine_mate_unlocked() or g_map_state.sanctuary_pointer != null return false;
+    at := map_sanctuary_point(d.position, root_frame, m);
+    notes := g_map_state.sanctuary.begin_drag(at, g_map_state.view_norm(root_frame, m)) ?? return false;
+    g_map_state.sanctuary_pointer = d.pointer.value;
+    play_sanctuary_notes(notes, screen_x_pan(d.position.x, root_frame, 0.36));
+    true
+}
+
+private map_sanctuary_move :: (d: PointerEvent, root_frame: Frame, m: MapMetrics) -> bool {
+    held := g_map_state.sanctuary_pointer ?? return false;
+    if held != d.pointer.value return false;
+    if notes := g_map_state.sanctuary.drag(map_sanctuary_point(d.position, root_frame, m)) {
+        play_sanctuary_notes(notes, screen_x_pan(d.position.x, root_frame, 0.36));
+    }
+    true
+}
+
+// Whether `ptr` scrubbed the sanctuary. It lets the wire go.
+private map_sanctuary_up :: (ptr: u64) -> bool {
+    held := g_map_state.sanctuary_pointer ?? return false;
+    if held != ptr return false;
+    g_map_state.sanctuary_pointer = null;
+    g_map_state.sanctuary.end_drag();
+    true
 }
 
 // A pointer that leaves the map: the arbiter's release action on the stone, the wire or the pan it held.
@@ -4405,7 +4453,9 @@ private frame :: () {
                                 case .pointerDown: |d| {
                                     g_map_move_last_ptr = d.pointer.value;
                                     g_map_move_last_ns = d.header.timeNs;
-                                    if g_map_state.globes.on_pointer_down(d.pointer.value, d.position, map_clock, root_frame) {
+                                    if map_sanctuary_down(d, root_frame, map_m) {
+                                        push_to_ui = false;
+                                    } else if g_map_state.globes.on_pointer_down(d.pointer.value, d.position, map_clock, root_frame) {
                                         push_to_ui = false;
                                     } else {
                                         down_zoom := if g_trans_dir != .idle then eval_current_zoom_frame(root_frame, map_clock, false) else null;
@@ -4496,7 +4546,9 @@ private frame :: () {
                                         else math.max(g_delta_time, 0.001 as f32);
                                     g_map_move_last_ptr = d.pointer.value;
                                     g_map_move_last_ns = d.header.timeNs;
-                                    if g_map_state.globes.on_pointer_move(d.pointer.value, d.position, map_clock) {
+                                    if map_sanctuary_move(d, root_frame, map_m) {
+                                        push_to_ui = false;
+                                    } else if g_map_state.globes.on_pointer_move(d.pointer.value, d.position, map_clock) {
                                         push_to_ui = false;
                                     } else {
                                         move_zoom := if g_trans_dir != .idle then eval_current_zoom_frame(root_frame, map_clock, false) else null;
@@ -4559,51 +4611,55 @@ private frame :: () {
                                     if g_map_move_last_ptr == d.pointer.value {
                                         g_map_move_last_ptr = null;
                                     }
-                                    grev := g_map_state.globes.on_pointer_up(d.pointer.value, d.position, map_clock, g_reduce_motion);
-                                    match grev {
-                                        case .toggle: |gidx| {
-                                            if gidx == GLOBE_SFX {
-                                                g_session.toggle_sfx();
-                                            } else {
-                                                g_session.toggle_music();
+                                    if map_sanctuary_up(d.pointer.value) {
+                                        push_to_ui = false;
+                                    } else {
+                                        grev := g_map_state.globes.on_pointer_up(d.pointer.value, d.position, map_clock, g_reduce_motion);
+                                        match grev {
+                                            case .toggle: |gidx| {
+                                                if gidx == GLOBE_SFX {
+                                                    g_session.toggle_sfx();
+                                                } else {
+                                                    g_session.toggle_music();
+                                                }
+                                                audio_set_volumes(g_session.save.sfx_volume, g_session.save.music_volume);
+                                                audio_apply_settings(
+                                                    g_session.save.sfx_on and !g_capture,
+                                                    g_session.save.music_on and !g_capture);
+                                                if !g_session.save.sfx_on { g_combo_motif.cancel(); }
+                                                audio_set_cord_stretch(0.0, 0.0, 0.0);
+                                                if !g_capture { haptic_tap(); }
+                                                sfx_ui_tap(screen_x_pan(g_map_state.globes.globes[gidx].pos.x, root_frame, 0.42), 0.72);
+                                                g_pos := map_cam.unproject(g_map_state.globes.globes[gidx].pos);
+                                                g_map_state.notify_swift_noise(
+                                                    .globe_mute, g_pos, 0.64, false, null,
+                                                    map_clock, med_s, g_session.save.sfx_on and !g_capture, g_reduce_motion,
+                                                );
+                                                push_to_ui = false;
                                             }
-                                            audio_set_volumes(g_session.save.sfx_volume, g_session.save.music_volume);
-                                            audio_apply_settings(
-                                                g_session.save.sfx_on and !g_capture,
-                                                g_session.save.music_on and !g_capture);
-                                            if !g_session.save.sfx_on { g_combo_motif.cancel(); }
-                                            audio_set_cord_stretch(0.0, 0.0, 0.0);
-                                            if !g_capture { haptic_tap(); }
-                                            sfx_ui_tap(screen_x_pan(g_map_state.globes.globes[gidx].pos.x, root_frame, 0.42), 0.72);
-                                            g_pos := map_cam.unproject(g_map_state.globes.globes[gidx].pos);
-                                            g_map_state.notify_swift_noise(
-                                                .globe_mute, g_pos, 0.64, false, null,
-                                                map_clock, med_s, g_session.save.sfx_on and !g_capture, g_reduce_motion,
-                                            );
-                                            push_to_ui = false;
-                                        }
-                                        case .catch_release: {
-                                            audio_set_cord_stretch(0.0, 0.0, 0.0);
-                                            push_to_ui = false;
-                                        }
-                                        case .drag_release: |gidx| {
-                                            if gidx == GLOBE_SFX {
-                                                g_session.set_sfx_volume(g_session.save.sfx_volume, !g_capture);
-                                            } else {
-                                                g_session.set_music_volume(g_session.save.music_volume, !g_capture);
+                                            case .catch_release: {
+                                                audio_set_cord_stretch(0.0, 0.0, 0.0);
+                                                push_to_ui = false;
                                             }
-                                            audio_set_volumes(g_session.save.sfx_volume, g_session.save.music_volume);
-                                            audio_apply_settings(
-                                                g_session.save.sfx_on and !g_capture,
-                                                g_session.save.music_on and !g_capture);
-                                            if !g_session.save.sfx_on { g_combo_motif.cancel(); }
-                                            audio_set_cord_stretch(0.0, 0.0, 0.0);
-                                            push_to_ui = false;
-                                        }
-                                        case .none: {
-                                            up := map_gesture_up(d, root_frame, map_m, map_cam, map_clock, med_s, hinge_ptr);
-                                            if up.screen_changed { ev_map_ready = false; }
-                                            if !up.to_ui { push_to_ui = false; }
+                                            case .drag_release: |gidx| {
+                                                if gidx == GLOBE_SFX {
+                                                    g_session.set_sfx_volume(g_session.save.sfx_volume, !g_capture);
+                                                } else {
+                                                    g_session.set_music_volume(g_session.save.music_volume, !g_capture);
+                                                }
+                                                audio_set_volumes(g_session.save.sfx_volume, g_session.save.music_volume);
+                                                audio_apply_settings(
+                                                    g_session.save.sfx_on and !g_capture,
+                                                    g_session.save.music_on and !g_capture);
+                                                if !g_session.save.sfx_on { g_combo_motif.cancel(); }
+                                                audio_set_cord_stretch(0.0, 0.0, 0.0);
+                                                push_to_ui = false;
+                                            }
+                                            case .none: {
+                                                up := map_gesture_up(d, root_frame, map_m, map_cam, map_clock, med_s, hinge_ptr);
+                                                if up.screen_changed { ev_map_ready = false; }
+                                                if !up.to_ui { push_to_ui = false; }
+                                            }
                                         }
                                     }
                                 }
@@ -4612,7 +4668,9 @@ private frame :: () {
                                         g_map_move_last_ptr = null;
                                     }
                                     _ = g_map_state.gesture.on_cancel(d.pointer.value);
-                                    if g_map_state.globes.on_pointer_cancel(d.pointer.value) {
+                                    if map_sanctuary_up(d.pointer.value) {
+                                        push_to_ui = false;
+                                    } else if g_map_state.globes.on_pointer_cancel(d.pointer.value) {
                                         audio_set_cord_stretch(0.0, 0.0, 0.0);
                                         push_to_ui = false;
                                     } else if g_map_state.medallions.captures_pointer(d.pointer.value) {

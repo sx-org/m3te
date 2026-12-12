@@ -93,6 +93,9 @@ GLOBE_EDGE_LIFE_S   :f32: 0.160;
 // Shallow 3D cuboid depth above the map glass (z = 0 glass surface, z_anchor bezel plane, z_max front wall).
 GLOBE_CUBOID_ANCHOR_Z :f32: 20.0;
 GLOBE_CUBOID_DEPTH    :f32: 56.0;
+// Open cosmic depth below z = 0 when the globes dangle inside the night-sky darkness.
+GLOBE_VOID_DEPTH      :f32: 280.0;
+GLOBE_DARK_EXTRA_LEN  : [GLOBE_COUNT]f32 : .[72.0, 96.0];
 GLOBE_G_Z             :f32: 2400.0;
 GLOBE_GLASS_RESTIT    :f32: 0.62;
 GLOBE_CEIL_RESTIT     :f32: 0.45;
@@ -237,11 +240,33 @@ globe_clink_glint_scale :: (age: f32) -> f32 {
     rem * rem
 }
 
-// Perspective depth scale: in front of glass pops toward viewer with +z; behind glass recedes deeper with +z.
+// Pinhole perspective projection for globes swinging behind z = 0 into open dark space;
+// identity for z >= 0 or outside the darkness.
+globe_screen_pos :: (sim: *GlobeSim, g: *Globe) -> Point {
+    if g.z >= 0.0 or sim.dark_space_t <= 0.001 return g.pos;
+    dark_t := math.clamp(sim.dark_space_t, 0.0 as f32, 1.0 as f32);
+    focal := 300.0 * math.max(sim.scale, 0.25 as f32);
+    k_proj := math.lerp(1.0 as f32, focal / (focal - g.z), dark_t);
+    vp_x := sim.bounds.midX();
+    vp_y := sim.bounds.origin.y + sim.bounds.size.height * 0.48;
+    Point{
+        x = vp_x + (g.pos.x - vp_x) * k_proj,
+        y = vp_y + (g.pos.y - vp_y) * k_proj,
+    }
+}
+
+// Perspective depth scale: in front of glass pops toward viewer with +z; behind glass recedes deeper with +z;
+// in open dark space (`z < 0`), recedes smoothly into cosmic depth via pinhole foreshortening.
 globe_depth_scale :: (sim: *GlobeSim, g: *Globe) -> f32 {
     z_anc := math.max(1.0, GLOBE_CUBOID_ANCHOR_Z * sim.scale);
     h_ratio := g.z / z_anc;
-    front_sc := math.clamp(1.0 + (h_ratio - 1.0) * 0.14, 0.88, 1.24);
+    front_sc : f32 = if g.z < 0.0 and sim.dark_space_t > 0.001 {
+        dark_t := math.clamp(sim.dark_space_t, 0.0 as f32, 1.0 as f32);
+        focal := 300.0 * math.max(sim.scale, 0.25 as f32);
+        0.88 * math.lerp(1.0 as f32, focal / (focal - g.z), dark_t)
+    } else {
+        math.clamp(1.0 + (h_ratio - 1.0) * 0.14, 0.88, 1.24)
+    };
     bt := math.clamp(sim.behind_glass_t, 0.0 as f32, 1.0 as f32);
     if bt <= 0.001 return front_sc;
     back_sc := math.clamp(0.99 - h_ratio * 0.06, 0.86, 1.00);
@@ -252,13 +277,14 @@ globe_depth_scale :: (sim: *GlobeSim, g: *Globe) -> f32 {
 globe_axis :: (g: *Globe) -> Point =>
     Point{ x = -math.sin(g.wobble_angle), y = -math.cos(g.wobble_angle) };
 
-// Exact world-space cap eyelet center E = p + (r + 4) * a_hat.
+// Exact screen-space cap eyelet center E = p_scr + (r + 4) * a_hat.
 private globe_eyelet_pos_g :: (sim: *GlobeSim, g: *Globe) -> Point {
+    c := globe_screen_pos(sim, g);
     a_hat := globe_axis(g);
     d := GLOBE_EYELET_DIST * sim.visual_scale() * globe_depth_scale(sim, g);
     Point{
-        x = g.pos.x + d * a_hat.x,
-        y = g.pos.y + d * a_hat.y,
+        x = c.x + d * a_hat.x,
+        y = c.y + d * a_hat.y,
     }
 }
 
@@ -667,6 +693,7 @@ GlobeSim :: struct {
     behind_glass_t: f32 = 0.0;
     behind_plane_latched: bool = false;
     glass_sheen_tilt: f32 = 0.0;
+    dark_space_t: f32 = 0.0;
     draw_paths: [2]Path;
 
     deinit :: (self: *GlobeSim) {
@@ -700,9 +727,13 @@ GlobeSim :: struct {
     }
 
     rest_len_for :: (self: *GlobeSim, idx: i64, s: f32) -> f32 {
-        if self.hud_configured return GLOBE_HUD_LEN[idx] * self.hud_k;
-        GLOBE_REST_LEN[idx] * s
+        extra := GLOBE_DARK_EXTRA_LEN[idx] * math.clamp(self.dark_space_t, 0.0 as f32, 1.0 as f32);
+        if self.hud_configured return (GLOBE_HUD_LEN[idx] + extra) * self.hud_k;
+        (GLOBE_REST_LEN[idx] + extra) * s
     }
+
+    z_floor_for :: (self: *GlobeSim, s: f32) -> f32 =>
+        -GLOBE_VOID_DEPTH * s * math.clamp(self.dark_space_t, 0.0 as f32, 1.0 as f32);
 
     reset :: (self: *GlobeSim, bounds: Frame) {
         norm := Frame.make(0.0, 0.0, bounds.size.width, bounds.size.height);
@@ -717,6 +748,7 @@ GlobeSim :: struct {
         self.behind_glass_t = 0.0;
         self.behind_plane_latched = false;
         self.glass_sheen_tilt = 0.0;
+        self.dark_space_t = 0.0;
         self.accum = 0.0;
         self.sim_time = 0.0;
         self.last_clink_time = null;
@@ -841,6 +873,8 @@ GlobeSim :: struct {
         e_eq := globe_rest_stretch(GLOBE_G) * new_s;
         z_anc := GLOBE_CUBOID_ANCHOR_Z * new_s;
         z_max := GLOBE_CUBOID_DEPTH * new_s;
+        z_floor := self.z_floor_for(new_s);
+        z_floor := self.z_floor_for(new_s);
 
         if !self.initialized {
             self.bounds = norm;
@@ -950,7 +984,7 @@ GlobeSim :: struct {
                     g.rest_len = new_l0;
                     g.pos = clamp_to_bounds_insets(new_anc.add(rel), norm, self.wall_insets, r_s, new_s);
                     g.prev_pos = g.pos;
-                    g.z = math.clamp(g.z * ratio, 0.0, z_max);
+                    g.z = math.clamp(g.z * ratio, z_floor, z_max);
                     g.prev_z = g.z;
                     g.vz *= ratio;
                     if side_changed or !g.asleep {
@@ -963,7 +997,7 @@ GlobeSim :: struct {
                     g.pos = clamp_to_bounds_insets(g.pos, norm, self.wall_insets, r_s, new_s);
                     g.prev_pos = g.pos;
                     g.vel = g.vel.scale(ratio);
-                    g.z = math.clamp(g.z * ratio, 0.0, z_max);
+                    g.z = math.clamp(g.z * ratio, z_floor, z_max);
                     g.prev_z = g.z;
                     g.vz *= ratio;
                     if shifted or !g.asleep {
@@ -979,7 +1013,7 @@ GlobeSim :: struct {
                 g.pos = clamp_to_bounds_insets(new_anc.add(rel), norm, self.wall_insets, r_s, new_s);
                 g.prev_pos = g.pos;
                 g.vel = g.vel.scale(ratio);
-                g.z = math.clamp(g.z * ratio, 0.0, z_max);
+                g.z = math.clamp(g.z * ratio, z_floor, z_max);
                 g.prev_z = g.z;
                 g.vz *= ratio;
                 g.asleep = false;
@@ -1094,6 +1128,69 @@ GlobeSim :: struct {
         }
     }
 
+    // Smoothly opens the 3D space of the night-sky darkness beneath the globes (dissolving the
+    // glass floor and extending the cords so the ornaments dangle freely in cosmic depth).
+    set_dark_space :: (
+        self: *GlobeSim,
+        target_t: f32,
+        dt: f32,
+        reduce_motion: bool = false,
+        snap: bool = false,
+    ) {
+        tgt := if math.isFinite(target_t) then math.clamp(target_t, 0.0 as f32, 1.0 as f32) else 0.0 as f32;
+        prev := self.dark_space_t;
+        dt_ok := math.isFinite(dt) and dt > 0.0;
+        if snap or reduce_motion or !dt_ok {
+            self.dark_space_t = tgt;
+        } else {
+            step_dt := math.clamp(dt, 0.0 as f32, 0.10 as f32);
+            k := 1.0 - math.exp(-step_dt / 0.14);
+            self.dark_space_t += (tgt - self.dark_space_t) * k;
+            if math.abs(self.dark_space_t - tgt) < 0.002 {
+                self.dark_space_t = tgt;
+            }
+        }
+        if !self.initialized return;
+        s := self.scale;
+        z_floor := self.z_floor_for(s);
+        pad_wall := self.globe_radius() + GLOBE_WALL_MARGIN * s;
+        min_y_scr := self.bounds.origin.y + self.wall_insets.top + pad_wall;
+        sim_min_y := min_y_scr - (GLOBE_VOID_DEPTH * s) * math.clamp(self.dark_space_t, 0.0 as f32, 1.0 as f32);
+        for i in 0..GLOBE_COUNT {
+            g : *Globe = *self.globes[i];
+            if g.drag == null {
+                g.rest_len = self.rest_len_for(i, s);
+            }
+            if g.z < z_floor {
+                g.z = z_floor;
+                g.prev_z = math.max(g.prev_z, z_floor);
+                if g.vz < 0.0 { g.vz = 0.0; }
+            }
+            if g.pos.y < sim_min_y {
+                g.pos.y = sim_min_y;
+                g.prev_pos.y = math.max(g.prev_pos.y, sim_min_y);
+                if g.vel.y < 0.0 { g.vel.y = 0.0; }
+            }
+        }
+        delta := math.abs(self.dark_space_t - prev);
+        if delta > 0.004 and !reduce_motion and !snap {
+            s := self.scale;
+            entering := self.dark_space_t > prev;
+            for i in 0..GLOBE_COUNT {
+                g : *Globe = *self.globes[i];
+                if g.drag != null continue;
+                if entering and prev <= 0.02 and self.dark_space_t > 0.02 {
+                    sgn : f32 = if i == GLOBE_SFX then -1.0 else 1.0;
+                    g.vel.x += sgn * 28.0 * s;
+                    g.vz -= (22.0 + 10.0 * (i as f32)) * s;
+                    g.wobble_vel += sgn * 1.4;
+                }
+                g.asleep = false;
+                g.quiet_s = 0.0;
+            }
+        }
+    }
+
     step_hinge :: (
         self: *GlobeSim,
         dt: f32,
@@ -1161,6 +1258,8 @@ GlobeSim :: struct {
         e_eq := globe_rest_stretch(GLOBE_G) * new_s;
         z_anc := GLOBE_CUBOID_ANCHOR_Z * new_s;
         z_max := GLOBE_CUBOID_DEPTH * new_s;
+        z_floor := self.z_floor_for(new_s);
+        z_floor := self.z_floor_for(new_s);
 
         for i in 0..GLOBE_COUNT {
             g : *Globe = *self.globes[i];
@@ -1192,7 +1291,7 @@ GlobeSim :: struct {
                     g.pos = clamp_to_bounds_insets(new_anc.add(rel), norm, self.wall_insets, r_s, new_s);
                     g.prev_pos = g.pos;
                     g.vel = g.vel.scale(ratio);
-                    g.z = math.clamp(g.z * ratio, 0.0, z_max);
+                    g.z = math.clamp(g.z * ratio, z_floor, z_max);
                     g.prev_z = g.z;
                     g.vz *= ratio;
                 } else {
@@ -1201,7 +1300,7 @@ GlobeSim :: struct {
                     g.pos = clamp_to_bounds_insets(g.pos, norm, self.wall_insets, r_s, new_s);
                     g.prev_pos = g.pos;
                     g.vel = g.vel.scale(ratio);
-                    g.z = math.clamp(g.z * ratio, 0.0, z_max);
+                    g.z = math.clamp(g.z * ratio, z_floor, z_max);
                     g.prev_z = g.z;
                     g.vz *= ratio;
                     if shifted or !g.asleep {
@@ -1301,7 +1400,7 @@ GlobeSim :: struct {
         best_idx : ?i64 = null;
         best_dist : f32 = hit_r + 1.0;
         for i in 0..GLOBE_COUNT {
-            dist := pos.distance(self.globes[i].pos);
+            dist := pos.distance(globe_screen_pos(self, *self.globes[i]));
             if dist <= hit_r and dist < best_dist {
                 best_dist = dist;
                 best_idx = i;
@@ -1319,7 +1418,7 @@ GlobeSim :: struct {
         best_dist : f32 = hit_r + 1.0;
         for i in 0..GLOBE_COUNT {
             if self.globes[i].drag != null continue;
-            dist := pos.distance(self.globes[i].pos);
+            dist := pos.distance(globe_screen_pos(self, *self.globes[i]));
             if dist <= hit_r and dist < best_dist {
                 best_dist = dist;
                 best_idx = i;
@@ -1328,11 +1427,12 @@ GlobeSim :: struct {
 
         idx := best_idx ?? return false;
         g : *Globe = *self.globes[idx];
+        c_scr := globe_screen_pos(self, g);
         d := GlobeDrag{
             pointer = pointer,
             down_pos = pos,
             finger = pos,
-            grab_offset = g.pos.sub(pos),
+            grab_offset = c_scr.sub(pos),
             down_time = now_s,
             max_travel = 0.0,
             is_drag = false,
@@ -1454,6 +1554,7 @@ GlobeSim :: struct {
         g_s := GLOBE_G * s;
         g_z_s := GLOBE_G_Z * s;
         k3_s := GLOBE_K3 / (s * s);
+        dark_t := math.clamp(self.dark_space_t, 0.0 as f32, 1.0 as f32);
         ca := if reduce_motion then GLOBE_CA_REDUCED else GLOBE_CA;
         cq_s := GLOBE_CQ / s;
         vmax := GLOBE_VMAX * s;
@@ -1462,6 +1563,8 @@ GlobeSim :: struct {
         glass_hit_min := GLOBE_GLASS_HIT_MIN * s;
         z_anc := GLOBE_CUBOID_ANCHOR_Z * s;
         z_max := GLOBE_CUBOID_DEPTH * s;
+        z_floor := self.z_floor_for(s);
+        in_void := dark_t > 0.05;
         v_glass := glass_vel ?? self.glass_vel;
         v_glass_mag := math.hypot(v_glass.x, v_glass.y);
 
@@ -1571,6 +1674,7 @@ GlobeSim :: struct {
         max_y := self.bounds.maxY() - self.wall_insets.bottom - pad_wall;
         if max_x < min_x { mid := self.bounds.midX(); min_x = mid; max_x = mid; }
         if max_y < min_y { mid := self.bounds.midY(); min_y = mid; max_y = mid; }
+        sim_min_y := min_y - (GLOBE_VOID_DEPTH * s) * math.clamp(self.dark_space_t, 0.0 as f32, 1.0 as f32);
 
         acc : [GLOBE_COUNT]Point = .[ Point.zero(), Point.zero() ];
         acc_z : [GLOBE_COUNT]f32 = .[ 0.0, 0.0 ];
@@ -1657,26 +1761,33 @@ GlobeSim :: struct {
                 g.pos.y += g.vel.y * h;
                 g.z += g.vz * h;
 
-                // Shallow cuboid Z floor (screen glass at z = 0) and front wall (z = z_max).
+                // Shallow cuboid Z floor (screen glass at z = 0, or open dark void z_floor < 0) and front wall (z = z_max).
                 normal_imp : f32 = 0.0;
-                if g.z <= 0.0 {
-                    imp := -g.vz;
-                    g.z = 0.0;
-                    if imp > glass_hit_min {
-                        g.vz = imp * GLOBE_GLASS_RESTIT;
+                if g.z <= z_floor {
+                    if in_void {
+                        g.z = z_floor;
+                        if g.vz < 0.0 { g.vz = -g.vz * 0.25; }
                         g.on_glass = false;
                         g.glass_normal = 0.0;
-                        normal_imp = imp * (1.0 + GLOBE_GLASS_RESTIT);
-                        record_glass_hit(self, i, imp, g.pos, *events);
                     } else {
-                        if g.vz < 0.0 { g.vz = 0.0; }
-                        if az < 0.0 {
-                            normal_imp = (-az) * h;
-                            g.on_glass = true;
-                            g.glass_normal = math.clamp((-az) / math.max(g_z_s, 1.0), 0.0, 1.0);
-                        } else {
+                        imp := -g.vz;
+                        g.z = z_floor;
+                        if imp > glass_hit_min {
+                            g.vz = imp * GLOBE_GLASS_RESTIT;
                             g.on_glass = false;
                             g.glass_normal = 0.0;
+                            normal_imp = imp * (1.0 + GLOBE_GLASS_RESTIT);
+                            record_glass_hit(self, i, imp, g.pos, *events);
+                        } else {
+                            if g.vz < 0.0 { g.vz = 0.0; }
+                            if az < 0.0 {
+                                normal_imp = (-az) * h;
+                                g.on_glass = true;
+                                g.glass_normal = math.clamp((-az) / math.max(g_z_s, 1.0), 0.0, 1.0);
+                            } else {
+                                g.on_glass = false;
+                                g.glass_normal = 0.0;
+                            }
                         }
                     }
                 } else if g.z > z_max {
@@ -1689,7 +1800,7 @@ GlobeSim :: struct {
                         w_sgn : f32 = if g.vel.x >= 0.0 then 1.0 else -1.0;
                         g.wobble_vel += w_sgn * math.clamp(imp / (160.0 * s), 1.0, 5.0);
                     }
-                } else if g.z <= 0.5 * s and g.vz <= 5.0 * s and az < -10.0 * s {
+                } else if !in_void and g.z <= z_floor + 0.5 * s and g.vz <= 5.0 * s and az < -10.0 * s {
                     normal_imp = (-az) * h;
                     g.on_glass = true;
                     g.glass_normal = math.clamp((-az) / math.max(g_z_s, 1.0), 0.0, 1.0);
@@ -1764,14 +1875,14 @@ GlobeSim :: struct {
                     }
                 }
 
-                if g.pos.y < min_y {
+                if g.pos.y < sim_min_y {
                     hit_wall_y[i] = -1;
                     imp := -g.vel.y;
-                    g.pos.y = min_y;
-                    if g.vel.y < 0.0 { g.vel.y = -g.vel.y * GLOBE_WALL_RESTIT; }
+                    g.pos.y = sim_min_y;
+                    if g.vel.y < 0.0 { g.vel.y = -g.vel.y * (if in_void then 0.25 as f32 else GLOBE_WALL_RESTIT); }
                     g.vel.x *= GLOBE_WALL_TANGENT;
-                    if imp > hit_min {
-                        record_edge_hit(self, i, imp, Point{ x = g.pos.x, y = min_y - r_s }, *events);
+                    if imp > hit_min and !in_void {
+                        record_edge_hit(self, i, imp, Point{ x = g.pos.x, y = sim_min_y - r_s }, *events);
                         w_sgn : f32 = if g.vel.x >= 0.0 then 1.0 else -1.0;
                         g.wobble_vel += w_sgn * math.clamp(imp / (160.0 * s), 1.2, 7.0);
                         if g.on_glass { g.wz += math.clamp(g.vel.x / (8.0 * r_s), -5.0, 5.0); }
@@ -1825,24 +1936,30 @@ GlobeSim :: struct {
 
             if g.drag == null and !g.asleep and !sensor_busy {
                 l_eq := g.rest_len + e_eq_s;
-                raw_x := g.anchor.x + g_unit.x * l_eq;
-                raw_y := g.anchor.y + g_unit.y * l_eq;
+                u3_x : f32 = if g3_mag > 1e-4 then g_eff.x / g3_mag else 0.0;
+                u3_y : f32 = if g3_mag > 1e-4 then g_eff.y / g3_mag else 1.0;
+                raw_z := z_anc + g_unit_z * l_eq;
+                free_3d := raw_z > z_floor and raw_z < z_max;
+                eq_ux := if free_3d then u3_x else g_unit.x;
+                eq_uy := if free_3d then u3_y else g_unit.y;
+                raw_x := g.anchor.x + eq_ux * l_eq;
+                raw_y := g.anchor.y + eq_uy * l_eq;
                 clamped_x := raw_x < min_x or raw_x > max_x;
-                clamped_y := raw_y < min_y or raw_y > max_y;
+                clamped_y := raw_y < sim_min_y or raw_y > max_y;
                 p_rest := Point{
                     x = math.clamp(raw_x, min_x, max_x),
-                    y = math.clamp(raw_y, min_y, max_y),
+                    y = math.clamp(raw_y, sim_min_y, max_y),
                 };
                 if clamped_x and !clamped_y {
                     dx := p_rest.x - g.anchor.x;
                     dy := math.sqrt(math.max(0.0, l_eq * l_eq - dx * dx));
-                    p_rest.y = math.clamp(g.anchor.y + (if g_unit.y >= 0.0 then dy else -dy), min_y, max_y);
+                    p_rest.y = math.clamp(g.anchor.y + (if g_unit.y >= 0.0 then dy else -dy), sim_min_y, max_y);
                 } else if clamped_y and !clamped_x {
                     dy := p_rest.y - g.anchor.y;
                     dx := math.sqrt(math.max(0.0, l_eq * l_eq - dy * dy));
                     p_rest.x = math.clamp(g.anchor.x + (if g_unit.x >= 0.0 then dx else -dx), min_x, max_x);
                 }
-                z_eq := math.clamp(z_anc + g_unit_z * l_eq, 0.0, z_max);
+                z_eq := math.clamp(raw_z, z_floor, z_max);
 
                 vmag := math.hypot(g.vel.x, g.vel.y);
                 dp := g.pos.distance(p_rest);
@@ -1850,7 +1967,7 @@ GlobeSim :: struct {
                 wall_eps := 0.05 * s;
                 pushed_x := ((hit_wall_x[i] < 0 or g.pos.x <= min_x + wall_eps) and acc[i].x < 0.0)
                     or ((hit_wall_x[i] > 0 or g.pos.x >= max_x - wall_eps) and acc[i].x > 0.0);
-                pushed_y := ((hit_wall_y[i] < 0 or g.pos.y <= min_y + wall_eps) and acc[i].y < 0.0)
+                pushed_y := ((hit_wall_y[i] < 0 or g.pos.y <= sim_min_y + wall_eps) and acc[i].y < 0.0)
                     or ((hit_wall_y[i] > 0 or g.pos.y >= max_y - wall_eps) and acc[i].y > 0.0);
                 on_wall := pushed_x or pushed_y;
                 wall_quiet := if pushed_x and pushed_y then
@@ -1924,6 +2041,7 @@ GlobeSim :: struct {
         vmax := GLOBE_VMAX * s;
         hit_min := GLOBE_HIT_MIN_SPEED * s;
         z_max := GLOBE_CUBOID_DEPTH * s;
+        z_floor := self.z_floor_for(s);
         pad_wall := r_s + GLOBE_WALL_MARGIN * s;
         min_x := self.bounds.origin.x + self.wall_insets.left + pad_wall;
         max_x := self.bounds.maxX() - self.wall_insets.right - pad_wall;
@@ -1931,6 +2049,7 @@ GlobeSim :: struct {
         max_y := self.bounds.maxY() - self.wall_insets.bottom - pad_wall;
         if max_x < min_x { mid := self.bounds.midX(); min_x = mid; max_x = mid; }
         if max_y < min_y { mid := self.bounds.midY(); min_y = mid; max_y = mid; }
+        sim_min_y := min_y - (GLOBE_VOID_DEPTH * s) * math.clamp(self.dark_space_t, 0.0 as f32, 1.0 as f32);
 
         g0 : *Globe = *self.globes[0];
         g1 : *Globe = *self.globes[1];
@@ -2107,11 +2226,11 @@ GlobeSim :: struct {
         }
 
         g0.pos.x = math.clamp(g0.pos.x, min_x, max_x);
-        g0.pos.y = math.clamp(g0.pos.y, min_y, max_y);
-        g0.z = math.clamp(g0.z, 0.0, z_max);
+        g0.pos.y = math.clamp(g0.pos.y, sim_min_y, max_y);
+        g0.z = math.clamp(g0.z, z_floor, z_max);
         g1.pos.x = math.clamp(g1.pos.x, min_x, max_x);
-        g1.pos.y = math.clamp(g1.pos.y, min_y, max_y);
-        g1.z = math.clamp(g1.z, 0.0, z_max);
+        g1.pos.y = math.clamp(g1.pos.y, sim_min_y, max_y);
+        g1.z = math.clamp(g1.z, z_floor, z_max);
     }
 
     step :: (
@@ -2396,14 +2515,15 @@ private globe_slack_ctrl :: (sim: *GlobeSim, g: *Globe, end_pt: Point) -> Point 
 }
 
 private globe_target_cap_angle :: (sim: *GlobeSim, g: *Globe) -> f32 {
-    chord := g.pos.sub(g.anchor);
+    c := globe_screen_pos(sim, g);
+    chord := c.sub(g.anchor);
     l2 := math.hypot(chord.x, chord.y);
     l3 := globe_cord_len3(sim, g);
     if l3 >= g.rest_len {
         return if l2 > 1e-3 then math.atan2(chord.x, chord.y) else g.wobble_angle;
     }
-    ctrl := globe_slack_ctrl(sim, g, g.pos);
-    to_ctrl := ctrl.sub(g.pos);
+    ctrl := globe_slack_ctrl(sim, g, c);
+    to_ctrl := ctrl.sub(c);
     if math.hypot(to_ctrl.x, to_ctrl.y) > 1e-3 {
         return math.atan2(-to_ctrl.x, -to_ctrl.y);
     }
@@ -2419,12 +2539,13 @@ private globe_squash :: (sim: *GlobeSim, g: *Globe) -> Point {
 }
 
 private globe_transform :: (sim: *GlobeSim, g: *Globe, s: f32, off: Point) -> Affine {
+    c := globe_screen_pos(sim, g);
     sq := globe_squash(sim, g);
     ds := s * globe_depth_scale(sim, g);
     // Negate wobble_angle: Affine.rotation maps (0, +1) to (-sin, cos), whereas cord angle +X is positive.
     Affine.scaling(ds * sq.x, ds * sq.y)
         .then(Affine.rotation(-g.wobble_angle))
-        .then(Affine.translation(g.pos.x + off.x, g.pos.y + off.y))
+        .then(Affine.translation(c.x + off.x, c.y + off.y))
 }
 
 // A globe that draws round on screen: its body discs are SDF quads around `center`, `scale` points per
@@ -2461,12 +2582,13 @@ private fill_globe_disc :: (rc: *RenderContext, disc: ?GlobeDisc, xf: Affine, ra
     rc.addFill(p, paint, .nonZero, xf);
 }
 
-// Rigid cap transform keeps the eyelet ring centered at E = p + (r + 4) * a_hat without squash/stretch drift.
+// Rigid cap transform keeps the eyelet ring centered at E = p_scr + (r + 4) * a_hat without squash/stretch drift.
 private globe_cap_transform :: (sim: *GlobeSim, g: *Globe, s: f32, off: Point) -> Affine {
+    c := globe_screen_pos(sim, g);
     ds := s * globe_depth_scale(sim, g);
     Affine.scaling(ds, ds)
         .then(Affine.rotation(-g.wobble_angle))
-        .then(Affine.translation(g.pos.x + off.x, g.pos.y + off.y))
+        .then(Affine.translation(c.x + off.x, c.y + off.y))
 }
 
 private globe_shadow_offset :: (sim: *GlobeSim, g: *Globe, vis_s: f32) -> Point {
@@ -2485,11 +2607,13 @@ private draw_globe_glass_shadow :: (
     h_ratio := math.clamp(g.z / z_anc, 0.0, GLOBE_CUBOID_DEPTH / GLOBE_CUBOID_ANCHOR_Z);
     contact_t := 1.0 - smoothstep(0.0, 0.45, h_ratio);
     sh_off := globe_shadow_offset(sim, g, vis_s);
-    cx := g.pos.x + off.x;
-    cy := g.pos.y + off.y;
+    c := globe_screen_pos(sim, g);
+    cx := c.x + off.x;
+    cy := c.y + off.y;
     ds := vis_s * globe_depth_scale(sim, g);
     bt := math.clamp(sim.behind_glass_t, 0.0 as f32, 1.0 as f32);
-    front_vis := 1.0 - bt;
+    space_vis := 1.0 - math.clamp(sim.dark_space_t, 0.0 as f32, 1.0 as f32);
+    front_vis := (1.0 - bt) * space_vis;
 
     if front_vis > 0.01 {
         sh_r := GLOBE_RADIUS * (0.94 + 0.14 * h_ratio) * ds;
@@ -2530,12 +2654,15 @@ private draw_globe_contact_caustic :: (
     contact_t := 1.0 - smoothstep(0.0, 0.45, h_ratio);
     if contact_t <= 0.01 return;
     bt := math.clamp(sim.behind_glass_t, 0.0 as f32, 1.0 as f32);
+    space_vis := 1.0 - math.clamp(sim.dark_space_t, 0.0 as f32, 1.0 as f32);
+    if space_vis <= 0.01 return;
     ds := vis_s * globe_depth_scale(sim, g);
-    cx := g.pos.x + off.x;
-    cy := g.pos.y + off.y;
+    c := globe_screen_pos(sim, g);
+    cx := c.x + off.x;
+    cy := c.y + off.y;
     hi := if idx == GLOBE_SFX then SFX_HI else MUS_HI;
     caust_col := if on then hi else Color{ r = 246, g = 240, b = 255, a = 255 };
-    caust_a := math.clamp(contact_t * (if on then 120.0 else 72.0) * math.lerp(1.0 as f32, 0.78 as f32, bt) + 0.5, 0.0, 255.0) as u8;
+    caust_a := math.clamp(contact_t * (if on then 120.0 else 72.0) * math.lerp(1.0 as f32, 0.78 as f32, bt) * space_vis + 0.5, 0.0, 255.0) as u8;
     caust_grad := RadialGradient{
         center = Point{ x = 0.45, y = 0.45 },
         radius = Size{ width = 0.5, height = 0.5 },
@@ -2549,7 +2676,8 @@ private draw_globe_contact_caustic :: (
 }
 
 private draw_globe_cord_shadow :: (rc: *RenderContext, sim: *GlobeSim, g: *Globe, s: f32, vis_s: f32, off: Point, p: *Path) {
-    front_vis := 1.0 - math.clamp(sim.behind_glass_t, 0.0 as f32, 1.0 as f32);
+    space_vis := 1.0 - math.clamp(sim.dark_space_t, 0.0 as f32, 1.0 as f32);
+    front_vis := (1.0 - math.clamp(sim.behind_glass_t, 0.0 as f32, 1.0 as f32)) * space_vis;
     if front_vis <= 0.01 return;
     anc_sh := g.anchor.add(off).add(Point{ x = 0.9 * vis_s, y = 3.3 * vis_s });
     eyelet_sim := globe_eyelet_pos_g(sim, g);
@@ -2601,7 +2729,9 @@ private draw_globe_cord :: (rc: *RenderContext, sim: *GlobeSim, g: *Globe, s: f3
     l := globe_cord_len3(sim, g);
     e := l - g.rest_len;
     bt := math.clamp(sim.behind_glass_t, 0.0 as f32, 1.0 as f32);
-    w_mul := math.lerp(1.0 as f32, 0.88 as f32, bt);
+    dark_t := math.clamp(sim.dark_space_t, 0.0 as f32, 1.0 as f32);
+    depth_mul := if dark_t > 0.01 then math.lerp(1.0 as f32, math.clamp(globe_depth_scale(sim, g), 0.72 as f32, 1.08 as f32), dark_t) else 1.0 as f32;
+    w_mul := math.lerp(1.0 as f32, 0.88 as f32, bt) * depth_mul;
     glass_tint := Color{ r = 218, g = 230, b = 250, a = 255 };
 
     p.reset();
@@ -2619,6 +2749,12 @@ private draw_globe_cord :: (rc: *RenderContext, sim: *GlobeSim, g: *Globe, s: f3
         p.moveTo(anc.x, anc.y);
         p.lineTo(eyelet.x, eyelet.y);
 
+        if dark_t > 0.01 {
+            sheen_a := math.clamp(34.0 * dark_t + 0.5, 0.0, 255.0) as u8;
+            if sheen_a > 1 {
+                rc.addStroke(p, Color{ r = 255, g = 232, b = 158, a = sheen_a }, StrokeStyle{ width = width * 2.6, cap = .round });
+            }
+        }
         if t > 0.005 {
             glow_a := math.clamp(0.35 * t * 255.0 + 0.5, 0.0, 255.0) as u8;
             glow_col := lerp_col(
@@ -2633,6 +2769,12 @@ private draw_globe_cord :: (rc: *RenderContext, sim: *GlobeSim, g: *Globe, s: f3
         p.moveTo(anc.x, anc.y);
         p.quadTo(ctrl.x, ctrl.y, eyelet.x, eyelet.y);
         col := lerp_col(CORD_GOLD, glass_tint, bt * 0.16);
+        if dark_t > 0.01 {
+            sheen_a := math.clamp(34.0 * dark_t + 0.5, 0.0, 255.0) as u8;
+            if sheen_a > 1 {
+                rc.addStroke(p, Color{ r = 255, g = 232, b = 158, a = sheen_a }, StrokeStyle{ width = base_w * 2.6, cap = .round });
+            }
+        }
         rc.addStroke(p, col, StrokeStyle{ width = base_w, cap = .round });
     }
 
@@ -2812,13 +2954,31 @@ private draw_globe_body :: (
     rc: *RenderContext, idx: i64, g: *Globe, xf: Affine, cap_xf: Affine, disc: ?GlobeDisc, on: bool, clock: f32, p: *Path, p2: *Path,
     reduce_motion: bool = false,
     bt: f32 = 0.0,
+    dark_t: f32 = 0.0,
 ) {
     hi  := if idx == GLOBE_SFX then SFX_HI  else MUS_HI;
     mid := if idx == GLOBE_SFX then SFX_MID else MUS_MID;
     lo  := if idx == GLOBE_SFX then SFX_LO  else MUS_LO;
 
     if on {
-        aura_a := math.clamp(math.lerp(64.0 as f32, 28.0 as f32, bt) + 0.5, 0.0, 255.0) as u8;
+        if dark_t > 0.01 {
+            far_a := math.clamp(58.0 * dark_t + 0.5, 0.0, 255.0) as u8;
+            mid_a := math.clamp(24.0 * dark_t + 0.5, 0.0, 255.0) as u8;
+            if far_a > 1 {
+                lantern_grad := RadialGradient{
+                    center = Point{ x = 0.5, y = 0.5 },
+                    radius = Size{ width = 0.5, height = 0.5 },
+                    stops = .[
+                        GradientStop{ at = 0.22, color = hi.withAlpha(far_a) },
+                        GradientStop{ at = 0.60, color = mid.withAlpha(mid_a) },
+                        GradientStop{ at = 1.00, color = mid.withAlpha(0) },
+                    ],
+                };
+                fill_globe_disc(rc, disc, xf, GLOBE_RADIUS + 18.0, lantern_grad, p);
+            }
+        }
+        aura_base := math.lerp(64.0 as f32, 28.0 as f32, bt);
+        aura_a := math.clamp(math.lerp(aura_base, 108.0 as f32, dark_t) + 0.5, 0.0, 255.0) as u8;
         aura_grad := RadialGradient{
             center = Point{ x = 0.5, y = 0.5 },
             radius = Size{ width = 0.5, height = 0.5 },
@@ -2850,6 +3010,20 @@ private draw_globe_body :: (
         };
         fill_globe_disc(rc, disc, xf, GLOBE_RADIUS, inner_glow, p);
     } else {
+        if dark_t > 0.01 {
+            moon_a := math.clamp(34.0 * dark_t + 0.5, 0.0, 255.0) as u8;
+            if moon_a > 1 {
+                moon_grad := RadialGradient{
+                    center = Point{ x = 0.5, y = 0.5 },
+                    radius = Size{ width = 0.5, height = 0.5 },
+                    stops = .[
+                        GradientStop{ at = 0.35, color = Color{ r = 216, g = 212, b = 248, a = moon_a } },
+                        GradientStop{ at = 1.00, color = Color{ r = 186, g = 180, b = 232, a = 0 } },
+                    ],
+                };
+                fill_globe_disc(rc, disc, xf, GLOBE_RADIUS + 10.0, moon_grad, p);
+            }
+        }
         frost_grad := RadialGradient{
             center = globe_grad_center(disc, Point{ x = 0.36, y = 0.32 }),
             radius = Size{ width = 0.74, height = 0.74 },
@@ -3026,14 +3200,14 @@ private draw_globe_fx :: (rc: *RenderContext, sim: *GlobeSim, rg: *[GLOBE_COUNT]
             la := math.clamp(lf * 255.0 + 0.5, 0.0, 255.0) as u8;
             if la > 2 {
                 p.reset();
-                p0 := rg[0].pos.add(off);
-                p.arc(p0.x, p0.y, r_s, c.ang0 - half, sweep);
+                p0 := globe_screen_pos(sim, *rg[0]).add(off);
+                p.arc(p0.x, p0.y, r_s * globe_depth_scale(sim, *rg[0]), c.ang0 - half, sweep);
                 rc.addStroke(p, Color{ r = 255, g = 255, b = 255, a = la },
                     StrokeStyle{ width = 1.0 * s, cap = .round });
 
                 p.reset();
-                p1 := rg[1].pos.add(off);
-                p.arc(p1.x, p1.y, r_s, c.ang1 - half, sweep);
+                p1 := globe_screen_pos(sim, *rg[1]).add(off);
+                p.arc(p1.x, p1.y, r_s * globe_depth_scale(sim, *rg[1]), c.ang1 - half, sweep);
                 rc.addStroke(p, Color{ r = 255, g = 255, b = 255, a = la },
                     StrokeStyle{ width = 1.0 * s, cap = .round });
             }
@@ -3132,8 +3306,9 @@ private draw_globe_pane_sheen :: (
     if bt <= 0.01 return;
     sq := globe_squash(sim, g);
     ds := vis_s * globe_depth_scale(sim, g);
-    cx := g.pos.x + off.x;
-    cy := g.pos.y + off.y;
+    c := globe_screen_pos(sim, g);
+    cx := c.x + off.x;
+    cy := c.y + off.y;
 
     // Subtle cool-crystal glass pane veil inside the outline of the drawn globe body.
     pane_a := math.clamp(bt * 11.0 * (1.0 - 0.55 * contact_t) + 0.5, 0.0, 255.0) as u8;
@@ -3203,6 +3378,7 @@ GlobeCellKey :: struct {
     vis_s: f32;
     hud_configured: bool;
     behind_glass_t: f32;
+    dark_space_q: i64;
     // The sheen tilt in steps of 0.02, null in front of the glass.
     sheen: ?i64;
 }
@@ -3232,6 +3408,7 @@ private globe_cell_key :: (sim: *GlobeSim, idx: i64, g: *Globe, vis_s: f32, on: 
     vis_s = vis_s,
     hud_configured = sim.hud_configured,
     behind_glass_t = sim.behind_glass_t,
+    dark_space_q = math.round(math.clamp(sim.dark_space_t, 0.0 as f32, 1.0 as f32) * 50.0) as i64,
     sheen = globe_cell_sheen(sim),
 };
 
@@ -3245,19 +3422,21 @@ private globe_cell_sheen :: (sim: *GlobeSim) -> ?i64 {
 // The box, in the points of the sim, that globe `g` draws its layers in:
 // its cord from the anchor to the eyelet, and its body, aura and shadow.
 globe_cell_box :: (sim: *GlobeSim, g: *Globe, vis_s: f32) -> Frame {
+    c := globe_screen_pos(sim, g);
     eyelet := globe_eyelet_pos_g(sim, g);
     ctrl := globe_cell_slack(sim, g) ?? eyelet;
     lo := Point{
-        x = math.min(math.min(g.anchor.x, g.pos.x), math.min(eyelet.x, ctrl.x)),
-        y = math.min(math.min(g.anchor.y, g.pos.y), math.min(eyelet.y, ctrl.y)),
+        x = math.min(math.min(g.anchor.x, c.x), math.min(eyelet.x, ctrl.x)),
+        y = math.min(math.min(g.anchor.y, c.y), math.min(eyelet.y, ctrl.y)),
     };
     hi := Point{
-        x = math.max(math.max(g.anchor.x, g.pos.x), math.max(eyelet.x, ctrl.x)),
-        y = math.max(math.max(g.anchor.y, g.pos.y), math.max(eyelet.y, ctrl.y)),
+        x = math.max(math.max(g.anchor.x, c.x), math.max(eyelet.x, ctrl.x)),
+        y = math.max(math.max(g.anchor.y, c.y), math.max(eyelet.y, ctrl.y)),
     };
     ds := vis_s * globe_depth_scale(sim, g);
     sq := globe_squash(sim, g);
-    body := (GLOBE_RADIUS + 4.5) * ds * math.max(sq.x, sq.y);
+    halo_pad : f32 = if sim.dark_space_t > 0.01 then 18.5 else 4.5;
+    body := (GLOBE_RADIUS + halo_pad) * ds * math.max(sq.x, sq.y);
     z_anc := math.max(1.0, GLOBE_CUBOID_ANCHOR_Z * sim.scale);
     h_ratio := math.clamp(g.z / z_anc, 0.0, GLOBE_CUBOID_DEPTH / GLOBE_CUBOID_ANCHOR_Z);
     sh_off := globe_shadow_offset(sim, g, vis_s);
@@ -3270,7 +3449,7 @@ globe_cell_box :: (sim: *GlobeSim, g: *Globe, vis_s: f32) -> Frame {
 // The layers of globe `idx` alone, in the order the overlay draws them.
 private draw_globe_layers :: (
     rc: *RenderContext, sim: *GlobeSim, idx: i64, g: *Globe, s: f32, vis_s: f32, off: Point,
-    on: bool, clock: f32, bt: f32, contact: f32, reduce_motion: bool, p: *Path, p2: *Path,
+    on: bool, clock: f32, bt: f32, dark_t: f32, contact: f32, reduce_motion: bool, p: *Path, p2: *Path,
 ) {
     behind := bt > 0.5;
     xf := globe_transform(sim, g, vis_s, off);
@@ -3285,7 +3464,7 @@ private draw_globe_layers :: (
     draw_globe_cord(rc, sim, g, s, off, p);
     if glass_op < 0.999 { rc.popOpacity(prev_op); }
     if glass_op < 0.999 { rc.pushOpacity(glass_op); }
-    draw_globe_body(rc, idx, g, xf, cap_xf, disc, on, clock, p, p2, reduce_motion, bt);
+    draw_globe_body(rc, idx, g, xf, cap_xf, disc, on, clock, p, p2, reduce_motion, bt, dark_t);
     if glass_op < 0.999 { rc.popOpacity(prev_op); }
     if behind { draw_globe_contact_caustic(rc, sim, idx, g, vis_s, off, on); }
     if bt > 0.01 { draw_globe_pane_sheen(rc, sim, g, xf, disc, vis_s, off, contact, p); }
@@ -3318,6 +3497,7 @@ draw_globes_overlay :: (
     vis_s := sim.visual_scale();
     alpha := math.clamp(sim.accum / GLOBE_FIXED_DT, 0.0 as f32, 1.0 as f32);
     bt := math.clamp(sim.behind_glass_t, 0.0 as f32, 1.0 as f32);
+    dark_t := math.clamp(sim.dark_space_t, 0.0 as f32, 1.0 as f32);
     z_anc := math.max(1.0 as f32, GLOBE_CUBOID_ANCHOR_Z * s);
 
     rg : [GLOBE_COUNT]Globe;
@@ -3371,7 +3551,7 @@ draw_globes_overlay :: (
                 shown := cs.show(slot, mapHashKey(key), extent, box_c.add(off));
                 if rec := cs.recording(slot) {
                     r := rec;
-                    draw_globe_layers(*r.rc, sim, i, *rg[i], s, vis_s, r.center.sub(box_c), on, clock, bt, contacts[i], reduce_motion, p, p2);
+                    draw_globe_layers(*r.rc, sim, i, *rg[i], s, vis_s, r.center.sub(box_c), on, clock, bt, dark_t, contacts[i], reduce_motion, p, p2);
                     p.reset();
                     p2.reset();
                 }
@@ -3415,7 +3595,7 @@ draw_globes_overlay :: (
         glass_op := math.lerp(1.0 as f32, math.lerp(0.84 as f32, 0.96 as f32, contacts[idx]), bt);
         prev_op := rc.opacity;
         if glass_op < 0.999 { rc.pushOpacity(glass_op); }
-        draw_globe_body(rc, idx, *rg[idx], xfs[idx], cap_xfs[idx], discs[idx], on, clock, p, p2, reduce_motion, bt);
+        draw_globe_body(rc, idx, *rg[idx], xfs[idx], cap_xfs[idx], discs[idx], on, clock, p, p2, reduce_motion, bt, dark_t);
         if glass_op < 0.999 { rc.popOpacity(prev_op); }
     }
 

@@ -15,6 +15,7 @@ MAP_GESTURE_CHOKE_MS     :f64: 15.0;
 // A drag within this angle of the local wire tangent runs along the wire. A wider drag crosses wires.
 MAP_GESTURE_WIRE_CONE_DEG :f32: 35.0;
 MAP_GESTURE_WHEEL_STEP   :f32: 40.0;
+MAP_PINCH_SLOP           :f32: 8.0;
 
 MapWireNote :: struct {
     wire: i64;
@@ -25,6 +26,17 @@ MapWireHit :: struct {
     note: MapWireNote;
     // The unit tangent of the wire at the touch.
     tangent: Point;
+    // Staff span level (1..LEVEL_COUNT) containing the touched wire.
+    span_lv: i64 = 0;
+}
+
+MapPinchDelta :: struct {
+    // Ratio of new two-finger distance to previous distance (> 1 zooms in, < 1 zooms out).
+    scale: f32 = 1.0;
+    // Current screen midpoint between the two fingers.
+    midpoint: Point = .{};
+    // Screen translation of the two-finger midpoint since the previous event.
+    pan: Point = .{};
 }
 
 MapHit :: enum {
@@ -37,6 +49,7 @@ MapGestureKind :: enum {
     stone_press: i64;
     stone_pull: i64;
     wire_note: MapWireHit;
+    wire_pull: MapWireHit;
     strum;
     pan;
 }
@@ -50,6 +63,7 @@ MapSecondFinger :: struct {
     other: u64;
     cancel_stone: ?i64 = null;
     choke: ?MapWireNote = null;
+    cancel_wire: bool = false;
 }
 
 MapGestureAction :: enum {
@@ -57,8 +71,10 @@ MapGestureAction :: enum {
     pan_start;
     pan: Point;
     pan_release: Point;
+    pinch: MapPinchDelta;
+    pinch_end;
     empty_tap: Point;
-    // A second finger: both fingers pan from now on.
+    // A second finger: both fingers pan or pinch from now on.
     second_finger: MapSecondFinger;
     // A tap on a stone.
     launch: i64;
@@ -68,6 +84,9 @@ MapGestureAction :: enum {
     pull_release: i64;
     wire_note: MapWireNote;
     wire_release: MapWireNote;
+    wire_pull_start: MapWireHit;
+    wire_pull_move: MapWireHit;
+    wire_pull_release: MapWireHit;
     // Choke the wire note in MAP_GESTURE_CHOKE_MS and pan.
     choke_to_pan: MapWireNote;
     // The note rings on and the pointer pans.
@@ -100,6 +119,26 @@ MapGestureSlot :: struct {
 
 MapGestureArbiter :: struct {
     pointers: [MAP_GESTURE_MAX_POINTERS]?MapGesturePointer;
+    pinch_active: bool = false;
+    pinch_anchor_dist: f32 = 0.0;
+    pinch_prev_dist: f32 = 0.0;
+    pinch_prev_mid: Point = .{};
+
+    first_two_positions :: (self: *MapGestureArbiter, out_a: *Point, out_b: *Point) -> bool {
+        found : i64 = 0;
+        for i in 0..MAP_GESTURE_MAX_POINTERS {
+            if p := self.pointers[i] {
+                if found == 0 {
+                    out_a.* = p.last_pos;
+                    found = 1;
+                } else {
+                    out_b.* = p.last_pos;
+                    return true;
+                }
+            }
+        }
+        false
+    }
 
     find :: (self: *MapGestureArbiter, id: u64) -> ?MapGestureSlot {
         for i in 0..MAP_GESTURE_MAX_POINTERS {
@@ -156,7 +195,8 @@ MapGestureArbiter :: struct {
             match o.kind {
                 case .stone_press: |lv| { second.cancel_stone = lv; }
                 case .stone_pull: |lv| { second.cancel_stone = lv; }
-                case .wire_note: |w| { second.choke = w.note; }
+                case .wire_note: |w| { second.choke = w.note; second.cancel_wire = true; }
+                case .wire_pull: |w| { second.choke = w.note; second.cancel_wire = true; }
                 else: {}
             }
             if o.kind != .strum {
@@ -167,6 +207,15 @@ MapGestureArbiter :: struct {
                 id = id, kind = .pan, on_empty = hit == .empty,
                 down_pos = pos, last_pos = pos, down_ns = ns, last_ns = ns,
             };
+            pa := Point.zero();
+            pb := Point.zero();
+            if self.first_two_positions(*pa, *pb) {
+                d0 := pa.distance(pb);
+                self.pinch_active = false;
+                self.pinch_anchor_dist = d0;
+                self.pinch_prev_dist = d0;
+                self.pinch_prev_mid = Point{ x = 0.5 * (pa.x + pb.x), y = 0.5 * (pa.y + pb.y) };
+            }
             return .second_finger(second);
         }
 
@@ -198,12 +247,36 @@ MapGestureArbiter :: struct {
         p.last_ns = ns;
         d := pos.sub(p.down_pos);
         moved := math.hypot(d.x, d.y) >= MAP_GESTURE_SLOP;
-        elapsed := ns - p.down_ns;
 
         out : MapGestureAction = .none;
         match p.kind {
             case .pan: {
-                out = .pan(step);
+                self.pointers[s.i] = p;
+                pa := Point.zero();
+                pb := Point.zero();
+                if self.active_count() >= 2 and self.first_two_positions(*pa, *pb) {
+                    cur_dist := pa.distance(pb);
+                    cur_mid := Point{ x = 0.5 * (pa.x + pb.x), y = 0.5 * (pa.y + pb.y) };
+                    prev_dist := self.pinch_prev_dist;
+                    prev_mid := self.pinch_prev_mid;
+                    if !self.pinch_active
+                        and self.pinch_anchor_dist >= 20.0
+                        and cur_dist >= 20.0
+                        and math.abs(cur_dist - self.pinch_anchor_dist) >= MAP_PINCH_SLOP
+                    {
+                        self.pinch_active = true;
+                    }
+                    self.pinch_prev_dist = cur_dist;
+                    self.pinch_prev_mid = cur_mid;
+                    if self.pinch_active and prev_dist >= 12.0 and cur_dist >= 12.0 {
+                        return .pinch(MapPinchDelta{
+                            scale = cur_dist / prev_dist,
+                            midpoint = cur_mid,
+                            pan = cur_mid.sub(prev_mid),
+                        });
+                    }
+                }
+                return .pan(step);
             }
             case .stone_press: |lv| {
                 if moved {
@@ -216,14 +289,12 @@ MapGestureArbiter :: struct {
             }
             case .wire_note: |w| {
                 if moved {
-                    if map_drag_along_wire(d, w.tangent) {
-                        p.kind = .pan;
-                        out = if elapsed <= MAP_GESTURE_CHOKE_NS then .choke_to_pan(w.note) else .wire_to_pan(w.note);
-                    } else {
-                        p.kind = .strum;
-                        out = .strum_start(w.note);
-                    }
+                    p.kind = .wire_pull(w);
+                    out = .wire_pull_start(w);
                 }
+            }
+            case .wire_pull: |w| {
+                out = .wire_pull_move(w);
             }
             case .strum: {
                 out = .strum(MapSegment{ a = prev, b = pos });
@@ -237,6 +308,12 @@ MapGestureArbiter :: struct {
         s := self.find(id) ?? return .none;
         p := s.p;
         self.pointers[s.i] = null;
+        if self.pinch_active and self.active_count() < 2 {
+            self.pinch_active = false;
+            self.pinch_anchor_dist = 0.0;
+            self.pinch_prev_dist = 0.0;
+            return .pinch_end;
+        }
         d := p.last_pos.sub(p.down_pos);
         still := math.hypot(d.x, d.y) < MAP_GESTURE_SLOP;
         match p.kind {
@@ -249,6 +326,7 @@ MapGestureArbiter :: struct {
             case .stone_press: |lv| return .launch(lv);
             case .stone_pull: |lv| return .pull_release(lv);
             case .wire_note: |w| return .wire_release(w.note);
+            case .wire_pull: |w| return .wire_pull_release(w);
             case .strum: return .none;
         }
     }
@@ -256,11 +334,19 @@ MapGestureArbiter :: struct {
     on_cancel :: (self: *MapGestureArbiter, id: u64) -> MapGestureAction {
         s := self.find(id) ?? return .none;
         self.pointers[s.i] = null;
+        if self.active_count() < 2 {
+            self.pinch_active = false;
+            self.pinch_anchor_dist = 0.0;
+            self.pinch_prev_dist = 0.0;
+        }
         .cancelled
     }
 
     cancel_all :: (self: *MapGestureArbiter) {
         for i in 0..MAP_GESTURE_MAX_POINTERS { self.pointers[i] = null; }
+        self.pinch_active = false;
+        self.pinch_anchor_dist = 0.0;
+        self.pinch_prev_dist = 0.0;
     }
 
     // A desktop wheel or trackpad pans by its lines in both axes.

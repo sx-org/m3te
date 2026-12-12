@@ -99,6 +99,8 @@ StaffSpan :: struct {
     // Camera-pan inertia offset at span midpoint (0 at u=0 and u=1).
     wind: Point = .{};
     dip: ?StaffDip = null;
+    // Live finger-pulled bowstring displacement and post-release vibration (0 at u=0 and u=1).
+    pull: ?StaffPull = null;
 
     path_idx: ?i64 = null;
     path_cx: f32 = 0.0;
@@ -300,33 +302,53 @@ StaffSpan :: struct {
 
     // The screen point of staff position `pos` at `u in [0, 1]` along the span.
     screen :: (self: *StaffSpan, cam: *MapCamera, pos: f32, u: f32) -> MapProjPt {
+        res : MapProjPt = ---;
+        uc := math.clamp(u, 0.0, 1.0);
         if self.path_idx != null {
             base := self.base_screen(cam, pos, u);
-            if !base.visible or !self.has_end_lock return base;
-            uh := STAFF_END_ZONE_U;
-            uc := math.clamp(u, 0.0, 1.0);
-            if uc >= uh and uc <= 1.0 - uh return base;
-            tp := pos * 0.125;
+            if !base.visible return base;
             px := base.pos.x;
             py := base.pos.y;
-            if uc < uh {
-                w0 := staff_h00(uc / uh);
-                dx := self.d_ta0.x + (self.d_ta8.x - self.d_ta0.x) * tp;
-                dy := self.d_ta0.y + (self.d_ta8.y - self.d_ta0.y) * tp;
-                px += w0 * dx;
-                py += w0 * dy;
+            if self.has_end_lock {
+                uh := STAFF_END_ZONE_U;
+                tp := pos * 0.125;
+                if uc < uh {
+                    w0 := staff_h00(uc / uh);
+                    dx := self.d_ta0.x + (self.d_ta8.x - self.d_ta0.x) * tp;
+                    dy := self.d_ta0.y + (self.d_ta8.y - self.d_ta0.y) * tp;
+                    px += w0 * dx;
+                    py += w0 * dy;
+                }
+                if uc > 1.0 - uh {
+                    w0 := staff_h00((1.0 - uc) / uh);
+                    dx := self.d_tb0.x + (self.d_tb8.x - self.d_tb0.x) * tp;
+                    dy := self.d_tb0.y + (self.d_tb8.y - self.d_tb0.y) * tp;
+                    px += w0 * dx;
+                    py += w0 * dy;
+                }
             }
-            if uc > 1.0 - uh {
-                w0 := staff_h00((1.0 - uc) / uh);
-                dx := self.d_tb0.x + (self.d_tb8.x - self.d_tb0.x) * tp;
-                dy := self.d_tb0.y + (self.d_tb8.y - self.d_tb0.y) * tp;
-                px += w0 * dx;
-                py += w0 * dy;
-            }
-            return MapProjPt{ pos = .{ x = px, y = py }, k = base.k, visible = true };
+            res = MapProjPt{ pos = .{ x = px, y = py }, k = base.k, visible = true };
+        } else {
+            sp := self.point(pos, u);
+            res = cam.project(sp.ground, sp.h);
+            if !res.visible return res;
         }
-        sp := self.point(pos, u);
-        cam.project(sp.ground, sp.h)
+        if pl := self.pull {
+            if uc > 1e-5 and uc < 1.0 - 1e-5 {
+                env := staff_pull_envelope(uc, pl.u);
+                wire_w := 1.0 / (1.0 + 0.19 * math.abs(pos * 0.5 - (pl.wire as f32)));
+                res.pos.x += pl.offset.x * env * wire_w;
+                res.pos.y += pl.offset.y * env * wire_w;
+                if pl.vib_amp > 0.01 {
+                    cp := self.centerline(uc);
+                    // Transverse standing-wave shimmer perpendicular to the river span tangent.
+                    vib := math.sin(math.PI * uc) * pl.vib_amp * wire_w * math.sin(pl.vib_phase + pos * 0.28);
+                    res.pos.x += (-cp.ty) * vib;
+                    res.pos.y += cp.tx * vib;
+                }
+            }
+        }
+        res
     }
 
     // Water-surface reflection point mirrored across the river along `st.eh`.
@@ -355,6 +377,26 @@ StaffSpan :: struct {
 StaffDip :: struct {
     wire: i64;
     depth: f32;
+}
+
+// Live bowstring pull displacement and post-release vibration on one staff span, strictly 0 at both anchors.
+StaffPull :: struct {
+    u: f32 = 0.5;
+    wire: i64 = 2;
+    offset: Point = .{};
+    tau: f32 = 0.0;
+    vib_amp: f32 = 0.0;
+    vib_phase: f32 = 0.0;
+}
+
+// Bowstring envelope in [0, 1]: strictly 0 at u=0 and u=1, peaking at 1 at u=u0.
+staff_pull_envelope :: (u_raw: f32, u0_raw: f32) -> f32 {
+    u := math.clamp(u_raw, 0.0, 1.0);
+    if u <= 0.0 or u >= 1.0 return 0.0;
+    u0 := math.clamp(u0_raw, 0.10, 0.90);
+    s_lin := if u < u0 then u / u0 else (1.0 - u) / (1.0 - u0);
+    s_arc := math.sin(0.5 * math.PI * s_lin);
+    0.76 * s_lin + 0.24 * s_arc
 }
 
 StaffPoint :: struct {
@@ -419,7 +461,7 @@ staff_wire_hit :: (span: *StaffSpan, cam: *MapCamera, p: Point, radius: f32, u_p
                 if d <= best_d {
                     best_d = d;
                     l := math.sqrt(l2);
-                    best = StaffWireHit{ wire = k, u = math.lerp(prev_u, u1, t), tangent = seg.scale(1.0 / l) };
+                    best = StaffWireHit{ wire = k, u = math.lerp(prev_u, u1, t), tangent = seg.scale(1.0 / l), dist = d };
                 }
             }
             prev = cur;
@@ -434,4 +476,5 @@ StaffWireHit :: struct {
     wire: i64;
     u: f32;
     tangent: Point;
+    dist: f32 = 0.0;
 }

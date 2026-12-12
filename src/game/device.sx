@@ -2,6 +2,7 @@
 @import "modules/std/math.sx";
 @import "modules/ui/types.sx";
 @import "layout_tier.sx";
+@import "flight_spline.sx";
 @import "src/platform/hinge.sx";
 @import "src/platform/gyro.sx";
 
@@ -334,6 +335,7 @@ Device :: struct {
     night: bool = false;
     pull: f32 = 228.0;
     reveal: f32 = 0.0;
+    presentation: ?Chassis = null;
 
     pitch :: (self: *Device) -> f32 => (self.elevation - 90.0) * (math.DEG2RAD as f32);
 
@@ -402,12 +404,15 @@ Device :: struct {
     tracking :: (self: *Device) -> f32 => self.camera_blend * self.camera_blend * (3.0 - 2.0 * self.camera_blend);
 
     camera_pitch :: (self: *Device) -> f32 {
+        if c := self.presentation { return c.pitch; }
         if self.model == .macbook return if self.mac.display_only then 0.0 else self.mac.pitch * math.DEG2RAD;
         0.14 - self.pitch() * 0.78 * self.tracking()
     }
 
-    camera_yaw :: (self: *Device) -> f32 =>
-        if self.model == .macbook then (if self.mac.display_only then 0.0 else self.mac.yaw * math.DEG2RAD) else -0.32;
+    camera_yaw :: (self: *Device) -> f32 {
+        if c := self.presentation { return c.yaw; }
+        if self.model == .macbook then (if self.mac.display_only then 0.0 else self.mac.yaw * math.DEG2RAD) else -0.32
+    }
 
     camera :: (self: *Device) -> math.Quat {
         math.Quat.fromAxisAngle(.{ x = 1.0 }, self.camera_pitch())
@@ -444,27 +449,39 @@ Device :: struct {
         case .landscape_top_right: .{ x = size.width - p.y, y = p.x };
     };
 
+    body_rotation :: (self: *Device) -> math.Quat {
+        if self.model != .macbook return self.screen_pose();
+        if self.mac.display_only return math.Quat.identity();
+        math.Quat.fromAxisAngle(.{ x = 1.0 }, (90.0 - self.mac.lid) * math.DEG2RAD)
+    }
+
+    fold_turn :: (self: *Device, angle: f32) -> math.Quat {
+        dir := self.cover_direction();
+        math.Quat.fromAxisAngle(.{ x = -dir.y, y = -dir.x }, angle)
+    }
+
+    flatten_time :: (self: *Device) -> f32 {
+        if !self.foldable() return 0.0;
+        if self.face == .cover return 0.24;
+        0.24 * (1.0 - self.angle / 180.0)
+    }
+
     // The hand holds one panel. Only the other panel rotates around the spine.
     panel_rotation :: (self: *Device, carries_cover: bool) -> math.Quat {
-        if self.model == .macbook {
-            if self.mac.display_only return math.Quat.identity();
-            return self.camera().mul(math.Quat.fromAxisAngle(.{ x = 1.0 }, (90.0 - self.mac.lid) * math.DEG2RAD));
-        }
-        q := self.camera().mul(self.screen_pose());
+        rotation := if c := self.presentation { c.rotation } else { self.body_rotation() };
+        q := self.camera().mul(rotation);
         if !self.foldable() return q;
-        dir := self.cover_direction();
-        axis := math.Vec3{ x = -dir.y, y = -dir.x };
-        turn := if self.face == .cover {
+        turn := if self.face == .cover and self.presentation == null {
             if carries_cover then HINGE_PI else self.hinge().angle
         } else {
             if carries_cover then HINGE_PI - self.hinge().angle else 0.0 as f32
         };
-        q.mul(math.Quat.fromAxisAngle(axis, turn))
+        q.mul(self.fold_turn(turn))
     }
 
     cover_active :: (self: *Device) -> bool {
         if !self.foldable() return false;
-        if self.hinge().status == .closed or self.face == .cover return true;
+        if self.hinge().status == .closed or (self.face == .cover and self.presentation == null) return true;
         if self.face == .inner return false;
         // The cover hides part of the inner screen as it swings across the held panel.
         outside := -self.panel_rotation(true).rotate(.{ z = 1.0 }).z;
@@ -655,6 +672,149 @@ Device :: struct {
     }
 }
 
+// The glass changes shape in world space. The game still lays out at native display sizes.
+Chassis :: struct {
+    width: f32;
+    height: f32;
+    border: Point;
+    chin: f32;
+    radius: f32;
+    shell_radius: f32;
+    thickness: f32;
+    pitch: f32;
+    yaw: f32;
+    rotation: math.Quat;
+    tracking: f32;
+    deck: f32;
+    inset: f32;
+    detail: f32 = 1.0;
+
+    measure :: (d: *Device) -> Chassis {
+        body := if d.foldable() then d.inner_display() else d.outer_display();
+        laptop := d.model == .macbook;
+        border := Point{ x = 12.0, y = 12.0 };
+        if d.model == .duo { border = .{ x = DUO_INNER_BORDER_MM * DUO_MM, y = DUO_INNER_BORDER_MM * DUO_MM }; }
+        if d.model == .se {
+            if body.width > body.height { border.x = 78.0; } else { border.y = 78.0; }
+        }
+        if laptop { border = .{ x = MAC_BORDER, y = MAC_BORDER }; }
+        if d.model == .ipad { border = .{ x = 54.0, y = 54.0 }; }
+        radius := match d.model {
+            case .se: 2.0 as f32;
+            case .iphone: 56.0 as f32;
+            case .duo: 37.0 as f32;
+            case .fold: 28.0 as f32;
+            case .pixel: 39.0 as f32;
+            case .ipad: 22.0 as f32;
+            case .macbook: 18.0 as f32;
+        };
+        thickness := match d.model {
+            case .duo: 5.2 * DUO_MM;
+            case .fold: 18.0 as f32;
+            case .ipad: 31.7 as f32;
+            case .macbook: 21.0 as f32;
+            else: 28.0 as f32;
+        };
+        Chassis{ width = body.width, height = body.height, border = border,
+            chin = if laptop then MAC_CHIN else border.y, thickness = thickness, radius = radius,
+            shell_radius = if d.model == .se then 52.0 else if d.model == .duo then radius + border.x else radius + 12.0,
+            pitch = d.camera_pitch(), yaw = d.camera_yaw(), rotation = d.body_rotation(),
+            tracking = if laptop then 1.0 else d.tracking(), deck = if laptop and !d.mac.display_only then 1.0 else 0.0,
+            inset = if laptop and d.mac.display_only then 1.0 else 0.0 }
+    }
+
+    blend :: (a: Chassis, b: Chassis, t: f32) -> Chassis {
+        Chassis{ width = math.lerp(a.width, b.width, t), height = math.lerp(a.height, b.height, t),
+            border = a.border.add(b.border.sub(a.border).scale(t)), chin = math.lerp(a.chin, b.chin, t),
+            radius = math.lerp(a.radius, b.radius, t), shell_radius = math.lerp(a.shell_radius, b.shell_radius, t),
+            thickness = math.lerp(a.thickness, b.thickness, t), pitch = math.lerp(a.pitch, b.pitch, t),
+            yaw = math.lerp(a.yaw, b.yaw, t), rotation = quat_nlerp(a.rotation, b.rotation, t),
+            tracking = math.lerp(a.tracking, b.tracking, t), deck = math.lerp(a.deck, b.deck, t),
+            inset = math.lerp(a.inset, b.inset, t) }
+    }
+}
+
+private ramp :: (t: f32, start: f32, end: f32) -> f32 {
+    u := math.clamp((t - start) / (end - start), 0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+private same_layout :: (a: *Device, b: *Device) -> bool =>
+    a.model == b.model and (if a.model == .macbook then a.mac.display_only == b.mac.display_only else a.orientation == b.orientation);
+
+DeviceTransition :: struct {
+    source: ?Device = null;
+    destination: ?Device = null;
+    time: f32 = 0.0;
+    swap: bool = false;
+    outgoing: f32 = 0.0;
+    turns: i64 = 0;
+
+    moving :: (self: *DeviceTransition) -> bool => self.destination != null;
+
+    advance :: (self: *DeviceTransition, requested: *Device, dt: f32, reduced: bool) -> Device {
+        self.swap = false;
+        self.outgoing = 0.0;
+        if reduced or self.source == null {
+            self.* = .{ source = requested.* };
+            return requested.*;
+        }
+        a := self.source?!;
+        b := self.destination ?? requested.*;
+        if same_layout(*a, *b) {
+            self.source = requested.*;
+            return requested.*;
+        }
+        // Finish the current turn faster if a newer selection is waiting. Only keep the latest request.
+        current := same_layout(*b, requested);
+        if current { b = requested.*; }
+        self.destination = b;
+        spin := a.model == b.model and a.model != .macbook;
+        start := a.flatten_time();
+        end := start + 0.52;
+        duration := if spin then 0.44 as f32 else end + b.flatten_time();
+        before := self.time;
+        self.time += dt * (if current then 1.0 as f32 else 2.5);
+        t := self.time;
+        if t >= duration {
+            self.* = .{ source = b };
+            return b;
+        }
+        handoff := if spin then 0.145 as f32 else start + 0.185;
+        d := if t < handoff then a else b;
+        if t >= handoff {
+            self.swap = before < handoff;
+            self.outgoing = 1.0 - ramp(t, handoff, handoff + 0.135);
+            delta := orientation_angle(b.orientation) - orientation_angle(a.orientation);
+            self.turns = if spin then (4 + math.round(delta / (0.5 * HINGE_PI)) as i64) % 4 else 0;
+        }
+        u := ramp(t, 0.0, duration);
+        d.attitude = quat_nlerp(a.attitude, b.attitude, u);
+        d.elevation = math.lerp(a.elevation, b.elevation, u);
+        d.reveal = math.lerp(a.reveal, b.reveal, u);
+        if spin {
+            d.angle = math.lerp(a.angle, b.angle, u);
+            d.camera_blend = math.lerp(a.camera_blend, b.camera_blend, u);
+        } else {
+            // Join different hinge axes on a single flat sheet before the new leaves bend.
+            c := Chassis.blend(Chassis.measure(*a), Chassis.measure(*b), ramp(t, start, end));
+            if a.model != b.model {
+                c.detail = if t < handoff then 1.0 - ramp(t, start, handoff) else ramp(t, handoff, end);
+            }
+            if d.foldable() and d.flatten_time() > 0.0 {
+                amount := if t < handoff then 1.0 - ramp(t, 0.0, start) else ramp(t, end, duration);
+                if d.face == .cover {
+                    c.rotation = c.rotation.mul(d.fold_turn(d.hinge().angle * amount));
+                }
+                d.angle = math.lerp(180.0, d.angle, amount);
+                d.fold_blur *= amount;
+            }
+            d.presentation = c;
+        }
+        d
+    }
+}
+
 // One plane per half. The same perspective division and hinge axes drive rendering and picking.
 PhonePlane :: struct {
     across: math.Vec3;
@@ -688,6 +848,7 @@ PhonePlane :: struct {
 }
 
 PhoneProjection :: struct {
+    layout: Frame;
     screen: Frame;
     body: Frame;
     cover: ?PhonePlane = null;
@@ -703,54 +864,43 @@ PhoneProjection :: struct {
     border: Point;
     radius: f32;
     thickness: f32;
+    shell_radius: f32;
+    deck_amount: f32;
+    inset: f32;
+    detail: f32;
 
     make :: (device: *Device, d: DisplayOverride, stage: Frame) -> PhoneProjection {
-        screen := Frame.make(0.0, 0.0, d.width, d.height);
-        body_display := if device.foldable() then device.inner_display() else d;
-        vertical := body_display.fold.orientation == .vertical;
-        w := body_display.width;
-        h := body_display.height;
+        layout := Frame.make(0.0, 0.0, d.width, d.height);
+        c := device.presentation ?? Chassis.measure(device);
+        vertical := device.cover_direction().x != 0.0;
+        w := c.width;
+        h := c.height;
         body := Frame.make(0.0, 0.0, w, h);
+        screen := if d.fold.is_cover then layout else body;
         count := if device.foldable() then 2 as i64 else 1 as i64;
-        border := Point{ x = 12.0, y = 12.0 };
-        if device.model == .duo {
-            border = .{ x = DUO_INNER_BORDER_MM * DUO_MM, y = DUO_INNER_BORDER_MM * DUO_MM };
-        }
-        if device.model == .se {
-            if w > h { border.x = 78.0; } else { border.y = 78.0; }
-        }
-        laptop := device.model == .macbook;
-        if laptop { border = .{ x = MAC_BORDER, y = MAC_BORDER }; }
-        if device.model == .ipad { border = .{ x = 54.0, y = 54.0 }; }
-        radius := match device.model {
-            case .se: 2.0 as f32;
-            case .iphone: 56.0 as f32;
-            case .duo: if d.fold.is_cover then 55.0 as f32 else 37.0 as f32;
-            case .fold: 28.0 as f32;
-            case .pixel: 39.0 as f32;
-            case .ipad: 22.0 as f32;
-            case .macbook: 18.0 as f32;
-        };
+        border := c.border;
         f := math.max(w, h) * 2.9;
-        self := PhoneProjection{ screen = screen, body = body, center = .{}, scale = 1.0, focal = f,
-            planes = @default, count = count, border = border, radius = radius, chin = if laptop then MAC_CHIN else border.y,
+        self := PhoneProjection{ screen = screen, layout = layout, body = body, center = .{}, scale = 1.0, focal = f,
+            planes = @default, count = count, border = border, chin = c.chin, shell_radius = c.shell_radius,
+            radius = if device.model == .duo and d.fold.is_cover then 55.0 else c.radius,
             height_above_floor = math.hypot(w + 2.0 * border.x, h + 2.0 * border.y) * 0.52,
-            thickness = if device.model == .duo then 5.2 * DUO_MM else if count == 2 then 18.0 else 28.0 };
-        if device.model == .ipad { self.thickness = 31.7; }
-        if laptop {
-            self.thickness = 21.0;
-            self.notch = MAC_NOTCH;
-            if !device.mac.display_only {
-                camera := device.camera();
-                self.height_above_floor = MAC_HEIGHT * 0.5 + MAC_BASE;
-                self.keyboard = PhonePlane{
-                    across = camera.rotate(.{ x = 1.0 }), down = camera.rotate(.{ z = 1.0 }),
-                    normal = camera.rotate(.{ y = 1.0 }),
-                    bounds = Frame.make(-MAC_BORDER, 0.0, MAC_WIDTH + MAC_BORDER * 2.0, MAC_DEPTH),
-                    pivot = .{ x = body.midX() },
-                    offset = camera.rotate(.{ y = -MAC_HEIGHT * 0.5, z = -MAC_DEPTH * 0.5 }),
-                };
-            }
+            thickness = c.thickness, deck_amount = c.deck, inset = c.inset, detail = c.detail };
+        if device.model == .macbook {
+            self.notch = Frame.make((w - MAC_NOTCH.size.width) * 0.5, 0.0, MAC_NOTCH.size.width, MAC_NOTCH.size.height);
+        }
+        if c.deck > 0.0 {
+            camera := device.camera();
+            self.height_above_floor = math.lerp(self.height_above_floor, MAC_HEIGHT * 0.5 + MAC_BASE, c.deck);
+            foot := device.panel_rotation(false).rotate(.{ y = -h * 0.5 - c.chin });
+            hinge := camera.rotate(.{ y = -MAC_HEIGHT * 0.5, z = -MAC_DEPTH * 0.5 });
+            self.keyboard = PhonePlane{
+                across = camera.rotate(.{ x = 1.0 }), down = camera.rotate(.{ z = c.deck }),
+                normal = camera.rotate(.{ y = c.deck }),
+                bounds = Frame.make(-MAC_BORDER, 0.0, MAC_WIDTH + MAC_BORDER * 2.0, MAC_DEPTH),
+                scale = (w + 2.0 * border.x) / (MAC_WIDTH + MAC_BORDER * 2.0),
+                pivot = .{ x = MAC_WIDTH * 0.5 },
+                offset = foot.scale(1.0 - c.deck).add(hinge.scale(c.deck)),
+            };
         }
         lo := Point{};
         hi := Point{};
@@ -797,11 +947,10 @@ PhoneProjection :: struct {
         }
         size := hi.sub(lo);
         center := Point{ x = stage.midX(), y = stage.midY() - stage.size.height * 0.025 };
-        display_only := laptop and device.mac.display_only;
-        fit := math.min(stage.size.width * (if display_only then 0.96 as f32 else 0.88) / math.max(size.x, 0.40 * w),
-            stage.size.height * (if display_only then 0.88 as f32 else 0.81) / math.max(size.y, 0.40 * h));
+        fit := math.min(stage.size.width * math.lerp(0.88 as f32, 0.96, c.inset) / math.max(size.x, 0.40 * w),
+            stage.size.height * math.lerp(0.81 as f32, 0.88, c.inset) / math.max(size.y, 0.40 * h));
         fixed := 0.40 * math.min(stage.size.width, stage.size.height) / self.height_above_floor;
-        tracking := if laptop then 1.0 as f32 else device.tracking();
+        tracking := c.tracking;
         self.scale = math.lerp(fixed, fit, tracking);
         self.center = center.sub(hi.add(lo).scale(0.5 * self.scale * tracking));
         self
@@ -856,7 +1005,8 @@ PhoneProjection :: struct {
             dx := math.max(0.0 as f32, self.radius - math.min(p.x, self.screen.maxX() - p.x));
             dy := math.max(0.0 as f32, self.radius - math.min(p.y, self.screen.maxY() - p.y));
             if dx * dx + dy * dy > self.radius * self.radius return null;
-            return p;
+            return Point{ x = p.x * (self.layout.size.width / self.screen.size.width),
+                y = p.y * (self.layout.size.height / self.screen.size.height) };
         }
         null
     }

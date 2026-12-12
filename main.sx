@@ -3055,6 +3055,8 @@ private try_shrine_tap :: (
 private g_editor : Editor = .{};
 private g_editor_layout : EditorLayout;
 private g_device : Device = .{};
+private g_presented : Device = .{};
+private g_transition : DeviceTransition = .{};
 private g_projection : PhoneProjection;
 private g_glass : *PhoneTargets = null;
 private g_editor_strings : MapStrings = .{};
@@ -3162,6 +3164,8 @@ private editor_switch :: (action: EditorAction, surface: Frame) {
     editor_end_pinch(*g_editor, g_map_state);
     g_glass.release(g_renderer.gpu);
     g_device = .{};
+    g_presented = .{};
+    g_transition = .{};
     g_sky_return = null;
     g_hinge.reset(.unknown, HINGE_PI);
     g_hinge_audio.reset();
@@ -3531,12 +3535,12 @@ private editor_mounts :: (map: *MapState, frame: Frame) -> ?[2]Point {
 }
 
 private editor_other_screen :: (primary: Frame, clock: f32) -> ?PhoneImage {
-    spec := g_projection.other_display(*g_device) ?? return null;
-    pr := context.allocator.make(PhoneProjection.make(*g_device, spec, g_editor_layout.stage));
-    frame := pr.screen;
+    spec := g_projection.other_display(*g_presented) ?? return null;
+    pr := context.allocator.make(PhoneProjection.make(*g_presented, spec, g_editor_layout.stage));
+    frame := pr.layout;
     surface := g_glass.surface(pr);
     rt := surface.begin(g_renderer.gpu, frame.size) ?? return null;
-    image := PhoneImage{ projection = pr, texture = rt };
+    image := PhoneImage{ projection = pr, texture = rt, fade = surface.fade };
     hinge : ?*HingeState = if g_hinge.is_active() then *g_hinge else null;
     view := if g_session.in_menu {
         map := editor_other_map(g_map_state, primary, frame, spec.safe, spec.fold);
@@ -4657,7 +4661,7 @@ private emit_g3_layout_dump :: (root_frame: Frame, dpi: f32) {
 private frame_moves_fast :: () -> bool {
     // A metronome flash at the idle pace starts up to a frame late.
     if g_rhythm_metronome return true;
-    if g_editor.active and (g_device.moving() or g_editor.sliding()) return true;
+    if g_editor.active and (g_device.moving() or g_transition.moving() or g_editor.sliding()) return true;
     if g_trans_dir != .idle or g_back.is_active() return true;
     if g_hinge.is_moving() or g_hud_flock.in_flight() return true;
     if g_session.in_menu return g_map_state.moves_fast();
@@ -4875,17 +4879,21 @@ private frame :: () {
     if g_editor.active {
         offset := g_editor.dial as i64 - g_editor.first() as i64;
         g_editor.first_row = offset / g_editor_layout.rows * g_editor_layout.rows;
-        if g_renderer.gpu != null {
+        if gpu := g_renderer.gpu {
             g_device.tick(g_delta_time);
-            display := g_device.display();
-            g_projection = PhoneProjection.make(*g_device, display, g_editor_layout.stage);
-            root_frame = g_projection.screen;
+            g_presented = g_transition.advance(*g_device, g_delta_time, g_reduce_motion);
+            g_glass.inner.transition(gpu, *g_transition);
+            g_glass.cover.transition(gpu, *g_transition);
+            display := g_presented.display();
+            g_projection = PhoneProjection.make(*g_presented, display, g_editor_layout.stage);
+            root_frame = g_projection.layout;
             g_editor_layout.preview = root_frame;
             g_fold = display.fold;
             g_safe_insets = display.safe;
             g_board_plate.frame_dpi = 2.0;
         } else {
             g_device.inspecting = false;
+            g_presented = g_device;
             root_frame = g_editor_layout.preview;
             g_fold = .{};
         }
@@ -4982,7 +4990,7 @@ private frame :: () {
     emit_hinge_hw := !g_capture and g_hinge_target_t == null;
     hw_haptics_ticked := false;
     if g_editor.active {
-        sample := g_device.hinge();
+        sample := g_presented.hinge();
         g_hinge.update(sample.status, sample.angle, g_delta_time, g_reduce_motion);
         g_hinge_audio.step(g_delta_time, g_hinge.theta, g_hinge.omega, g_hinge.energy,
             g_hinge.status, hinge_sfx_on, true, g_reduce_motion, false);
@@ -5047,7 +5055,7 @@ private frame :: () {
     if !pinned {
         gyro_tick(g_delta_time);
     }
-    motion_s := if g_editor.active then g_device.motion() else gyro_sample(g_reduce_motion);
+    motion_s := if g_editor.active then g_presented.motion() else gyro_sample(g_reduce_motion);
     if !g_editor.active and !gyro_ios_using_motion_body() {
         cur_ori := gyro_current_orient();
         is_book := fold_is_book_inner(g_fold, g_viewport_w, g_viewport_h);
@@ -6069,7 +6077,7 @@ private frame :: () {
         if !pinned {
             g_map_state.tick(g_delta_time, root_frame, clock, g_safe_insets, g_fold, g_reduce_motion, g_session);
             if g_editor.active and g_session.in_menu {
-                g_sky_return = editor_sky_scroll(g_map_state, root_frame, *g_device, g_sky_return);
+                g_sky_return = editor_sky_scroll(g_map_state, root_frame, *g_presented, g_sky_return);
             }
             if g_session.in_menu {
                 if g_map_state.consume_silence_strings() and !g_capture {
@@ -6508,7 +6516,7 @@ private frame :: () {
             other = editor_other_screen(root_frame, clock);
             tree = EditorView{
                 editor = *g_editor, layout_spec = g_editor_layout, device = *g_device,
-                projection = *g_projection, other = other,
+                projection = *g_projection, other = other, presented = *g_presented, fade = surface.fade,
                 mounts = if g_session.in_menu then editor_mounts(g_map_state, root_frame) else null,
                 texture = texture, assets = g_assets,
                 ground = g_map_state.stage_grounds.ground[g_editor.map_stage()],
@@ -6549,11 +6557,11 @@ private frame :: () {
     g_sprite_cells.bake(g_renderer);
     if g_editor.active and g_renderer.gpu != null {
         if image := other {
-            if !g_glass.render(g_renderer, *g_device, image.projection, g_reduce_motion, CLEAR_COLOR) {
+            if !g_glass.render(g_renderer, *g_presented, image.projection, g_reduce_motion, CLEAR_COLOR) {
                 g_editor.message = "Second display failed";
             }
         }
-        if !g_glass.render(g_renderer, *g_device, *g_projection, g_reduce_motion, CLEAR_COLOR) {
+        if !g_glass.render(g_renderer, *g_presented, *g_projection, g_reduce_motion, CLEAR_COLOR) {
             g_editor.message = "Device preview failed";
         }
     }
@@ -8578,6 +8586,8 @@ private shutdown_globals :: () {
     g_editor.deinit();
     g_editor = .{};
     g_device = .{};
+    g_presented = .{};
+    g_transition = .{};
     g_sky_return = null;
     g_peel = .{};
     g_player = null;

@@ -335,6 +335,66 @@ inline if @host.os == .macos {
     }
 }
 
+@test("the glass turns with the housing across the landscape layout change") {
+    stage := Frame.make(0.0, 0.0, 720.0, 800.0);
+    d := Device{};
+    change := DeviceTransition{};
+    _ = change.advance(*d, 0.0, false);
+    d.orient(.landscape_top_left);
+    first := change.advance(*d, 0.14499, false);
+    before := PhoneProjection.make(*first, first.display(), stage);
+    corner := before.project(before.planes[0], .{ x = before.body.maxX() });
+    next := change.advance(*d, 0.00002, false);
+    after := PhoneProjection.make(*next, next.display(), stage);
+    try test.expect(change.swap and change.turns == 1 and change.outgoing > 0.99);
+    try test.expect(corner.distance(after.project(after.planes[0], .{})) < 0.2);
+    mid := change.advance(*d, 0.07499, false);
+    top := mid.pose().rotate(.{ y = 1.0 });
+    try test.expect(top.x < -0.7 and top.y > 0.7);
+    done := change.advance(*d, 0.23, false);
+    try test.expect(!change.moving() and done.attitude == d.attitude);
+}
+
+@test("a closed Duo opens before it changes shape and the Fold returns to the selected angle") {
+    d := Device{ model = .duo, angle = 0.0 };
+    change := DeviceTransition{};
+    _ = change.advance(*d, 0.0, false);
+    d.select_model(.fold);
+    opening := change.advance(*d, 0.12, false);
+    try test.expect(opening.model == .duo and opening.angle > 0.0 and opening.angle < 180.0);
+    flat := change.advance(*d, 0.34, false);
+    try test.expect(flat.model == .fold and flat.angle == 180.0 and !flat.display().fold.is_cover);
+    closing := change.advance(*d, 0.42, false);
+    try test.expect(closing.angle < 180.0 and closing.angle > 0.0 and d.angle == 0.0);
+    closed := change.advance(*d, 0.13, false);
+    try test.expect(closed.display().fold.is_cover and !change.moving());
+}
+
+@test("the MacBook grows from the phone and picking follows the changing glass") {
+    d := Device{};
+    change := DeviceTransition{};
+    _ = change.advance(*d, 0.0, false);
+    d.select_model(.macbook);
+    mid := change.advance(*d, 0.30, false);
+    pr := PhoneProjection.make(*mid, mid.display(), Frame.make(0.0, 0.0, 900.0, 800.0));
+    try test.expect(pr.body.size.width > 402.0 and pr.body.size.width < MAC_WIDTH);
+    try test.expect(pr.deck_amount > 0.0 and pr.deck_amount < 1.0);
+    deck := try test.expectNonNull(pr.keyboard);
+    lid := pr.planes[0];
+    try test.expectEqual(lid.world(lid.pivot, 0.0), deck.world(deck.pivot, 0.0));
+    hit := try test.expectNonNull(pr.pick(pr.project(lid, .{ x = pr.body.midX(), y = pr.body.midY() })));
+    try test.expect(hit.distance(.{ x = MAC_WIDTH * 0.5, y = MAC_HEIGHT * 0.5 }) < 0.01);
+    d.select_model(.se);
+    _ = change.advance(*d, 0.02, false);
+    d.select_model(.ipad);
+    for i in 0..60 { _ = change.advance(*d, 0.02, false); }
+    try test.expect(!change.moving() and change.source?!.model == .ipad);
+    d.orient(.landscape_top_right);
+    _ = change.advance(*d, 0.13, false);
+    settled := change.advance(*d, 0.01, true);
+    try test.expect(!change.moving() and change.outgoing == 0.0 and settled.attitude == d.attitude);
+}
+
 @test("a trackpad pinch holds the picked map point and stops when the pointer leaves the glass") {
     d := Device{ elevation = 65.0 };
     spec := d.display();
@@ -1010,17 +1070,17 @@ inline if @host.os == .macos {
     private render_duo_map :: (host: *MetalOffscreen, targets: *PhoneTargets, d: *Device, pr: *PhoneProjection,
         spec: DisplayOverride, map: *MapState, sess: *Session, assets: *BoardAssets) -> (PhoneImage, !test.TestError) {
         texture := targets.surface(pr);
-        rt := try test.expectNonNull(texture.begin(host.gpu as GPU, pr.screen.size));
+        rt := try test.expectNonNull(texture.begin(host.gpu as GPU, pr.layout.size));
         glass := RenderContext.init(*texture.tree);
-        view := build_menu(sess, map, assets, spec.safe, pr.screen, 1.0, false, null, null, spec.fold);
-        view.layout(pr.screen);
-        view.render(*glass, pr.screen);
+        view := build_menu(sess, map, assets, spec.safe, pr.layout, 1.0, false, null, null, spec.fold);
+        view.layout(pr.layout);
+        view.render(*glass, pr.layout);
         try test.expect(targets.render(*host.renderer, d, pr, false, .{}));
         PhoneImage{ projection = pr, texture = rt }
     }
 }
 
-private StagePreview :: enum { sky; wide; laptop; inset; }
+private StagePreview :: enum { sky; wide; laptop; inset; morph; turn; }
 
 private editor_stage_snapshot :: (preview: StagePreview, path: string) -> !test.TestError {
     inline if @host.os == .macos {
@@ -1045,13 +1105,29 @@ private editor_stage_snapshot :: (preview: StagePreview, path: string) -> !test.
             scene.stage_grounds.loaded(stage, load_stage_ground(stage, gpu));
             sess := Session{ preview = true };
             for i in 0..LEVEL_COUNT { sess.save.stars[i] = 3; }
-            e := Editor{ active = true, tucked = preview == .wide };
+            e := Editor{ active = true, tucked = preview == .wide or preview == .morph or preview == .turn };
             e.advance_panel(0.0, true);
             defer e.deinit();
             frame := Frame.make(0.0, 0.0, 800.0, 600.0);
             lay := EditorLayout.make(frame, .{}, *e);
             d := Device{ model = .duo, angle = 146.0 };
-            if preview == .wide {
+            targets := PhoneTargets{};
+            defer targets.release(gpu);
+            if preview == .morph or preview == .turn {
+                if preview == .morph { d.select_model(.iphone); }
+                start := d.display();
+                initial := PhoneProjection.make(*d, start, lay.stage);
+                editor_focus(*e, *scene, initial.layout, start.safe, *sess, start.fold);
+                scene.globes.reset(initial.layout);
+                _ = try render_duo_map(host, *targets, *d, *initial, start, *scene, *sess, *assets);
+                change := DeviceTransition{};
+                _ = change.advance(*d, 0.0, false);
+                if preview == .morph { d.select_model(.macbook); }
+                else { d.orient(.landscape_top_left); }
+                d = change.advance(*d, if preview == .morph then 0.309 else 0.171, false);
+                targets.inner.transition(gpu, *change);
+                try test.expect(targets.inner.fade != null);
+            } else if preview == .wide {
                 d.orient(.landscape_top_left);
             } else if preview == .sky {
                 panel := DevicePanel{ box = lay.controls, foldable = true };
@@ -1070,38 +1146,36 @@ private editor_stage_snapshot :: (preview: StagePreview, path: string) -> !test.
             }
             spec := d.display();
             pr := PhoneProjection.make(*d, spec, lay.stage);
-            editor_focus(*e, *scene, pr.screen, spec.safe, *sess, spec.fold);
+            editor_focus(*e, *scene, pr.layout, spec.safe, *sess, spec.fold);
             scene.pan.x = 0.0;
             map_start : ?Point = null;
             if preview == .wide {
                 dt := 1.0 as f32 / 60.0;
-                for i in 0..10 { scene.tick(dt, pr.screen, 0.0, spec.safe, spec.fold, false, *sess); }
+                for i in 0..10 { scene.tick(dt, pr.layout, 0.0, spec.safe, spec.fold, false, *sess); }
                 scene.pan.x = 0.0;
                 scene.pan.vel = 0.0;
                 map_start = scene.scroll();
                 d.night = true;
                 d.reveal = 1.0;
-                home := editor_sky_scroll(*scene, pr.screen, *d, null);
-                scene.tick(dt, pr.screen, dt, spec.safe, spec.fold, false, *sess);
+                home := editor_sky_scroll(*scene, pr.layout, *d, null);
+                scene.tick(dt, pr.layout, dt, spec.safe, spec.fold, false, *sess);
                 d.night = false;
                 d.reveal = 0.0;
-                try test.expect(editor_sky_scroll(*scene, pr.screen, *d, home) == null);
-                scene.tick(dt, pr.screen, dt * 2.0, spec.safe, spec.fold, false, *sess);
+                try test.expect(editor_sky_scroll(*scene, pr.layout, *d, home) == null);
+                scene.tick(dt, pr.layout, dt * 2.0, spec.safe, spec.fold, false, *sess);
             }
             if preview == .sky { scene.scroll_y = -d.pull; }
-            scene.globes.reset(pr.screen);
+            scene.globes.reset(pr.layout);
             for i in 0..90 {
                 scene.persp.tick(0.03, spec.width, spec.height, d.motion(), false);
                 scene.globes.set_dark_space(d.reveal, 0.03, false, false);
                 _ = scene.globes.step_fixed(d.motion(), false);
             }
-            targets := PhoneTargets{};
-            defer targets.release(gpu);
             phone := try render_duo_map(host, *targets, *d, *pr, spec, *scene, *sess, *assets);
             tree := RenderTree.init();
             defer tree.deinit();
             rc := RenderContext.init(*tree);
-            view := EditorView{ device = *d, editor = *e, projection = *pr, texture = phone.texture,
+            view := EditorView{ device = *d, editor = *e, projection = *pr, texture = phone.texture, fade = targets.inner.fade,
                 mounts = .[ scene.globes.globes[0].anchor, scene.globes.globes[1].anchor ], layout_spec = lay, assets = *assets };
             view.render(*rc, frame);
             surface.render(*tree);
@@ -1110,6 +1184,14 @@ private editor_stage_snapshot :: (preview: StagePreview, path: string) -> !test.
             if start := map_start { try test.expect(scene.scroll().distance(start) < 0.01); }
         }
     }
+}
+
+@test("the keyboard extends beneath the changing glass during a device switch") {
+    try editor_stage_snapshot(.morph, "../goldens/editor_morph.png");
+}
+
+@test("the Duo turns both leaves with the game visible during rotation") {
+    try editor_stage_snapshot(.turn, "../goldens/editor_turn.png");
 }
 
 @test("the tilted night sky fades the floor shadow and highlights the hinge slider") {

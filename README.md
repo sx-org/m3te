@@ -51,7 +51,7 @@ Press **Tab** on the world map to open the editor during play.
 
 ### Device preview
 
-Use the default macOS Metal renderer for the 3D preview. In **Device**, move the pointer over a model to see its full name and screen size in points. Click the model to switch the live preview. Drag outside the screen to change the view. Drag a globe to test its cord. Switch to **Design** to move objects on the glass. The device settings apply to both the map and the board. OpenGL supports the flat design view.
+Use the default macOS Metal renderer for the 3D preview. In **Device**, move the pointer over a model to see its full name and screen size in points. Click a model to reshape the device around the live game. Select an orientation to turn the frame and screen together. With Reduce Motion on, both changes take effect immediately. Drag outside the screen to change the view. Drag a globe to test its cord. Switch to **Design** to move objects on the glass. The device settings apply to both the map and the board. OpenGL supports the flat design view.
 
 Press **Space** or click the panel icon beside the screen size to hide or show the controls. The game keeps running. The wide preview keeps a slider below the device when there is room. It adjusts the hinge on a foldable, the lid on a laptop or the elevation on other devices. In **Device** or with the panel hidden, use **Left** and **Right** for 1° steps. Hold **Shift** for 10° steps.
 

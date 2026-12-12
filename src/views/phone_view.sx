@@ -96,26 +96,70 @@ fragment float4 fmain(Vertex v [[stage_in]], array<texture2d<float>, 8> levels [
 }
 MSL;
 
+GlassFade :: struct {
+    texture: RenderTargetHandle;
+    turns: i64;
+    opacity: f32;
+
+    uv :: (self: GlassFade, p: Point) -> Point => match self.turns {
+        case 1: .{ x = 1.0 - p.y, y = p.x };
+        case 2: .{ x = 1.0 - p.x, y = 1.0 - p.y };
+        case 3: .{ x = p.y, y = 1.0 - p.x };
+        else: p;
+    };
+}
+
 PhoneTexture :: struct {
     target: ?RenderTargetHandle = null;
     levels: [8]?RenderTargetHandle = @default;
     size: Size = .{};
     tree: RenderTree = RenderTree.init();
+    fade: ?GlassFade = null;
+    visible: bool = false;
+
+    transition :: (self: *PhoneTexture, gpu: GPU, change: *DeviceTransition) {
+        if old := self.fade {
+            if change.outgoing == 0.0 or change.swap {
+                gpu.destroyRenderTarget(old.texture);
+                self.fade = null;
+            } else {
+                old.opacity = change.outgoing;
+                self.fade = old;
+            }
+        }
+        if change.swap and self.visible {
+            if texture := self.target {
+                self.fade = GlassFade{ texture = texture, turns = change.turns, opacity = change.outgoing };
+                self.target = null;
+            }
+        }
+        self.visible = false;
+    }
 
     begin :: (self: *PhoneTexture, backend: ?GPU, size: Size) -> ?RenderTargetHandle {
         gpu := backend ?? return null;
         self.tree.clear();
         if self.size.width != size.width or self.size.height != size.height {
-            self.release(gpu);
+            self.release_buffers(gpu);
             self.size = size;
         }
         if self.target == null {
             self.target = gpu.createRenderTarget((size.width * 2.0) as i32, (size.height * 2.0) as i32, .rgba8, .none);
         }
+        self.visible = true;
         self.target
     }
 
     release :: (self: *PhoneTexture, backend: ?GPU) {
+        self.release_buffers(backend);
+        if gpu := backend {
+            if old := self.fade { gpu.destroyRenderTarget(old.texture); }
+        }
+        self.fade = null;
+        self.visible = false;
+    }
+
+    release_buffers :: (self: *PhoneTexture, backend: ?GPU) {
         self.tree.deinit();
         gpu := backend ?? return;
         if t := self.target { gpu.destroyRenderTarget(t); self.target = null; }
@@ -209,6 +253,7 @@ PhoneImage :: struct {
     projection: *PhoneProjection;
     texture: RenderTargetHandle;
     mounts: ?[2]Point = null;
+    fade: ?GlassFade = null;
 }
 
 private GLASS :: Color{ r = 9, g = 12, b = 17, a = 255 };
@@ -258,7 +303,7 @@ private glass_point :: (pr: *PhoneProjection, b: Frame, u: f32, v: f32) -> Point
     Point{ x = x, y = y }
 }
 
-private glass :: (rc: *RenderContext, pr: *PhoneProjection, pl: PhonePlane, texture: RenderTargetHandle) {
+private glass :: (rc: *RenderContext, pr: *PhoneProjection, pl: PhonePlane, texture: RenderTargetHandle, fade: ?GlassFade = null) {
     for j in 0..36 {
         for i in 0..12 {
             pts : [4]Point = @default;
@@ -269,6 +314,9 @@ private glass :: (rc: *RenderContext, pr: *PhoneProjection, pl: PhonePlane, text
                 pt := glass_point(pr, pl.bounds, u, v);
                 pts[k] = pr.project(pl, pt);
                 uv[k] = Point{ x = pt.x / pr.screen.size.width, y = pt.y / pr.screen.size.height };
+            }
+            if old := fade {
+                for k in 0..4 { uv[k] = old.uv(uv[k]); }
             }
             rc.addRenderTargetQuad(pts, texture, uv);
         }
@@ -371,6 +419,9 @@ private draw_back :: (rc: *RenderContext, pr: *PhoneProjection, pl: PhonePlane, 
         ],
     };
     contour(rc, pr, pl, shell.expand(-3.0), r - 3.0, z, graphite, GLASS, true);
+    prev := rc.opacity;
+    rc.pushOpacity(pr.detail);
+    defer rc.popOpacity(prev);
     if d.model == .macbook { return; }
     if d.model == .ipad {
         c := d.hardware_point(pr.body.size, .{ x = math.min(pr.body.size.width, pr.body.size.height) - 18.0, y = 18.0 });
@@ -463,7 +514,12 @@ private draw_keyboard :: (rc: *RenderContext, pr: *PhoneProjection, deck: PhoneP
 
 draw_phone :: (rc: *RenderContext, d: *Device, primary: PhoneImage, other: ?PhoneImage) {
     pr := primary.projection;
-    if deck := pr.keyboard { draw_keyboard(rc, pr, deck); }
+    if deck := pr.keyboard {
+        prev := rc.opacity;
+        rc.pushOpacity(math.min(1.0 as f32, pr.deck_amount * 5.0));
+        draw_keyboard(rc, pr, deck);
+        rc.popOpacity(prev);
+    }
     if pr.count == 2 { draw_spine(rc, pr); }
     for i in 0..pr.count {
         pl := pr.planes[i];
@@ -473,7 +529,7 @@ draw_phone :: (rc: *RenderContext, d: *Device, primary: PhoneImage, other: ?Phon
         right := if b.maxX() == pr.body.maxX() then b.maxX() + pr.border.x else b.maxX();
         bottom := if b.maxY() == pr.body.maxY() then b.maxY() + pr.chin else b.maxY();
         shell := Frame.make(x, y, right - x, bottom - y);
-        r := if d.model == .se then 52.0 as f32 else if d.model == .duo then 37.0 + pr.border.x else pr.radius + 12.0;
+        r := pr.shell_radius;
         front := pl.faces_viewer(pr.focal);
         for j in 0..13 {
             t := j as f32 / 12.0;
@@ -492,10 +548,24 @@ draw_phone :: (rc: *RenderContext, d: *Device, primary: PhoneImage, other: ?Phon
             pl = image.projection.cover ?? continue;
             b = pl.bounds;
         }
-        glass(rc, image.projection, pl, image.texture);
-        hardware(rc, image.projection, pl, d);
+        display := image.projection;
+        glass(rc, display, pl, image.texture);
+        prev := rc.opacity;
+        if old := image.fade {
+            rc.pushOpacity(old.opacity);
+            glass(rc, display, pl, old.texture, old);
+            rc.popOpacity(prev);
+        }
+        rc.pushOpacity(pr.detail);
+        hardware(rc, display, pl, d);
+        rc.popOpacity(prev);
         if pins := image.mounts {
-            for pin in pins {
+            if old := image.fade { rc.pushOpacity(1.0 - old.opacity); }
+            defer rc.popOpacity(prev);
+            for anchor in pins {
+                pin := anchor;
+                pin.x *= display.screen.size.width / display.layout.size.width;
+                pin.y *= display.screen.size.height / display.layout.size.height;
                 if !b.contains(pin) continue;
                 contour(rc, pr, pl, Frame.make(pin.x - 10.0, -11.0, 20.0, 14.0), 5.0, 0.0, material(), GLASS);
                 contour(rc, pr, pl, Frame.make(pin.x - 6.0, -8.0, 12.0, 12.0), 6.0, 0.0, GOLD, GLASS);
@@ -561,8 +631,8 @@ private cast_shadow :: (rc: *RenderContext, camera: math.Quat, pr: *PhoneProject
     lift := math.max(0.0 as f32, v.y + pr.height_above_floor);
     floor := math.Vec3{ x = v.x + lift * 0.17, y = -pr.height_above_floor, z = v.z - lift * 0.22 };
     // Project the two axes along the light. The penumbra grows with distance from the floor.
-    across := world.rotate(pl.across).scale(b.size.width * 0.5);
-    down := world.rotate(pl.down).scale(b.size.height * 0.5);
+    across := world.rotate(pl.across).scale(b.size.width * pl.scale * 0.5);
+    down := world.rotate(pl.down).scale(b.size.height * pl.scale * 0.5);
     u := Point{ x = across.x + 0.17 * across.y, y = across.z - 0.22 * across.y };
     w := Point{ x = down.x + 0.17 * down.y, y = down.z - 0.22 * down.y };
     blur := 0.40 * lift + 0.03 * pr.height_above_floor;
@@ -652,8 +722,22 @@ draw_ground :: (rc: *RenderContext, box: Frame, d: *Device, pr: *PhoneProjection
     prev := rc.opacity;
     rc.pushOpacity(1.0 - d.reveal);
     if deck := pr.keyboard {
+        full := rc.opacity;
+        rc.pushOpacity(pr.deck_amount);
         cast_shadow(rc, camera, pr, deck);
-    } else {
+        rc.popOpacity(full);
+    }
+    if pr.deck_amount < 1.0 {
+        rc.pushOpacity(1.0 - pr.deck_amount);
+        if pr.count == 2 and pr.detail < 1.0 {
+            full := rc.opacity;
+            body := pr.planes[0];
+            body.bounds = pr.body;
+            rc.pushOpacity(1.0 - pr.detail);
+            cast_shadow(rc, camera, pr, body);
+            rc.popOpacity(full);
+            rc.pushOpacity(pr.detail);
+        }
         for i in 0..pr.count { cast_shadow(rc, camera, pr, pr.planes[i]); }
     }
     rc.popOpacity(prev);

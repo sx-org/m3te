@@ -53,6 +53,8 @@ Use the default macOS Metal renderer for the 3D preview. **Device** shows the li
 
 - Choose **iPhone Duo**, **iPhone 17**, **iPhone 8 / SE**, **Galaxy Fold** or **Pixel 8**. These profiles simulate logical screen sizes and insets. The 8 and SE share a 375 × 667 screen.
 - Select an orientation. Use **Auto rotate** to lock or unlock it. On a foldable, select **Closed** or **Open** for a fixed position. Select **Closing** or **Opening** to run the movement, or drag **Hinge** to set an angle.
+- On a foldable, **Auto** shows the cover when you close the phone or turn the outer screen toward you. Select **Cover screen** to use the outside display at the current hinge angle. Select **Inner screen** to return to the inside. The caption identifies the active screen and its size.
+- Select **World** to keep the camera fixed. The horizon, floor grid and shadow show the phone's position. **Follow** moves the camera to keep the game visible as you adjust **Elevation**. The dial shows the tilt of the screen relative to the floor. The white dot marks the top edge.
 - Set **Gyroscope** in radians per second. The phone keeps turning until you select **Zero**. Set **Gravity** to change the direction of gravity in the phone's axes, or **Acceleration** to apply linear acceleration in g. **Reset pose** stops motion and restores upright portrait.
 - On the map, select **Night sky** to move above Home and tilt past flat. Adjust **Elevation** and **Pull** separately to see how tilt and overscroll reveal the stars. Select **Return to map** to go back to your previous position.
 

@@ -5,6 +5,7 @@
 @import "src/platform/hinge.sx";
 @import "src/platform/gyro.sx";
 
+DisplayFace :: enum { auto; inner; cover; }
 PhoneModel :: enum { duo; iphone; se; fold; pixel; }
 PHONE_NAMES : [5]string : .[ "iPhone Duo", "iPhone 17", "iPhone 8 / SE", "Galaxy Fold", "Pixel 8" ];
 PHONE_ORIENTS : [4]ScreenOrient : .[ .portrait, .landscape_top_left, .landscape_top_right, .portrait_upside_down ];
@@ -33,6 +34,9 @@ DevicePointer :: struct {
 
 Device :: struct {
     model: PhoneModel = .iphone;
+    face: DisplayFace = .auto;
+    follow: bool = true;
+    camera_blend: f32 = 1.0;
     orientation: ScreenOrient = .portrait;
     automatic: bool = true;
     angle: f32 = 180.0;
@@ -67,16 +71,61 @@ Device :: struct {
         HingeSample{ angle = a, status = hinge_status_from_angle(a) }
     }
 
+    tracking :: (self: *Device) -> f32 => self.camera_blend * self.camera_blend * (3.0 - 2.0 * self.camera_blend);
+
+    camera_pitch :: (self: *Device) -> f32 => 0.14 - self.pitch() * 0.78 * self.tracking();
+
+    camera :: (self: *Device) -> math.Quat =>
+        math.Quat.fromAxisAngle(.{ x = 1.0 }, self.camera_pitch())
+            .mul(math.Quat.fromAxisAngle(.{ y = 1.0 }, -0.32));
+
+    screen_pose :: (self: *Device) -> math.Quat =>
+        self.pose().mul(turn_z(-orientation_angle(self.orientation)));
+
+    top_elevation :: (self: *Device) -> f32 {
+        up := self.screen_pose().rotate(.{ y = 1.0 });
+        math.atan2(up.y, math.hypot(up.x, up.z))
+    }
+
+    cover_orientation :: (self: *Device) -> ScreenOrient {
+        if self.model != .duo or self.face == .cover or self.hinge().status == .closed return self.orientation;
+        // The Duo's upright inner display has a horizontal hinge.
+        match self.orientation {
+            case .portrait: .landscape_top_left;
+            case .landscape_top_left: .portrait_upside_down;
+            case .portrait_upside_down: .landscape_top_right;
+            case .landscape_top_right: .portrait;
+        }
+    }
+
+    first_has_cover :: (self: *Device) -> bool {
+        o := self.cover_orientation();
+        o == .portrait or o == .landscape_top_left
+    }
+
+    cover_active :: (self: *Device) -> bool {
+        if !self.foldable() return false;
+        if self.hinge().status == .closed or self.face == .cover return true;
+        if self.face == .inner return false;
+        q := self.camera().mul(self.screen_pose());
+        o := self.cover_orientation();
+        axis := if o == .portrait or o == .portrait_upside_down then math.Vec3{ y = 1.0 } else math.Vec3{ x = 1.0 };
+        a := (HINGE_PI - self.hinge().angle) * (if self.first_has_cover() then 0.5 as f32 else -0.5 as f32);
+        q.mul(math.Quat.fromAxisAngle(axis, a)).rotate(.{ z = 1.0 }).z < 0.0
+    }
+
     display :: (self: *Device) -> DisplayOverride {
-        side := self.orientation == .landscape_top_left or self.orientation == .landscape_top_right;
-        if self.foldable() and self.hinge().status != .closed {
+        cover := self.cover_active();
+        orient := if cover then self.cover_orientation() else self.orientation;
+        side := orient == .landscape_top_left or orient == .landscape_top_right;
+        if self.foldable() and !cover {
             spec := if self.model == .duo {
                 if side then "duo_inner_landscape" else "duo_inner_portrait"
             } else {
                 if side then "fold_inner_landscape" else "fold_inner_portrait"
             };
             inner := parse_display_override(spec) ?? @panic("Missing inner display");
-            if self.model == .duo and self.orientation == .landscape_top_left {
+            if self.model == .duo and orient == .landscape_top_left {
                 inner.safe.left = inner.safe.right;
                 inner.safe.right = 0.0;
             }
@@ -94,7 +143,7 @@ Device :: struct {
             d.width = d.height;
             d.height = w;
             if self.model == .duo {
-                left := self.orientation == .landscape_top_left;
+                left := orient == .landscape_top_left;
                 d.safe = .{ top = if left then 84.0 else 0.0, bottom = if left then 21.0 else 84.0 };
                 d.fold.cover_cluster = Frame.make(if left then 0.0 else d.width - 174.0,
                     if left then 0.0 else d.height - 84.0, 174.0, 84.0);
@@ -102,7 +151,7 @@ Device :: struct {
                 inset := if self.model == .se then 0.0 as f32 else d.safe.top;
                 d.safe = .{ left = inset, right = inset, bottom = if self.model == .se then 0.0 else 21.0 };
             }
-        } else if self.orientation == .portrait_upside_down and self.model == .duo {
+        } else if orient == .portrait_upside_down and self.model == .duo {
             d.safe = .{ left = 84.0, bottom = 34.0 };
             d.fold.cover_cluster = Frame.make(0.0, d.height - 174.0, 84.0, 174.0);
         }
@@ -138,6 +187,7 @@ Device :: struct {
     }
 
     tick :: (self: *Device, dt: f32) {
+        self.camera_blend = math.clamp(self.camera_blend + dt * (if self.follow then 2.8 as f32 else -2.8 as f32), 0.0, 1.0);
         if goal := self.pitch_target {
             self.elevation = math.lerp(self.elevation, goal, 1.0 - math.exp(-dt * 4.6));
             if math.abs(goal - self.elevation) < 0.1 { self.elevation = goal; self.pitch_target = null; }
@@ -148,6 +198,7 @@ Device :: struct {
             self.angle += math.clamp(goal - self.angle, -step, step);
             if self.angle == goal { self.sweep = null; }
         }
+        if self.face == .inner and self.hinge().status == .closed and self.sweep != 180.0 { self.face = .auto; }
         omega := math.Vec3{ x = self.sensors[0], y = self.sensors[1], z = self.sensors[2] };
         speed := omega.length();
         if speed > 0.0 {
@@ -176,16 +227,35 @@ PhonePlane :: struct {
     down: math.Vec3;
     normal: math.Vec3;
     bounds: Frame;
+    pivot: Point;
+    offset: math.Vec3 = .{};
+    has_cover: bool = false;
 
     world :: (self: PhonePlane, p: Point, depth: f32) -> math.Vec3 =>
-        self.across.scale(p.x).add(self.down.scale(p.y)).add(self.normal.scale(depth));
+        self.offset.add(self.across.scale(p.x - self.pivot.x)).add(self.down.scale(p.y - self.pivot.y)).add(self.normal.scale(depth));
+
+    center_depth :: (self: PhonePlane) -> f32 =>
+        self.world(.{ x = self.bounds.midX(), y = self.bounds.midY() }, 0.0).z;
+
+    intersection :: (self: PhonePlane, dir: math.Vec3, eye: math.Vec3) -> ?Point {
+        dot := dir.dot(self.normal);
+        if math.abs(dot) < 0.00001 return null;
+        origin := eye.sub(self.offset);
+        v := dir.scale(-origin.dot(self.normal) / dot).add(origin);
+        p := Point{ x = v.dot(self.across) + self.pivot.x, y = v.dot(self.down) + self.pivot.y };
+        if !self.bounds.contains(p) return null;
+        p
+    }
 }
 
 PhoneProjection :: struct {
     screen: Frame;
+    body: Frame;
+    cover: ?PhonePlane = null;
     center: Point;
     scale: f32;
     focal: f32;
+    height_above_floor: f32;
     planes: [2]PhonePlane;
     count: i64;
     border: Point;
@@ -193,14 +263,20 @@ PhoneProjection :: struct {
     thickness: f32;
 
     make :: (device: *Device, d: DisplayOverride, stage: Frame) -> PhoneProjection {
-        w := d.width;
-        h := d.height;
-        screen := Frame.make(0.0, 0.0, w, h);
-        vertical := d.fold.orientation == .vertical;
-        count := if d.fold.orientation == .none then 1 as i64 else 2 as i64;
-        q := math.Quat.fromAxisAngle(.{ y = 1.0 }, -0.32).mul(math.Quat.fromAxisAngle(.{ x = 1.0 }, 0.21))
-            .mul(math.Quat.fromAxisAngle(.{ x = 1.0 }, -device.pitch() * 0.78))
-            .mul(device.pose()).mul(turn_z(-orientation_angle(device.orientation)));
+        screen := Frame.make(0.0, 0.0, d.width, d.height);
+        exterior := d.fold.is_cover and device.hinge().status != .closed;
+        vertical := if exterior then d.width < d.height else d.fold.orientation == .vertical;
+        w := if exterior and vertical then 2.0 * (d.width + 10.0) else d.width;
+        h := if exterior and !vertical then 2.0 * (d.height + 10.0) else d.height;
+        body := Frame.make(0.0, 0.0, w, h);
+        count := if exterior or d.fold.orientation != .none then 2 as i64 else 1 as i64;
+        q := device.camera().mul(device.screen_pose());
+        axis := if vertical then math.Vec3{ y = 1.0 } else math.Vec3{ x = 1.0 };
+        bend := (HINGE_PI - device.hinge().angle) * 0.5;
+        if exterior and device.face == .cover {
+            tilt := if device.first_has_cover() then bend else -bend;
+            q = q.mul(math.Quat.fromAxisAngle(axis, HINGE_PI - tilt * 0.85));
+        }
         border := Point{ x = 12.0, y = 12.0 };
         if device.model == .se {
             if w > h { border.x = 78.0; } else { border.y = 78.0; }
@@ -213,57 +289,78 @@ PhoneProjection :: struct {
             case .pixel: 39.0 as f32;
         };
         f := math.max(w, h) * 2.9;
-        self := PhoneProjection{ screen = screen, center = .{}, scale = 1.0, focal = f,
+        self := PhoneProjection{ screen = screen, body = body, center = .{}, scale = 1.0, focal = f,
             planes = @default, count = count, border = border, radius = radius,
-            thickness = if d.fold.is_cover then 44.0 else if count == 2 then 18.0 else 28.0 };
-        extent := Point{};
+            height_above_floor = math.hypot(w + 2.0 * border.x, h + 2.0 * border.y) * 0.52,
+            thickness = if count == 2 then 18.0 else if d.fold.is_cover then 44.0 else 28.0 };
+        lo := Point{};
+        hi := Point{};
         for i in 0..count {
-            a := if count == 1 then 0.0 as f32 else (HINGE_PI - device.hinge().angle) * (if i == 0 then 0.5 as f32 else -0.5 as f32);
-            panel := q.mul(math.Quat.fromAxisAngle(if vertical then math.Vec3{ y = 1.0 } else math.Vec3{ x = 1.0 }, a));
-            b := if count == 1 then screen else if vertical then Frame.make(w * 0.5 * i as f32, 0.0, w * 0.5, h)
+            a := if count == 1 then 0.0 as f32 else if i == 0 then bend else -bend;
+            panel := q.mul(math.Quat.fromAxisAngle(axis, a));
+            b := if count == 1 then body else if vertical then Frame.make(w * 0.5 * i as f32, 0.0, w * 0.5, h)
                 else Frame.make(0.0, h * 0.5 * i as f32, w, h * 0.5);
             pl := PhonePlane{ across = panel.rotate(.{ x = 1.0 }), down = panel.rotate(.{ y = -1.0 }),
-                normal = panel.rotate(.{ z = 1.0 }), bounds = b };
+                normal = panel.rotate(.{ z = 1.0 }), bounds = b, pivot = .{ x = body.midX(), y = body.midY() },
+                has_cover = count == 2 and (i == 0) == device.first_has_cover() };
             self.planes[i] = pl;
+            if exterior and pl.has_cover {
+                // Invert the axis across the spine so the reverse face reads left to right.
+                self.cover = PhonePlane{
+                    across = if vertical then pl.across.scale(-1.0) else pl.across,
+                    down = if vertical then pl.down else pl.down.scale(-1.0),
+                    normal = pl.normal.scale(-1.0), bounds = screen, pivot = .{ x = screen.midX(), y = screen.midY() },
+                    offset = pl.world(.{ x = b.midX(), y = b.midY() }, -self.thickness),
+                };
+            }
             for k in 0..8 {
                 p := Point{ x = if k % 2 == 0 then b.origin.x - border.x else b.maxX() + border.x,
                     y = if k % 4 < 2 then b.origin.y - border.y else b.maxY() + border.y };
                 pt := self.project(pl, p, if k < 4 then 0.0 else -self.thickness);
-                extent.x = math.max(extent.x, math.abs(pt.x));
-                extent.y = math.max(extent.y, math.abs(pt.y));
+                lo.x = math.min(lo.x, pt.x);
+                lo.y = math.min(lo.y, pt.y);
+                hi.x = math.max(hi.x, pt.x);
+                hi.y = math.max(hi.y, pt.y);
             }
         }
-        if count == 2 and self.planes[0].normal.z < self.planes[1].normal.z {
+        if count == 2 and self.planes[0].center_depth() > self.planes[1].center_depth() {
             tmp := self.planes[0];
             self.planes[0] = self.planes[1];
             self.planes[1] = tmp;
         }
-        self.scale = 0.46 * math.min(stage.size.width / math.max(extent.x, 0.35 * w), stage.size.height / math.max(extent.y, 0.35 * h));
-        self.center = .{ x = stage.midX(), y = stage.midY() };
+        size := hi.sub(lo);
+        center := Point{ x = stage.midX(), y = stage.midY() - stage.size.height * 0.025 };
+        fit := math.min(stage.size.width * 0.88 / math.max(size.x, 0.65 * d.width),
+            stage.size.height * 0.81 / math.max(size.y, 0.65 * d.height));
+        fixed := 0.40 * math.min(stage.size.width, stage.size.height) / self.height_above_floor;
+        self.scale = math.lerp(fixed, fit, device.tracking());
+        self.center = center.sub(hi.add(lo).scale(0.5 * self.scale * device.tracking()));
         self
     }
 
     project :: (self: *PhoneProjection, pl: PhonePlane, p: Point, depth: f32 = 0.0) -> Point {
-        v := pl.world(p.sub(.{ x = self.screen.midX(), y = self.screen.midY() }), depth);
-        self.center.add(Point{ x = v.x, y = -v.y }.scale(self.scale * self.focal / (self.focal - v.z)))
+        self.project_view(pl.world(p, depth))
     }
+
+    project_view :: (self: *PhoneProjection, v: math.Vec3) -> Point =>
+        self.center.add(Point{ x = v.x, y = -v.y }.scale(self.scale * self.focal / (self.focal - v.z)));
 
     pick :: (self: *PhoneProjection, pos: Point) -> ?Point {
         ray := pos.sub(self.center).scale(1.0 / (self.scale * self.focal));
         for i in 0..self.count {
             pl := self.planes[self.count - i - 1];
             dir := math.Vec3{ x = ray.x, y = -ray.y, z = -1.0 };
-            dot := dir.dot(pl.normal);
-            if math.abs(dot) < 0.00001 continue;
-            v := dir.scale(-self.focal * pl.normal.z / dot).add(.{ z = self.focal });
-            p := Point{ x = v.dot(pl.across) + self.screen.midX(), y = v.dot(pl.down) + self.screen.midY() };
-            if pl.bounds.contains(p) {
-                if pl.normal.z <= 0.0 return null;
-                dx := math.max(0.0 as f32, self.radius - math.min(p.x, self.screen.maxX() - p.x));
-                dy := math.max(0.0 as f32, self.radius - math.min(p.y, self.screen.maxY() - p.y));
-                if dx * dx + dy * dy > self.radius * self.radius return null;
-                return p;
+            if cover := self.cover {
+                if pl.has_cover { pl = cover; }
+                else if pl.intersection(dir, .{ z = self.focal }) != null { return null; }
+                else { continue; }
             }
+            p := pl.intersection(dir, .{ z = self.focal }) ?? continue;
+            if pl.normal.z <= 0.0 return null;
+            dx := math.max(0.0 as f32, self.radius - math.min(p.x, self.screen.maxX() - p.x));
+            dy := math.max(0.0 as f32, self.radius - math.min(p.y, self.screen.maxY() - p.y));
+            if dx * dx + dy * dy > self.radius * self.radius return null;
+            return p;
         }
         null
     }
@@ -271,11 +368,17 @@ PhoneProjection :: struct {
 
 DevicePanel :: struct {
     box: Frame;
+    foldable: bool;
 
-    row :: (self: DevicePanel, i: i64) -> Frame {
-        h := self.box.size.height / 17.0;
+    slot :: (self: DevicePanel, i: i64) -> Frame {
+        h := self.box.size.height / (if self.foldable then 19.0 as f32 else 18.0 as f32);
         Frame.make(self.box.origin.x, self.box.origin.y + i as f32 * h, self.box.size.width, h)
     }
+
+    row :: (self: DevicePanel, i: i64) -> Frame =>
+        self.slot(if i < 6 then i else i + (if self.foldable then 2 as i64 else 1 as i64));
+
+    camera_row :: (self: DevicePanel) -> Frame => self.slot(if self.foldable then 7 else 6);
 
     track :: (self: DevicePanel, i: i64) -> Frame {
         r := self.row(i);
@@ -308,11 +411,20 @@ DevicePanel :: struct {
 
     press :: (self: DevicePanel, d: *Device, p: Point, id: u64, board: bool) {
         if !self.box.contains(p) return;
-        i := math.min(16, ((p.y - self.box.origin.y) / self.row(0).size.height) as i64);
         x := math.clamp((p.x - self.box.origin.x) / self.box.size.width, 0.0, 0.999);
+        if self.foldable and self.slot(6).contains(p) {
+            d.face = (x * 3.0) as i64 as DisplayFace;
+            if d.face == .inner and d.hinge().status == .closed { d.sweep = 180.0; }
+            return;
+        }
+        if self.camera_row().contains(p) { d.follow = x < 0.5; return; }
+        i := ((p.y - self.box.origin.y) / self.row(0).size.height) as i64;
+        if i >= 6 { i -= if self.foldable then 2 else 1; }
+        i = math.min(i, 16);
         if i < 2 {
             model := if i == 0 then (x * 3.0) as i64 else 3 + (x * 2.0) as i64;
             d.model = model as PhoneModel;
+            if !d.foldable() { d.face = .auto; }
             d.sweep = null;
             return;
         }

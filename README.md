@@ -61,8 +61,9 @@ On the map, pinch the trackpad to zoom around the pointer or scroll with two fin
 - On a phone or tablet, select an orientation. Use **Auto rotate** to lock or unlock it. On a foldable, select **Closed** or **Open** for a fixed position. Select **Closing** or **Opening** to move from the current angle, or drag **Hinge**. Reverse direction at any time. The phone keeps its pose and the same game continues on the active screen.
 - On **iPhone Duo**, try **Closed** followed by **Opening**. The cover dims as it tilts away. On the inner display, the moving half softens while the half you hold stays in focus. Hold **Hinge** to inspect the transition at any angle. Release it to let the image sharpen. Reduce Motion disables this effect.
 - On a foldable, both screens show the same live game whenever you can see them. Each uses its own layout. **Auto** sends input to the cover as it moves across the inner screen, or when you turn the phone around. Select **Cover screen** to use the outside display at the current hinge angle. Select **Inner screen** to return to the inside. The caption identifies the active screen and its size.
-- Select **World** to keep the camera fixed. The horizon, floor grid and shadow show the phone's position. **Follow** moves the camera to keep the game visible as you adjust **Elevation**. The dial shows the tilt of the screen relative to the floor. The white dot marks the top edge.
-- Set **Gyroscope** in radians per second. The phone keeps turning until you select **Zero**. Set **Gravity** to change the direction of gravity in the phone's axes, or **Acceleration** to apply linear acceleration in g. **Reset pose** stops motion and restores upright portrait.
+- Select **World** to keep the camera fixed. The horizon, floor grid and shadow show the phone's position. **Follow** moves the camera to keep the game visible as you adjust **Elevation**. The globe in the lower left follows the device as you move the camera. Its red **N** marks the top of the device in its original orientation.
+- In **Rotation**, drag the globe to tilt or turn the device. Drag around its rim to roll it. The device holds its pose when you release it. You can also use the small globe while working in **Design**. The X, Y and Z sliders adjust gravity in the device axes.
+- Select **Gyroscope** for continuous rotation in radians per second or **Acceleration** for linear acceleration in g. Drag the globe face to set X and Y together. Turn the rim for Z. Scroll over a slider to fine-tune its value. **Zero** clears the selected sensor. **Reset pose** stops motion and restores upright portrait.
 - On the map, select **Night sky** to move above Home and tilt past flat. Adjust **Elevation** and **Pull** separately to see how tilt and overscroll reveal the stars. Select **Return to map** to go back to your previous position.
 
 ### Design
@@ -71,15 +72,15 @@ On the map, pinch the trackpad to zoom around the pointer or scroll with two fin
 - In **World**, choose the music and light for each stage or adjust the sun, shrine and swallows. **Cords** changes the globes and the timing of the river music.
 - In **Board**, set the level rules and play the board in the preview. Tap the level name to restart. In **Cells**, select a square to change its opening piece or obstacle. Use **Tile** to fill or cut squares at the ends of a column. Each column must have one continuous run of tiles.
 
-Select a setting and turn the brass wheel, drag its slider or use the minus and plus buttons. Tap the page number or press **Tab** for more settings. **Reset** restores the original value of the selected setting. **Undo** and **Redo** work across tabs.
+Drag on the X and Y pad to move a stone, cutout, sun or shrine. One **Undo** reverses the whole drag. Scroll over a setting, drag its slider or use the minus and plus buttons. Turn the center cog to adjust the selected setting. Tap the page number or press **Tab** for more settings. **Reset** restores the original value of the selected setting. **Undo** and **Redo** work across tabs.
 
 **Save** (Enter) checks the opening boards and applies your design to regular play. Playtest each level to check that you can win it. **Discard** (Escape) cancels changes since you opened the editor. Preview games leave campaign progress intact. Native builds store edits in `design.txt` beside the campaign save. Set `M3TE_SAVE_DIR` to try a design in a separate directory.
 
 ### Mobile progress editor
 
-On the map, put one finger on each globe and pull both down. Release at **Release to edit** to expose the gears. Let go early to cancel. You can still pan and pinch the map.
+On the map, put one finger on each globe and pull both down. When **Release to edit** appears, lift both fingers to reveal the controls along the right edge. Let go early to cancel. You can still pan and pinch the map.
 
-Tap a numbered stone to set the current level. The upper arrow completes that level and plays the next unlock. For example, at 5 it unlocks 6. Tap the center dial to replay the scene. The lower arrow reverses one step. Continue past 26 to the Shrine and Home. Tap **×** to close the mechanism and restore your campaign. These changes are temporary.
+Tap a numbered stone to set the current level. The upper arrow completes that level and plays the next unlock. For example, at 5 it unlocks 6. Tap the numbered jewel to replay the scene. The lower arrow reverses one step. Continue past 26 to the Shrine and Home. Tap **×** to close the mechanism and restore your campaign. These changes are temporary.
 
 ---
 

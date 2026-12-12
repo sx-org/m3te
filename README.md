@@ -64,7 +64,7 @@ On the map, pinch the trackpad to zoom around the pointer or scroll with two fin
 - Select **World** to keep the camera fixed. The horizon, floor grid and shadow show the phone's position. **Follow** moves the camera to keep the game visible as you adjust **Elevation**. The globe in the lower left follows the device as you move the camera. Its red **N** marks the top of the device in its original orientation.
 - In **Rotation**, drag the globe to tilt or turn the device. Drag around its rim to roll it. The device holds its pose when you release it. You can also use the small globe while working in **Design**. The X, Y and Z sliders adjust gravity in the device axes.
 - Select **Gyroscope** for continuous rotation in radians per second or **Acceleration** for linear acceleration in g. Drag the globe face to set X and Y together. Turn the rim for Z. Scroll over a slider to fine-tune its value. **Zero** clears the selected sensor. **Reset pose** stops motion and restores upright portrait.
-- On the map, select **Night sky** to move above Home and tilt past flat. Adjust **Elevation** and **Pull** separately to see how tilt and overscroll reveal the stars. Select **Return to map** to go back to your previous position.
+- On the map, select **Night sky** to move above Home and tilt past flat. Adjust **Elevation** and **Pull** separately to see how tilt and overscroll reveal the stars. Select **Return to map** to go back to your previous position. Scroll over a hinge or camera slider to adjust by one degree, or over **Pull** to adjust by one point.
 
 ### Design
 

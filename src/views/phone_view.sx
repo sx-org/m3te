@@ -1,0 +1,185 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/gpu/api.sx";
+@import "modules/gpu/types.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/path.sx";
+@import "modules/ui/render.sx";
+@import "src/game/device.sx";
+@import "src/platform/hinge.sx";
+@import "src/platform/gyro.sx";
+@import "src/game/layout_tier.sx";
+
+PhoneTexture :: struct {
+    target: ?RenderTargetHandle = null;
+    size: Size = .{};
+
+    resize :: (self: *PhoneTexture, backend: ?GPU, size: Size) -> ?RenderTargetHandle {
+        gpu := backend ?? return null;
+        if self.size.width != size.width or self.size.height != size.height {
+            self.release(gpu);
+            self.size = size;
+        }
+        if self.target == null {
+            self.target = gpu.createRenderTarget((size.width * 2.0) as i32, (size.height * 2.0) as i32, .rgba8, .none);
+        }
+        self.target
+    }
+
+    release :: (self: *PhoneTexture, backend: ?GPU) {
+        gpu := backend ?? return;
+        if t := self.target { gpu.destroyRenderTarget(t); self.target = null; }
+    }
+}
+
+private GLASS :: Color{ r = 9, g = 12, b = 17, a = 255 };
+private SIDE :: Color{ r = 60, g = 68, b = 77, a = 255 };
+private LIGHT :: Color{ r = 241, g = 226, b = 202, a = 255 };
+private GOLD :: Color{ r = 236, g = 184, b = 102, a = 255 };
+private TITANIUM : [7]GradientStop = .[
+    .{ at = 0.0, color = SIDE }, .{ at = 0.14, color = LIGHT }, .{ at = 0.29, color = SIDE },
+    .{ at = 0.57, color = Color{ r = 164, g = 151, b = 135, a = 255 } },
+    .{ at = 0.72, color = SIDE }, .{ at = 0.92, color = LIGHT }, .{ at = 1.0, color = SIDE },
+];
+
+private material :: () -> Paint => LinearGradient{
+    from = Point.zero(), to = Point{ x = 0.7, y = 1.0 }, stops = TITANIUM[..],
+};
+
+private contour :: (rc: *RenderContext, pr: *PhoneProjection, pl: PhonePlane, b: Frame,
+    r: f32, z: f32, fill: Paint, stroke: Color, shell: bool = false) {
+    path := Path.init();
+    defer path.deinit();
+    for i in 0..4 {
+        left := i == 0 or i == 3;
+        top := i < 2;
+        x := if left then b.origin.x else b.maxX();
+        y := if top then b.origin.y else b.maxY();
+        inside := shell and ((if left then pl.bounds.origin.x > 0.0 else pl.bounds.maxX() < pr.screen.maxX())
+            or (if top then pl.bounds.origin.y > 0.0 else pl.bounds.maxY() < pr.screen.maxY()));
+        rad := if inside then 1.0 as f32 else r;
+        c := Point{ x = x + (if left then rad else -rad), y = y + (if top then rad else -rad) };
+        for j in 0..10 {
+            a := HINGE_PI * (1.0 + 0.5 * (i as f32 + j as f32 / 9.0));
+            pt := pr.project(pl, c.add(.{ x = rad * math.cos(a), y = rad * math.sin(a) }), z);
+            if i == 0 and j == 0 { path.moveTo(pt.x, pt.y); } else { path.lineTo(pt.x, pt.y); }
+        }
+    }
+    path.close();
+    rc.addFill(*path, fill);
+    if stroke.a > 0 { rc.addStroke(*path, stroke, StrokeStyle{ width = 0.85 }); }
+}
+
+private glass_point :: (pr: *PhoneProjection, b: Frame, u: f32, v: f32) -> Point {
+    y := b.origin.y + b.size.height * (1.0 - math.cos(v * HINGE_PI)) * 0.5;
+    r := pr.radius;
+    d := math.clamp(r - math.min(y, pr.screen.maxY() - y), 0.0, r);
+    inset := r - math.sqrt(math.max(0.0 as f32, r * r - d * d));
+    x := math.lerp(math.max(inset, b.origin.x), math.min(pr.screen.maxX() - inset, b.maxX()), u);
+    Point{ x = x, y = y }
+}
+
+private glass :: (rc: *RenderContext, pr: *PhoneProjection, pl: PhonePlane, texture: RenderTargetHandle) {
+    for j in 0..36 {
+        for i in 0..12 {
+            pts : [4]Point = @default;
+            uv : [4]Point = @default;
+            for k in 0..4 {
+                u := (if k == 1 or k == 2 then i + 1 else i) as f32 / 12.0;
+                v := (if k < 2 then j else j + 1) as f32 / 36.0;
+                pt := glass_point(pr, pl.bounds, u, v);
+                pts[k] = pr.project(pl, pt);
+                uv[k] = Point{ x = pt.x / pr.screen.size.width, y = pt.y / pr.screen.size.height };
+            }
+            rc.addRenderTargetQuad(pts, texture, uv);
+        }
+    }
+}
+
+private lens :: (rc: *RenderContext, pr: *PhoneProjection, pl: PhonePlane, p: Point, radius: f32, z: f32) {
+    b := Frame.make(p.x - radius, p.y - radius, radius * 2.0, radius * 2.0);
+    contour(rc, pr, pl, b, radius, z, GLASS, SIDE);
+    contour(rc, pr, pl, b.expand(-radius * 0.36), radius * 0.64, z, Color{ r = 25, g = 33, b = 53, a = 255 }, GLASS);
+    contour(rc, pr, pl, Frame.make(p.x - radius * 0.37, p.y - radius * 0.4, radius * 0.44, radius * 0.44),
+        radius * 0.22, z, Color{ r = 89, g = 129, b = 170, a = 255 }, COLOR_TRANSPARENT);
+}
+
+private hardware :: (rc: *RenderContext, pr: *PhoneProjection, pl: PhonePlane, d: *Device) {
+    w := pr.screen.size.width;
+    h := pr.screen.size.height;
+    if d.model == .duo {
+        spec := d.display();
+        if cl := spec.fold.cover_cluster {
+            c := Point{ x = cl.midX(), y = cl.midY() };
+            match d.orientation {
+                case .portrait: c.y = 48.0;
+                case .portrait_upside_down: c.y = h - 48.0;
+                case .landscape_top_left: c.x = 48.0;
+                case .landscape_top_right: c.x = w - 48.0;
+            }
+            lens(rc, pr, pl, c, 18.5, 0.0);
+        }
+        return;
+    }
+    short := if d.model == .iphone then 31.0 as f32 else if d.model == .se then -37.0 as f32 else 17.0 as f32;
+    c := match d.orientation {
+        case .portrait: Point{ x = w * 0.5, y = short };
+        case .portrait_upside_down: Point{ x = w * 0.5, y = h - short };
+        case .landscape_top_left: Point{ x = short, y = h * 0.5 };
+        case .landscape_top_right: Point{ x = w - short, y = h * 0.5 };
+    };
+    if d.model == .fold and pr.count == 2 {
+        if w < h { c.x = w * 0.77; } else { c.y = h * 0.23; }
+    }
+    if d.model != .se and !pl.bounds.contains(c) return;
+    if d.model == .iphone or d.model == .se {
+        rx := if d.model == .se then 29.0 as f32 else 62.0 as f32;
+        ry := if d.model == .se then 4.0 as f32 else 18.0 as f32;
+        dx := if w > h then ry else rx;
+        dy := if w > h then rx else ry;
+        contour(rc, pr, pl, Frame.make(c.x - dx, c.y - dy, dx * 2.0, dy * 2.0), ry, 0.0, GLASS, SIDE);
+        if d.model == .se {
+            contour(rc, pr, pl, Frame.make(w - c.x - 26.0, h - c.y - 26.0, 52.0, 52.0), 26.0, 0.0, GLASS, LIGHT);
+            return;
+        }
+        if w > h { c.y += 42.0; } else { c.x += 42.0; }
+    }
+    lens(rc, pr, pl, c, 7.0, 0.0);
+}
+
+draw_phone :: (rc: *RenderContext, pr: *PhoneProjection, d: *Device, texture: RenderTargetHandle, mounts: ?[2]Point) {
+    for i in 0..pr.count {
+        pl := pr.planes[i];
+        b := pl.bounds;
+        x := if b.origin.x == 0.0 then -pr.border.x else b.origin.x;
+        y := if b.origin.y == 0.0 then -pr.border.y else b.origin.y;
+        right := if b.maxX() == pr.screen.maxX() then b.maxX() + pr.border.x else b.maxX();
+        bottom := if b.maxY() == pr.screen.maxY() then b.maxY() + pr.border.y else b.maxY();
+        shell := Frame.make(x, y, right - x, bottom - y);
+        r := if d.model == .se then 52.0 as f32 else pr.radius + 12.0;
+        front := pl.normal.z > 0.0;
+        for j in 0..13 {
+            t := j as f32 / 12.0;
+            z := if front then (t - 1.0) * pr.thickness else -t * pr.thickness;
+            rim := if j == 0 or j == 12 then LIGHT else if j == 1 or j == 10 then GLASS else COLOR_TRANSPARENT;
+            contour(rc, pr, pl, shell, r, z, material(), rim, true);
+        }
+        if !front {
+            contour(rc, pr, pl, shell.expand(-3.0), r - 3.0, -pr.thickness, SIDE, GLASS, true);
+            lens(rc, pr, pl, b.origin.add(.{ x = 46.0, y = 48.0 }), 30.0, -pr.thickness);
+            lens(rc, pr, pl, b.origin.add(.{ x = 46.0, y = 116.0 }), 30.0, -pr.thickness);
+            continue;
+        }
+        contour(rc, pr, pl, shell.expand(-3.0), r - 3.0, 0.0, GLASS, SIDE, true);
+        glass(rc, pr, pl, texture);
+        hardware(rc, pr, pl, d);
+        if pins := mounts {
+            for pin in pins {
+                if !b.contains(pin) continue;
+                contour(rc, pr, pl, Frame.make(pin.x - 10.0, -11.0, 20.0, 14.0), 5.0, 0.0, material(), GLASS);
+                contour(rc, pr, pl, Frame.make(pin.x - 6.0, -8.0, 12.0, 12.0), 6.0, 0.0, GOLD, GLASS);
+                contour(rc, pr, pl, Frame.make(pin.x - 3.0, -5.0, 6.0, 6.0), 3.0, 0.0, GLASS, GOLD);
+            }
+        }
+    }
+}

@@ -510,6 +510,11 @@ inline match @host.os {
 @import "src/game/globes.sx";
 @import "src/game/design.sx";
 @import "src/game/editor.sx";
+@import "src/game/device.sx";
+@import "src/views/phone_view.sx";
+@import "modules/ui/render.sx";
+@import "src/game/progress.sx";
+@import "src/views/progress_input.sx";
 @import "src/save/design_file.sx";
 @import "src/views/editor_input.sx";
 @import "src/views/editor_view.sx";
@@ -2596,7 +2601,7 @@ private drain_android_back :: (root_frame: Frame) {
         g_android_back_seen_start = started;
         g_android_back_seen_inv = invoked;
         g_android_back_seen_can = cancelled;
-        if g_editor.active {
+        if g_session.preview {
             if has_inv { g_editor_request = .discard; }
             return;
         }
@@ -3049,8 +3054,14 @@ private try_shrine_tap :: (
 
 private g_editor : Editor = .{};
 private g_editor_layout : EditorLayout;
+private g_device : Device = .{};
+private g_projection : PhoneProjection;
+private g_glass : PhoneTexture = .{};
+private g_sky_return : ?Point = null;
 private g_editor_request : ?EditorAction = null;
+private g_progress : ProgressEditor = .{};
 private MapBookmark :: struct {
+    map: ?*MapState = null;
     session: Session;
     center: Point;
     zoom: f32;
@@ -3075,7 +3086,9 @@ private update_peel :: (height: f32) {
 }
 
 private editor_switch :: (action: EditorAction, surface: Frame) {
-    if action == .open {
+    if action == .open or action == .reveal {
+        edge := g_map_state.editor_edge;
+        g_map_state.editor_edge = null;
         g_peel = .{};
         g_map_state.stop_all_pointers();
         _ = g_map_state.stop_pull_playback();
@@ -3086,10 +3099,18 @@ private editor_switch :: (action: EditorAction, surface: Frame) {
             m := g_map_state.metrics_for(g_map_state.cached_layout, surface);
             center = map_flat_norm(Point{ x = surface.midX(), y = surface.midY() }, m, surface, g_map_state.scroll_y);
         }
-        g_player = MapBookmark{ session = g_session.*, center = center, zoom = g_map_state.user_zoom };
+        g_player = MapBookmark{ map = if action == .reveal then g_map_state else null, session = g_session.*, center = center, zoom = g_map_state.user_zoom };
         g_session.preview = true;
         g_session.save_dirty = false;
-        g_session.save.seen_tips = 0xffffffff;
+        g_session.save.seen_tips = TIP_VALID_MASK;
+        if action == .reveal {
+            g_progress = ProgressEditor{ peel_start = edge ?? 0.0, peel_time = if edge == null then 1.0 else 0.0 };
+            g_map_state = progress_map(g_map_state, *g_progress);
+            _ = g_map_state.snap_layout(surface, g_safe_insets, g_fold);
+            g_session.level = g_session.frontier();
+            g_guide.yield();
+            return;
+        }
         for i in 0..LEVEL_COUNT { g_session.save.stars[i] = 3; }
         g_editor.active = true;
         g_editor.level_index = g_session.level - 1;
@@ -3107,6 +3128,21 @@ private editor_switch :: (action: EditorAction, surface: Frame) {
         g_guide.yield();
         return;
     }
+    if g_map_state.progress != null {
+        bookmark := g_player ?? return;
+        player := bookmark.map ?? return;
+        g_pending_unlock_level = null;
+        audio_silence_river_strings();
+        progress_restore(g_map_state, player);
+        g_map_state = player;
+        g_player = null;
+        g_session.* = bookmark.session;
+        g_prev_map_pan_x = player.pan.x;
+        g_prev_map_scroll_y = player.scroll_y;
+        g_guide.on_map_entered();
+        sync_music_track();
+        return;
+    }
     if action == .save {
         if !g_editor.check_boards() return;
         if g_capture or !design_store() {
@@ -3116,6 +3152,11 @@ private editor_switch :: (action: EditorAction, surface: Frame) {
     } else {
         g_editor.discard();
     }
+    g_glass.release(g_renderer.gpu);
+    g_device = .{};
+    g_sky_return = null;
+    g_hinge.reset(.unknown, HINGE_PI);
+    g_hinge_audio.reset();
     g_editor.deinit();
     g_editor = .{};
     bookmark := g_player ?? return;
@@ -3166,58 +3207,223 @@ private editor_preview :: (frame: Frame) {
         sync_map_imu();
     }
     if g_editor.focus and g_session.in_menu {
-        editor_focus(*g_editor, g_map_state, frame, g_safe_insets, g_session);
+        editor_focus(*g_editor, g_map_state, frame, g_safe_insets, g_session, g_fold);
     }
+}
+
+private progress_change :: (stop: ProgressStop, animate: bool, frame: Frame) {
+    g_pending_unlock_level = null;
+    g_pending_star_improve = null;
+    g_pending_post_zoom_at = null;
+    audio_silence_river_strings();
+    progress_show(g_map_state, g_session, stop, animate, frame, g_safe_insets, g_fold, g_motion.clock, g_reduce_motion);
+    if g_map_state.unlock_anim_pending { g_pending_unlock_level = g_map_state.unlock_anim_level; }
+    sync_music_track();
+    if !g_capture { haptic_tap(); }
+}
+
+private progress_button :: (button: RailButton, frame: Frame) {
+    current := progress_current(g_session);
+    match button {
+        case .close: { g_editor_request = .discard; return; }
+        case .next: {
+            dest := progress_next(current) ?? return;
+            g_progress.turn = -0.75;
+            progress_change(dest, true, frame);
+        }
+        case .previous: {
+            dest := progress_previous(current) ?? return;
+            g_progress.turn = 0.75;
+            progress_change(dest, false, frame);
+        }
+        case .replay: {
+            g_progress.turn = -1.5;
+            progress_change(current, true, frame);
+        }
+    }
+}
+
+private progress_input :: (ev: InputEvent, frame: Frame) {
+    map := g_map_state;
+    rail := ProgressRail.make(frame, g_safe_insets, g_fold);
+    match ev {
+        case .pointerDown: |p| {
+            if g_progress.press != null return;
+            if map.gesture.active_count() == 0 {
+                g_progress.multi_touch = false;
+                if button := rail.hit(p.position) {
+                    g_progress.press = RailPress{ pointer = p.pointer.value, button = button };
+                    return;
+                }
+                if map_sanctuary_down(p, frame, map.metrics_for(map.cached_layout, frame)) return;
+            }
+            action := map.gesture.on_down(p.pointer.value, p.position, map_gesture_ns(p.header.timeNs), .empty);
+            if action == .second_finger { g_progress.multi_touch = true; }
+            if action == .pan_start { map.on_pointer_down(p.pointer.value, p.position.y, p.position.x); }
+        }
+        case .pointerMove: |p| {
+            if press := g_progress.press {
+                if press.pointer == p.pointer.value and rail.hit(p.position) != press.button { g_progress.press = null; }
+                return;
+            }
+            if map_sanctuary_move(p, frame, map.metrics_for(map.cached_layout, frame)) return;
+            match map.gesture.on_move(p.pointer.value, p.position, map_gesture_ns(p.header.timeNs)) {
+                case .pinch: |d| {
+                    map.apply_pinch_zoom(d.scale, d.midpoint, d.pan, frame, g_safe_insets, g_fold, g_session);
+                }
+                case .pan: {
+                    if !g_progress.multi_touch {
+                        map.on_pointer_move(p.pointer.value, p.position.y, g_delta_time, p.position.x);
+                    }
+                }
+                else: {}
+            }
+        }
+        case .pointerUp: |p| {
+            if press := g_progress.press {
+                if press.pointer == p.pointer.value {
+                    g_progress.press = null;
+                    if rail.hit(p.position) == press.button { progress_button(press.button, frame); }
+                }
+                return;
+            }
+            if map_sanctuary_up(p.pointer.value) return;
+            action := map.gesture.on_up(p.pointer.value);
+            if action == .pinch_end { map.end_pinch(); }
+            scrolled := map.on_pointer_up(p.pointer.value);
+            if action == .empty_tap and !scrolled and !g_progress.multi_touch {
+                if stop := progress_hit(map, g_session, frame, p.position, g_motion.clock, g_reduce_motion) {
+                    progress_change(stop, false, frame);
+                }
+            }
+        }
+        case .pointerCancel: |p| {
+            _ = map_sanctuary_up(p.pointer.value);
+            g_progress.press = null;
+            map.stop_all_pointers();
+        }
+        case .pointerLeave: {
+            g_progress.press = null;
+            map.stop_all_pointers();
+        }
+        case .keyUp: |key| { if key.logical == .escape { g_editor_request = .discard; } }
+        case .scroll: |s| map.on_wheel(s.delta.scale(40.0), frame, g_safe_insets, g_fold, g_session);
+        else: {}
+    }
+}
+
+private progress_edge :: (frame: Frame) -> ?f32 {
+    if g_map_state.progress != null {
+        a := g_progress.peel_time;
+        return math.lerp(g_progress.peel_start, frame.maxY() + 40.0, a * a * (3.0 - 2.0 * a));
+    }
+    t := if g_editor_request == .reveal then 1.0 as f32 else g_peel.fraction;
+    if t <= 0.0 return null;
+    left := globe_screen_pos(*g_map_state.globes, *g_map_state.globes.globes[0]);
+    right := globe_screen_pos(*g_map_state.globes, *g_map_state.globes.globes[1]);
+    math.max(0.0 as f32, math.min(t * math.min(210.0 as f32, frame.size.height * 0.34), math.min(left.y, right.y) - 30.0))
+}
+
+private preview_pick :: (p: Point) -> ?Point {
+    if g_renderer.gpu != null return g_projection.pick(p);
+    if g_editor_layout.preview.contains(p) return p;
+    null
+}
+
+private preview_pointer :: (p: PointerEvent, pos: Point) -> PointerEvent {
+    local := p;
+    local.position = pos;
+    if prev := preview_pick(p.position.sub(p.delta)) { local.delta = local.position.sub(prev); }
+    local
 }
 
 private editor_input :: (ev: InputEvent, frame: Frame) {
     lay := g_editor_layout;
+    panel := DevicePanel{ box = lay.controls };
+    globes := *g_map_state.globes;
     match ev {
         case .pointerDown: |p| {
-            if g_editor.drag != null return;
-            if lay.panel.contains(p.position) {
-                action := editor_press(*g_editor, lay, p.position, p.pointer.value);
-                if action != .stay { g_editor_request = action; }
-            } else if g_editor.tab == .board {
-                _ = board_gesture(*ev, frame, g_motion.clock);
+            if g_editor.drag != null or g_device.pointer != null return;
+            id := p.pointer.value;
+            if lay.modes.contains(p.position) {
+                g_device.inspecting = g_renderer.gpu != null and p.position.x >= lay.modes.midX();
+                if !g_device.inspecting and g_device.night { g_device.night_sky(false); }
+            } else if lay.panel.contains(p.position) {
+                if g_device.inspecting { panel.press(*g_device, p.position, id, g_editor.is_board()); }
+                else {
+                    action := editor_press(*g_editor, lay, p.position, id);
+                    if action != .stay { g_editor_request = action; }
+                }
+            } else if pos := preview_pick(p.position) {
+                if g_editor.tab == .board {
+                    local := InputEvent.pointerDown(preview_pointer(p, pos));
+                    _ = board_gesture(*local, frame, g_motion.clock);
+                } else if g_device.inspecting and g_session.in_menu {
+                    if globes.on_pointer_down(id, pos, g_motion.clock, frame) return;
+                    if !g_device.night { g_editor.drag = EditorDrag{ id = id, kind = .pan(pos) }; }
+                } else {
+                    g_editor.group += 1;
+                    editor_pick(*g_editor, g_map_state, frame, current_board_grid_frame(frame), g_motion.clock,
+                        g_reduce_motion, pos, id);
+                }
             } else {
-                g_editor.group += 1;
-                editor_pick(*g_editor, g_map_state, frame, current_board_grid_frame(frame), g_motion.clock,
-                    g_reduce_motion, p.position, p.pointer.value);
+                g_device.pointer = DevicePointer{ id = id, drag = .rotate(p.position) };
             }
         }
         case .pointerMove: |p| {
-            if g_editor.drag != null {
-                editor_drag(*g_editor, lay, g_map_state, p.position, p.pointer.value);
+            if g_device.pointer != null {
+                panel.move(*g_device, p.position, p.pointer.value);
+            } else if dr := g_editor.drag {
+                pos := match dr.kind {
+                    case .move: preview_pick(p.position) ?? return;
+                    case .pan: preview_pick(p.position) ?? return;
+                    else: p.position;
+                };
+                editor_drag(*g_editor, lay, g_map_state, pos, p.pointer.value);
             } else if g_editor.tab == .board {
-                _ = board_gesture(*ev, frame, g_motion.clock);
+                local := if pos := preview_pick(p.position) { InputEvent.pointerMove(preview_pointer(p, pos)) } else { InputEvent.pointerCancel(p) };
+                _ = board_gesture(*local, frame, g_motion.clock);
+            } else if pos := preview_pick(p.position) {
+                _ = globes.on_pointer_move(p.pointer.value, pos, g_motion.clock);
             }
         }
         case .pointerUp: |p| {
-            if dr := g_editor.drag {
+            if ptr := g_device.pointer {
+                if ptr.id == p.pointer.value { g_device.pointer = null; }
+            } else if dr := g_editor.drag {
                 if dr.id == p.pointer.value { g_editor.drag = null; }
             } else if g_editor.tab == .board {
-                _ = board_gesture(*ev, frame, g_motion.clock);
+                local := if pos := preview_pick(p.position) { InputEvent.pointerUp(preview_pointer(p, pos)) } else { InputEvent.pointerCancel(p) };
+                _ = board_gesture(*local, frame, g_motion.clock);
+            } else if globes.captures_pointer(p.pointer.value) {
+                if pos := preview_pick(p.position) {
+                    _ = globes.on_pointer_up(p.pointer.value, pos, g_motion.clock, g_reduce_motion);
+                } else { _ = globes.on_pointer_cancel(p.pointer.value); }
             }
         }
         case .pointerCancel: |p| {
-            if dr := g_editor.drag {
-                if dr.id == p.pointer.value { g_editor.drag = null; }
-            }
+            g_device.pointer = null;
+            g_editor.drag = null;
+            _ = globes.on_pointer_cancel(p.pointer.value);
             if g_editor.tab == .board { _ = board_gesture(*ev, frame, g_motion.clock); }
         }
-        case .pointerLeave: { g_editor.drag = null; }
+        case .pointerLeave: {
+            g_editor.drag = null;
+            g_device.pointer = null;
+            g_map_state.stop_all_pointers();
+        }
         case .scroll: |s| {
             if lay.panel.contains(s.position) {
-                if s.delta.y == 0.0 return;
+                if s.delta.y == 0.0 or g_device.inspecting return;
                 g_editor.group += 1;
                 d := g_editor.dial;
                 step := g_editor.range(d).step;
                 g_editor.set(d, g_editor.value(d) + (if s.delta.y > 0.0 then step else -step));
-            } else if !g_editor.is_board() {
+            } else if !g_editor.is_board() and !g_device.night {
+                pos := preview_pick(s.position) ?? return;
                 if s.header.modifiers.control or s.header.modifiers.meta {
                     ratio := math.exp(math.clamp(s.delta.y * 0.08, -0.35 as f32, 0.35 as f32));
-                    g_map_state.apply_pinch_zoom(ratio, s.position, Point{}, frame, g_safe_insets, g_fold, g_session);
+                    g_map_state.apply_pinch_zoom(ratio, pos, Point{}, frame, g_safe_insets, g_fold, g_session);
                     g_map_state.end_pinch();
                 } else {
                     g_map_state.on_wheel(s.delta.scale(40.0), frame, g_safe_insets, g_fold, g_session);
@@ -3229,7 +3435,11 @@ private editor_input :: (ev: InputEvent, frame: Frame) {
             if key.logical == .undo { g_editor.history(false); }
             if key.logical == .redo { g_editor.history(true); }
             if key.logical == .enter { g_editor_request = .save; }
-            if key.logical == .tab { editor_page(*g_editor, lay.rows); }
+            if key.logical == .tab {
+                if g_device.night { g_device.night_sky(false); }
+                if !g_device.inspecting { editor_page(*g_editor, lay.rows); }
+                g_device.inspecting = false;
+            }
         }
         else: {}
     }
@@ -3299,6 +3509,7 @@ private build_app :: (root_frame: Frame) -> AppZoom {
 
     sync_pioneer_owned_by_hud();
     pages := List(ZoomPage){};
+    g_map_state.editor_edge = progress_edge(root_frame);
     if want_map {
         pages.append(ZoomPage{
             view = build_menu(g_session, g_map_state, g_assets, g_safe_insets, root_frame, clock,
@@ -3381,22 +3592,25 @@ private build_app :: (root_frame: Frame) -> AppZoom {
             clip = page_clip,
         });
     }
-    if g_editor.active or g_peel.fraction > 0.0 {
-        mark : ?Frame = null;
-        if g_editor.active {
-            for *p in pages {
-                p.bounds = root_frame;
-                p.clip = root_frame;
-            }
-            mark = editor_selection(*g_editor, g_map_state, root_frame, current_board_grid_frame(root_frame), clock, g_reduce_motion);
+    if g_editor.active and g_renderer.gpu == null {
+        for *p in pages {
+            p.bounds = root_frame;
+            p.clip = root_frame;
         }
-        pages.append(ZoomPage{ view = EditorView{
-            editor = *g_editor, layout_spec = g_editor_layout, target = mark,
+        pages.append(ZoomPage{ view = DesignView{
+            editor = *g_editor, layout_spec = g_editor_layout, clock = if g_reduce_motion then 0.0 else clock,
+            target = editor_selection(*g_editor, g_map_state, root_frame, current_board_grid_frame(root_frame), clock, g_reduce_motion),
+        } });
+    }
+    if edge := g_map_state.editor_edge {
+        pages.append(ZoomPage{ view = ProgressView{
+            progress = g_map_state.progress, stop = progress_current(g_session),
+            rail = ProgressRail.make(root_frame, g_safe_insets, g_fold), edge = edge, safe = g_safe_insets,
             handles = .[
                 globe_screen_pos(*g_map_state.globes, *g_map_state.globes.globes[0]),
                 globe_screen_pos(*g_map_state.globes, *g_map_state.globes.globes[1]),
             ],
-            peel = g_peel.fraction, clock = if g_reduce_motion then 0.0 else clock,
+            ready = g_peel.fraction >= 0.82, clock = if g_reduce_motion then 0.0 else clock,
         } });
     }
     AppZoom{ pages = pages, cover_r_spine = cover_r_spine, cover_r_outer = cover_r_outer }
@@ -4329,6 +4543,8 @@ private emit_g3_layout_dump :: (root_frame: Frame, dpi: f32) {
 private frame_moves_fast :: () -> bool {
     // A metronome flash at the idle pace starts up to a frame late.
     if g_rhythm_metronome return true;
+    if g_editor.active and (g_device.pointer != null or g_device.sweep != null or g_device.pitch_target != null
+        or g_device.sensors[0] != 0.0 or g_device.sensors[1] != 0.0 or g_device.sensors[2] != 0.0) return true;
     if g_trans_dir != .idle or g_back.is_active() return true;
     if g_hinge.is_moving() or g_hud_flock.in_flight() return true;
     if g_session.in_menu return g_map_state.moves_fast();
@@ -4545,10 +4761,20 @@ private frame :: () {
     if g_editor.active {
         offset := g_editor.dial as i64 - g_editor.first() as i64;
         g_editor.first_row = offset / g_editor_layout.rows * g_editor_layout.rows;
-        root_frame = g_editor_layout.preview;
-        g_fold = .{};
-        if g_editor_layout.panel.origin.x > 0.0 { g_safe_insets.right = 0.0; }
-        else { g_safe_insets.bottom = 0.0; }
+        if g_renderer.gpu != null {
+            g_device.tick(g_delta_time);
+            display := g_device.display();
+            g_projection = PhoneProjection.make(*g_device, display, g_editor_layout.stage);
+            root_frame = g_projection.screen;
+            g_editor_layout.preview = root_frame;
+            g_fold = display.fold;
+            g_safe_insets = display.safe;
+            g_board_plate.frame_dpi = 2.0;
+        } else {
+            g_device.inspecting = false;
+            root_frame = g_editor_layout.preview;
+            g_fold = .{};
+        }
     }
 
     if g_back_last_w > 0.0 and g_back_last_h > 0.0
@@ -4613,6 +4839,15 @@ private frame :: () {
     }
 
     if g_editor.active { editor_preview(root_frame); }
+    if g_map_state.progress != null {
+        if g_progress.frame_initial {
+            g_progress.frame_initial = false;
+            if !g_session.all_cleared() and g_map_state.level_in_comfort_view(g_session.frontier(), root_frame, g_safe_insets, g_fold, g_session) {
+                progress_frame_levels(g_map_state, root_frame, g_safe_insets, g_fold, g_session.frontier(), false, g_reduce_motion);
+            }
+        }
+        progress_tick(g_map_state, root_frame, g_delta_time, g_reduce_motion);
+    }
 
     if g_onboarding_scene and g_guide != null and g_fold.orientation != g_onboarding_fold_orient {
         g_onboarding_fold_orient = g_fold.orientation;
@@ -4632,7 +4867,12 @@ private frame :: () {
     hinge_sfx_on := g_session != null and g_session.save.sfx_on;
     emit_hinge_hw := !g_capture and g_hinge_target_t == null;
     hw_haptics_ticked := false;
-    if scr := g_hinge_script {
+    if g_editor.active {
+        sample := g_device.hinge();
+        g_hinge.update(sample.status, sample.angle, g_delta_time, g_reduce_motion);
+        g_hinge_audio.step(g_delta_time, g_hinge.theta, g_hinge.omega, g_hinge.energy,
+            g_hinge.status, hinge_sfx_on, true, g_reduce_motion, false);
+    } else if scr := g_hinge_script {
         if tt := g_hinge_target_t {
             if !g_hinge_script_seeded and root_frame.size.width > 0.0 {
                 drive_globes := g_session.in_menu and !is_m3_globe_regression_scene() and g_fold.orientation != .none;
@@ -4693,8 +4933,8 @@ private frame :: () {
     if !pinned {
         gyro_tick(g_delta_time);
     }
-    motion_s := gyro_sample(g_reduce_motion);
-    if !gyro_ios_using_motion_body() {
+    motion_s := if g_editor.active then g_device.motion() else gyro_sample(g_reduce_motion);
+    if !g_editor.active and !gyro_ios_using_motion_body() {
         cur_ori := gyro_current_orient();
         is_book := fold_is_book_inner(g_fold, g_viewport_w, g_viewport_h);
         imu_right_or_bottom := if is_book
@@ -4748,6 +4988,9 @@ private frame :: () {
             case .background: {
                 g_peel = .{};
                 g_editor.drag = null;
+                g_device.pointer = null;
+                g_progress.press = null;
+                g_progress.multi_touch = false;
                 inline if @host.os == .ios or @host.os == .android { g_in_background = true; }
                 g_frame_pacer.touch_left = 0.0;
                 g_map_move_last_ptr = null;
@@ -4783,6 +5026,10 @@ private frame :: () {
                 g_frame_pacer.note_input(ie);
                 input_ev := if need_ev_scale then scale_input_event(ie, ev_scale_x, ev_scale_y) else ie;
                 if g_editor_request != null continue;
+                if g_map_state.progress != null {
+                    progress_input(input_ev, root_frame);
+                    continue;
+                }
                 if g_editor.active {
                     editor_input(input_ev, root_frame);
                     continue;
@@ -4795,7 +5042,7 @@ private frame :: () {
                                 _ = g_map_state.globes.on_pointer_move(p.pointer.value, p.position, g_motion.clock);
                                 update_peel(root_frame.size.height);
                                 if g_peel.release(*g_map_state.globes, false) {
-                                    g_editor_request = .open;
+                                    g_editor_request = .reveal;
                                     if !g_capture { haptic_tap(); }
                                 }
                                 continue;
@@ -5559,6 +5806,9 @@ private frame :: () {
         if ulv := g_pending_unlock_level {
             g_pending_unlock_level = null;
             g_map_state.start_pending_unlock(clock, root_frame, g_safe_insets, g_fold, g_session);
+            if g_map_state.progress != null {
+                progress_frame_levels(g_map_state, root_frame, g_safe_insets, g_fold, ulv, true, g_reduce_motion);
+            }
             u_pan := if root_frame.size.width > 1.0
                 then math.clamp((level_map_norm(ulv).x - 0.5) * 0.72, -0.45 as f32, 0.45 as f32)
                 else 0.0 as f32;
@@ -5703,6 +5953,21 @@ private frame :: () {
         map_spec_now := g_map_state.resolve_layout(root_frame, g_safe_insets, g_fold, g_reduce_motion);
         if !pinned {
             g_map_state.tick(g_delta_time, root_frame, clock, g_safe_insets, g_fold, g_reduce_motion, g_session);
+            if g_editor.active and g_session.in_menu {
+                if g_device.night and g_sky_return == null {
+                    m := g_map_state.metrics_for(map_spec_now, root_frame);
+                    g_sky_return = map_flat_norm(Point{ x = root_frame.midX(), y = root_frame.midY() }, m, root_frame, g_map_state.scroll_y);
+                }
+                if center := g_sky_return {
+                    m := g_map_state.metrics_for(map_spec_now, root_frame);
+                    t := g_device.reveal;
+                    u := t * t * (3.0 - 2.0 * t);
+                    g_map_state.pan.x = (center.x - 0.5) * m.col_w * (1.0 - u);
+                    g_map_state.scroll_y = math.lerp(m.top_pad + center.y * m.art_h - root_frame.midY(), -g_device.pull, u);
+                    g_map_state.scroll_vel = 0.0;
+                    if !g_device.night and t == 0.0 { g_sky_return = null; }
+                }
+            }
             if g_session.in_menu {
                 if g_map_state.consume_silence_strings() and !g_capture {
                     audio_silence_river_strings();
@@ -6110,6 +6375,7 @@ private frame :: () {
     }
 
     g_sprite_cells.begin(root_frame.size, proj_dpi);
+    phone_tree := RenderTree.init();
     push .{
         allocator = g_root.arenas[g_root.parity],
         paragraphs = *g_root.paragraphs,
@@ -6126,6 +6392,27 @@ private frame :: () {
         g_root.overlays.beginBuild();
         app := build_app(root_frame);
         tree : View = app;
+        if g_editor.active and g_renderer.gpu != null {
+            rc := RenderContext.init(*phone_tree);
+            app.layout(root_frame);
+            app.render(*rc, root_frame);
+            if !g_device.inspecting {
+                draw_editor_selection(*rc, editor_selection(*g_editor, g_map_state, root_frame,
+                    current_board_grid_frame(root_frame), clock, g_reduce_motion));
+            }
+            pins : ?[2]Point = null;
+            if g_session.in_menu {
+                m := g_map_state.metrics_for(g_map_state.cached_layout, root_frame);
+                if g_map_state.hud_alpha(root_frame, m, g_session) > 0.05 {
+                    pins = .[ g_map_state.globes.globes[0].anchor, g_map_state.globes.globes[1].anchor ];
+                }
+            }
+            tree = EditorView{
+                editor = *g_editor, layout_spec = g_editor_layout, device = *g_device,
+                projection = *g_projection, mounts = pins, texture = g_glass.resize(g_renderer.gpu, root_frame.size),
+                clock = if g_reduce_motion then 0.0 else clock,
+            };
+        }
         g_root.commit(*tree);
         g_root.store.commitBuild();
     }
@@ -6145,7 +6432,7 @@ private frame :: () {
 
     inline if @host.os == .android {
         if g_session != null and !g_capture {
-            if !g_editor.active and (!g_android_save_synced
+            if !g_session.preview and (!g_android_save_synced
                 or g_session.save_rev != g_android_last_save_rev
                 or g_session.save_dirty != g_android_last_save_dirty)
             {
@@ -6159,6 +6446,13 @@ private frame :: () {
 
     g_board_plate.bake(g_renderer);
     g_sprite_cells.bake(g_renderer);
+    if g_editor.active {
+        if rt := g_glass.target {
+            if !g_renderer.renderToTarget(rt, root_frame.size.width, root_frame.size.height, 2.0, *phone_tree, CLEAR_COLOR) {
+                g_editor.message = "Device preview failed";
+            }
+        }
+    }
 
     guide_tip := g_guide != null and g_guide.shows_tip();
     if pace := g_frame_pacer.step(scene_pace(frame_moves_fast(), g_session.in_menu, guide_tip), g_delta_time) {
@@ -8170,8 +8464,17 @@ private set_display_override :: (ov: ?DisplayOverride) {
 }
 
 private shutdown_globals :: () {
+    if bookmark := g_player {
+        if player := bookmark.map {
+            progress_restore(g_map_state, player);
+            g_map_state = player;
+            g_session.* = bookmark.session;
+        }
+    }
     g_editor.deinit();
     g_editor = .{};
+    g_device = .{};
+    g_sky_return = null;
     g_peel = .{};
     g_player = null;
     g_editor_request = null;
@@ -8379,7 +8682,11 @@ private shutdown_globals :: () {
         context.allocator.free(g_sprite_cells);
         g_sprite_cells = null;
     }
-    if g_renderer != null { context.allocator.free(g_renderer); g_renderer = null; }
+    if g_renderer != null {
+        g_glass.release(g_renderer.gpu);
+        context.allocator.free(g_renderer);
+        g_renderer = null;
+    }
     inline match @host.os {
         case .ios: {
             if g_metal_gpu != null {
@@ -9005,7 +9312,9 @@ main :: () {
         }
     }
 
-    if env_flag_on("M3TE_EDITOR") and sess.in_menu { g_editor_request = .open; }
+    if env_flag_on("M3TE_EDITOR") and sess.in_menu {
+        g_editor_request = if @host.os == .ios or @host.os == .android then EditorAction.reveal else EditorAction.open;
+    }
     plat.runFrameLoop(frame);
     shutdown_globals();
 }

@@ -45,7 +45,18 @@ sx build main.sx
 M3TE_EDITOR=1 ./sx-out/macos/M3te
 ```
 
-Press **Tab** on the world map to open the editor during play. On a touch screen, put one finger on each hanging globe and pull both down. Release when you see **Release to edit**. Let go early to cancel.
+Press **Tab** on the world map to open the editor during play.
+
+### Device preview
+
+Use the default macOS Metal renderer for the 3D preview. **Device** shows the live game on a phone. Drag outside the screen to rotate the frame. Drag a globe to test its cord. Switch to **Design** to move objects on the glass. The device settings apply to both the map and the board. OpenGL supports the flat design view.
+
+- Choose **iPhone Duo**, **iPhone 17**, **iPhone 8 / SE**, **Galaxy Fold** or **Pixel 8**. These profiles simulate logical screen sizes and insets. The 8 and SE share a 375 × 667 screen.
+- Select an orientation. Use **Auto rotate** to lock or unlock it. On a foldable, select **Closed** or **Open** for a fixed position. Select **Closing** or **Opening** to run the movement, or drag **Hinge** to set an angle.
+- Set **Gyroscope** in radians per second. The phone keeps turning until you select **Zero**. Set **Gravity** to change the direction of gravity in the phone's axes, or **Acceleration** to apply linear acceleration in g. **Reset pose** stops motion and restores upright portrait.
+- On the map, select **Night sky** to move above Home and tilt past flat. Adjust **Elevation** and **Pull** separately to see how tilt and overscroll reveal the stars. Select **Return to map** to go back to your previous position.
+
+### Design
 
 - In **River**, drag a stone to move it. In **Art**, drag a cutout. Use the arrows to select objects that overlap or are hidden.
 - In **World**, choose the music and light for each stage or adjust the sun, shrine and swallows. **Cords** changes the globes and the timing of the river music.
@@ -54,6 +65,12 @@ Press **Tab** on the world map to open the editor during play. On a touch screen
 Select a setting and turn the brass wheel, drag its slider or use the minus and plus buttons. Tap the page number or press **Tab** for more settings. **Reset** restores the original value of the selected setting. **Undo** and **Redo** work across tabs.
 
 **Save** (Enter) checks the opening boards and applies your design to regular play. Playtest each level to check that you can win it. **Discard** (Escape) cancels changes since you opened the editor. Preview games leave campaign progress intact. Native builds store edits in `design.txt` beside the campaign save. Set `M3TE_SAVE_DIR` to try a design in a separate directory.
+
+### Mobile progress editor
+
+On the map, put one finger on each globe and pull both down. Release at **Release to edit** to expose the gears. Let go early to cancel. You can still pan and pinch the map.
+
+Tap a numbered stone to set the current level. The upper arrow completes that level and plays the next unlock. For example, at 5 it unlocks 6. Tap the center dial to replay the scene. The lower arrow reverses one step. Continue past 26 to the Shrine and Home. Tap **×** to close the mechanism and restore your campaign. These changes are temporary.
 
 ---
 

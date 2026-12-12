@@ -313,6 +313,24 @@ StageSlider :: struct {
     }
 }
 
+SceneTurn :: struct {
+    from: ScreenOrient;
+    angle: f32;
+    progress: f32;
+    rotation: Affine;
+
+    make :: (a: *Device, b: *Device, progress: f32) -> SceneTurn {
+        angle := orientation_angle(b.orientation) - orientation_angle(a.orientation);
+        if angle > HINGE_PI { angle -= math.TAU; }
+        if angle < -HINGE_PI { angle += math.TAU; }
+        if math.abs(angle) == HINGE_PI {
+            end := quat_hemisphere(b.attitude, a.attitude);
+            angle = if a.attitude.conjugate().mul(end).z < 0.0 then -HINGE_PI else HINGE_PI;
+        }
+        SceneTurn{ from = a.orientation, angle = angle, progress = progress, rotation = Affine.rotation(angle * (1.0 - progress)) }
+    }
+}
+
 Device :: struct {
     model: PhoneModel = .iphone;
     mac: MacBookView = .{};
@@ -336,6 +354,7 @@ Device :: struct {
     pull: f32 = 228.0;
     reveal: f32 = 0.0;
     presentation: ?Chassis = null;
+    scene_turn: ?SceneTurn = null;
 
     pitch :: (self: *Device) -> f32 => (self.elevation - 90.0) * (math.DEG2RAD as f32);
 
@@ -423,7 +442,10 @@ Device :: struct {
         self.pose().mul(turn_z(-orientation_angle(self.orientation)));
 
     top_elevation :: (self: *Device) -> f32 {
-        up := self.screen_pose().rotate(.{ y = 1.0 });
+        axis := if turn := self.scene_turn {
+            math.Vec3{ x = -turn.rotation.b, y = turn.rotation.d }
+        } else { math.Vec3{ y = 1.0 } };
+        up := self.screen_pose().rotate(axis);
         math.atan2(up.y, math.hypot(up.x, up.z))
     }
 
@@ -508,6 +530,32 @@ Device :: struct {
     display :: (self: *Device) -> DisplayOverride {
         if self.foldable() and !self.cover_active() return self.inner_display();
         self.outer_display()
+    }
+
+    turn_start :: (self: *Device, turn: SceneTurn, cover: bool) -> DisplayOverride {
+        start := Device{ ..self.*, orientation = turn.from };
+        if self.foldable() and !cover then start.inner_display() else start.outer_display()
+    }
+
+    viewport :: (self: *Device, screen: DisplayOverride) -> DisplayOverride {
+        turn := self.scene_turn ?? return screen;
+        from := self.turn_start(turn, screen.fold.is_cover);
+        a := turn.rotation;
+        t := turn.progress;
+        // The live scene covers the four corners of the glass throughout the roll.
+        view := screen;
+        view.width = math.abs(a.a) * screen.width + math.abs(a.c) * screen.height;
+        view.height = math.abs(a.b) * screen.width + math.abs(a.d) * screen.height;
+        view.safe = .{
+            left = math.lerp(from.safe.left, screen.safe.left, t),
+            top = math.lerp(from.safe.top, screen.safe.top, t),
+            right = math.lerp(from.safe.right, screen.safe.right, t),
+            bottom = math.lerp(from.safe.bottom, screen.safe.bottom, t),
+        };
+        if t < 0.5 { view.fold = from.fold; }
+        if view.fold.orientation == .vertical { view.fold.pos = view.width * 0.5; }
+        if view.fold.orientation == .horizontal { view.fold.pos = view.height * 0.5; }
+        view
     }
 
     outer_display :: (self: *Device) -> DisplayOverride {
@@ -667,8 +715,16 @@ Device :: struct {
     motion :: (self: *Device) -> MotionSample {
         if self.model == .macbook return .{};
         g := self.gravity();
-        gyro_map_motion(g.x, g.y, -self.sensors[3], -self.sensors[4],
-            self.sensors[0], self.sensors[1], self.sensors[2], self.orientation, g.z, -self.sensors[5])
+        m := gyro_map_motion(g.x, g.y, -self.sensors[3], -self.sensors[4],
+            self.sensors[0], self.sensors[1], self.sensors[2], self.orientation, g.z, -self.sensors[5]);
+        if turn := self.scene_turn {
+            m.g2 = turn.rotation.apply(m.g2);
+            m.a_true = turn.rotation.apply(m.a_true);
+            omega := turn.rotation.apply(.{ x = m.omega_x, y = m.omega_y });
+            m.omega_x = omega.x;
+            m.omega_y = omega.y;
+        }
+        m
     }
 }
 
@@ -748,7 +804,6 @@ DeviceTransition :: struct {
     time: f32 = 0.0;
     swap: bool = false;
     outgoing: f32 = 0.0;
-    turns: i64 = 0;
 
     moving :: (self: *DeviceTransition) -> bool => self.destination != null;
 
@@ -780,19 +835,18 @@ DeviceTransition :: struct {
             self.* = .{ source = b };
             return b;
         }
-        handoff := if spin then 0.145 as f32 else start + 0.185;
-        d := if t < handoff then a else b;
-        if t >= handoff {
+        handoff := start + 0.185;
+        d := if spin or t >= handoff then b else a;
+        if !spin and t >= handoff {
             self.swap = before < handoff;
             self.outgoing = 1.0 - ramp(t, handoff, handoff + 0.135);
-            delta := orientation_angle(b.orientation) - orientation_angle(a.orientation);
-            self.turns = if spin then (4 + math.round(delta / (0.5 * HINGE_PI)) as i64) % 4 else 0;
         }
         u := ramp(t, 0.0, duration);
         d.attitude = quat_nlerp(a.attitude, b.attitude, u);
         d.elevation = math.lerp(a.elevation, b.elevation, u);
         d.reveal = math.lerp(a.reveal, b.reveal, u);
         if spin {
+            d.scene_turn = SceneTurn.make(*a, *b, ramp(t, 0.075, duration));
             d.angle = math.lerp(a.angle, b.angle, u);
             d.camera_blend = math.lerp(a.camera_blend, b.camera_blend, u);
         } else {
@@ -1008,6 +1062,10 @@ PhonePlane :: struct {
 
 PhoneProjection :: struct {
     layout: Frame;
+    safe: EdgeInsets;
+    fold: FoldInfo;
+    texture_size: Size;
+    to_scene: Affine;
     screen: Frame;
     body: Frame;
     cover: ?PhonePlane = null;
@@ -1029,17 +1087,29 @@ PhoneProjection :: struct {
     detail: f32;
 
     make :: (device: *Device, d: DisplayOverride, stage: Frame) -> PhoneProjection {
-        layout := Frame.make(0.0, 0.0, d.width, d.height);
+        view := device.viewport(d);
+        layout := Frame.make(0.0, 0.0, view.width, view.height);
         c := device.presentation ?? Chassis.measure(device);
         vertical := device.cover_direction().x != 0.0;
         w := c.width;
         h := c.height;
         body := Frame.make(0.0, 0.0, w, h);
-        screen := if d.fold.is_cover then layout else body;
+        screen := if d.fold.is_cover then Frame.make(0.0, 0.0, d.width, d.height) else body;
+        to_scene := Affine.scaling(view.width / screen.size.width, view.height / screen.size.height);
+        texture_size := layout.size;
+        if turn := device.scene_turn {
+            to_scene = Affine.translation(-screen.midX(), -screen.midY()).then(turn.rotation)
+                .then(Affine.translation(layout.midX(), layout.midY()));
+            // A single square target holds every angle without reallocating on each frame.
+            side := math.ceil(math.hypot(d.width, d.height));
+            texture_size = .{ width = side, height = side };
+        }
         count := if device.foldable() then 2 as i64 else 1 as i64;
         border := c.border;
         f := math.max(w, h) * 2.9;
-        self := PhoneProjection{ screen = screen, layout = layout, body = body, center = .{}, scale = 1.0, focal = f,
+        self := PhoneProjection{ screen = screen, layout = layout, safe = view.safe, fold = view.fold,
+            texture_size = texture_size, to_scene = to_scene,
+            body = body, center = .{}, scale = 1.0, focal = f,
             planes = @default, count = count, border = border, chin = c.chin, shell_radius = c.shell_radius,
             radius = if device.model == .duo and d.fold.is_cover then 55.0 else c.radius,
             height_above_floor = math.hypot(w + 2.0 * border.x, h + 2.0 * border.y) * 0.52,
@@ -1176,8 +1246,7 @@ PhoneProjection :: struct {
             dx := math.max(0.0 as f32, self.radius - math.min(p.x, self.screen.maxX() - p.x));
             dy := math.max(0.0 as f32, self.radius - math.min(p.y, self.screen.maxY() - p.y));
             if dx * dx + dy * dy > self.radius * self.radius return null;
-            return Point{ x = p.x * (self.layout.size.width / self.screen.size.width),
-                y = p.y * (self.layout.size.height / self.screen.size.height) };
+            return self.to_scene.apply(p);
         }
         null
     }

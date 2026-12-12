@@ -164,6 +164,7 @@ preview_angle :: (d: *Device) -> ?AngleKind {
 AngleSlider :: struct {
     kind: AngleKind;
     track: Frame;
+    reveal_sky: bool = false;
 
     value :: (self: AngleSlider, d: *Device) -> f32 => match self.kind {
         case .hinge: d.angle;
@@ -190,7 +191,7 @@ AngleSlider :: struct {
                 if d.model == .duo and v > 0.0 and v < 180.0 { d.fold_blur = 1.0; }
             }
             case .lid: d.mac.lid = v;
-            case .elevation: { d.pitch_target = null; d.elevation = v; }
+            case .elevation: d.tilt(v, self.reveal_sky);
         }
     }
 
@@ -207,6 +208,7 @@ AngleSlider :: struct {
 
 DeviceDrag :: enum {
     angle: AngleSlider;
+    readout: ReadoutDrag;
     azimuth;
     viewpoint;
     overscroll;
@@ -220,11 +222,70 @@ DevicePointer :: struct {
     drag: DeviceDrag;
 }
 
+private ReadoutDrag :: struct {
+    start: Point;
+    value: f32;
+    map: bool;
+    vertical: ?bool = null;
+
+    move :: (self: ReadoutDrag, d: *Device, p: Point) -> ReadoutDrag {
+        delta := p.sub(self.start);
+        if self.vertical == null and delta.distance(.{}) < 2.0 return self;
+        vertical := self.vertical ?? (math.abs(delta.y) > math.abs(delta.x));
+        distance := if vertical then delta.y else delta.x;
+        v := self.value + math.round(distance * 0.75);
+        if d.model == .macbook {
+            d.mac.orbit(.{ x = v - d.mac.yaw });
+        } else { d.tilt(v, self.map); }
+        ReadoutDrag{ ..self, vertical = vertical }
+    }
+}
+
+StageDial :: struct {
+    orb: AxisOrb;
+    value: ?Frame;
+    star: ?Frame;
+    map: bool;
+
+    make :: (stage: Frame, d: *Device, board: bool) -> StageDial {
+        orb := AxisOrb.compass(stage);
+        x := orb.center.x + orb.radius + 6.0;
+        y := stage.maxY() - 40.0;
+        visible := d.model != .macbook or !d.mac.display_only;
+        w := math.min(72.0 as f32, stage.size.width * 0.43 - x);
+        end := if visible then x + math.max(0.0 as f32, w) else stage.origin.x + 8.0;
+        map := d.inspecting and !board;
+        return .{
+            orb = orb,
+            map = map,
+            value = if visible and w >= 48.0 then Frame.make(x, y, w, 36.0) else null,
+            star = if map and end + 36.0 < stage.midX() then Frame.make(end, y, 36.0, 36.0) else null,
+        };
+    }
+
+    press :: (self: StageDial, d: *Device, p: Point, id: u64) -> bool {
+        if self.orb.press(d, p, id, .rotation) return true;
+        if b := self.star {
+            if b.contains(p) { d.night_sky(!d.night); return true; }
+        }
+        if b := self.value {
+            if b.contains(p) {
+                d.pointer = DevicePointer{ id = id, drag = .readout(.{
+                    start = p, value = if d.model == .macbook then d.mac.yaw else d.elevation,
+                    map = self.map,
+                }) };
+                return true;
+            }
+        }
+        false
+    }
+}
+
 StageSlider :: struct {
     box: Frame;
     slider: AngleSlider;
 
-    make :: (stage: Frame, d: *Device) -> ?StageSlider {
+    make :: (stage: Frame, d: *Device, board: bool = false) -> ?StageSlider {
         kind := preview_angle(d) ?? return null;
         w := math.min(272.0 as f32, stage.size.width - 388.0);
         if w < 166.0 return null;
@@ -234,6 +295,7 @@ StageSlider :: struct {
             slider = .{
                 track = Frame.make(box.origin.x + 64.0, box.origin.y, w - 113.0, box.size.height),
                 kind = kind,
+                reveal_sky = d.inspecting and !board,
             },
         };
     }
@@ -281,8 +343,15 @@ Device :: struct {
     night_sky :: (self: *Device, enabled: bool) {
         self.night = enabled;
         if self.model == .macbook return;
-        self.orient(self.orientation);
+        self.attitude = turn_z(orientation_angle(self.orientation));
+        self.zero(.gyroscope);
         self.pitch_target = if enabled then -32.0 else 90.0;
+    }
+
+    tilt :: (self: *Device, angle: f32, reveal_sky: bool) {
+        self.pitch_target = null;
+        self.elevation = math.clamp(angle, -45.0, 90.0);
+        if reveal_sky { self.night = self.elevation < 0.0; }
     }
 
     foldable :: (self: *Device) -> bool => self.model == .duo or self.model == .fold;
@@ -853,9 +922,10 @@ DevicePanel :: struct {
     angle_slider :: (self: DevicePanel, kind: AngleKind) -> AngleSlider =>
         AngleSlider{ kind = kind, track = self.track() };
 
-    step_angle :: (self: DevicePanel, d: *Device, amount: f32) {
+    step_angle :: (self: DevicePanel, d: *Device, amount: f32, reveal_sky: bool = false) {
         kind := preview_angle(d) ?? return;
         slider := self.angle_slider(kind);
+        slider.reveal_sky = reveal_sky;
         slider.set(d, slider.value(d) + amount);
     }
 
@@ -934,6 +1004,10 @@ DevicePanel :: struct {
                 d.set_axis(i, if math.abs(v) < 0.03 then 0.0 else v * d.axis_limit());
             }
             case .angle: |slider| slider.move(d, p);
+            case .readout: |drag| {
+                next := drag.move(d, p);
+                d.pointer = DevicePointer{ id = id, drag = .readout(next) };
+            }
             case .azimuth: {
                 bar := self.mac_camera_track(4);
                 d.mac.yaw = math.clamp(math.round((p.x - bar.midX()) * 360.0 / bar.size.width), -180.0, 180.0);

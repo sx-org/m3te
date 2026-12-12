@@ -815,6 +815,165 @@ DeviceTransition :: struct {
     }
 }
 
+LaunchPhase :: enum { game; pullback; desktop; tablet; landscape; portrait; closing; closed; returning; controls; ready; }
+
+EditorLaunch :: struct {
+    phase: LaunchPhase = .ready;
+    closed: Device = .{};
+    elapsed: f32 = 0.0;
+    swap: bool = false;
+
+    running :: (self: *EditorLaunch) -> bool => self.phase != .ready;
+
+    next :: (self: *EditorLaunch, phase: LaunchPhase) {
+        self.phase = phase;
+        self.elapsed = 0.0;
+    }
+
+    skip :: (self: *EditorLaunch, d: *Device, transition: *DeviceTransition) {
+        if self.phase == .controls return;
+        d.* = .{ model = .macbook };
+        transition.* = .{};
+        self.next(.controls);
+    }
+
+    advance :: (self: *EditorLaunch, d: *Device, transition: *DeviceTransition, dt: f32, reduced: bool) {
+        if !self.running() return;
+        if reduced {
+            self.skip(d, transition);
+            self.next(.ready);
+            return;
+        }
+        if transition.moving() return;
+        self.swap = false;
+        before := self.elapsed;
+        self.elapsed += dt;
+        match self.phase {
+            case .game: if self.elapsed >= 1.0 { self.next(.pullback); }
+            case .pullback: {
+                self.swap = before < 0.34 and self.elapsed >= 0.34;
+                if self.elapsed >= 1.05 { self.next(.desktop); }
+            }
+            case .desktop: if self.elapsed >= 0.55 {
+                d.select_model(.ipad);
+                d.orient(.landscape_top_left);
+                self.next(.tablet);
+            }
+            case .tablet: if self.elapsed >= 0.55 {
+                d.select_model(.duo);
+                self.next(.landscape);
+            }
+            case .landscape: if self.elapsed >= 0.60 {
+                d.orient(.portrait);
+                self.next(.portrait);
+            }
+            case .portrait: if self.elapsed >= 0.55 { self.next(.closing); }
+            case .closing: {
+                d.angle = 180.0 * (1.0 - ramp(self.elapsed, 0.0, 1.22));
+                d.fold_blur = ramp(self.elapsed, 0.0, 0.14) * (1.0 - ramp(self.elapsed, 1.04, 1.22));
+                if d.angle == 0.0 { self.next(.closed); }
+            }
+            case .closed: if self.elapsed >= 0.62 {
+                self.closed = d.*;
+                d.* = .{ model = .macbook };
+                transition.* = .{};
+                self.next(.returning);
+                self.swap = true;
+            }
+            case .returning: if self.elapsed >= 0.78 { self.next(.controls); }
+            case .controls: if self.elapsed >= 0.45 { self.next(.ready); }
+            case .ready: {}
+        }
+    }
+
+    controls :: (self: *EditorLaunch) -> f32 {
+        if self.phase == .ready return 1.0;
+        if self.phase == .controls return ramp(self.elapsed, 0.0, 0.45);
+        0.0
+    }
+
+    pullback :: (self: *EditorLaunch) -> f32 {
+        if self.phase == .game return 0.0;
+        if self.phase == .pullback return ramp(self.elapsed, 0.0, 1.05);
+        1.0
+    }
+
+    // The full-window map and the laptop use two fixed render sizes throughout the camera move.
+    display :: (self: *EditorLaunch, d: *Device, stage: Frame, change: *DeviceTransition) -> DisplayOverride {
+        if self.phase == .returning {
+            change.swap = self.swap;
+            change.outgoing = 1.0 - ramp(self.elapsed, 0.08, 0.26);
+            self.expand_cover(d);
+            return d.display();
+        }
+        if self.phase != .game and self.phase != .pullback return d.display();
+        t := self.pullback();
+        laptop := Chassis.measure(d);
+        flat := laptop;
+        flat.width = stage.size.width;
+        flat.height = stage.size.height;
+        flat.pitch = 0.0;
+        flat.yaw = 0.0;
+        flat.rotation = math.Quat.identity();
+        flat.radius = 0.0;
+        flat.deck = 0.0;
+        c := Chassis.blend(flat, laptop, t);
+        c.detail = ramp(t, 0.06, 0.43);
+        d.presentation = c;
+        if self.phase == .game or self.elapsed < 0.34 {
+            return DisplayOverride{ width = stage.size.width, height = stage.size.height };
+        }
+        change.swap = self.swap;
+        change.outgoing = 1.0 - ramp(self.elapsed, 0.34, 0.54);
+        d.display()
+    }
+
+    // The closed cover is the new lid. Keep its projection while the keyboard extends.
+    expand_cover :: (self: *EditorLaunch, d: *Device) {
+        shell := Chassis.measure(*self.closed);
+        cover := self.closed.outer_display();
+        scale := DUO_MM * DUO_COVER_WIDTH_MM / cover.height;
+        shell.width = cover.width * scale;
+        shell.height = cover.height * scale;
+        shell.border = .{ x = DUO_COVER_BORDER_MM * DUO_MM, y = DUO_COVER_BORDER_MM * DUO_MM };
+        shell.chin = shell.border.y;
+        shell.thickness *= 2.0;
+        shell.radius = 55.0 * scale;
+        c := Chassis.blend(shell, Chassis.measure(d), ramp(self.elapsed, 0.0, 0.78));
+        c.detail = ramp(self.elapsed, 0.12, 0.46);
+        d.presentation = c;
+    }
+
+    frame :: (self: *EditorLaunch, pr: *PhoneProjection, stage: Frame) {
+        if self.phase == .returning {
+            start := PhoneProjection.make(*self.closed, self.closed.display(), stage);
+            cover := start.cover?!;
+            t := ramp(self.elapsed, 0.0, 0.78);
+            pr.focal = math.lerp(start.focal, pr.focal, t);
+            pr.height_above_floor = math.lerp(start.height_above_floor, pr.height_above_floor, t);
+            shift := cover.offset.scale(1.0 - t);
+            pr.planes[0].offset = pr.planes[0].offset.add(shift);
+            if deck := pr.keyboard {
+                deck.offset = deck.offset.add(shift);
+                pr.keyboard = deck;
+            }
+            pr.fit(stage, 1.0);
+            // The folded housing extends beyond the cover glass at the spine.
+            blend := ramp(self.elapsed, 0.0, 0.18);
+            pr.center = start.center.add(pr.center.sub(start.center).scale(blend));
+            pr.scale = math.lerp(start.scale, pr.scale, blend);
+            return;
+        }
+        t := self.pullback();
+        if t == 1.0 return;
+        fit := math.min(stage.size.width / pr.screen.size.width, stage.size.height / pr.screen.size.height);
+        zoom := 1.0 - (1.0 - t) * (1.0 - t);
+        pr.scale = math.lerp(fit, pr.scale, zoom);
+        center := Point{ x = stage.midX(), y = stage.midY() };
+        pr.center = center.add(pr.center.sub(center).scale(zoom));
+    }
+}
+
 // One plane per half. The same perspective division and hinge axes drive rendering and picking.
 PhonePlane :: struct {
     across: math.Vec3;
@@ -902,8 +1061,6 @@ PhoneProjection :: struct {
                 offset = foot.scale(1.0 - c.deck).add(hinge.scale(c.deck)),
             };
         }
-        lo := Point{};
-        hi := Point{};
         dir := device.cover_direction();
         first_has_cover := dir.x < 0.0 or dir.y < 0.0;
         for i in 0..count {
@@ -935,25 +1092,39 @@ PhoneProjection :: struct {
                     offset = pl.world(center, -self.thickness), scale = scale,
                 };
             }
-            bounds := Frame.make(b.origin.x - border.x, b.origin.y - border.y,
-                b.size.width + 2.0 * border.x, b.size.height + border.y + self.chin);
-            self.include_plane(pl, bounds, self.thickness, *lo, *hi);
         }
-        if deck := self.keyboard { self.include_plane(deck, deck.bounds, MAC_BASE, *lo, *hi); }
+        self.fit(stage, c.tracking);
         if count == 2 and self.planes[0].center_depth(self.thickness) > self.planes[1].center_depth(self.thickness) {
             tmp := self.planes[0];
             self.planes[0] = self.planes[1];
             self.planes[1] = tmp;
         }
+        self
+    }
+
+    fit :: (self: *PhoneProjection, stage: Frame, tracking: f32) {
+        self.center = .{};
+        self.scale = 1.0;
+        lo := Point{};
+        hi := Point{};
+        border := self.border;
+        for i in 0..self.count {
+            pl := self.planes[i];
+            b := pl.bounds;
+            bounds := Frame.make(b.origin.x - border.x, b.origin.y - border.y,
+                b.size.width + 2.0 * border.x, b.size.height + border.y + self.chin);
+            self.include_plane(pl, bounds, self.thickness, *lo, *hi);
+        }
+        if deck := self.keyboard { self.include_plane(deck, deck.bounds, MAC_BASE, *lo, *hi); }
+        w := self.body.size.width;
+        h := self.body.size.height;
         size := hi.sub(lo);
         center := Point{ x = stage.midX(), y = stage.midY() - stage.size.height * 0.025 };
-        fit := math.min(stage.size.width * math.lerp(0.88 as f32, 0.96, c.inset) / math.max(size.x, 0.40 * w),
-            stage.size.height * math.lerp(0.81 as f32, 0.88, c.inset) / math.max(size.y, 0.40 * h));
+        fit := math.min(stage.size.width * math.lerp(0.88 as f32, 0.96, self.inset) / math.max(size.x, 0.40 * w),
+            stage.size.height * math.lerp(0.81 as f32, 0.88, self.inset) / math.max(size.y, 0.40 * h));
         fixed := 0.40 * math.min(stage.size.width, stage.size.height) / self.height_above_floor;
-        tracking := c.tracking;
         self.scale = math.lerp(fixed, fit, tracking);
         self.center = center.sub(hi.add(lo).scale(0.5 * self.scale * tracking));
-        self
     }
 
     include_plane :: (self: *PhoneProjection, pl: PhonePlane, b: Frame, thickness: f32, lo: *Point, hi: *Point) {

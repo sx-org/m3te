@@ -47,7 +47,9 @@ sx build main.sx
 M3TE_EDITOR=1 ./sx-out/macos/M3te
 ```
 
-Press **Tab** on the world map to open the editor during play.
+The live map fills the window for one second. The camera pulls back to reveal the 16-inch MacBook Pro, which transforms into a landscape iPad and then an open landscape iPhone Duo. The Duo turns to portrait and folds shut. Its cover becomes the MacBook display, and the editor controls slide in. The sequence plays once.
+
+Click or press **Space** to skip to the MacBook. Reduce Motion opens there immediately. During play, press **Tab** on the world map to open the editor directly.
 
 ### Device preview
 

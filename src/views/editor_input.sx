@@ -1,0 +1,217 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/ui/types.sx";
+@import "src/game/design.sx";
+@import "src/game/editor.sx";
+@import "src/game/levels.sx";
+@import "src/game/board.sx";
+@import "src/game/map_cutouts.sx";
+@import "src/game/map_cutouts_data.sx";
+@import "src/game/map_perspective.sx";
+@import "src/game/map_zoom.sx";
+@import "src/game/map_sun.sx";
+@import "src/game/session.sx";
+@import "src/game/stages.sx";
+@import "src/game/stage_tiles.sx";
+@import "menu.sx";
+@import "editor_view.sx";
+
+EditorAction :: enum { stay; open; save; discard; }
+
+editor_page :: (e: *Editor, rows: i64) {
+    e.first_row += rows;
+    if e.first_row >= e.count() { e.first_row = 0; }
+    e.dial = (e.first() as i64 + e.first_row) as Dial;
+    if e.tab == .sky { e.focus = true; }
+}
+
+private locate :: (e: *Editor, m: MapMetrics) -> Point {
+    if e.tab == .sky {
+        if e.dial == .track or e.dial == .tint {
+            span := stage_v_span(e.stage);
+            return Point{ x = 0.5, y = (span[0] + span[1]) * 0.5 };
+        }
+        if e.dial as i64 >= Dial.shrine_x as i64 { return Point{ x = SHRINE_TRAIL_X, y = SHRINE_MAP_V }; }
+        return Point{ x = MAP_SUN_TRAIL_U, y = MAP_SUN_V_BASE + MAP_SUN_V_DUSK_DROP * 0.5 };
+    }
+    if e.tab == .scenery {
+        p := world_props[e.prop];
+        return Point{ x = 0.5 + ((p.u0 + p.u1) * 0.5 - 0.5) * m.pano_w / m.col_w, y = (p.v0 + p.v1) * 0.5 };
+    }
+    level_map_norm(e.level_index + 1)
+}
+
+editor_focus :: (e: *Editor, map: *MapState, frame: Frame, safe: EdgeInsets, session: *Session) {
+    _ = map.snap_layout(frame, safe);
+    map.focus_level(e.level_index + 1, frame, false, safe, .{}, session);
+    m := map.metrics_for(map.cached_layout, frame);
+    n := locate(e, m);
+    map.scroll_y = math.clamp(m.top_pad + n.y * m.art_h - frame.midY(), 0.0, m.max_scroll);
+    map.pan.x = (n.x - 0.5) * m.col_w;
+    map.wire_prev_pan_x = map.pan.x;
+    map.wire_prev_scroll_y = map.scroll_y;
+    map.swift.prev_scroll_y = map.scroll_y;
+    e.focus = false;
+}
+
+private prop_rect :: (i: i64, map: *MapState, m: MapMetrics, cam: *MapCamera, clock: f32, reduce: bool) -> ?Frame {
+    pose := map_cutout_pose(world_props[i], cam, m.plate_x, m.plate_w, m.top_pad - map.scroll_y,
+        m.art_h, clock, reduce, 0.0, 0.0, 0.0, m.pano_x, m.pano_w, null, m.scale_s);
+    if !pose.visible return null;
+    Frame.make(pose.base_screen.x - pose.w_scr * 0.5, pose.top_y, pose.w_scr, pose.bot_y - pose.top_y)
+}
+
+editor_selection :: (e: *Editor, map: *MapState, frame: Frame, grid: Frame, clock: f32, reduce: bool) -> ?Frame {
+    if e.tab == .cells {
+        s := grid.size.width / (BOARD_COLS as f32);
+        return Frame.make(grid.origin.x + (e.cell % BOARD_COLS) as f32 * s, grid.origin.y + (e.cell / BOARD_COLS) as f32 * s, s, s);
+    }
+    m := map.metrics_for(map.cached_layout, frame);
+    cam := map.camera_for(frame, *m);
+    if e.tab == .scenery { return prop_rect(e.prop, map, m, *cam, clock, reduce); }
+    if e.tab != .river return null;
+    pt := cam.project(map_norm_screen_pos(level_map_norm(e.level_index + 1), m, frame, map.scroll_y));
+    if !pt.visible return null;
+    r := 48.0 * m.scale_s * pt.k * game_design.factor(.stone_size, e.level_index);
+    Frame.make(pt.pos.x - r, pt.pos.y - r, r * 2.0, r * 2.0)
+}
+
+editor_pick :: (e: *Editor, map: *MapState, frame: Frame, grid: Frame, clock: f32, reduce: bool, pos: Point, id: u64) {
+    if e.is_board() {
+        if grid.contains(pos) {
+            col := math.clamp(((pos.x - grid.origin.x) * 8.0 / grid.size.width) as i64, 0, 7);
+            row := math.clamp(((pos.y - grid.origin.y) * 8.0 / grid.size.height) as i64, 0, 7);
+            e.cell = Board.idx(col, row);
+        }
+        return;
+    }
+    m := map.metrics_for(map.cached_layout, frame);
+    cam := map.camera_for(frame, *m);
+    if e.tab == .river or e.tab == .scenery {
+        if e.tab == .river {
+            if hit := map_hit_stone_or_support(pos, m, frame, map.scroll_y, *cam, LEVEL_COUNT, LEVEL_COUNT, clock, reduce, map) {
+                e.level_index = hit.lv - 1;
+                e.drag = EditorDrag{ id = id, kind = .move(PlacementDrag{ origin = pos, x = e.value(.stone_x), y = e.value(.stone_y) }) };
+                return;
+            }
+        }
+        best : ?i64 = null;
+        area : f32 = 0.0;
+        for i in 0..MAP_CUTOUT_COUNT {
+            if game_design.get(.visible, i) == 0 continue;
+            b := prop_rect(i, map, m, *cam, clock, reduce) ?? continue;
+            if !b.contains(pos) continue;
+            a := b.size.width * b.size.height;
+            if best == null or a < area { area = a; best = i; }
+        }
+        if i := best {
+            e.select(.scenery);
+            e.prop = i;
+            e.focus = false;
+            e.drag = EditorDrag{ id = id, kind = .move(PlacementDrag{ origin = pos, x = e.value(.prop_x), y = e.value(.prop_y) }) };
+            return;
+        }
+    }
+    e.drag = EditorDrag{ id = id, kind = .pan(pos) };
+}
+
+private slide :: (e: *Editor, track: Frame, x: f32) {
+    t := math.clamp((x - track.origin.x) / track.size.width, 0.0, 1.0);
+    r := e.range(e.dial);
+    steps := (r.high - r.low) / r.step;
+    e.set(e.dial, r.low + (math.round(t * steps as f32) as i64) * r.step);
+}
+
+editor_press :: (e: *Editor, lay: EditorLayout, pos: Point, id: u64) -> EditorAction {
+    e.group += 1;
+    e.message = null;
+    if pos.y < lay.line(0).origin.y {
+        d := pos.sub(lay.crown());
+        e.drag = EditorDrag{ id = id, kind = .wheel(math.atan2(d.y, d.x)) };
+        return .stay;
+    }
+    x := math.clamp((pos.x - lay.controls.origin.x) / lay.controls.size.width, 0.0, 0.999);
+    if lay.line(0).contains(pos) {
+        e.select((x * 6.0) as i64 as EditorTab);
+    } else if lay.line(1).contains(pos) {
+        if x >= 0.875 {
+            editor_page(e, lay.rows);
+        } else if x < 0.125 or x >= 0.75 {
+            step := if x < 0.125 then -1 as i64 else 1 as i64;
+            if e.tab == .scenery {
+                e.prop = (e.prop + step + MAP_CUTOUT_COUNT) % MAP_CUTOUT_COUNT;
+            } else if e.tab == .sky {
+                e.stage = (e.stage + step + STAGE_COUNT) % STAGE_COUNT;
+            } else if e.tab != .motion {
+                e.level_index = (e.level_index + step + LEVEL_COUNT) % LEVEL_COUNT;
+            }
+            e.select(e.tab);
+        } else {
+            e.focus = true;
+            e.rebuild = true;
+        }
+    } else if lay.line(lay.rows + 2).contains(pos) {
+        match (x * 5.0) as i64 {
+            case 0: e.history(false);
+            case 1: e.history(true);
+            case 2: e.set(e.dial, e.key(e.dial).original());
+            case 3: return .discard;
+            else: return .save;
+        }
+    } else {
+        for j in 0..lay.rows {
+            row := lay.line(j + 2);
+            if !row.contains(pos) or j + e.first_row >= e.count() continue;
+            d := (e.first() as i64 + j + e.first_row) as Dial;
+            if e.tab == .sky and d != e.dial { e.focus = true; }
+            e.dial = d;
+            if x < 0.25 return .stay;
+            track := editor_track(row);
+            if x < 0.39 {
+                e.set(d, e.value(d) - e.range(d).step);
+            } else if x >= 0.84 {
+                e.set(d, e.value(d) + e.range(d).step);
+            } else {
+                e.drag = EditorDrag{ id = id, kind = .slider(track) };
+                slide(e, track, pos.x);
+            }
+        }
+    }
+    .stay
+}
+
+editor_drag :: (e: *Editor, lay: EditorLayout, map: *MapState, pos: Point, id: u64) {
+    dr := e.drag ?? return;
+    if dr.id != id return;
+    match dr.kind {
+        case .slider: |track| slide(e, track, pos.x);
+        case .wheel: |a| {
+            d := pos.sub(lay.crown());
+            theta := math.atan2(d.y, d.x);
+            delta := math.atan2(math.sin(theta - a), math.cos(theta - a));
+            clicks := (delta / 0.11) as i64;
+            if clicks != 0 {
+                e.set(e.dial, e.value(e.dial) + clicks * e.range(e.dial).step);
+                dr.kind = .wheel(a + 0.11 * clicks as f32);
+            }
+        }
+        case .move: |start| {
+            m := map.metrics_for(map.cached_layout, lay.preview);
+            cam := map.camera_for(lay.preview, *m);
+            delta := cam.unproject(pos).sub(cam.unproject(start.origin));
+            dx := math.round(delta.x * MAP_CORRIDOR_W / m.col_w) as i64;
+            dy := math.round(delta.y * MAP_CORRIDOR_H / m.art_h) as i64;
+            xd := if e.tab == .scenery then Dial.prop_x else Dial.stone_x;
+            yd := if e.tab == .scenery then Dial.prop_y else Dial.stone_y;
+            e.set(xd, start.x + dx);
+            e.set(yd, start.y + dy);
+        }
+        case .pan: |prev| {
+            m := map.metrics_for(map.cached_layout, lay.preview);
+            map.scroll_y = math.clamp(map.scroll_y + prev.y - pos.y, 0.0, m.max_scroll);
+            map.pan.x = math.clamp(map.pan.x + prev.x - pos.x, -map.pan.room, map.pan.room);
+            dr.kind = .pan(pos);
+        }
+    }
+    e.drag = dr;
+}

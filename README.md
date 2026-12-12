@@ -36,6 +36,27 @@ Web (wasm) build status:
 
 ---
 
+## Live editor
+
+Run these commands from the repository root to open the desktop editor on macOS.
+
+```bash
+sx build main.sx
+M3TE_EDITOR=1 ./sx-out/macos/M3te
+```
+
+Press **Tab** on the world map to open the editor during play. On a touch screen, put one finger on each hanging globe and pull both down. Release when you see **Release to edit**. Let go early to cancel.
+
+- In **River**, drag a stone to move it. In **Art**, drag a cutout. Use the arrows to select objects that overlap or are hidden.
+- In **World**, choose the music and light for each stage or adjust the sun, shrine and swallows. **Cords** changes the globes and the timing of the river music.
+- In **Board**, set the level rules and play the board in the preview. Tap the level name to restart. In **Cells**, select a square to change its opening piece or obstacle. Use **Tile** to fill or cut squares at the ends of a column. Each column must have one continuous run of tiles.
+
+Select a setting and turn the brass wheel, drag its slider or use the minus and plus buttons. Tap the page number or press **Tab** for more settings. **Reset** restores the original value of the selected setting. **Undo** and **Redo** work across tabs.
+
+**Save** (Enter) checks the opening boards and applies your design to regular play. Playtest each level to check that you can win it. **Discard** (Escape) cancels changes since you opened the editor. Preview games leave campaign progress intact. Native builds store edits in `design.txt` beside the campaign save. Set `M3TE_SAVE_DIR` to try a design in a separate directory.
+
+---
+
 ## Build and run
 
 ### iOS Simulator
@@ -163,7 +184,7 @@ On `simctl launch`, prefix each variable with `SIMCTL_CHILD_` and pass `--termin
 
 On debuggable Android builds, `SxApp.onCreate` reads `--es` launch intent extras: `m3te_scene`, `m3te_time`, `m3te_annotate`, `m3te_t`, `m3te_tips`, `m3te_motion`, and `m3te_bench`. Release Android builds ignore these intent extras.
 
-Three additional environment variables control runtime behavior without entering capture mode. `M3TE_OPENGL=1` selects OpenGL on macOS, and `M3TE_SAVE_DIR=<path>` overrides the local save directory. `M3TE_RHYTHM_METRONOME=1` (on Android, the intent extra `m3te_rhythm_metronome=1`) shows a disc in the top-right corner that flashes on each beat of the playing stage, and in gold with a screen-edge flash on each downbeat. The flashes follow the song clock after the output latency, so they show whether the picture and the sound agree on a device or over Bluetooth.
+`M3TE_OPENGL=1` selects OpenGL on macOS, and `M3TE_SAVE_DIR=<path>` overrides the local save directory. `M3TE_RHYTHM_METRONOME=1` (on Android, the intent extra `m3te_rhythm_metronome=1`) shows a disc in the top-right corner that flashes on each beat of the playing stage, and in gold with a screen-edge flash on each downbeat. The flashes follow the song clock after the output latency, so they show whether the picture and the sound agree on a device or over Bluetooth.
 
 Example capture of a resting board on iOS Simulator:
 

@@ -508,6 +508,11 @@ inline match @host.os {
 @import "src/game/levels.sx";
 @import "src/game/guide.sx";
 @import "src/game/globes.sx";
+@import "src/game/design.sx";
+@import "src/game/editor.sx";
+@import "src/save/design_file.sx";
+@import "src/views/editor_input.sx";
+@import "src/views/editor_view.sx";
 @import "src/game/medallions.sx";
 @import "src/game/map_perspective.sx";
 @import "src/game/map_sun.sx";
@@ -2092,7 +2097,7 @@ private sync_music_track :: (sess: ?*Session = null) {
         } else {
             audio_set_music_playlist(false);
             tr := stage_of_stone(math.clamp(s.level, 1, LEVEL_COUNT)) as MusicTrack;
-            audio_set_music_track(tr);
+            audio_set_music_track(game_design.get(.track, tr as i64) as MusicTrack);
             if g_map_state != null { g_map_state.music_stage.stage = tr; }
         }
         return;
@@ -2103,7 +2108,7 @@ private sync_music_track :: (sess: ?*Session = null) {
     } else {
         audio_set_music_playlist(false);
         tr := music_stage_for_progress(s.frontier(), s.all_levels_completed());
-        audio_set_music_track(tr);
+        audio_set_music_track(game_design.get(.track, tr as i64) as MusicTrack);
         if g_map_state != null { g_map_state.music_stage.stage = tr; }
     }
 }
@@ -2119,11 +2124,13 @@ private sync_map_scroll_music :: (root_frame: Frame, m: MapMetrics, sess: *Sessi
         else stage_of_stone(math.clamp(sess.unlocked(), 1, LEVEL_COUNT));
     pos_clamped := math.clamp(pos, 0.0 as f32, ((max_st + 1) as f32) - 0.01);
     tr := g_map_state.music_stage.update(pos_clamped);
-    if tr == .stage5 and sess.shrine_mate_unlocked() {
+    if g_editor.active and g_editor.tab == .sky and (g_editor.dial == .track or g_editor.dial == .tint) {
+        tr = g_editor.stage as MusicTrack;
+    } else if tr == .stage5 and sess.shrine_mate_unlocked() {
         tr = .stage6;
     }
     audio_set_music_playlist(false);
-    audio_set_music_track(tr);
+    audio_set_music_track(game_design.get(.track, tr as i64) as MusicTrack);
 }
 
 private play_reject_bounce :: (sw: Swap, silent_sfx: bool) {
@@ -2589,6 +2596,10 @@ private drain_android_back :: (root_frame: Frame) {
         g_android_back_seen_start = started;
         g_android_back_seen_inv = invoked;
         g_android_back_seen_can = cancelled;
+        if g_editor.active {
+            if has_inv { g_editor_request = .discard; }
+            return;
+        }
 
         if g_session.in_menu return;
         now_ns_raw := time.monoNs();
@@ -3036,6 +3047,194 @@ private try_shrine_tap :: (
     false
 }
 
+private g_editor : Editor = .{};
+private g_editor_layout : EditorLayout;
+private g_editor_request : ?EditorAction = null;
+private MapBookmark :: struct {
+    session: Session;
+    center: Point;
+    zoom: f32;
+}
+
+private g_player : ?MapBookmark = null;
+private g_peel : Peel = .{};
+private g_before_pull : SaveData = .{};
+
+private update_peel :: (height: f32) {
+    was_paired := g_peel.paired;
+    g_peel.update(*g_map_state.globes, height);
+    if !was_paired and g_peel.paired {
+        g_session.save.music_volume = g_before_pull.music_volume;
+        g_session.save.sfx_volume = g_before_pull.sfx_volume;
+        g_session.save.music_on = g_before_pull.music_on;
+        g_session.save.sfx_on = g_before_pull.sfx_on;
+        audio_set_volumes(g_before_pull.sfx_volume, g_before_pull.music_volume);
+        audio_apply_settings(g_before_pull.sfx_on and !g_capture, g_before_pull.music_on and !g_capture);
+        audio_set_cord_stretch(0.0, 0.0, 0.0);
+    }
+}
+
+private editor_switch :: (action: EditorAction, surface: Frame) {
+    if action == .open {
+        g_peel = .{};
+        g_map_state.stop_all_pointers();
+        _ = g_map_state.stop_pull_playback();
+        audio_silence_river_strings();
+        if !g_capture { _ = g_session.flush_save_if_dirty(); }
+        center := level_map_norm(g_session.level);
+        if g_map_seeded {
+            m := g_map_state.metrics_for(g_map_state.cached_layout, surface);
+            center = map_flat_norm(Point{ x = surface.midX(), y = surface.midY() }, m, surface, g_map_state.scroll_y);
+        }
+        g_player = MapBookmark{ session = g_session.*, center = center, zoom = g_map_state.user_zoom };
+        g_session.preview = true;
+        g_session.save_dirty = false;
+        g_session.save.seen_tips = 0xffffffff;
+        for i in 0..LEVEL_COUNT { g_session.save.stars[i] = 3; }
+        g_editor.active = true;
+        g_editor.level_index = g_session.level - 1;
+        if g_map_seeded {
+            for i in 0..LEVEL_COUNT {
+                here := map_corridor_px(center);
+                if here.distance(map_corridor_px(MAP_NODE_NORMS[i])) < here.distance(map_corridor_px(MAP_NODE_NORMS[g_editor.level_index])) {
+                    g_editor.level_index = i;
+                }
+            }
+        }
+        g_editor.stage = stage_of_v(center.y);
+        g_editor.select(.river);
+        g_map_state.clamp_to_unlocked_stages = false;
+        g_guide.yield();
+        return;
+    }
+    if action == .save {
+        if !g_editor.check_boards() return;
+        if g_capture or !design_store() {
+            g_editor.message = if g_capture then "Capture is read only" else "Save failed";
+            return;
+        }
+    } else {
+        g_editor.discard();
+    }
+    g_editor.deinit();
+    g_editor = .{};
+    bookmark := g_player ?? return;
+    g_session.* = bookmark.session;
+    g_map_state.user_zoom = bookmark.zoom;
+    g_player = null;
+    g_prev_in_menu = true;
+    g_applied_seq = g_session.level_seq;
+    g_map_state.clamp_to_unlocked_stages = !g_capture;
+    g_map_state.globes.reset(surface);
+    _ = g_map_state.snap_layout(surface, g_safe_insets, g_fold);
+    g_map_state.focus_level(g_session.level, surface, false, g_safe_insets, g_fold, g_session);
+    m := g_map_state.metrics_for(g_map_state.cached_layout, surface);
+    g_map_state.pan.x = (bookmark.center.x - 0.5) * m.col_w;
+    g_map_state.scroll_y = math.clamp(m.top_pad + bookmark.center.y * m.art_h - surface.midY(), g_map_state.last_min_scroll, m.max_scroll);
+    g_prev_map_pan_x = g_map_state.pan.x;
+    g_prev_map_scroll_y = g_map_state.scroll_y;
+    g_hud_flock.deinit();
+    g_hud_flock.* = .{};
+    g_anim.init();
+    g_drag.clear();
+    g_sel.clear();
+    g_string_ptr = null;
+    g_tactical.reset();
+    g_guide.on_map_entered();
+    sync_map_imu();
+    sync_music_track();
+}
+
+private editor_preview :: (frame: Frame) {
+    if g_editor.rebuild {
+        g_editor.rebuild = false;
+        g_session.level = g_editor.level_index + 1;
+        g_session.in_menu = !g_editor.is_board();
+        g_prev_in_menu = g_session.in_menu;
+        g_applied_seq = g_session.level_seq;
+        if g_session.in_menu {
+            g_hud_flock.deinit();
+            g_hud_flock.* = .{};
+            if g_editor.tab == .motion {
+                g_map_state.globes.reset(frame);
+            }
+            sync_music_track();
+        } else {
+            g_session.level_committed = false;
+            start_level(g_session.level);
+        }
+        sync_map_imu();
+    }
+    if g_editor.focus and g_session.in_menu {
+        editor_focus(*g_editor, g_map_state, frame, g_safe_insets, g_session);
+    }
+}
+
+private editor_input :: (ev: InputEvent, frame: Frame) {
+    lay := g_editor_layout;
+    match ev {
+        case .pointerDown: |p| {
+            if g_editor.drag != null return;
+            if lay.panel.contains(p.position) {
+                action := editor_press(*g_editor, lay, p.position, p.pointer.value);
+                if action != .stay { g_editor_request = action; }
+            } else if g_editor.tab == .board {
+                _ = board_gesture(*ev, frame, g_motion.clock);
+            } else {
+                g_editor.group += 1;
+                editor_pick(*g_editor, g_map_state, frame, current_board_grid_frame(frame), g_motion.clock,
+                    g_reduce_motion, p.position, p.pointer.value);
+            }
+        }
+        case .pointerMove: |p| {
+            if g_editor.drag != null {
+                editor_drag(*g_editor, lay, g_map_state, p.position, p.pointer.value);
+            } else if g_editor.tab == .board {
+                _ = board_gesture(*ev, frame, g_motion.clock);
+            }
+        }
+        case .pointerUp: |p| {
+            if dr := g_editor.drag {
+                if dr.id == p.pointer.value { g_editor.drag = null; }
+            } else if g_editor.tab == .board {
+                _ = board_gesture(*ev, frame, g_motion.clock);
+            }
+        }
+        case .pointerCancel: |p| {
+            if dr := g_editor.drag {
+                if dr.id == p.pointer.value { g_editor.drag = null; }
+            }
+            if g_editor.tab == .board { _ = board_gesture(*ev, frame, g_motion.clock); }
+        }
+        case .pointerLeave: { g_editor.drag = null; }
+        case .scroll: |s| {
+            if lay.panel.contains(s.position) {
+                if s.delta.y == 0.0 return;
+                g_editor.group += 1;
+                d := g_editor.dial;
+                step := g_editor.range(d).step;
+                g_editor.set(d, g_editor.value(d) + (if s.delta.y > 0.0 then step else -step));
+            } else if !g_editor.is_board() {
+                if s.header.modifiers.control or s.header.modifiers.meta {
+                    ratio := math.exp(math.clamp(s.delta.y * 0.08, -0.35 as f32, 0.35 as f32));
+                    g_map_state.apply_pinch_zoom(ratio, s.position, Point{}, frame, g_safe_insets, g_fold, g_session);
+                    g_map_state.end_pinch();
+                } else {
+                    g_map_state.on_wheel(s.delta.scale(40.0), frame, g_safe_insets, g_fold, g_session);
+                }
+            }
+        }
+        case .keyUp: |key| {
+            if key.logical == .escape { g_editor_request = .discard; }
+            if key.logical == .undo { g_editor.history(false); }
+            if key.logical == .redo { g_editor.history(true); }
+            if key.logical == .enter { g_editor_request = .save; }
+            if key.logical == .tab { editor_page(*g_editor, lay.rows); }
+        }
+        else: {}
+    }
+}
+
 private build_app :: (root_frame: Frame) -> AppZoom {
     fps : f32 = if g_fps_avg_dt > 0.0 then 1.0 / g_fps_avg_dt else 0.0;
     clock : f32 = if g_motion != null then g_motion.clock else 0.0;
@@ -3182,6 +3381,24 @@ private build_app :: (root_frame: Frame) -> AppZoom {
             clip = page_clip,
         });
     }
+    if g_editor.active or g_peel.fraction > 0.0 {
+        mark : ?Frame = null;
+        if g_editor.active {
+            for *p in pages {
+                p.bounds = root_frame;
+                p.clip = root_frame;
+            }
+            mark = editor_selection(*g_editor, g_map_state, root_frame, current_board_grid_frame(root_frame), clock, g_reduce_motion);
+        }
+        pages.append(ZoomPage{ view = EditorView{
+            editor = *g_editor, layout_spec = g_editor_layout, target = mark,
+            handles = .[
+                globe_screen_pos(*g_map_state.globes, *g_map_state.globes.globes[0]),
+                globe_screen_pos(*g_map_state.globes, *g_map_state.globes.globes[1]),
+            ],
+            peel = g_peel.fraction, clock = if g_reduce_motion then 0.0 else clock,
+        } });
+    }
     AppZoom{ pages = pages, cover_r_spine = cover_r_spine, cover_r_outer = cover_r_outer }
 }
 
@@ -3209,7 +3426,8 @@ private board_gesture :: (ev: *InputEvent, root_frame: Frame, clock: f32) -> boo
         if banner_up(g_board, g_anim) and !g_capture {
             match ev {
                 case .pointerDown: {
-                    g_session.to_menu();
+                    if g_editor.active { g_editor.rebuild = true; }
+                    else { g_session.to_menu(); }
                     return true;
                 }
                 else: {}
@@ -4316,6 +4534,23 @@ private frame :: () {
         size = Size{ width = g_viewport_w, height = g_viewport_h },
     };
 
+    if request := g_editor_request {
+        g_editor_request = null;
+        editor_switch(request, root_frame);
+    }
+    if g_peel.paired and (g_back_last_w != g_viewport_w or g_back_last_h != g_viewport_h) {
+        _ = g_peel.release(*g_map_state.globes, true);
+    }
+    g_editor_layout = EditorLayout.make(root_frame, g_safe_insets, g_editor.count());
+    if g_editor.active {
+        offset := g_editor.dial as i64 - g_editor.first() as i64;
+        g_editor.first_row = offset / g_editor_layout.rows * g_editor_layout.rows;
+        root_frame = g_editor_layout.preview;
+        g_fold = .{};
+        if g_editor_layout.panel.origin.x > 0.0 { g_safe_insets.right = 0.0; }
+        else { g_safe_insets.bottom = 0.0; }
+    }
+
     if g_back_last_w > 0.0 and g_back_last_h > 0.0
         and (math.abs(g_viewport_w - g_back_last_w) > 0.5 or math.abs(g_viewport_h - g_back_last_h) > 0.5) {
         if g_back.phase != .idle {
@@ -4376,6 +4611,8 @@ private frame :: () {
         g_prev_map_pan_x = g_map_state.pan.x;
         g_map_seeded = true;
     }
+
+    if g_editor.active { editor_preview(root_frame); }
 
     if g_onboarding_scene and g_guide != null and g_fold.orientation != g_onboarding_fold_orient {
         g_onboarding_fold_orient = g_fold.orientation;
@@ -4509,6 +4746,8 @@ private frame :: () {
                 plat.stop();
             }
             case .background: {
+                g_peel = .{};
+                g_editor.drag = null;
                 inline if @host.os == .ios or @host.os == .android { g_in_background = true; }
                 g_frame_pacer.touch_left = 0.0;
                 g_map_move_last_ptr = null;
@@ -4543,10 +4782,48 @@ private frame :: () {
                 if g_in_background continue;
                 g_frame_pacer.note_input(ie);
                 input_ev := if need_ev_scale then scale_input_event(ie, ev_scale_x, ev_scale_y) else ie;
+                if g_editor_request != null continue;
+                if g_editor.active {
+                    editor_input(input_ev, root_frame);
+                    continue;
+                }
+                if g_peel.paired {
+                    match input_ev {
+                        case .pointerDown: continue;
+                        case .pointerUp: |p| {
+                            if g_map_state.globes.captures_pointer(p.pointer.value) {
+                                _ = g_map_state.globes.on_pointer_move(p.pointer.value, p.position, g_motion.clock);
+                                update_peel(root_frame.size.height);
+                                if g_peel.release(*g_map_state.globes, false) {
+                                    g_editor_request = .open;
+                                    if !g_capture { haptic_tap(); }
+                                }
+                                continue;
+                            }
+                        }
+                        case .pointerCancel: |p| {
+                            if g_map_state.globes.captures_pointer(p.pointer.value) {
+                                _ = g_peel.release(*g_map_state.globes, true);
+                                continue;
+                            }
+                        }
+                        case .pointerHover: |p| {
+                            if p.kind == .mouse and g_map_state.globes.captures_pointer(p.pointer.value) {
+                                _ = g_peel.release(*g_map_state.globes, true);
+                            }
+                        }
+                        case .pointerLeave: { _ = g_peel.release(*g_map_state.globes, true); }
+                        else: {}
+                    }
+                }
                 inline if @host.os != .ios and @host.os != .wasm and @host.os != .android {
                     match input_ev {
                         case .keyUp: |e| {
                             if e.logical == .escape { plat.stop(); }
+                            if e.logical == .tab and g_session.in_menu and g_trans_dir == .idle {
+                                g_editor_request = .open;
+                                continue;
+                            }
                         }
                         else: {}
                     }
@@ -4686,9 +4963,11 @@ private frame :: () {
                                     g_map_state.yield_playback_camera();
                                     g_map_move_last_ptr = d.pointer.value;
                                     g_map_move_last_ns = d.header.timeNs;
+                                    if !g_map_state.globes.has_active_pointer() { g_before_pull = g_session.save; }
                                     if map_sanctuary_down(d, root_frame, map_m) {
                                         push_to_ui = false;
                                     } else if g_map_state.globes_pointer_down(d.pointer.value, d.position, map_clock, root_frame, map_m, g_session) {
+                                        update_peel(root_frame.size.height);
                                         push_to_ui = false;
                                     } else {
                                         down_zoom := if g_trans_dir != .idle then eval_current_zoom_frame(root_frame, map_clock, false) else null;
@@ -4806,6 +5085,7 @@ private frame :: () {
                                     if map_sanctuary_move(d, root_frame, map_m) {
                                         push_to_ui = false;
                                     } else if g_map_state.globes.on_pointer_move(d.pointer.value, d.position, map_clock) {
+                                        update_peel(root_frame.size.height);
                                         push_to_ui = false;
                                     } else {
                                         move_zoom := if g_trans_dir != .idle then eval_current_zoom_frame(root_frame, map_clock, false) else null;
@@ -5409,7 +5689,7 @@ private frame :: () {
             }
             if g_banner_since == null { g_banner_since = clock; }
         }
-        if done_now and !g_capture {
+        if done_now and !g_capture and !g_editor.active {
             if g_hud_flock.win_breath_ready(g_reduce_motion) or g_hud_flock.loss_escape_ready(g_reduce_motion) {
                 g_session.to_menu();
                 handle_menu_transition(root_frame, clock, hinge_ptr);
@@ -5477,6 +5757,7 @@ private frame :: () {
             prev_sfx_on := g_session.save.sfx_on;
             prev_music_on := g_session.save.music_on;
             for gi in 0..GLOBE_COUNT {
+                if g_peel.paired break;
                 if gp := globe_pull_volume(*g_map_state.globes, gi) {
                     if !g_capture {
                         if gi == GLOBE_SFX {
@@ -5864,9 +6145,9 @@ private frame :: () {
 
     inline if @host.os == .android {
         if g_session != null and !g_capture {
-            if !g_android_save_synced
+            if !g_editor.active and (!g_android_save_synced
                 or g_session.save_rev != g_android_last_save_rev
-                or g_session.save_dirty != g_android_last_save_dirty
+                or g_session.save_dirty != g_android_last_save_dirty)
             {
                 android_sync_save_snapshot(g_session.save, g_session.save_rev, g_session.save_dirty);
                 g_android_last_save_rev = g_session.save_rev;
@@ -7889,6 +8170,11 @@ private set_display_override :: (ov: ?DisplayOverride) {
 }
 
 private shutdown_globals :: () {
+    g_editor.deinit();
+    g_editor = .{};
+    g_peel = .{};
+    g_player = null;
+    g_editor_request = null;
     flush_hinge_log_if_needed(!g_hinge_log_flushed);
     if lp := g_hinge_log_path {
         context.allocator.free(lp);
@@ -8201,8 +8487,8 @@ main :: () {
         case .macos: {
             s := context.allocator.make(SdlPlatform{});
             s.gpuMode = if env_is_set("M3TE_OPENGL") then .opengl else .metal;
-            win_w : i32 = 800;
-            win_h : i32 = 600;
+            win_w : i32 = if env_flag_on("M3TE_EDITOR") then 1180 else 800;
+            win_h : i32 = if env_flag_on("M3TE_EDITOR") then 800 else 600;
             explicit_size := false;
             if ov := g_display_override {
                 win_w = math.max(1, math.round(ov.width) as i32);
@@ -8465,6 +8751,9 @@ main :: () {
     }
     g_layout_dump = android_hook.layout_dump or env_flag_on("M3TE_LAYOUT_DUMP");
 
+    game_design = .{};
+    if !g_capture { design_load(); }
+    sync_design();
     g_persist_capture = g_capture;
     sess := context.allocator.make(Session{});
     sess.start(if g_capture then save_defaults() else save_load());
@@ -8716,6 +9005,7 @@ main :: () {
         }
     }
 
+    if env_flag_on("M3TE_EDITOR") and sess.in_menu { g_editor_request = .open; }
     plat.runFrameLoop(frame);
     shutdown_globals();
 }

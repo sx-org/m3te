@@ -88,7 +88,7 @@ Device :: struct {
     }
 
     cover_orientation :: (self: *Device) -> ScreenOrient {
-        if self.model != .duo or self.face == .cover or self.hinge().status == .closed return self.orientation;
+        if self.model != .duo or self.face == .cover return self.orientation;
         // The Duo's upright inner display has a horizontal hinge.
         match self.orientation {
             case .portrait: .landscape_top_left;
@@ -103,34 +103,51 @@ Device :: struct {
         o == .portrait or o == .landscape_top_left
     }
 
+    // The hand holds one panel. Only the other panel rotates around the spine.
+    panel_rotation :: (self: *Device, carries_cover: bool) -> math.Quat {
+        q := self.camera().mul(self.screen_pose());
+        if !self.foldable() return q;
+        o := self.cover_orientation();
+        axis := if o == .portrait or o == .portrait_upside_down then math.Vec3{ y = 1.0 } else math.Vec3{ x = 1.0 };
+        sign := if self.first_has_cover() then 1.0 as f32 else -1.0 as f32;
+        turn := if self.face == .cover {
+            if carries_cover then HINGE_PI else self.hinge().angle
+        } else {
+            if carries_cover then HINGE_PI - self.hinge().angle else 0.0 as f32
+        };
+        q.mul(math.Quat.fromAxisAngle(axis, sign * turn))
+    }
+
     cover_active :: (self: *Device) -> bool {
         if !self.foldable() return false;
         if self.hinge().status == .closed or self.face == .cover return true;
         if self.face == .inner return false;
-        q := self.camera().mul(self.screen_pose());
+        // The cover hides part of the inner screen as it swings across the held panel.
+        outside := -self.panel_rotation(true).rotate(.{ z = 1.0 }).z;
+        held := self.panel_rotation(false).rotate(.{ z = 1.0 }).z;
+        outside > 0.0 and outside >= held - outside
+    }
+
+    inner_display :: (self: *Device) -> DisplayOverride {
         o := self.cover_orientation();
-        axis := if o == .portrait or o == .portrait_upside_down then math.Vec3{ y = 1.0 } else math.Vec3{ x = 1.0 };
-        a := (HINGE_PI - self.hinge().angle) * (if self.first_has_cover() then 0.5 as f32 else -0.5 as f32);
-        q.mul(math.Quat.fromAxisAngle(axis, a)).rotate(.{ z = 1.0 }).z < 0.0
+        upright := o == .portrait or o == .portrait_upside_down;
+        spec := if self.model == .duo {
+            if upright then "duo_inner_landscape" else "duo_inner_portrait"
+        } else {
+            if upright then "fold_inner_portrait" else "fold_inner_landscape"
+        };
+        inner := parse_display_override(spec) ?? @panic("Missing inner display");
+        if self.model == .duo and o == .portrait_upside_down {
+            inner.safe.left = inner.safe.right;
+            inner.safe.right = 0.0;
+        }
+        inner
     }
 
     display :: (self: *Device) -> DisplayOverride {
-        cover := self.cover_active();
-        orient := if cover then self.cover_orientation() else self.orientation;
+        if self.foldable() and !self.cover_active() return self.inner_display();
+        orient := self.cover_orientation();
         side := orient == .landscape_top_left or orient == .landscape_top_right;
-        if self.foldable() and !cover {
-            spec := if self.model == .duo {
-                if side then "duo_inner_landscape" else "duo_inner_portrait"
-            } else {
-                if side then "fold_inner_landscape" else "fold_inner_portrait"
-            };
-            inner := parse_display_override(spec) ?? @panic("Missing inner display");
-            if self.model == .duo and orient == .landscape_top_left {
-                inner.safe.left = inner.safe.right;
-                inner.safe.right = 0.0;
-            }
-            return inner;
-        }
         d := match self.model {
             case .duo: parse_display_override("duo_cover") ?? @panic("Missing Duo cover");
             case .fold: parse_display_override("fold_cover") ?? @panic("Missing Fold cover");
@@ -198,7 +215,6 @@ Device :: struct {
             self.angle += math.clamp(goal - self.angle, -step, step);
             if self.angle == goal { self.sweep = null; }
         }
-        if self.face == .inner and self.hinge().status == .closed and self.sweep != 180.0 { self.face = .auto; }
         omega := math.Vec3{ x = self.sensors[0], y = self.sensors[1], z = self.sensors[2] };
         speed := omega.length();
         if speed > 0.0 {
@@ -229,20 +245,22 @@ PhonePlane :: struct {
     bounds: Frame;
     pivot: Point;
     offset: math.Vec3 = .{};
+    scale: f32 = 1.0;
     has_cover: bool = false;
 
     world :: (self: PhonePlane, p: Point, depth: f32) -> math.Vec3 =>
-        self.offset.add(self.across.scale(p.x - self.pivot.x)).add(self.down.scale(p.y - self.pivot.y)).add(self.normal.scale(depth));
+        self.offset.add(self.across.scale((p.x - self.pivot.x) * self.scale))
+            .add(self.down.scale((p.y - self.pivot.y) * self.scale)).add(self.normal.scale(depth));
 
-    center_depth :: (self: PhonePlane) -> f32 =>
-        self.world(.{ x = self.bounds.midX(), y = self.bounds.midY() }, 0.0).z;
+    center_depth :: (self: PhonePlane, thickness: f32) -> f32 =>
+        self.world(.{ x = self.bounds.midX(), y = self.bounds.midY() }, -0.5 * thickness).z;
 
     intersection :: (self: PhonePlane, dir: math.Vec3, eye: math.Vec3) -> ?Point {
         dot := dir.dot(self.normal);
         if math.abs(dot) < 0.00001 return null;
         origin := eye.sub(self.offset);
         v := dir.scale(-origin.dot(self.normal) / dot).add(origin);
-        p := Point{ x = v.dot(self.across) + self.pivot.x, y = v.dot(self.down) + self.pivot.y };
+        p := Point{ x = v.dot(self.across) / self.scale + self.pivot.x, y = v.dot(self.down) / self.scale + self.pivot.y };
         if !self.bounds.contains(p) return null;
         p
     }
@@ -264,19 +282,12 @@ PhoneProjection :: struct {
 
     make :: (device: *Device, d: DisplayOverride, stage: Frame) -> PhoneProjection {
         screen := Frame.make(0.0, 0.0, d.width, d.height);
-        exterior := d.fold.is_cover and device.hinge().status != .closed;
-        vertical := if exterior then d.width < d.height else d.fold.orientation == .vertical;
-        w := if exterior and vertical then 2.0 * (d.width + 10.0) else d.width;
-        h := if exterior and !vertical then 2.0 * (d.height + 10.0) else d.height;
+        body_display := if device.foldable() then device.inner_display() else d;
+        vertical := body_display.fold.orientation == .vertical;
+        w := body_display.width;
+        h := body_display.height;
         body := Frame.make(0.0, 0.0, w, h);
-        count := if exterior or d.fold.orientation != .none then 2 as i64 else 1 as i64;
-        q := device.camera().mul(device.screen_pose());
-        axis := if vertical then math.Vec3{ y = 1.0 } else math.Vec3{ x = 1.0 };
-        bend := (HINGE_PI - device.hinge().angle) * 0.5;
-        if exterior and device.face == .cover {
-            tilt := if device.first_has_cover() then bend else -bend;
-            q = q.mul(math.Quat.fromAxisAngle(axis, HINGE_PI - tilt * 0.85));
-        }
+        count := if device.foldable() then 2 as i64 else 1 as i64;
         border := Point{ x = 12.0, y = 12.0 };
         if device.model == .se {
             if w > h { border.x = 78.0; } else { border.y = 78.0; }
@@ -292,25 +303,26 @@ PhoneProjection :: struct {
         self := PhoneProjection{ screen = screen, body = body, center = .{}, scale = 1.0, focal = f,
             planes = @default, count = count, border = border, radius = radius,
             height_above_floor = math.hypot(w + 2.0 * border.x, h + 2.0 * border.y) * 0.52,
-            thickness = if count == 2 then 18.0 else if d.fold.is_cover then 44.0 else 28.0 };
+            thickness = if count == 2 then 18.0 else 28.0 };
         lo := Point{};
         hi := Point{};
         for i in 0..count {
-            a := if count == 1 then 0.0 as f32 else if i == 0 then bend else -bend;
-            panel := q.mul(math.Quat.fromAxisAngle(axis, a));
+            carries_cover := count == 2 and (i == 0) == device.first_has_cover();
+            panel := device.panel_rotation(carries_cover);
             b := if count == 1 then body else if vertical then Frame.make(w * 0.5 * i as f32, 0.0, w * 0.5, h)
                 else Frame.make(0.0, h * 0.5 * i as f32, w, h * 0.5);
             pl := PhonePlane{ across = panel.rotate(.{ x = 1.0 }), down = panel.rotate(.{ y = -1.0 }),
                 normal = panel.rotate(.{ z = 1.0 }), bounds = b, pivot = .{ x = body.midX(), y = body.midY() },
-                has_cover = count == 2 and (i == 0) == device.first_has_cover() };
+                has_cover = carries_cover };
             self.planes[i] = pl;
-            if exterior and pl.has_cover {
+            if d.fold.is_cover and pl.has_cover {
                 // Invert the axis across the spine so the reverse face reads left to right.
                 self.cover = PhonePlane{
                     across = if vertical then pl.across.scale(-1.0) else pl.across,
                     down = if vertical then pl.down else pl.down.scale(-1.0),
                     normal = pl.normal.scale(-1.0), bounds = screen, pivot = .{ x = screen.midX(), y = screen.midY() },
                     offset = pl.world(.{ x = b.midX(), y = b.midY() }, -self.thickness),
+                    scale = math.min((b.size.width - 6.0) / d.width, (b.size.height - 6.0) / d.height),
                 };
             }
             for k in 0..8 {
@@ -323,15 +335,15 @@ PhoneProjection :: struct {
                 hi.y = math.max(hi.y, pt.y);
             }
         }
-        if count == 2 and self.planes[0].center_depth() > self.planes[1].center_depth() {
+        if count == 2 and self.planes[0].center_depth(self.thickness) > self.planes[1].center_depth(self.thickness) {
             tmp := self.planes[0];
             self.planes[0] = self.planes[1];
             self.planes[1] = tmp;
         }
         size := hi.sub(lo);
         center := Point{ x = stage.midX(), y = stage.midY() - stage.size.height * 0.025 };
-        fit := math.min(stage.size.width * 0.88 / math.max(size.x, 0.65 * d.width),
-            stage.size.height * 0.81 / math.max(size.y, 0.65 * d.height));
+        fit := math.min(stage.size.width * 0.88 / math.max(size.x, 0.40 * w),
+            stage.size.height * 0.81 / math.max(size.y, 0.40 * h));
         fixed := 0.40 * math.min(stage.size.width, stage.size.height) / self.height_above_floor;
         self.scale = math.lerp(fixed, fit, device.tracking());
         self.center = center.sub(hi.add(lo).scale(0.5 * self.scale * device.tracking()));
@@ -459,8 +471,8 @@ DevicePanel :: struct {
                 if d.foldable() {
                     match (x * 4.0) as i64 {
                         case 0: { d.angle = 0.0; d.sweep = null; }
-                        case 1: { if d.angle == 0.0 { d.angle = 180.0; } d.sweep = 0.0; }
-                        case 2: { if d.angle == 180.0 { d.angle = 0.0; } d.sweep = 180.0; }
+                        case 1: d.sweep = 0.0;
+                        case 2: d.sweep = 180.0;
                         else: { d.angle = 180.0; d.sweep = null; }
                     }
                 }

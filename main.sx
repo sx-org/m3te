@@ -3057,6 +3057,7 @@ private g_editor_layout : EditorLayout;
 private g_device : Device = .{};
 private g_projection : PhoneProjection;
 private g_glass : *PhoneTargets = null;
+private g_editor_strings : MapStrings = .{};
 private g_sky_return : ?Point = null;
 private g_editor_request : ?EditorAction = null;
 private g_progress : ProgressEditor = .{};
@@ -3152,6 +3153,7 @@ private editor_switch :: (action: EditorAction, surface: Frame) {
     } else {
         g_editor.discard();
     }
+    editor_end_pinch(*g_editor, g_map_state);
     g_glass.release(g_renderer.gpu);
     g_device = .{};
     g_sky_return = null;
@@ -3337,12 +3339,35 @@ private preview_pointer :: (p: PointerEvent, pos: Point) -> PointerEvent {
     local
 }
 
+private editor_strum :: (from: Point, to: Point, start: Point, frame: Frame) {
+    a := g_editor_strings.at(from, start);
+    b := g_editor_strings.at(to, g_map_state.scroll());
+    keys : [STRING_VOICES]StringKey = ---;
+    n := g_editor_strings.strum(a, b, g_map_state, g_motion.clock, g_reduce_motion, *keys);
+    if n > 0 and g_session.save.sfx_on and !g_capture {
+        audio_strum_river(keys[0..n], 12.0, 0.58, screen_x_pan(to.x, frame, 0.36), 0.88);
+    }
+}
+
 private editor_input :: (ev: InputEvent, frame: Frame) {
     lay := g_editor_layout;
     panel := DevicePanel{ box = lay.controls, foldable = g_device.foldable() };
     globes := *g_map_state.globes;
+    map_free := g_session.in_menu and !g_editor.is_board() and !g_device.night
+        and g_device.pointer == null and g_editor.drag == null and !globes.has_active_pointer();
     match ev {
+        case .pinch: |pe| {
+            pos := if map_free then preview_pick(pe.position) else null;
+            editor_pinch(*g_editor, g_map_state, pe, pos, frame, g_safe_insets, g_fold, g_session);
+        }
+        case .pointerHover: |p| {
+            if !map_free or !g_device.inspecting or g_editor.pinch_scale != null return;
+            a := preview_pick(p.position.sub(p.delta)) ?? return;
+            b := preview_pick(p.position) ?? return;
+            editor_strum(a, b, g_map_state.scroll(), frame);
+        }
         case .pointerDown: |p| {
+            editor_end_pinch(*g_editor, g_map_state);
             if g_editor.drag != null or g_device.pointer != null return;
             id := p.pointer.value;
             if lay.modes.contains(p.position) {
@@ -3402,31 +3427,36 @@ private editor_input :: (ev: InputEvent, frame: Frame) {
             }
         }
         case .pointerCancel: |p| {
+            editor_end_pinch(*g_editor, g_map_state);
             g_device.pointer = null;
             g_editor.drag = null;
             _ = globes.on_pointer_cancel(p.pointer.value);
             if g_editor.tab == .board { _ = board_gesture(*ev, frame, g_motion.clock); }
         }
         case .pointerLeave: {
+            editor_end_pinch(*g_editor, g_map_state);
             g_editor.drag = null;
             g_device.pointer = null;
             g_map_state.stop_all_pointers();
         }
         case .scroll: |s| {
+            if g_editor.pinch_scale != null return;
             if lay.panel.contains(s.position) {
                 if s.delta.y == 0.0 or g_device.inspecting return;
                 g_editor.group += 1;
                 d := g_editor.dial;
                 step := g_editor.range(d).step;
                 g_editor.set(d, g_editor.value(d) + (if s.delta.y > 0.0 then step else -step));
-            } else if !g_editor.is_board() and !g_device.night {
+            } else if map_free {
                 pos := preview_pick(s.position) ?? return;
                 if s.header.modifiers.control or s.header.modifiers.meta {
                     ratio := math.exp(math.clamp(s.delta.y * 0.08, -0.35 as f32, 0.35 as f32));
                     g_map_state.apply_pinch_zoom(ratio, pos, Point{}, frame, g_safe_insets, g_fold, g_session);
                     g_map_state.end_pinch();
                 } else {
+                    start := g_map_state.scroll();
                     g_map_state.on_wheel(editor_wheel_pan(s.delta), frame, g_safe_insets, g_fold, g_session);
+                    if g_device.inspecting { editor_strum(pos, pos, start, frame); }
                 }
             }
         }
@@ -3436,6 +3466,7 @@ private editor_input :: (ev: InputEvent, frame: Frame) {
             if key.logical == .redo { g_editor.history(true); }
             if key.logical == .enter { g_editor_request = .save; }
             if key.logical == .tab {
+                editor_end_pinch(*g_editor, g_map_state);
                 if g_device.night { g_device.night_sky(false); }
                 if !g_device.inspecting { editor_page(*g_editor, lay.rows); }
                 g_device.inspecting = false;
@@ -3449,6 +3480,14 @@ private editor_mounts :: (map: *MapState, frame: Frame) -> ?[2]Point {
     m := map.metrics_for(map.cached_layout, frame);
     if map.hud_alpha(frame, m, g_session) <= 0.05 return null;
     .[ map.globes.globes[0].anchor, map.globes.globes[1].anchor ]
+}
+
+private render_editor_screen :: (pr: *PhoneProjection, texture: RenderTargetHandle) -> bool {
+    size := pr.screen.size;
+    surface := g_glass.surface(pr);
+    if !g_renderer.renderToTarget(texture, size.width, size.height, 2.0, *surface.tree, CLEAR_COLOR) return false;
+    if g_reduce_motion return true;
+    g_glass.focus(g_renderer.gpu, *g_device, pr)
 }
 
 private editor_other_screen :: (primary: Frame, clock: f32) -> ?PhoneImage {
@@ -3548,7 +3587,8 @@ private build_app :: (root_frame: Frame) -> AppZoom {
             view = build_menu(g_session, g_map_state, g_assets, g_safe_insets, root_frame, clock,
                 app_menu_interactive(g_session.in_menu), g_ripples, g_guide,
                 g_fold, hinge_ptr, g_along, g_across, g_reduce_motion, g_swift_state, g_shrine_mesh,
-                0, zoom_frame, g_trans_level, g_sprite_cells),
+                0, zoom_frame, g_trans_level, g_sprite_cells,
+                if g_editor.active and g_device.inspecting then *g_editor_strings else null),
             clip = page_clip,
         });
     }
@@ -5019,6 +5059,7 @@ private frame :: () {
             }
             case .background: {
                 g_peel = .{};
+                editor_end_pinch(*g_editor, g_map_state);
                 g_editor.drag = null;
                 g_device.pointer = null;
                 g_progress.press = null;
@@ -6478,15 +6519,13 @@ private frame :: () {
     g_sprite_cells.bake(g_renderer);
     if g_editor.active and g_renderer.gpu != null {
         if image := other {
-            size := image.projection.screen.size;
-            surface := g_glass.surface(image.projection);
-            if !g_renderer.renderToTarget(image.texture, size.width, size.height, 2.0, *surface.tree, CLEAR_COLOR) {
+            if !render_editor_screen(image.projection, image.texture) {
                 g_editor.message = "Second display failed";
             }
         }
         surface := g_glass.surface(*g_projection);
         if rt := surface.target {
-            if !g_renderer.renderToTarget(rt, root_frame.size.width, root_frame.size.height, 2.0, *surface.tree, CLEAR_COLOR) {
+            if !render_editor_screen(*g_projection, rt) {
                 g_editor.message = "Device preview failed";
             }
         }

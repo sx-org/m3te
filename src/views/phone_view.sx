@@ -10,8 +10,43 @@
 @import "src/platform/gyro.sx";
 @import "src/game/layout_tier.sx";
 
+// Blur in display coordinates before projecting the glass. The hinge is on the
+// opposite edge of the cover because its texture faces the back of the leaf.
+private DUO_FOCUS :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+struct Vertex { float4 position [[position]]; float2 uv; };
+vertex Vertex vmain(uint id [[vertex_id]]) {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return { float4(uv * float2(2, -2) + float2(-1, 1), 0, 1), uv };
+}
+fragment float4 fmain(Vertex v [[stage_in]], texture2d<float> image [[texture(0)]],
+                      constant float4& fold [[buffer(0)]], constant float2& stepUV [[buffer(1)]]) {
+    constexpr sampler linearSampler(filter::linear, address::clamp_to_edge);
+    float along = dot(v.uv - 0.5, fold.xy);
+    bool cover = fold.z > 0;
+    float distance = cover ? 0.5 - along : abs(2.0 * along);
+    float lift = cover || along > 0 ? 1.0 : 0.55;
+    float amount = fold.w * lift * distance * distance * distance;
+    float4 color = image.sample(linearSampler, v.uv);
+    if (amount > 0.008) {
+        float weight = 1;
+        for (int i = 1; i <= 12; ++i) {
+            float w = exp(-0.5 * (i * i) / 16.0);
+            float2 offset = stepUV * (amount * i);
+            color += w * (image.sample(linearSampler, v.uv + offset) + image.sample(linearSampler, v.uv - offset));
+            weight += 2.0 * w;
+        }
+        color /= weight;
+    }
+    if (!cover && stepUV.y > 0) color.rgb *= 1.0 - fold.w * (0.12 + 0.28 * distance * lift);
+    return color;
+}
+MSL;
+
 PhoneTexture :: struct {
     target: ?RenderTargetHandle = null;
+    across: ?RenderTargetHandle = null;
     size: Size = .{};
     tree: RenderTree = RenderTree.init();
 
@@ -32,19 +67,58 @@ PhoneTexture :: struct {
         self.tree.deinit();
         gpu := backend ?? return;
         if t := self.target { gpu.destroyRenderTarget(t); self.target = null; }
+        if t := self.across { gpu.destroyRenderTarget(t); self.across = null; }
     }
 }
 
 PhoneTargets :: struct {
     inner: PhoneTexture = .{};
     cover: PhoneTexture = .{};
+    focus_shader: ?ShaderHandle = null;
 
     surface :: (self: *PhoneTargets, pr: *PhoneProjection) -> *PhoneTexture =>
         if pr.cover != null then *self.cover else *self.inner;
 
+    focus :: (self: *PhoneTargets, backend: ?GPU, d: *Device, pr: *PhoneProjection) -> bool {
+        if d.fold_blur == 0.0 return true;
+        gpu := backend ?? return false;
+        tex := self.surface(pr);
+        target := tex.target ?? return false;
+        if self.focus_shader == null {
+            shader := gpu.createShader(DUO_FOCUS, "");
+            if shader == 0 return false;
+            self.focus_shader = shader;
+        }
+        if tex.across == null {
+            tex.across = gpu.createRenderTarget((tex.size.width * 2.0) as i32, (tex.size.height * 2.0) as i32, .rgba8, .none);
+        }
+        across := tex.across ?? return false;
+        dir := d.cover_direction();
+        fold : [4]f32 = .[ dir.x, dir.y, if pr.cover != null then 1.0 else 0.0, d.fold_blur ];
+        for i in 0..2 {
+            source := gpu.renderTargetColor(if i == 0 then target else across) ?? return false;
+            if !gpu.beginPass(if i == 0 then across else target, ClearColor.black()) return false;
+            defer gpu.endPass();
+            step := if i == 0 then Point{ x = 3.5 / tex.size.width } else Point{ y = 3.5 / tex.size.height };
+            gpu.setDepthMode(.disabled);
+            gpu.setCullMode(.none);
+            gpu.setBlendMode(.opaque);
+            gpu.setShader(self.focus_shader?!);
+            gpu.setTexture(0, source);
+            gpu.setFragmentConstants(0, *fold[0], @sizeOf([4]f32));
+            gpu.setFragmentConstants(1, *step, @sizeOf(Point));
+            gpu.drawTriangles(0, 3);
+        }
+        true
+    }
+
     release :: (self: *PhoneTargets, backend: ?GPU) {
         self.inner.release(backend);
         self.cover.release(backend);
+        if shader := self.focus_shader {
+            if gpu := backend { gpu.destroyShader(shader); }
+            self.focus_shader = null;
+        }
     }
 }
 

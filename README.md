@@ -68,7 +68,7 @@ On the map, pinch the trackpad to zoom around the pointer or scroll with two fin
 
 ### Design
 
-- In **River**, drag a stone to move it. In **Art**, drag a cutout. Use the arrows to select objects that overlap or are hidden.
+- In **River**, use the arrows on the painted strip to switch stages. Select a number to jump to that stone. Drag the stone on the map to move it. In **Art**, drag a cutout. Use the arrows to select objects that overlap or are hidden.
 - In **World**, choose the music and light for each stage or adjust the sun, shrine and swallows. **Cords** changes the globes and the timing of the river music.
 - In **Board**, set the level rules and play the board in the preview. Tap the level name to restart. In **Cells**, select a square to change its opening piece or obstacle. Use **Tile** to fill or cut squares at the ends of a column. Each column must have one continuous run of tiles.
 

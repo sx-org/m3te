@@ -5,14 +5,13 @@
 @import "modules/ui/types.sx";
 @import "modules/ui/path.sx";
 @import "modules/ui/render.sx";
+@import "modules/ui/renderer.sx";
 @import "src/game/device.sx";
 @import "src/platform/hinge.sx";
 @import "src/platform/gyro.sx";
 @import "src/game/layout_tier.sx";
 
-// Blur in display coordinates before projecting the glass. The hinge is on the
-// opposite edge of the cover because its texture faces the back of the leaf.
-private DUO_FOCUS :: @string MSL
+private DUO_VERTEX :: @string MSL
 #include <metal_stdlib>
 using namespace metal;
 struct Vertex { float4 position [[position]]; float2 uv; };
@@ -20,33 +19,86 @@ vertex Vertex vmain(uint id [[vertex_id]]) {
     float2 uv = float2((id << 1) & 2, id & 2);
     return { float4(uv * float2(2, -2) + float2(-1, 1), 0, 1), uv };
 }
+constexpr sampler linearSampler(filter::linear, address::clamp_to_edge);
+MSL;
+
+private DUO_REDUCE :: @string MSL
 fragment float4 fmain(Vertex v [[stage_in]], texture2d<float> image [[texture(0)]],
-                      constant float4& fold [[buffer(0)]], constant float2& stepUV [[buffer(1)]]) {
-    constexpr sampler linearSampler(filter::linear, address::clamp_to_edge);
-    float along = dot(v.uv - 0.5, fold.xy);
-    bool cover = fold.z > 0;
-    float distance = cover ? 0.5 - along : abs(2.0 * along);
-    float lift = cover || along > 0 ? 1.0 : 0.55;
-    float amount = fold.w * lift * distance * distance * distance;
-    float4 color = image.sample(linearSampler, v.uv);
-    if (amount > 0.008) {
-        float weight = 1;
-        for (int i = 1; i <= 12; ++i) {
-            float w = exp(-0.5 * (i * i) / 16.0);
-            float2 offset = stepUV * (amount * i);
-            color += w * (image.sample(linearSampler, v.uv + offset) + image.sample(linearSampler, v.uv - offset));
-            weight += 2.0 * w;
+                      constant float2& texel [[buffer(0)]]) {
+    // Each bilinear tap combines two adjacent Gaussian weights per axis.
+    constexpr float x[] = {-2.88225, -0.96009, 0.96009, 2.88225};
+    constexpr float w[] = {0.1755, 0.3245, 0.3245, 0.1755};
+    float4 sum = 0;
+    for (int j = 0; j < 4; ++j) {
+        for (int i = 0; i < 4; ++i) {
+            float2 uv = v.uv + float2(x[i], x[j]) * texel;
+            sum += w[i] * w[j] * image.sample(linearSampler, uv);
         }
-        color /= weight;
     }
-    if (!cover && stepUV.y > 0) color.rgb *= 1.0 - fold.w * (0.12 + 0.28 * distance * lift);
-    return color;
+    return sum;
+}
+MSL;
+
+private DUO_FOCUS :: @string MSL
+fragment float4 fmain(Vertex v [[stage_in]], array<texture2d<float>, 8> levels [[texture(0)]],
+                      constant float4& fold [[buffer(0)]], constant float& intensity [[buffer(1)]]) {
+    float2 axis = fold.xy;
+    float angle = fold.w;
+    float along = dot(v.uv - 0.5, axis);
+    float2 parallel = v.uv - 0.5 - along * axis;
+    float sigma, gain;
+    float2 uv = v.uv;
+
+    // The angles are in degrees and sigma is in display points. The two
+    // curves fit the same game scene on the iOS 27.2 Duo simulator.
+    if (fold.z > 0) {
+        // The cover faces out. Its hinge runs along the opposite texture edge.
+        float d = 0.5 - along;
+        float t = saturate((angle - 6.0) / 86.0);
+        float depth = d * t;
+        float width = cos((86.0 * M_PI_F / 180.0) * t) * (1.0 + 0.14 * depth);
+        uv += axis * d * (1.0 - width) + parallel * (0.14 * depth);
+        sigma = 94.0 * depth * (0.83 + 0.28 * d);
+        gain = saturate((92.0 - angle) / 51.0) * (1.0 - depth);
+    } else {
+        // The transition extends a short distance across the crease onto the held leaf.
+        float d = 2.0 * along;
+        float t = clamp((176.0 - angle) / 84.0, 0.0, 1.12) + 0.06 * (1.0 - smoothstep(30.0, 75.0, angle));
+        float depth = t * max(0.0, (d + 0.10) / 1.10);
+        float pull = depth * t * (0.30 - 0.32 * max(d, 0.0)) * smoothstep(-0.06, 0.10, d);
+        uv += parallel * (0.12 * depth) - axis * pull;
+        sigma = 110.0 * depth;
+        float crease = (1.0 - smoothstep(0.0, 0.22, abs(d))) * smoothstep(0.45, 1.1, t);
+        gain = saturate((angle - 2.0) / 29.0) * saturate(1.0 - 0.067 * min(t, 1.0) - 0.81 * depth - 0.14 * crease);
+    }
+
+    uv = mix(v.uv, uv, intensity);
+    sigma *= intensity;
+    // At the glass boundary the projected image loses light over the blur radius.
+    float2 extent = 0.5 * float2(levels[0].get_width(), levels[0].get_height());
+    float2 edge = min(v.uv, 1.0 - v.uv) * extent;
+    float side = dot(edge, abs(axis.yx));
+    float end = dot(edge, abs(axis));
+    float radius = max(0.01, sigma);
+    float shade = sigma / (sigma + 4.0) * exp(-side / (0.70 * radius));
+    float endShade = 0.50 * smoothstep(0.0, 40.0, sigma) * exp(-end / (0.45 * radius));
+    // The full-resolution display is 2x. After the first reduction each level
+    // doubles the filter radius in points.
+    float level = clamp(1.0 + log2(max(1.0, sigma / 1.18)), 1.0, 7.0);
+    uint hi = uint(ceil(level));
+    uint lo = hi - 1;
+    float lower = lo == 0 ? 0.0 : 1.18 * exp2(float(lo) - 1);
+    float upper = hi == 1 ? 1.05 : 1.18 * exp2(float(hi) - 1);
+    float3 a = levels[lo].sample(linearSampler, uv).rgb;
+    float3 b = levels[hi].sample(linearSampler, uv).rgb;
+    float3 color = mix(a, b, saturate((sigma - lower) / (upper - lower)));
+    return float4(color * mix(1.0, gain, intensity) * (1.0 - shade) * (1.0 - endShade), 1.0);
 }
 MSL;
 
 PhoneTexture :: struct {
     target: ?RenderTargetHandle = null;
-    across: ?RenderTargetHandle = null;
+    levels: [8]?RenderTargetHandle = @default;
     size: Size = .{};
     tree: RenderTree = RenderTree.init();
 
@@ -67,58 +119,89 @@ PhoneTexture :: struct {
         self.tree.deinit();
         gpu := backend ?? return;
         if t := self.target { gpu.destroyRenderTarget(t); self.target = null; }
-        if t := self.across { gpu.destroyRenderTarget(t); self.across = null; }
+        for level in self.levels { if t := level { gpu.destroyRenderTarget(t); } }
+        self.levels = @default;
     }
 }
 
 PhoneTargets :: struct {
     inner: PhoneTexture = .{};
     cover: PhoneTexture = .{};
+    reduce_shader: ?ShaderHandle = null;
     focus_shader: ?ShaderHandle = null;
 
     surface :: (self: *PhoneTargets, pr: *PhoneProjection) -> *PhoneTexture =>
         if pr.cover != null then *self.cover else *self.inner;
 
-    focus :: (self: *PhoneTargets, backend: ?GPU, d: *Device, pr: *PhoneProjection) -> bool {
-        if d.fold_blur == 0.0 return true;
-        gpu := backend ?? return false;
+    render :: (self: *PhoneTargets, renderer: *UIRenderer, d: *Device, pr: *PhoneProjection,
+        reduce_motion: bool, clear: ClearColor) -> bool {
+        gpu := renderer.gpu ?? return false;
         tex := self.surface(pr);
         target := tex.target ?? return false;
+        size := tex.size;
+        // In the cover view the camera holds the outer glass still.
+        if reduce_motion or d.fold_blur == 0.0 or (d.face == .cover and pr.cover != null) {
+            return renderer.renderToTarget(target, size.width, size.height, 2.0, *tex.tree, clear);
+        }
+        if self.reduce_shader == null {
+            shader := gpu.createShader(format("{}{}", DUO_VERTEX, DUO_REDUCE), "");
+            if shader == 0 return false;
+            self.reduce_shader = shader;
+        }
         if self.focus_shader == null {
-            shader := gpu.createShader(DUO_FOCUS, "");
+            shader := gpu.createShader(format("{}{}", DUO_VERTEX, DUO_FOCUS), "");
             if shader == 0 return false;
             self.focus_shader = shader;
         }
-        if tex.across == null {
-            tex.across = gpu.createRenderTarget((tex.size.width * 2.0) as i32, (tex.size.height * 2.0) as i32, .rgba8, .none);
+        width := (size.width * 2.0) as i32;
+        height := (size.height * 2.0) as i32;
+        if tex.levels[0] == null {
+            tex.levels[0] = gpu.createRenderTarget(width, height, .rgba8, .none);
         }
-        across := tex.across ?? return false;
-        dir := d.cover_direction();
-        fold : [4]f32 = .[ dir.x, dir.y, if pr.cover != null then 1.0 else 0.0, d.fold_blur ];
-        for i in 0..2 {
-            source := gpu.renderTargetColor(if i == 0 then target else across) ?? return false;
-            if !gpu.beginPass(if i == 0 then across else target, ClearColor.black()) return false;
+        sharp := tex.levels[0] ?? return false;
+        if !renderer.renderToTarget(sharp, size.width, size.height, 2.0, *tex.tree, clear) return false;
+        gpu.setDepthMode(.disabled);
+        gpu.setCullMode(.none);
+        gpu.setBlendMode(.opaque);
+        for i in 1..tex.levels.len {
+            step := Point{ x = 1.0 / width as f32, y = 1.0 / height as f32 };
+            width = (width + 1) / 2;
+            height = (height + 1) / 2;
+            if tex.levels[i] == null {
+                tex.levels[i] = gpu.createRenderTarget(width, height, .rgba8, .none);
+            }
+            next := tex.levels[i] ?? return false;
+            source := gpu.renderTargetColor(tex.levels[i - 1]?!) ?? return false;
+            if !gpu.beginPass(next, ClearColor.black()) return false;
             defer gpu.endPass();
-            step := if i == 0 then Point{ x = 3.5 / tex.size.width } else Point{ y = 3.5 / tex.size.height };
-            gpu.setDepthMode(.disabled);
-            gpu.setCullMode(.none);
-            gpu.setBlendMode(.opaque);
-            gpu.setShader(self.focus_shader?!);
+            gpu.setShader(self.reduce_shader?!);
             gpu.setTexture(0, source);
-            gpu.setFragmentConstants(0, *fold[0], @sizeOf([4]f32));
-            gpu.setFragmentConstants(1, *step, @sizeOf(Point));
+            gpu.setFragmentConstants(0, *step, @sizeOf(Point));
             gpu.drawTriangles(0, 3);
         }
+        if !gpu.beginPass(target, ClearColor.black()) return false;
+        defer gpu.endPass();
+        gpu.setShader(self.focus_shader?!);
+        for level, i in tex.levels, 0.. {
+            gpu.setTexture(i as u32, gpu.renderTargetColor(level?!) ?? return false);
+        }
+        dir := d.cover_direction();
+        fold : [4]f32 = .[ dir.x, dir.y, if pr.cover != null then 1.0 else 0.0, d.angle ];
+        gpu.setFragmentConstants(0, *fold[0], @sizeOf([4]f32));
+        gpu.setFragmentConstants(1, *d.fold_blur, @sizeOf(f32));
+        gpu.drawTriangles(0, 3);
         true
     }
 
     release :: (self: *PhoneTargets, backend: ?GPU) {
         self.inner.release(backend);
         self.cover.release(backend);
-        if shader := self.focus_shader {
-            if gpu := backend { gpu.destroyShader(shader); }
-            self.focus_shader = null;
+        if gpu := backend {
+            if shader := self.reduce_shader { gpu.destroyShader(shader); }
+            if shader := self.focus_shader { gpu.destroyShader(shader); }
         }
+        self.reduce_shader = null;
+        self.focus_shader = null;
     }
 }
 

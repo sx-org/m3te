@@ -51,7 +51,7 @@ Press **Tab** on the world map to open the editor during play.
 
 ### Device preview
 
-Use the default macOS Metal renderer for the 3D preview. **Device** shows the live game on a phone, tablet or laptop. Drag outside the screen to change the view. Drag a globe to test its cord. Switch to **Design** to move objects on the glass. The device settings apply to both the map and the board. OpenGL supports the flat design view.
+Use the default macOS Metal renderer for the 3D preview. In **Device**, move the pointer over a model to see its full name and screen size in points. Click the model to switch the live preview. Drag outside the screen to change the view. Drag a globe to test its cord. Switch to **Design** to move objects on the glass. The device settings apply to both the map and the board. OpenGL supports the flat design view.
 
 Press **Space** or click the panel icon beside the screen size to hide or show the controls. The game keeps running. The wide preview keeps a slider below the device when there is room. It adjusts the hinge on a foldable, the lid on a laptop or the elevation on other devices. In **Device** or with the panel hidden, use **Left** and **Right** for 1° steps. Hold **Shift** for 10° steps.
 
@@ -59,7 +59,7 @@ On the map, pinch the trackpad to zoom around the pointer or scroll with two fin
 
 - The phone profiles are **iPhone Duo**, **iPhone 17**, **iPhone 8 / SE**, **Galaxy Fold** and **Pixel 8**. The 8 and SE share a 375 × 667 screen.
 - **iPad Air 11″** simulates an 820 × 1180 point screen with tablet insets. Use the same orientation and motion controls as on a phone.
-- **MacBook Pro 16″** simulates a full-screen game at 1728 × 1117 points with a 37-point top inset for the notch. Drag **Lid** from 0° to 135° or use the presets. **Orbit** and **Elevation** move the camera. **Display only** enlarges the screen and faces it straight ahead. Select **Laptop** to return to the same lid angle and camera position.
+- **MacBook Pro 16″** simulates a full-screen game at 1728 × 1117 points. Drag **Lid** from 0° to 135° or use the presets. Drag the camera globe to orbit the laptop. Select **Front**, **Left**, **Right** or **Above** for a fixed view. **Reset camera** keeps the lid angle. **Display only** enlarges the screen and shows a close-up of the notch. The gold line marks the 37-point top inset. Select **Laptop** to return to the same lid angle and camera position.
 - On a phone or tablet, select an orientation. Use **Auto rotate** to lock or unlock it. On a foldable, select **Closed** or **Open** for a fixed position. Select **Closing** or **Opening** to move from the current angle, or drag **Hinge**. Select **Pause** to inspect the fold and **Resume** to continue in the same direction. The phone keeps its pose and the same game continues on the active screen.
 - On **iPhone Duo**, try **Closed** followed by **Opening**. The cover dims as it tilts away. On the inner display, the moving half softens while the half you hold stays in focus. Hold **Hinge** to inspect the transition at any angle. Release it to let the image sharpen. Reduce Motion disables this effect.
 - On a foldable, both screens show the same live game whenever you can see them. Each uses its own layout. **Auto** sends input to the cover as it moves across the inner screen, or when you turn the phone around. Select **Cover screen** to use the outside display at the current hinge angle. Select **Inner screen** to return to the inside. The caption identifies the active screen and its size.

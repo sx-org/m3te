@@ -68,9 +68,11 @@ On the map, pinch the trackpad to zoom around the pointer or scroll with two fin
 
 ### Design
 
-- In **River**, use the arrows on the painted strip to switch stages. Select a number to jump to that stone. Drag the stone on the map to move it. In **Art**, drag a cutout. Use the arrows to select objects that overlap or are hidden.
+- In **River**, use the arrows on the painted strip to switch stages. Select a number to jump to that stone. Drag the stone on the map to move it.
+- In **Art**, drag a cutout on the map or select its thumbnail. The thumbnails include hidden objects and objects behind other scenery. Use the arrows above the position pad to reach the next group.
 - In **World**, choose the music and light for each stage or adjust the sun, shrine and swallows. **Cords** changes the globes and the timing of the river music.
-- In **Board**, set the level rules and play the board in the preview. Tap the level name to restart. In **Cells**, select a square to change its opening piece or obstacle. Use **Tile** to fill or cut squares at the ends of a column. Each column must have one continuous run of tiles.
+- In **Board**, set the level rules and play the board in the preview. Tap the level name to restart.
+- In **Cells**, pick a square in the preview or on the small board. Choose an opening piece from the tray or select **Auto** to let the level choose. Use **Obstacle** to change the obstacle and **Tile** to fill or cut squares at the ends of a column. Each column must have one continuous run of tiles.
 
 Drag on the X and Y pad to move a stone, cutout, sun or shrine. One **Undo** reverses the whole drag. Scroll over a setting, drag its slider or use the minus and plus buttons. Turn the center cog to adjust the selected setting. Tap the page number or press **Tab** for more settings. **Reset** restores the original value of the selected setting. **Undo** and **Redo** work across tabs.
 

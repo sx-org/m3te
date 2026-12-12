@@ -11,7 +11,7 @@ Game logic, rendering, input, UI, audio mixing (the `sx` std mixer), music strea
 
 Swap adjacent gems or tap special pieces to trigger Rockets, Bombs, Seekers, Disco Balls, and two-piece Mega Combos. Use drag-hold or tap-preview on adjacent normal gems at 3 or more moves remaining to make a 2-move tactical non-matching swap. Wordless diegetic light-and-focus overlays guide first-time play across the map, swaps, specials, and tactical moves. Clear 26 calibrated river stones across 5 stages of a scrolling 6-stage world map, one Fur Elise phrase per stone, then defeat the Guardian at the Shrine to open the Stars sanctuary. The game saves unlocked levels, star ratings, high scores, seen guidance flags, and audio settings locally on the device.
 
-Put the `sx` compiler on `PATH`. Helper scripts in `scripts/` and `tools/regen_goldens.sh` also read `SX` (`export SX=/path/to/sx`). Run all commands from the repository root.
+Use an SX build with the [renderer and GPU cleanup APIs](https://git.swipelab.com/sx/sx/pulls/563). Put the `sx` compiler on `PATH`. Helper scripts in `scripts/` and `tools/regen_goldens.sh` also read `SX` (`export SX=/path/to/sx`). Run all commands from the repository root.
 
 ---
 
@@ -28,6 +28,8 @@ sx build --target aarch64-linux-android26 main.sx
 ```
 
 Logic tests live in `tests/*.test.sx` and run through `sx test`.
+
+After a macOS build, run `scripts/check_memory.sh` to check the map, board and editor with Apple’s `leaks` tool. Each scene runs for 600 benchmark frames. The check fails if a leaked allocation has a game frame in its stack. The reports in `.sx-tmp/` also show system allocations.
 
 Web (wasm) build status:
 

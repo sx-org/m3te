@@ -1,6 +1,7 @@
 @import "src/game/design.sx";
 @import "src/game/progress.sx";
 @import "editor_view.sx";
+@import "homecoming_view.sx";
 @import "modules/std.sx";
 @import "modules/std/math.sx";
 @import "modules/std/map.sx";
@@ -24,6 +25,7 @@
 @import "src/game/medallions.sx";
 @import "src/game/swift3d.sx";
 @import "src/game/sparrow_sim.sx";
+@import "src/game/hero_rig.sx";
 @import "src/game/map_swift.sx";
 @import "src/game/map_perspective.sx";
 @import "src/game/map_cutouts.sx";
@@ -47,6 +49,7 @@
 @import "src/game/river_anchors_data.sx";
 @import "src/game/river_path_data.sx";
 @import "src/game/sanctuary.sx";
+@import "src/game/homecoming.sx";
 @import "src/audio/strings.sx";
 @import "src/platform/hinge.sx";
 @import "src/save/save.sx";
@@ -1041,6 +1044,7 @@ MapState :: struct {
     scroll_y: f32 = 0.0;
     scroll_vel: f32 = 0.0;
     sanctuary: SanctuaryState = .{};
+    homecoming: ?Homecoming = null;
     // The pointer that scrubs a constellation wire of the sanctuary.
     sanctuary_pointer: ?u64 = null;
     // The horizontal axis of the 2D pan: `pan.x` is the scroll_x of the map.
@@ -1179,6 +1183,7 @@ MapState :: struct {
             math.min(MAP_USER_ZOOM_OVER_MAX, MAP_USER_ZOOM_MAX + (raw_z - MAP_USER_ZOOM_MAX) * 0.45)
         else raw_z;
 
+        self.homecoming = null;
         self.pinch_active = true;
         self.user_zoom = eff_z;
         self.auto_scroll_target = null;
@@ -1763,7 +1768,84 @@ MapState :: struct {
         }
     }
 
-    // The canon of the sanctuary sounds as it falls due, and the map trails the finger that scrubs a wire.
+    pair_at_home :: (self: *MapState) -> bool {
+        if self.sanctuary.pioneer.perch == null return false;
+        if h := self.homecoming { if h.ascent != null return true; }
+        m := self.metrics_for(self.cached_layout, self.last_frame);
+        sanctuary_holds_v(self.view_norm(self.last_frame, m).y)
+    }
+
+    begin_homecoming :: (self: *MapState, frame: Frame) {
+        m := self.metrics_for(self.cached_layout, frame);
+        self.homecoming = Homecoming{
+            start = Point{ x = self.pan.x / m.col_w, y = self.view_norm(frame, m).y },
+            zoom = self.user_zoom,
+        };
+        self.follow.target = null;
+        self.auto_scroll_target = null;
+        self.auto_scroll_level = null;
+        self.fold_clear_target = null;
+        self.scroll_vel = 0.0;
+        self.pan.vel = 0.0;
+    }
+
+    // Hand the birds to the wire simulation at the positions of their last 3D poses.
+    leave_shrine :: (self: *MapState, frame: Frame, m: MapMetrics, reduce: bool) {
+        self.sanctuary.perch_pair(HOME_PERCH);
+        cam := self.camera_for(frame, *m);
+        cfg := ShrineDrawConfig{
+            col_x = m.col_x, col_w = m.col_w, art_y = frame.origin.y + m.top_pad - self.scroll_y,
+            art_h = m.art_h, scale_s = m.scale_s, view_w = frame.size.width, view_h = frame.size.height,
+            landscape_t = self.persp.landscape_sp.val, sensor_pitch = self.persp.sensor_pitch, sensor_roll = self.persp.sensor_roll,
+        };
+        rig := self.shrine_rigs.get(*cfg, *cam);
+        for bird, i in .[ *self.sanctuary.pioneer, *self.sanctuary.mate ], 0.. {
+            if reduce {
+                if p := bird.perch { bird.body.pos = map_corridor_px(p); }
+                bird.body.land_phase = .perched;
+                bird.body.z = 0.0;
+            } else {
+                idx := if i == 0 then SHRINE_IDX_PIONEER else SHRINE_IDX_MATE;
+                screen := shrine_project_3d(*rig, self.shrine_choir.birds[idx].pos);
+                flat := cam.unproject(screen);
+                bird.body.pos = map_corridor_px(map_flat_norm(flat, m, frame, self.scroll_y));
+                bird.body.heading = if i == 0 then 1.25 else -1.25;
+                bird.body.z = 0.0;
+            }
+        }
+    }
+
+    tick_homecoming :: (self: *MapState, dt: f32, frame: Frame, reduce: bool) {
+        h := self.homecoming ?? return;
+        if self.dragging or self.pinch_active or self.sanctuary_pointer != null {
+            self.homecoming = null;
+            return;
+        }
+        co := *self.shrine_choir;
+        last := h.ascent ?? 0.0;
+        live := h.advance(co, *self.sanctuary, dt, reduce);
+        if reduce and live return;
+        ascent := h.ascent ?? 0.0;
+        open := if reduce or h.ascent != null then 1.0 as f32 else home_ease(0.0, 2.8, co.victory_t);
+        rise := home_ease(0.0, HOME_ARRIVAL, ascent);
+        shrine_size := game_design.factor(.shrine_size);
+        fit := math.min(frame.size.width / 620.0, frame.size.height / 610.0) / (self.cached_layout.scale_s * shrine_size);
+        wide := math.min(h.zoom, math.max(fit, MAP_USER_ZOOM_MIN));
+        pool_fit := frame.size.height / (690.0 * self.cached_layout.scale_s);
+        pool_zoom := math.min(h.zoom, math.max(pool_fit, MAP_USER_ZOOM_MIN));
+        self.user_zoom = math.lerp(math.lerp(h.zoom, wide, open), pool_zoom, rise);
+        m := self.metrics_for(self.cached_layout, frame);
+        shrine_v := SHRINE_MAP_V - 1.48 * shrine_size * SHRINE_UNIT_PX * m.scale_s / m.art_h;
+        center := math.lerp(math.lerp(h.start.y, shrine_v, open), SANCTUARY_POOL_C.y, rise);
+        pan := math.lerp(h.start.x, SHRINE_TRAIL_X - 0.5, open) * (1.0 - rise);
+        self.pan.x = math.clamp(pan * m.col_w, -self.pan.room, self.pan.room);
+        self.scroll_y = math.clamp(m.top_pad + center * m.art_h - frame.size.height * 0.5, 0.0, m.max_scroll);
+        if last < HOME_TAKEOFF and ascent >= HOME_TAKEOFF { self.leave_shrine(frame, m, reduce); }
+        self.scroll_metrics_valid = false;
+        self.homecoming = if live then h else null;
+    }
+
+    // The camera follows the finger that plays the wire.
     tick_sanctuary :: (self: *MapState, dt: f32, frame: Frame, m: MapMetrics, sfx_on: bool) {
         due : [SANCTUARY_CANON_MAX]SanctuaryCanonNote = ---;
         n := self.sanctuary.tick(dt, due[..]);
@@ -1803,6 +1885,10 @@ MapState :: struct {
     // re-emerging smoothly so the globes dangle inside the starry darkness on overscroll.
     hud_alpha :: (self: *MapState, frame: Frame, m: MapMetrics, session: *Session) -> f32 {
         if !session.shrine_mate_unlocked() return 1.0;
+        if h := self.homecoming {
+            if h.ascent != null return 0.0;
+            return 1.0 - home_ease(0.0, 0.85, self.shrine_choir.victory_t);
+        }
         sanc_a := sanctuary_hud_alpha(self.view_norm(frame, m).y);
         dark_a := self.dark_space_reveal(frame, m, session);
         if dark_a > 0.004 {
@@ -2160,7 +2246,7 @@ MapState :: struct {
 
         edge_drive := Point.zero();
         playback_gliding := self.playback.active and self.playback.camera_assist;
-        if !self.dragging and !playback_gliding and !self.globes.has_active_pointer()
+        if self.homecoming == null and !self.dragging and !playback_gliding and !self.globes.has_active_pointer()
             and self.gesture.active_count() == 0
             and self.auto_scroll_target == null and self.fold_clear_target == null and self.sanctuary_pointer == null {
             if hp := self.hover_pos {
@@ -2429,6 +2515,8 @@ MapState :: struct {
         self.edge_pan_live = edge_accel_y or edge_accel_x;
         self.plucks_active = self.plucks_live(clock);
 
+        self.tick_homecoming(step, frame, reduce_motion);
+
         // Hanging-string inertia oscillator driven by pan, scroll, and device roll.
         if reduce_motion {
             self.wire_wind_x = 0.0;
@@ -2599,6 +2687,7 @@ MapState :: struct {
         dy := y - self.drag_last_y;
         self.drag_last_x = x;
         self.drag_last_y = y;
+        self.homecoming = null;
         self.drag_moved += math.hypot(dx, dy);
         if self.drag_moved > DRAG_TAP_SLOP {
             _ = self.stop_pull_playback();
@@ -2737,6 +2826,7 @@ MapState :: struct {
             and math.abs(self.scroll_vel) < 1.0
             and self.pan.settled()
             and self.follow.target == null
+            and self.homecoming == null
             and !self.plucks_active
             and self.unlock_anim_level == null
             and self.star_improve == null
@@ -2767,13 +2857,14 @@ MapState :: struct {
         if math.abs(self.scroll_vel) > MAP_FAST_SCROLL_VEL or math.abs(self.pan.vel) > MAP_FAST_SCROLL_VEL or self.is_overscrolled() return true;
         if self.auto_scroll_target != null or self.fold_clear_target != null return true;
         if self.unlock_anim_level != null or self.star_improve != null or self.arrival_active or self.trans.transitioning return true;
-        if self.shrine_awaken.active return true;
+        if self.homecoming != null or self.shrine_awaken.active return true;
         self.shrine_on_screen and self.shrine_choir.in_battle_or_ceremony()
     }
 
     // A wheel or trackpad pan of `pan` points, signed as a finger drag, pans the map in both axes.
     on_wheel :: (self: *MapState, pan: Point, frame: Frame, safe: EdgeInsets = .{}, fold: FoldInfo = .{}, session: *Session = null) {
         if self.dragging or (pan.x == 0.0 and pan.y == 0.0) return;
+        self.homecoming = null;
         self.follow.target = null;
         _ = self.stop_pull_playback();
         self.yield_playback_camera();
@@ -3358,6 +3449,7 @@ private build_map_swift_input :: (
     shrine_ceremony := map_state != null and (map_state.shrine_choir.mate_ceremony_active or map_state.shrine_choir.victory_phase != .none);
     mate_unl := session != null and session.shrine_mate_unlocked();
     pioneer_at_shrine := (all_cleared or mate_unl) and (shrine_ceremony or (shrine_vis and (map_state == null or map_state.shrine_choir.hosts_pioneer())));
+    in_pool := map_state != null and map_state.pair_at_home();
     pioneer_hud := map_state != null and map_state.pioneer_owned_by_hud;
     unlocked : ?i64 = if session != null then session.unlocked() else null;
     MapSwiftInput{
@@ -3385,7 +3477,7 @@ private build_map_swift_input :: (
         star_improve_pending = si_pend,
         flutter_age = fl_age,
         unlocked = unlocked,
-        pioneer_skip = pioneer_at_shrine or pioneer_hud,
+        pioneer_skip = pioneer_at_shrine or pioneer_hud or in_pool,
         level_handoff_mask = handoff_mask,
     }
 }
@@ -7184,18 +7276,37 @@ private draw_map_sanctuary :: (rc: *RenderContext, cam: *MapCamera, sanc: *Sanct
         rc.addRoundedRect(Frame.make(c.pos.x - gr, c.pos.y - gr, 2.0 * gr, 2.0 * gr), Color{ r = 196, g = 214, b = 255, a = 70 }, gr);
         rc.addRoundedRect(Frame.make(c.pos.x - cr, c.pos.y - cr, 2.0 * cr, 2.0 * cr), Color{ r = 255, g = 252, b = 240, a = 255 }, cr);
     }
-
-    draw_sanctuary_bird(rc, cam, *sanc.pioneer, m, art_y, Color{ r = 26, g = 26, b = 46, a = 255 }, path);
-    draw_sanctuary_bird(rc, cam, *sanc.mate, m, art_y, Color{ r = 246, g = 235, b = 208, a = 255 }, path);
 }
 
 // A bird of the sanctuary: a body with its wings beating in flight, folded on the perch, and tucked
 // round when it roosts.
-private draw_sanctuary_bird :: (rc: *RenderContext, cam: *MapCamera, bird: *SanctuaryBird, m: MapMetrics, art_y: f32, col: Color, path: *Path) {
+private draw_sanctuary_bird :: (rc: *RenderContext, cam: *MapCamera, bird: *SanctuaryBird, m: MapMetrics, art_y: f32,
+    mate: bool, view: Size, gpu: bool, path: *Path) {
     if bird.perch == null return;
     n := Point{ x = bird.body.pos.x / MAP_CORRIDOR_W, y = bird.body.pos.y / MAP_CORRIDOR_H };
     c := cam.project(map_norm_flat(n, m, art_y));
     k := m.scale_s * c.k;
+    if !c.visible return;
+    if gpu {
+        pose := sparrow_body_to_pose(*bird.body, Point.zero(), 1.0);
+        pose.gx = 0.0;
+        pose.gy = 0.0;
+        landed := bird.body.land_phase == .perched or bird.body.land_phase == .sleeping;
+        if landed { pose.yaw = if mate then 1.28 else -1.28; }
+        dyn := HeroDynamics{ legs_down = if landed then 1.0 else 0.0 };
+        hp := hero_pose_from_swift(*pose, *dyn, true);
+        proj := swift_proj_params(c.pos, 33.0 * k, view.width, view.height, *pose, 1.0, if mate then 7 else 6);
+        if landed {
+            proj.ay -= 4.0 * k;
+            hero_grip_perch(*hp, proj, c.pos, 0.0, 0.0);
+        }
+        palette := hero_palette(*hp);
+        tints := if mate then swift_tints_heavenly_mate(bird.body.wing_phase) else swift_tints_black_pioneer(bird.body.wing_phase);
+        hero_draw(rc, *palette, proj, tints);
+        if mate { hero_mate_feathers(rc, *palette, proj, 1.0, path); }
+        return;
+    }
+    col := if mate then COLOR_WHITE else Color.rgb(26, 26, 46);
     if bird.body.land_phase == .sleeping {
         rc.addRoundedRect(Frame.make(c.pos.x - 4.2 * k, c.pos.y - 3.4 * k, 8.4 * k, 6.8 * k), col, 3.4 * k);
         return;
@@ -9349,9 +9460,17 @@ private WorldMapCanvas :: @OpenVariant(View) {
                             lit = shrine_lit,
                             mate_unlocked = shrine_mate,
                             hide_pioneer = self.map_state != null and self.map_state.pioneer_owned_by_hud,
+                            hide_pair = self.map_state != null and self.map_state.pair_at_home(),
                             awaken_origin_screen = m15_origin,
                         };
                         shrine_rigs_ptr : ?*ShrineRigCache = if self.map_state != null then *self.map_state.shrine_rigs else null;
+                        if self.map_state != null and !self.reduce_motion {
+                            if h := self.map_state.homecoming {
+                                rig := self.map_state.shrine_rigs.get(*shrine_cfg, cam_ptr);
+                                draw_homecoming(rc, *h, *self.map_state.shrine_choir, *rig, *cam, plate_f,
+                                    Point{ x = m.col_x, y = art_y }, Size{ width = m.col_w, height = m.art_h }, scratch_path);
+                            }
+                        }
                         shrine_guardian_draw(
                             rc, *shrine_cfg, cam_ptr, shrine_anim_ptr,
                             sw_bank, self.shrine_mesh, sw_pal, sw_gpu, sw_live, shrine_awaken_ptr, shrine_choir_ptr,
@@ -9481,6 +9600,11 @@ private WorldMapCanvas :: @OpenVariant(View) {
             }
             rc.scalingText = prev_scaling_text;
 
+            if self.map_state != null and self.map_state.pair_at_home() {
+                sanc := *self.map_state.sanctuary;
+                draw_sanctuary_bird(rc, *cam, *sanc.pioneer, m, art_y, false, b.size, sw_gpu, scratch_path);
+                draw_sanctuary_bird(rc, *cam, *sanc.mate, m, art_y, true, b.size, sw_gpu, scratch_path);
+            }
             draw_map_scene_grade(rc, plate_f, b, *cam, *light, star_open);
             stage := stage_of_v((b.midY() - art_y) / m.art_h);
             tint := game_design.get(.tint, stage);

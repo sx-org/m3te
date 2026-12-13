@@ -1750,7 +1750,8 @@ MapState :: struct {
         cam := self.persp.camera(
             m.plate_x, m.plate_w, frame.size.height, frame.origin.y,
             m.pano_x, m.pano_w, pitch_scale, m.plate_x + m.plate_w * 0.5);
-        if self.duel_wide > 0.0 { cam.overscan = 1.0; }
+        cam.duel_wide = self.duel_wide;
+        if cam.duel_wide > 0.0 { cam.overscan = 1.0; }
         cam
     }
 
@@ -5105,6 +5106,65 @@ MapSun2D :: struct {
     elev_tan: f32;
 }
 
+// A rectangular row slips sideways at the edges of a wide view. Project both ends of each seam.
+private project_ground :: (rc: *RenderContext, cam: *MapCamera, strips: []MapPerspStrip, tex: u32,
+    start: f32, u0: f32, u1: f32) {
+    x0 := start - cam.vp_x;
+    x1 := x0 + (u1 - u0) * cam.tex_w * 0.5;
+    k0 := cam.scale_at_screen_y(strips[0].y0);
+    for st in strips {
+        k1 := cam.scale_at_screen_y(st.y1);
+        rc.addQuadUv(.[
+            .{ x = cam.vp_x + x0 * k0, y = st.y0 }, .{ x = cam.vp_x + x1 * k0, y = st.y0 },
+            .{ x = cam.vp_x + x1 * k1, y = st.y1 }, .{ x = cam.vp_x + x0 * k1, y = st.y1 },
+        ], tex, .[
+            .{ x = u0, y = st.v0 }, .{ x = u1, y = st.v0 },
+            .{ x = u1, y = st.v1 }, .{ x = u0, y = st.v1 },
+        ]);
+        k0 = k1;
+    }
+}
+
+private draw_wide_ground :: (rc: *RenderContext, cam: *MapCamera, tiles: [STAGE_TILES_PER_STAGE]u32, strips: []MapPerspStrip) {
+    tile_w := cam.tex_w * 0.5;
+    mid := cam.tex_x + tile_w;
+    y0 := strips[0].y0;
+    y1 := strips[strips.len - 1].y1;
+    lo := cam.unproject(.{ x = cam.col_x, y = y0 }).x;
+    hi := cam.unproject(.{ x = cam.col_x + cam.col_w, y = y0 }).x;
+    for side in 0..2 {
+        dir : f32 = if side == 0 then -1.0 else 1.0;
+        limit := if side == 0 then mid - lo else hi - mid;
+        edge : f32 = if side == 0 then 0.0 else 1.0;
+        project_ground(rc, cam, strips, tiles[side], mid, 1.0 - edge, edge);
+        overlap : f32 = 0.17;
+        span : f32 = 0.61;
+        at := tile_w * (1.0 - overlap);
+        other := true;
+        while at < limit {
+            // Overlap the two cloud banks in map space, outside the river channel.
+            inner := mid + dir * at - cam.vp_x;
+            k0 := cam.scale_at_screen_y(y0);
+            k1 := cam.scale_at_screen_y(y1);
+            x := cam.vp_x + inner * k0;
+            slope := (k1 - k0) * inner / (y1 - y0);
+            fade := (overlap - 0.01) * tile_w * k0 * dir / (1.0 + slope * slope);
+            box := Frame.make(cam.col_x, y0, cam.col_w, y1 - y0);
+            rc.pushMask(box, LinearGradient{
+                from = .{ x = (x - box.origin.x) / box.size.width, y = 0.0 },
+                to = .{ x = (x + fade - box.origin.x) / box.size.width, y = -slope * fade / box.size.height },
+                stops = .[ GradientStop{ at = 0.0, color = COLOR_TRANSPARENT }, GradientStop{ at = 1.0, color = COLOR_WHITE } ],
+            });
+            u := if other then 1.0 - edge else edge - dir * span;
+            tex := if other then tiles[1 - side] else tiles[side];
+            project_ground(rc, cam, strips, tex, cam.vp_x + inner, u, u + dir * span);
+            rc.popMask();
+            at += (span - overlap) * tile_w;
+            other = !other;
+        }
+    }
+}
+
 // The 2 ground tiles of a stage between the flat heights `img_y0..img_y1`, each over its half of the panorama.
 private draw_stage_ground_tiles :: (
     rc: *RenderContext,
@@ -5116,12 +5176,15 @@ private draw_stage_ground_tiles :: (
     view_y1: f32,
 ) {
     strips : [MAP_PERSP_STRIPS]MapPerspStrip;
-    n := cam.slice_image_band(img_y0, img_y1, 0.0, 1.0, view_y0, view_y1, *strips, true);
+    n := cam.slice_image_band(img_y0, img_y1, 0.0, 1.0, view_y0, view_y1, *strips);
+    if cam.duel_wide > 0.0 and n > 0 {
+        draw_wide_ground(rc, cam, tiles, strips[0..n]);
+        return;
+    }
     half := 1.0 / (STAGE_TILES_PER_STAGE as f32);
     for i in 0..n {
         st := strips[i];
         if st.y1 <= st.y0 or st.u1 <= st.u0 continue;
-        // Continue the clouds past the painted edge without stretching the river or its banks.
         for j in 0..STAGE_TILES_PER_STAGE {
             ta := (j as f32) * half;
             tb := ta + half;
@@ -5136,14 +5199,6 @@ private draw_stage_ground_tiles :: (
                 Point{ x = (ua - ta) / half, y = st.v0 },
                 Point{ x = (ub - ta) / half, y = st.v1 },
             );
-            if j == 0 and st.u0 < 0.0 {
-                rc.addImageUv(Frame.make(cam.col_x, st.y0, xa - cam.col_x, st.y1 - st.y0), tiles[j],
-                    .{ x = math.min(-st.u0 / half, 0.42), y = st.v0 }, .{ x = 0.0, y = st.v1 });
-            }
-            if j == STAGE_TILES_PER_STAGE - 1 and st.u1 > 1.0 {
-                rc.addImageUv(Frame.make(xb, st.y0, cam.col_x + cam.col_w - xb, st.y1 - st.y0), tiles[j],
-                    .{ x = 1.0, y = st.v0 }, .{ x = 1.0 - math.min((st.u1 - 1.0) / half, 0.42), y = st.v1 });
-            }
         }
     }
 }
@@ -9407,7 +9462,6 @@ private WorldMapCanvas :: @OpenVariant(View) {
                 art_top_over, art_bot_over, stretch_band_h,
                 m.pano_x, m.pano_w, *light,
             );
-            cutout_view.wide = self.map_state != null and self.map_state.duel_wide > 0.0;
             cutouts_tex : u32 = if self.assets != null then self.assets.map_cutouts_tex else 0;
 
             river_live := self.map_state != null;

@@ -210,7 +210,7 @@ map_cutout_pose :: (
     edge_pad_x := MAP_CUTOUT_EDGE_PAD_U * tex_w * k;
     edge_pad_y := MAP_CUTOUT_EDGE_PAD_V * art_h * k * stand_mult;
 
-    CutoutPose{
+    pose := CutoutPose{
         visible = true,
         base_screen = proj.pos,
         w_scr = w_scr,
@@ -227,7 +227,21 @@ map_cutout_pose :: (
         edge_pad_x = edge_pad_x,
         edge_pad_y = edge_pad_y,
         k = k,
+    };
+    // Keep the cropped side of a cloud bank offscreen, with its perch on the same painted peak.
+    if cam.duel_wide > 0.0 and prop.zone == .sky_rapids and (prop.u0 == 0.0 or prop.u1 == 1.0) {
+        left := prop.u0 == 0.0;
+        extra := bank_clearance(pose, cam.col_x, cam.col_x + cam.col_w, left);
+        shift := math.max(0.0, 0.04 * pose.w_scr - extra);
+        pose.base_screen.x += if left then -shift else shift;
     }
+    pose
+}
+
+private bank_clearance :: (pose: CutoutPose, x0: f32, x1: f32, left: bool) -> f32 {
+    top := pose.base_screen.x + (pose.base_screen.y - pose.top_y) * pose.lean_shear;
+    bot := pose.base_screen.x + (pose.base_screen.y - pose.bot_y) * pose.lean_shear;
+    0.5 * pose.w_scr + (if left then x0 - math.max(top, bot) else math.min(top, bot) - x1)
 }
 
 // Screen point of cutout `prop`'s perch seat under `pose`, matching `map_cutout_lean_quad`.
@@ -318,6 +332,27 @@ private draw_cast_shadow :: (
     rc.popOpacity(prev_op);
 }
 
+private SKY_RIGHT_SHOULDER :: 21;
+private SKY_RIGHT_TWINS :: 25;
+private SKY_LEDGE :: 28;
+private SKY_WIND_CLOUD :: 31;
+private SKY_LEFT_TWINS :: 35;
+
+// Several clouds end in a vertical stroke. The wind cloud tapers to a wisp on its left.
+private draw_cloud_cap :: (rc: *RenderContext, tex: u32, pose: CutoutPose, right: bool, width: f32, height: f32) {
+    cloud := MAP_CUTOUTS[SKY_WIND_CLOUD];
+    w := width * pose.w_scr;
+    h := height * pose.h_scr;
+    offset := 0.50 * pose.w_scr + 0.17 * w;
+    x := pose.base_screen.x + (if right then offset else -offset);
+    u0 := if right then cloud.au1 else cloud.au0;
+    u1 := if right then cloud.au0 else cloud.au1;
+    if q := map_cutout_lean_quad(x, pose.base_screen.y, pose.bot_y - h, pose.bot_y, w, pose.lean_shear,
+        .{ x = u0, y = cloud.av0 }, .{ x = u1, y = cloud.av1 }) {
+        rc.addQuadUv(q.corners, tex, q.uvs);
+    }
+}
+
 // The view that the map cutouts draw into, with the culls of the frame.
 MapCutoutView :: struct {
     cam: *MapCamera;
@@ -338,7 +373,6 @@ MapCutoutView :: struct {
     cull_bot: f32;
     eff_x0: f32;
     eff_x1: f32;
-    wide: bool = false;
     tex_w: f32;
     y_cull_lo: f32;
     y_cull_hi: f32;
@@ -366,23 +400,22 @@ MapCutoutView :: struct {
         if !pose.visible return;
         if pose.bot_y + pose.shadow_h < self.cull_top or pose.top_y > self.cull_bot return;
 
-        // Horizontal frustum cull against the visible map plate.
+        source := game_design.prop_source(i);
+        capped := self.cam.duel_wide > 0.0 and (source == SKY_LEDGE or source == SKY_RIGHT_SHOULDER
+            or source == SKY_RIGHT_TWINS or source == SKY_LEFT_TWINS);
         half_span := pose.w_scr * 0.5 + math.abs(pose.lean_shear) * pose.h_scr
             + 0.5 * math.abs(pose.shadow_skew) * pose.shadow_h + 16.0 * s;
+        if capped { half_span += pose.w_scr * 0.50; }
         if pose.base_screen.x + half_span < self.eff_x0 or pose.base_screen.x - half_span > self.eff_x1 return;
 
         // Smoothly fade cutouts approaching the perspective near plane so tall peaks never hard-pop.
         near_fade : f32 = if self.cam.active
             then cutout_smoothstep(MAP_PERSP_MIN_DENOM, MAP_PERSP_MIN_DENOM + 0.26, 1.0 / math.max(1e-4, pose.k))
             else 1.0;
-        // The outer edges of the gate walls are cut straight at the limits of the painted map.
         edge_fade : f32 = 1.0;
-        if self.wide and (prop.u0 == 0.0 or prop.u1 == 1.0) {
-            top_x := pose.base_screen.x + (pose.base_screen.y - pose.top_y) * pose.lean_shear;
-            bottom_x := pose.base_screen.x + (pose.base_screen.y - pose.bot_y) * pose.lean_shear;
-            extra := if prop.u0 == 0.0 then self.eff_x0 - math.max(top_x, bottom_x)
-                else math.min(top_x, bottom_x) - self.eff_x1;
-            edge_fade = cutout_smoothstep(0.0, 48.0 * s, extra + 0.5 * pose.w_scr);
+        if self.cam.duel_wide > 0.0 and prop.zone != .sky_rapids and (prop.u0 == 0.0 or prop.u1 == 1.0) {
+            extra := bank_clearance(pose, self.eff_x0, self.eff_x1, prop.u0 == 0.0);
+            edge_fade = cutout_smoothstep(0.0, 48.0 * s, extra);
         }
         eff_alpha := math.clamp(fade_alpha * near_fade * edge_fade, 0.0, 1.0);
         if eff_alpha <= 0.004 return;
@@ -427,6 +460,16 @@ MapCutoutView :: struct {
             rc.addQuadUv(q.corners, tex, q.uvs);
         }
 
+        if capped {
+            prev := rc.opacity;
+            rc.pushOpacity(cutout_smoothstep(0.0, 0.28, self.cam.duel_wide));
+            if source == SKY_LEDGE {
+                draw_cloud_cap(rc, tex, pose, false, 0.70, 0.87);
+            } else {
+                draw_cloud_cap(rc, tex, pose, source != SKY_LEFT_TWINS, 0.68, 0.42);
+            }
+            rc.popOpacity(prev);
+        }
         if eff_alpha < 0.999 { rc.popOpacity(outer_op); }
     }
 }

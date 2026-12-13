@@ -86,7 +86,7 @@ Drag on the X and Y pad to move a stone, cutout, sun or shrine. One **Undo** rev
 
 ### Mobile progress editor
 
-Pull both globes down to adjust the two volumes independently. To open the editor, drag the sound effects globe horizontally to the opposite edge of the map. Keep the same finger on the screen and pull down. The corner of the glass follows your finger. On iPhone, a soft tap marks the turn. Pull down until you feel a second tap, then release. Move back up before release to cancel. The controls appear along the right edge. You can still pan and pinch the map.
+Pull both globes down to adjust the two volumes independently. To open the editor, drag the sound effects globe horizontally to the opposite edge of the map. Keep the same finger on the screen and pull down. The corner of the glass lifts toward the sound effects globe and follows it as you drag. On iPhone, a soft tap marks the turn. Pull down until you feel a second tap, then release. Move back up before release to cancel. The controls appear along the right edge. You can still pan and pinch the map.
 
 While you hold the glass open, tap the icon or **swipelab.com** with a second finger to open [Swipelab](https://swipelab.com/) in the system browser. The link disappears when you release the globe.
 

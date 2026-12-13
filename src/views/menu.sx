@@ -1046,6 +1046,7 @@ MapState :: struct {
     scroll_vel: f32 = 0.0;
     sanctuary: SanctuaryState = .{};
     homecoming: ?Homecoming = null;
+    pan_tail: f32 = 0.0;
     // The pointer that scrubs a constellation wire of the sanctuary.
     sanctuary_pointer: ?u64 = null;
     // The horizontal axis of the 2D pan: `pan.x` is the scroll_x of the map.
@@ -1770,10 +1771,57 @@ MapState :: struct {
     }
 
     pair_at_home :: (self: *MapState) -> bool {
-        if self.sanctuary.pioneer.perch == null return false;
-        if h := self.homecoming { if h.ascent != null return true; }
-        m := self.metrics_for(self.cached_layout, self.last_frame);
-        sanctuary_holds_v(self.view_norm(self.last_frame, m).y)
+        self.sanctuary.pioneer.perch != null
+    }
+
+    player_panning :: (self: *MapState) -> bool =>
+        self.sanctuary_pointer == null and (self.pan_tail > 0.0 or (self.dragging and self.drag_moved > DRAG_TAP_SLOP)
+            or math.abs(self.pan.vel) > 24.0 or math.abs(self.scroll_vel) > 24.0);
+
+    // The Home wire uses corridor pixels. The flock uses map points before the camera projection.
+    launch_from_home :: (self: *MapState, frame: Frame, m: MapMetrics) {
+        for bird, i in .[ *self.sanctuary.pioneer, *self.sanctuary.mate ], 0.. {
+            body := bird.body;
+            bird.perch = null;
+            body.pos = map_norm_flat(Point{ x = body.pos.x / MAP_CORRIDOR_W, y = body.pos.y / MAP_CORRIDOR_H },
+                m, frame.origin.y + m.top_pad);
+            body.z *= 61.0 / MAP_SWIFT_CELL_S;
+            if body.land_phase == .perched or body.land_phase == .sleeping or body.land_phase == .touchdown {
+                side : f32 = if i == 0 then -0.2 else 0.2;
+                body.heading = sparrow_heading_yaw(side, if self.swift.last_d_scroll > 0.0 then 1.0 else -1.0);
+                body.speed = SWALLOW_V_MIN * m.scale_s;
+                body.vel = sparrow_fwd_dir(body.heading).scale(body.speed);
+                body.vz = 1.1;
+            } else {
+                body.speed *= m.col_w / MAP_CORRIDOR_W;
+                body.vel = body.vel.scale(m.col_w / MAP_CORRIDOR_W);
+                body.vz *= 61.0 / MAP_SWIFT_CELL_S;
+            }
+            body.land_phase = .none;
+            if i == 0 {
+                self.swift.accept_pioneer_handoff(body.pos, body.z, body.heading, body.speed, body.wing_phase, false, *body);
+                self.swift.pioneer.body = body;
+                self.swift.pioneer.state = .follow_viewport;
+            } else {
+                self.swift.mate = body;
+            }
+        }
+    }
+
+    return_to_wire :: (self: *MapState, frame: Frame, m: MapMetrics) {
+        mate := self.swift.mate ?? return;
+        if !self.pair_at_home() { self.sanctuary.perch_pair(HOME_PERCH); }
+        for bird, i in .[ *self.sanctuary.pioneer, *self.sanctuary.mate ], 0.. {
+            body := if i == 0 then self.swift.pioneer.body else mate;
+            body.pos = map_corridor_px(map_flat_norm(body.pos, m, frame, 0.0));
+            body.z *= MAP_SWIFT_CELL_S / 61.0;
+            body.vz *= MAP_SWIFT_CELL_S / 61.0;
+            body.speed *= MAP_CORRIDOR_W / m.col_w;
+            body.vel = body.vel.scale(MAP_CORRIDOR_W / m.col_w);
+            body.land_phase = .none;
+            bird.body = body;
+        }
+        self.swift.mark_member_shrine_hosted(0);
     }
 
     begin_homecoming :: (self: *MapState, frame: Frame) {
@@ -2703,6 +2751,7 @@ MapState :: struct {
         self.homecoming = null;
         self.drag_moved += math.hypot(dx, dy);
         if self.drag_moved > DRAG_TAP_SLOP {
+            self.pan_tail = 0.45;
             _ = self.stop_pull_playback();
         }
         self.pan.apply(-dx);
@@ -2877,6 +2926,7 @@ MapState :: struct {
     // A wheel or trackpad pan of `pan` points, signed as a finger drag, pans the map in both axes.
     on_wheel :: (self: *MapState, pan: Point, frame: Frame, safe: EdgeInsets = .{}, fold: FoldInfo = .{}, session: *Session = null) {
         if self.dragging or (pan.x == 0.0 and pan.y == 0.0) return;
+        self.pan_tail = 0.45;
         self.homecoming = null;
         self.follow.target = null;
         _ = self.stop_pull_playback();
@@ -3062,6 +3112,16 @@ MapState :: struct {
         fill_map_swift_view_bounds(*sin, frame, safe, spec, *m, *cam);
         fill_map_wire_perches(*sin, m, frame, self.scroll_y, *cam, self);
         ev := self.swift.tick(*sin, self.scroll_y, dt);
+        if !reduce_motion and sin.panning and self.pair_at_home() {
+            self.launch_from_home(frame, m);
+        } else if sin.paired and !sin.pioneer_skip and self.swift.mate != null and !reduce_motion
+            and self.swift.scroll_active_t <= 0.01 and sanctuary_holds_v(self.view_norm(frame, m).y)
+        {
+            wire := map_norm_screen_pos(sanctuary_wire_point(HOME_PERCH.wire, HOME_PERCH.u), m, frame, self.scroll_y);
+            if wire.x > frame.origin.x and wire.x < frame.maxX() and wire.y > frame.origin.y and wire.y < frame.maxY() {
+                self.return_to_wire(frame, m);
+            }
+        }
 
         if self.swift.sim_initialized {
             p_b := self.swift.pioneer.body;
@@ -3157,18 +3217,23 @@ MapState :: struct {
         s_eff := math.max(0.1, m.scale_s);
         cs_map_ho := MAP_SWIFT_CELL_S * s_eff;
         self.shrine_on_screen = shrine_rig_is_on_screen(*rig, *shrine_cfg);
-        mask_box := map_mask_bounds(frame, safe);
-        shrine_base_map := Point{
-            x = m.col_x + SHRINE_TRAIL_X * m.col_w,
-            y = frame.origin.y + m.top_pad + SHRINE_MAP_V * m.art_h,
-        };
+        // A Shrine behind the horizon has no screen projection. Keep those flights in flat map space.
+        handoff_rig := if rig.visible then rig else shrine_compute_camera(*shrine_cfg, null);
+        handoff_cam := if rig.visible then cam_ptr else null;
 
+        panning := !reduce_motion and self.player_panning() and self.homecoming == null;
+        self.pan_tail = math.max(0.0 as f32, self.pan_tail - dt);
+        co := *self.shrine_choir;
+        phase := co.mate_ceremony_phase();
+        if panning and (phase == .meeting or phase == .duet or phase == .settling) {
+            co.finish_reunion();
+        }
         was_hosting_pioneer := self.shrine_choir.hosts_pioneer();
         can_host_shrine := (shrine_lit and shrine_ready) or mate_unl;
         ceremony_active := self.shrine_awaken.active or self.shrine_choir.mate_ceremony_active or self.shrine_choir.victory_phase != .none;
-        want_pioneer_at_shrine := !self.pioneer_owned_by_hud
-            and can_host_shrine
-            and (self.shrine_on_screen or ceremony_active);
+        pair_on_map := mate_unl and (panning or self.pair_at_home() or sanctuary_holds_v(self.view_norm(frame, m).y));
+        want_pioneer_at_shrine := !self.pioneer_owned_by_hud and can_host_shrine
+            and (ceremony_active or (self.shrine_on_screen and !pair_on_map));
 
         // Smoothly fly Pioneer from the World Map into the Shrine before handing off to 3D choreography.
         pioneer_allowed := want_pioneer_at_shrine;
@@ -3176,53 +3241,20 @@ MapState :: struct {
             and self.swift.sim_initialized and self.swift.pioneer.state != .shrine_hosted
         {
             entry_3d := if mate_unl then PIONEER_LINTEL_POS else math.Vec3{ x = -1.42, y = 1.25, z = 1.10 };
-            entry_scr := if rig.visible
-                then shrine_project_3d(*rig, entry_3d)
-                else Point{ x = m.path_cx, y = mask_box.origin.y + 40.0 * s_eff };
+            entry_scr := shrine_project_3d(*handoff_rig, entry_3d);
             z_p : f32 = 1.12;
-            entry_map := map_swift_unproject_bird(entry_scr, z_p, cs_map_ho, self.scroll_y, cam_ptr);
-            pb_m := self.swift.pioneer.body;
-            p_flat := Point{ x = pb_m.pos.x, y = pb_m.pos.y - self.scroll_y };
-            p_vis := true;
-            p_scr := if cam.active {
-                pr := cam.project(p_flat);
-                p_vis = pr.visible;
-                if pr.visible
-                    then Point{ x = pr.pos.x, y = pr.pos.y - 0.42 * cs_map_ho * pr.k * pb_m.z }
-                    else Point{ x = m.path_cx, y = mask_box.maxY() + 140.0 * s_eff }
-            } else {
-                Point{ x = p_flat.x, y = p_flat.y - 0.42 * cs_map_ho * pb_m.z }
-            };
-            p_below := !p_vis or p_scr.y > mask_box.maxY() + 100.0 * s_eff;
-            p_above := p_vis and p_scr.y < mask_box.origin.y - 100.0 * s_eff;
-            arrived_p := self.swift.summon_member_to_shrine(0, entry_map, s_eff);
-            if arrived_p and self.swift.pioneer.state == .shrine_summon {
-                fwd_p := Point{ x = -math.sin(pb_m.heading), y = -math.cos(pb_m.heading) };
-                self.shrine_choir.accept_pioneer_handoff(*rig, p_scr, fwd_p, pb_m.wing_phase, clock, reduce_motion);
+            entry_map := map_swift_unproject_bird(entry_scr, z_p, cs_map_ho, self.scroll_y, handoff_cam);
+            arrived := self.swift.summon_member_to_shrine(0, entry_map, s_eff);
+            pioneer_allowed = arrived and self.swift.pioneer.state == .shrine_summon;
+            if pioneer_allowed {
+                for i in 0..2 {
+                    body := if i == 0 then self.swift.pioneer.body else (self.swift.mate ?? continue);
+                    flat := Point{ x = body.pos.x, y = body.pos.y - self.scroll_y };
+                    at := map_swift_project_bird(flat, body.z, cs_map_ho, handoff_cam);
+                    co.accept_pioneer_handoff(*handoff_rig, at.pos, sparrow_fwd_dir(body.heading), body.wing_phase, clock, false, i == 1);
+                }
                 self.swift.mark_member_shrine_hosted(0);
                 was_hosting_pioneer = true;
-            } else {
-                if self.swift.pioneer.state == .shrine_summon and (p_below or p_above) {
-                    edge_scr := Point{
-                        x = math.clamp(p_scr.x, mask_box.origin.x + 28.0 * s_eff, mask_box.maxX() - 28.0 * s_eff),
-                        y = if p_below then mask_box.maxY() + 92.0 * s_eff else mask_box.origin.y - 92.0 * s_eff,
-                    };
-                    edge_map := map_swift_unproject_bird(edge_scr, z_p, cs_map_ho, self.scroll_y, cam_ptr);
-                    self.swift.pioneer.body.pos = edge_map;
-                    self.swift.pioneer.body.z = z_p;
-                    dx_e := entry_map.x - edge_map.x;
-                    dy_e := entry_map.y - edge_map.y;
-                    if math.hypot(dx_e, dy_e) > 1e-3 {
-                        hdg := math.atan2(-dx_e, -dy_e);
-                        self.swift.pioneer.body.heading = hdg;
-                        spd := math.clamp(math.hypot(self.swift.pioneer.body.vel.x, self.swift.pioneer.body.vel.y), SWALLOW_V_CRUISE * s_eff, SWALLOW_V_MAX * s_eff);
-                        self.swift.pioneer.body.vel = Point{ x = -math.sin(hdg) * spd, y = -math.cos(hdg) * spd };
-                        self.swift.pioneer.body.speed = spd;
-                    }
-                    self.swift.pioneer.trail_count = 0;
-                    self.swift.pioneer.trail_head = 0;
-                }
-                pioneer_allowed = false;
             }
         } else if !want_pioneer_at_shrine and self.swift.sim_initialized and self.swift.pioneer.state == .shrine_summon {
             self.swift.cancel_shrine_summon(0);
@@ -3238,26 +3270,26 @@ MapState :: struct {
         }
 
         if !self.pioneer_owned_by_hud {
-            need_release := self.swift.sim_initialized and !self.shrine_choir.hosts_pioneer()
-                and (was_hosting_pioneer or self.swift.pioneer.state == .shrine_hosted);
-            if need_release {
-                // Release Pioneer seamlessly from its live Shrine 3D pose or viewport top edge.
-                pb := self.shrine_choir.birds[SHRINE_IDX_PIONEER];
-                mask_top := mask_box.origin.y;
-                raw_scr0 := if rig.visible then shrine_project_3d(*rig, pb.pos) else Point{ x = m.path_cx, y = mask_top - 24.0 * s_eff };
-                raw_scr1 := if rig.visible then shrine_project_3d(*rig, pb.pos.add(pb.vel.scale(0.10))) else Point{ x = raw_scr0.x, y = raw_scr0.y + 12.0 * s_eff };
-                rf0 := if cam.active then cam.unproject(raw_scr0) else raw_scr0;
-                rf1 := if cam.active then cam.unproject(raw_scr1) else raw_scr1;
-                dx := rf1.x - rf0.x;
-                dy := rf1.y - rf0.y;
-                rel_yaw : f32 = if math.hypot(dx, dy) > 1e-2 then math.atan2(-dx, -dy) else math.PI;
-                scr0 := Point{ x = raw_scr0.x, y = math.max(raw_scr0.y, mask_top - 24.0 * s_eff) };
-                z_rel : f32 = 1.12;
-                rel_map := map_swift_unproject_bird(scr0, z_rel, cs_map_ho, self.scroll_y, cam_ptr);
-                rel_spd := math.clamp(math.hypot(dx, dy) * 10.0, SWALLOW_V_MIN * s_eff, SWALLOW_V_MAX * s_eff);
-                self.swift.accept_pioneer_handoff(rel_map, z_rel, rel_yaw, rel_spd, pb.wing_phase, false);
-                self.swift.pioneer.body.roll = math.clamp(pb.bank, -46.0 * math.DEG2RAD, 46.0 * math.DEG2RAD);
-                self.swift.pioneer.state = .follow_viewport;
+            if self.swift.sim_initialized and was_hosting_pioneer and !co.hosts_pioneer() and !self.pair_at_home() {
+                z : f32 = 1.12;
+                for idx in .[ SHRINE_IDX_PIONEER, SHRINE_IDX_MATE ] {
+                    if idx == SHRINE_IDX_MATE and !mate_unl continue;
+                    bird := co.birds[idx];
+                    at := shrine_project_3d(*handoff_rig, bird.pos);
+                    ahead := shrine_project_3d(*handoff_rig, bird.pos.add(bird.vel.scale(0.10)));
+                    pos := map_swift_unproject_bird(at, z, cs_map_ho, self.scroll_y, handoff_cam);
+                    delta := map_swift_unproject_bird(ahead, z, cs_map_ho, self.scroll_y, handoff_cam).sub(pos);
+                    heading := sparrow_heading_yaw(delta.x, delta.y, math.PI);
+                    speed := math.clamp(math.hypot(delta.x, delta.y) * 10.0, SWALLOW_V_MIN * s_eff, SWALLOW_V_MAX * s_eff);
+                    if idx == SHRINE_IDX_PIONEER {
+                        self.swift.accept_pioneer_handoff(pos, z, heading, speed, bird.wing_phase, false);
+                        self.swift.pioneer.body.roll = bird.bank;
+                        self.swift.pioneer.state = .follow_viewport;
+                    } else {
+                        self.swift.mate = SparrowBody{ pos = pos, z = z, heading = heading, speed = speed,
+                            vel = sparrow_fwd_dir(heading).scale(speed), roll = bird.bank, wing_phase = bird.wing_phase };
+                    }
+                }
             } else if self.shrine_choir.hosts_pioneer() {
                 self.swift.mark_member_shrine_hosted(0);
             }
@@ -3275,12 +3307,8 @@ MapState :: struct {
                     if !can_recruit continue;
                     anc_3d := self.shrine_choir.entry_anchor_3d(ci);
                     z_ho : f32 = 1.25;
-                    anc_scr := if rig.visible
-                        then shrine_project_3d(*rig, anc_3d)
-                        else Point{ x = m.path_cx, y = mask_box.origin.y + 40.0 * s_eff };
-                    target_map := if rig.visible
-                        then map_swift_unproject_bird(anc_scr, z_ho, cs_map_ho, self.scroll_y, cam_ptr)
-                        else shrine_base_map;
+                    anc_scr := shrine_project_3d(*handoff_rig, anc_3d);
+                    target_map := map_swift_unproject_bird(anc_scr, z_ho, cs_map_ho, self.scroll_y, handoff_cam);
                     arrived := self.swift.summon_member_to_shrine(mm, target_map, s_eff);
                     rec := if mm >= 1 and mm <= MAP_SHRINE_RECRUIT_MAX then self.swift.shrine_recruits[mm - 1] else null;
                     if rec == null {
@@ -3289,54 +3317,10 @@ MapState :: struct {
                         continue;
                     }
                     rec_v := rec ?? continue;
-                    live_scr : ?Point = null;
-                    if self.swift.sim_initialized and rec_v.level_idx >= 0 and rec_v.level_idx < LEVEL_COUNT
-                        and rec_v.slot_idx >= 0 and rec_v.slot_idx < MAP_LEVEL_FLOCK_SLOTS
-                    {
-                        ls : *LevelSparrow = *self.swift.level_flocks[rec_v.level_idx][rec_v.slot_idx];
-                        rb := ls.body;
-                        r_flat := Point{ x = rb.pos.x, y = rb.pos.y - self.scroll_y };
-                        r_vis := true;
-                        r_scr := if cam.active {
-                            rp := cam.project(r_flat);
-                            r_vis = rp.visible;
-                            if rp.visible
-                                then Point{ x = rp.pos.x, y = rp.pos.y - 0.42 * cs_map_ho * rp.k * rb.z }
-                                else Point{ x = m.path_cx, y = mask_box.maxY() + 140.0 * s_eff }
-                        } else {
-                            Point{ x = r_flat.x, y = r_flat.y - 0.42 * cs_map_ho * rb.z }
-                        };
-                        live_scr = r_scr;
-                        r_below := !r_vis or r_scr.y > mask_box.maxY() + 135.0 * s_eff;
-                        r_above := r_vis and r_scr.y < mask_box.origin.y - 135.0 * s_eff;
-                        fi := ci - SHRINE_IDX_FRIEND_0;
-                        sub := fi % 3;
-                        wave := fi / 3;
-                        stagger : f32 = (sub as f32) * 0.16;
-                        // Stage far-offscreen map recruits right below the bottom map border so they visibly swoop up across the terrain.
-                        if !arrived and ls.state == .shrine_summon and (r_below or r_above) and b.summon_age >= stagger {
-                            flank_off : f32 = if wave == 1 then -36.0 * s_eff else if wave == 3 then 36.0 * s_eff else 0.0 as f32;
-                            sub_off : f32 = if sub == 0 then 0.0 as f32 else if sub == 1 then -60.0 * s_eff else 60.0 * s_eff;
-                            edge_x := math.clamp(anc_scr.x * 0.45 + m.path_cx * 0.55 + flank_off + sub_off, mask_box.origin.x + 28.0 * s_eff, mask_box.maxX() - 28.0 * s_eff);
-                            edge_y := if r_below
-                                then mask_box.maxY() + (52.0 + (sub as f32) * 24.0) * s_eff
-                                else mask_box.origin.y - 84.0 * s_eff;
-                            edge_map := map_swift_unproject_bird(Point{ x = edge_x, y = edge_y }, z_ho, cs_map_ho, self.scroll_y, cam_ptr);
-                            ls.body.pos = edge_map;
-                            ls.body.z = z_ho;
-                            dx_e := target_map.x - edge_map.x;
-                            dy_e := target_map.y - edge_map.y;
-                            if math.hypot(dx_e, dy_e) > 1e-3 {
-                                hdg := math.atan2(-dx_e, -dy_e);
-                                ls.body.heading = hdg;
-                                spd := SWALLOW_V_MAX * s_eff;
-                                ls.body.vel = Point{ x = -math.sin(hdg) * spd, y = -math.cos(hdg) * spd };
-                                ls.body.speed = spd;
-                            }
-                            live_scr = Point{ x = edge_x, y = edge_y };
-                        }
-                    }
                     if arrived {
+                        rb := self.swift.level_flocks[rec_v.level_idx][rec_v.slot_idx].body;
+                        flat := Point{ x = rb.pos.x, y = rb.pos.y - self.scroll_y };
+                        live_scr := map_swift_project_bird(flat, rb.z, cs_map_ho, handoff_cam).pos;
                         fwd2 := Point{ x = 0.0, y = -1.0 };
                         wph : f32 = 0.0;
                         if self.swift.sim_initialized {
@@ -3345,33 +3329,20 @@ MapState :: struct {
                         if (ci - SHRINE_IDX_FRIEND_0) >= 3 * STONE_STAGE_COUNT {
                             b.zone = zone_of_stage(stage_of_stone(rec_v.level_idx + 1));
                         }
-                        rig_opt : ?*ShrineCameraRig = if rig.visible then *rig else null;
-                        self.shrine_choir.complete_map_handoff_in(ci, fwd2, wph, false, true, rig_opt, live_scr);
+                        self.shrine_choir.complete_map_handoff_in(ci, fwd2, wph, false, true, *handoff_rig, live_scr);
                         self.swift.mark_member_shrine_hosted(mm);
-                    } else if b.summon_age >= 9.5 {
-                        self.swift.cancel_shrine_summon(mm);
-                        b.join_state = .inactive;
-                        b.summon_age = 0.0;
+
                     }
                 } else if b.handed_back {
                     b.handed_back = false;
                     z_out : f32 = 1.20;
-                    depart_yaw : f32 = math.PI;
-                    map_pos := shrine_base_map;
-                    shrine_map := shrine_base_map;
-                    if rig.visible {
-                        scr0 := shrine_project_3d(*rig, b.pos);
-                        scr1 := shrine_project_3d(*rig, b.pos.add(b.vel.scale(0.10)));
-                        f0 := if cam.active then cam.unproject(scr0) else scr0;
-                        f1 := if cam.active then cam.unproject(scr1) else scr1;
-                        dx := f1.x - f0.x;
-                        dy := f1.y - f0.y;
-                        depart_yaw = if math.hypot(dx, dy) > 1e-3 then math.atan2(-dx, -dy) else 0.0;
-                        map_pos = map_swift_unproject_bird(scr0, z_out, cs_map_ho, self.scroll_y, cam_ptr);
-                        heart_scr := shrine_project_3d(*rig, math.Vec3{ x = 0.0, y = SHRINE_HEART_Y, z = 0.0 });
-                        heart_flat := if cam.active then cam.unproject(heart_scr) else heart_scr;
-                        shrine_map = Point{ x = heart_flat.x, y = heart_flat.y + self.scroll_y };
-                    }
+                    scr0 := shrine_project_3d(*handoff_rig, b.pos);
+                    scr1 := shrine_project_3d(*handoff_rig, b.pos.add(b.vel.scale(0.10)));
+                    map_pos := map_swift_unproject_bird(scr0, z_out, cs_map_ho, self.scroll_y, handoff_cam);
+                    delta := map_swift_unproject_bird(scr1, z_out, cs_map_ho, self.scroll_y, handoff_cam).sub(map_pos);
+                    depart_yaw := sparrow_heading_yaw(delta.x, delta.y);
+                    heart_scr := shrine_project_3d(*handoff_rig, math.Vec3{ x = 0.0, y = SHRINE_HEART_Y, z = 0.0 });
+                    shrine_map := map_swift_unproject_bird(heart_scr, 0.0, cs_map_ho, self.scroll_y, handoff_cam);
                     self.swift.release_member_from_shrine(mm, map_pos, depart_yaw, z_out, b.handed_startled, s_eff, shrine_map);
                 } else if b.join_state == .inactive {
                     self.swift.cancel_shrine_summon(mm);
@@ -3491,6 +3462,8 @@ private build_map_swift_input :: (
         flutter_age = fl_age,
         unlocked = unlocked,
         pioneer_skip = pioneer_at_shrine or pioneer_hud or in_pool,
+        paired = mate_unl and !shrine_ceremony,
+        panning = map_state != null and map_state.player_panning() and map_state.homecoming == null,
         level_handoff_mask = handoff_mask,
     }
 }
@@ -4578,7 +4551,13 @@ fill_map_wire_perches :: (
         if !at.visible continue;
         a := span.screen(cam, pos, MAP_PERCH_U - 0.05).pos;
         b := span.screen(cam, pos, MAP_PERCH_U + 0.05).pos;
-        sin.wire_perches[lv - 1] = MapWirePerch{ pos = cam.unproject(at.pos), slope = math.atan2(b.y - a.y, b.x - a.x) };
+        wire := MapWirePerch{ pos = cam.unproject(at.pos), slope = math.atan2(b.y - a.y, b.x - a.x) };
+        if sin.paired {
+            du := math.min(0.25 as f32, 38.0 * m.scale_s / span.centerline(MAP_PERCH_U).arc_len);
+            beside := span.screen(cam, pos, MAP_PERCH_U + du);
+            if beside.visible { wire.mate = cam.unproject(beside.pos); }
+        }
+        sin.wire_perches[lv - 1] = wire;
     }
 
     // Populate physical map cutout landmark perches in unlocked stages (bridge, lanterns, stumps, walls, trees, arches).

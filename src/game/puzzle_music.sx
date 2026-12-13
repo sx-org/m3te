@@ -2,6 +2,7 @@
 @import "modules/std/math.sx";
 @import "modules/ui/types.sx";
 @import "river_staff.sx";
+@import "board.sx";
 @import "river_sections.sx";
 @import "shrine3d.sx";
 
@@ -53,14 +54,114 @@ PuzzlePhrase :: struct {
 private PuzzleEnding :: struct {
     won: bool;
     start: f32;
-    until: f32;
+    until: ?f32 = null;
+    wires: ?f32 = null;
 }
 
 private NOTE_DROP_S :f32: 0.65;
-private NOTE_STAGGER_S :f32: 0.042;
+private NOTE_STAGGER_S :f32: 0.052;
 private WIRE_DROP_S :f32: 0.73;
 private WIRE_STAGGER_S :f32: 0.055;
 private LOSS_HOLD_S :f32: 0.50;
+private STEP_S :f32: 1.0 / 240.0;
+
+private MAX_NOTES :: 10;
+
+NoteImpact :: struct {
+    midi: i64;
+    gain: f32;
+    pan: f32;
+}
+
+FallingNote :: struct {
+    delay: f32;
+    pos: Point = .{};
+    velocity: Point = .{};
+    active: bool = false;
+    grounded: bool = false;
+    below: bool = false;
+    gain: f32 = 0.16;
+    last_hit: ?f32 = null;
+    sound: ?NoteImpact = null;
+
+    strike :: (self: *FallingNote, time: f32, midi: i64, speed: f32, pan: f32) {
+        if speed < 24.0 return;
+        if t := self.last_hit { if time - t < 0.042 return; }
+        self.last_hit = time;
+        self.sound = NoteImpact{ midi = midi, gain = self.gain, pan = pan };
+        self.gain *= 0.42;
+    }
+
+    flash :: (self: *FallingNote, clock: f32) -> f32 {
+        at := self.last_hit ?? return 0.0;
+        0.36 * math.clamp(1.0 - (clock - at) / 0.10, 0.0, 1.0)
+    }
+}
+
+// The origin is at the staff centreline on the top edge of the board.
+NoteSpace :: struct {
+    left: f32;
+    right: f32;
+    bottom: f32;
+    board_left: f32;
+    board_right: f32;
+
+    constrain :: (self: *NoteSpace, body: *FallingNote, midi: i64, time: f32) {
+        pan := math.clamp(body.pos.x / (self.right - self.left), -0.55 as f32, 0.55 as f32);
+        if !body.below and body.pos.y >= 0.0 {
+            body.below = (self.left < self.board_left and body.pos.x < self.board_left)
+                or (self.right > self.board_right and body.pos.x > self.board_right);
+        }
+        if body.below and body.pos.x > self.board_left and body.pos.x < self.board_right {
+            body.pos.x = if body.pos.x < 0.0 then self.board_left else self.board_right;
+            body.strike(time, midi, math.abs(body.velocity.x), pan);
+            body.velocity.x *= -0.44;
+        }
+        if body.pos.x < self.left or body.pos.x > self.right {
+            body.pos.x = math.clamp(body.pos.x, self.left, self.right);
+            body.strike(time, midi, math.abs(body.velocity.x), pan);
+            body.velocity.x *= -0.44;
+        }
+        floor := if body.below then self.bottom else 0.0 as f32;
+        if body.pos.y < floor {
+            body.grounded = false;
+            return;
+        }
+        body.pos.y = floor;
+        if body.velocity.y < 0.0 { body.grounded = false; return; }
+        body.strike(time, midi, body.velocity.y, pan);
+        if body.velocity.y > 44.0 {
+            body.grounded = false;
+            body.velocity.y *= -0.29;
+            body.velocity.x *= 0.68;
+        } else {
+            body.velocity.y = 0.0;
+            body.velocity.x *= 0.82;
+            if math.abs(body.velocity.x) < 1.0 { body.velocity.x = 0.0; }
+            body.grounded = true;
+        }
+    }
+}
+
+private collide_notes :: (a: *FallingNote, b: *FallingNote) {
+    d := b.pos.sub(a.pos);
+    distance := a.pos.distance(b.pos);
+    if distance >= 12.0 return;
+    normal := if distance > 0.0001 then d.scale(1.0 / distance) else Point{ x = 1.0, y = 0.0 };
+    // A vertical pair rolls off the lower note instead of balancing on its stem.
+    if (a.grounded or b.grounded) and math.abs(normal.x) < 0.02 {
+        normal.x = if d.x < 0.0 then -0.02 else 0.02;
+    }
+    separation := normal.scale((12.0 - distance) * 0.5);
+    a.pos = a.pos.sub(separation);
+    b.pos = b.pos.add(separation);
+    relative := a.velocity.sub(b.velocity);
+    closing := relative.x * normal.x + relative.y * normal.y;
+    if closing <= 0.0 return;
+    impulse := normal.scale(0.71 * closing);
+    a.velocity = a.velocity.sub(impulse);
+    b.velocity = b.velocity.add(impulse);
+}
 
 PuzzleMusic :: struct {
     count: i64 = 0;
@@ -70,6 +171,8 @@ PuzzleMusic :: struct {
     release: ?PuzzleRelease = null;
     phrase: ?PuzzlePhrase = null;
     ending: ?PuzzleEnding = null;
+    notes: [MAX_NOTES]FallingNote;
+    ticks: i64 = 0;
 
     discover :: (self: *PuzzleMusic, lv: i64, total: i64, remaining: i64, score: i64, target: i64, clock: f32) {
         if self.ending != null return;
@@ -97,33 +200,92 @@ PuzzleMusic :: struct {
             if ph := self.phrase {
                 self.ending = .{ won = true, start = clock, until = ph.end(lv) + 0.32 };
             }
-        } else {
-            settled := clock + self.wires_at() + WIRE_DROP_S + WIRE_STAGGER_S * (STAFF_WIRES - 1);
-            until := settled + LOSS_HOLD_S;
-            self.ending = .{ won = false, start = clock, until = until };
+            return;
         }
+        self.ending = .{ won = false, start = clock };
+        self.ticks = 0;
+        if self.count == 0 {
+            self.release_wires(clock + 0.24);
+            return;
+        }
+        // The fall has its own shuffle so a loss cannot change the next board.
+        rng := rng_seeded(((clock * 100000.0) as i64) ^ (lv * 7919));
+        for i in 0..self.count {
+            j := rng.next_range(i + 1);
+            if i != j { self.notes[i] = self.notes[j]; }
+            self.notes[j] = FallingNote{
+                delay = 0.16 + (i as f32) * NOTE_STAGGER_S,
+                velocity = .{ x = (rng.next_range(201) - 100) as f32, y = 0.0 },
+            };
+        }
+    }
+
+    release_wires :: (self: *PuzzleMusic, time: f32) {
+        end := self.ending ?? return;
+        end.wires = time;
+        end.until = time + WIRE_DROP_S + WIRE_STAGGER_S * (STAFF_WIRES - 1) + LOSS_HOLD_S;
+        self.ending = end;
+    }
+
+    advance :: (self: *PuzzleMusic, lv: i64, clock: f32, space: NoteSpace) {
+        end := self.ending ?? return;
+        if end.won or end.wires != null return;
+        while ((self.ticks + 1) as f32) * STEP_S <= clock - end.start {
+            self.ticks += 1;
+            elapsed := (self.ticks as f32) * STEP_S;
+            time := end.start + elapsed;
+            for i in 0..self.count {
+                body := (*self.notes[i]) as *FallingNote;
+                if elapsed < body.delay continue;
+                body.active = true;
+                body.velocity.y += 1000.0 * STEP_S;
+                body.pos = body.pos.add(body.velocity.scale(STEP_S));
+                space.constrain(body, river_section_note(lv, i), time);
+            }
+            settled := true;
+            for i in 0..self.count {
+                a := (*self.notes[i]) as *FallingNote;
+                if !a.active { settled = false; continue; }
+                for j in 0..i {
+                    b := (*self.notes[j]) as *FallingNote;
+                    if b.active { collide_notes(a, b); }
+                }
+            }
+            for i in 0..self.count {
+                body := (*self.notes[i]) as *FallingNote;
+                if !body.active continue;
+                space.constrain(body, river_section_note(lv, i), time);
+                if !body.grounded or body.velocity.x != 0.0 { settled = false; }
+            }
+            if settled {
+                self.release_wires(time + 0.045);
+                return;
+            }
+        }
+    }
+
+    take_impact :: (self: *PuzzleMusic, i: i64) -> ?NoteImpact {
+        hit := self.notes[i].sound;
+        self.notes[i].sound = null;
+        hit
     }
 
     ready :: (self: *PuzzleMusic, clock: f32) -> bool {
         end := self.ending ?? return false;
-        clock >= end.until
-    }
-
-    wires_at :: (self: *PuzzleMusic) -> f32 {
-        if self.count == 0 return 0.24;
-        0.16 + ((self.count - 1) as f32) * NOTE_STAGGER_S + NOTE_DROP_S + 0.045
+        until := end.until ?? return false;
+        clock >= until
     }
 
     note_fall :: (self: *PuzzleMusic, i: i64, clock: f32) -> f32 {
         end := self.ending ?? return 0.0;
         if end.won return 0.0;
-        math.clamp((clock - end.start - 0.16 - (i as f32) * NOTE_STAGGER_S) / NOTE_DROP_S, 0.0, 1.0)
+        math.clamp((clock - end.start - self.notes[i].delay) / NOTE_DROP_S, 0.0, 1.0)
     }
 
     wire_fall :: (self: *PuzzleMusic, wire: i64, clock: f32) -> f32 {
         end := self.ending ?? return 0.0;
-        if end.won return 0.0;
-        math.clamp((clock - end.start - self.wires_at() - (wire as f32) * WIRE_STAGGER_S) / WIRE_DROP_S, 0.0, 1.0)
+        wires := end.wires ?? return 0.0;
+        math.clamp((clock - wires - (wire as f32) * WIRE_STAGGER_S) / WIRE_DROP_S, 0.0, 1.0)
     }
 
     glow :: (self: *PuzzleMusic, lv: i64, i: i64, clock: f32) -> f32 {

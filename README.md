@@ -49,7 +49,7 @@ M3TE_EDITOR=1 ./sx-out/macos/M3te
 
 The live map fills the window for one second. The camera pulls back to reveal the 16-inch MacBook Pro, which transforms into a landscape iPad and then an open landscape iPhone Duo. The Duo turns to portrait and folds shut. Its cover becomes the MacBook display, and the editor controls slide in. The sequence plays once.
 
-Click or press **Space** to skip to the MacBook. Reduce Motion opens there immediately. During play, press **Tab** on the world map or drag the sound effects globe across the screen to the opposite edge and release it.
+Click or press **Space** to skip to the MacBook. Reduce Motion opens there immediately. During play, press **Tab** on the world map or drag the sound effects globe horizontally to the opposite edge, then pull down and release when **peal** glows gold.
 
 ### Device preview
 
@@ -86,9 +86,9 @@ Drag on the X and Y pad to move a stone, cutout, sun or shrine. One **Undo** rev
 
 ### Mobile progress editor
 
-On the map, drag the sound effects globe to the opposite edge of the screen. Release it when **peal** glows gold. Pull back before release to cancel. You can also pull both globes down together. The glass lifts from the corner where the globes hang. The controls appear along the right edge. You can still pan and pinch the map.
+Pull both globes down to adjust the two volumes independently. To open the editor, drag the sound effects globe horizontally to the opposite edge of the map. Keep the same finger on the screen and pull down. The corner of the glass follows your finger. Release when **peal** glows gold. Move back up before release to cancel. The controls appear along the right edge. You can still pan and pinch the map.
 
-While you hold the sound effects globe across the screen, tap the icon or **swipelab.com** with a second finger to open [Swipelab](https://swipelab.com/) in the system browser. The link disappears when you release the globe.
+While you hold the glass open, tap the icon or **swipelab.com** with a second finger to open [Swipelab](https://swipelab.com/) in the system browser. The link disappears when you release the globe.
 
 Tap the pencil on the rail to edit the map. Select a stone, support or painted object. Drag the corner to resize it or tap **+** and **−** for five percentage points at a time. Tap the percentage to reset the size. Tap **+ Add**, pick a thumbnail and tap the map to place it. **Save** keeps the design and **Cancel** restores it. Both return to the progress controls.
 

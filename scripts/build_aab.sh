@@ -148,19 +148,12 @@ find_aapt2() {
 }
 
 find_android_jar() {
-  if [ -f "$ANDROID_HOME/platforms/android-35/android.jar" ]; then
-    printf '%s' "$ANDROID_HOME/platforms/android-35/android.jar"
-    return 0
-  fi
-  local found=""
-  if [ -d "$ANDROID_HOME/platforms" ]; then
-    found="$(ls -1 "$ANDROID_HOME/platforms"/android-*/android.jar 2>/dev/null | sort -V | tail -1 || true)"
-  fi
-  if [ -z "$found" ] || [ ! -f "$found" ]; then
-    echo "android.jar not found under $ANDROID_HOME/platforms." >&2
+  local jar="$ANDROID_HOME/platforms/android-36/android.jar"
+  if [ ! -f "$jar" ]; then
+    echo "Install Android SDK Platform 36 with sdkmanager 'platforms;android-36'." >&2
     exit 1
   fi
-  printf '%s' "$found"
+  printf '%s' "$jar"
 }
 
 run_bundletool() {
@@ -224,13 +217,6 @@ if [ ! -f "$work/apk/lib/arm64-v8a/libm3te.so" ]; then
   exit 1
 fi
 
-activity_class="$("$aapt2" dump xmltree "$apk" --file AndroidManifest.xml | python3 -c '
-import re, sys
-text = sys.stdin.read()
-m = re.search(r"E: activity.*?android:name\([^)]*\)=\"([^\"]+)\"", text, re.S)
-print(m.group(1) if m else "co.swipelab.m3te.SxApp")
-')"
-
 copied_mipmaps=0
 for mipdir in "$work/apk"/res/mipmap-*; do
   if [ -d "$mipdir" ]; then
@@ -248,40 +234,11 @@ if [ "$copied_mipmaps" -eq 0 ]; then
   cp "$icon_src" "$work/res/mipmap-xxxhdpi/ic_launcher.png"
 fi
 
-cat > "$work/AndroidManifest.xml" <<EOF
-<?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="${package_id}"
-    android:versionCode="${build}"
-    android:versionName="${version}">
-    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
-    <application
-        android:label="M3te"
-        android:icon="@mipmap/ic_launcher"
-        android:hasCode="true"
-        android:allowBackup="true"
-        android:enableOnBackInvokedCallback="true">
-        <activity
-            android:name="${activity_class}"
-            android:exported="true"
-            android:label="M3te"
-            android:launchMode="singleTask"
-            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
-            android:resizeableActivity="true"
-            android:configChanges="orientation|keyboardHidden|keyboard|navigation|screenSize|smallestScreenSize|screenLayout|density|uiMode">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
-    </application>
-</manifest>
-EOF
-
 "$aapt2" compile --dir "$work/res" -o "$work/res.zip"
 "$aapt2" link --proto-format \
   -I "$android_jar" \
-  --manifest "$work/AndroidManifest.xml" \
+  --manifest android/AndroidManifest.xml \
+  --replace-version --version-name "$version" --version-code "$build" \
   -R "$work/res.zip" \
   -o "$work/base-proto.apk"
 

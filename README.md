@@ -57,7 +57,7 @@ Use the default macOS Metal renderer for the 3D preview. In **Device**, move the
 
 Press **Space** or click the panel icon beside the screen size to hide or show the controls. The game keeps running. The wide preview keeps a slider below the device when there is room. It adjusts the hinge on a foldable, the lid on a laptop or the elevation on other devices. In **Device** or with the panel hidden, use **Left** and **Right** for 1° steps. Hold **Shift** for 10° steps.
 
-On the map, pinch the trackpad to zoom around the pointer or scroll with two fingers to pan. In **Device**, sweep the pointer across the river strings without clicking to play them in order. Panning also plays strings that pass under the pointer. Turn on sound effects to hear them.
+On the map, pinch the trackpad to zoom around the pointer or scroll with two fingers to pan. In **Device**, press a river string, pull it and release it to play the song from that section. A stronger pull plays it louder. Hovering, clicking and scrolling across strings are silent. Turn on sound effects to hear the song.
 
 - The phone profiles are **iPhone Duo**, **iPhone 17**, **iPhone 8 / SE**, **Galaxy Fold** and **Pixel 8**. The 8 and SE share a 375 × 667 screen.
 - **iPad Air 11″** simulates an 820 × 1180 point screen with tablet insets. Use the same orientation and motion controls as on a phone.

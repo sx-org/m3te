@@ -51,7 +51,6 @@
 @import "src/game/river_path_data.sx";
 @import "src/game/sanctuary.sx";
 @import "src/game/homecoming.sx";
-@import "src/audio/strings.sx";
 @import "src/platform/hinge.sx";
 @import "src/save/save.sx";
 @import "src/audio/audio.sx";
@@ -126,12 +125,6 @@ MapUnlockAudioStage :: enum {
     connected;
 }
 
-MapSingleNoteFlash :: struct {
-    lv: i64;
-    note_idx: i64;
-    clock: f32;
-}
-
 MAP_PLAYBACK_MAX_STEPS :: 260;
 
 MapPlaybackStep :: struct {
@@ -161,15 +154,9 @@ MapPlaybackGlow :: struct {
     unlock_wire_synced: bool = false;
     cam_vx: f32 = 0.0;
     cam_vy: f32 = 0.0;
-    single_flash: ?MapSingleNoteFlash = null;
 
-    is_live :: (self: *MapPlaybackGlow, clock: f32) -> bool {
-        if self.active and clock <= self.end_clock + 1.85 return true;
-        if sf := self.single_flash {
-            if clock - sf.clock < 0.60 return true;
-        }
-        false
-    }
+    is_live :: (self: *MapPlaybackGlow, clock: f32) -> bool =>
+        self.active and clock <= self.end_clock + 1.85;
 }
 
 // Glow intensity in [0, 1.25] for note `note_idx` on span `lv` at `clock`.
@@ -197,16 +184,6 @@ map_playback_note_glow :: (pb_opt: ?*MapPlaybackGlow, lv: i64, note_idx: i64, cl
                         }
                     }
                 }
-            }
-        }
-    }
-    if sf := pb.single_flash {
-        if sf.lv == lv and sf.note_idx == note_idx {
-            dt := clock - sf.clock;
-            if dt >= 0.0 and dt <= 0.55 {
-                g := if dt < 0.025 then dt / 0.025 else 1.0 - (dt - 0.025) / 0.525;
-                g = math.clamp(g, 0.0, 1.0);
-                if g > best { best = g; }
             }
         }
     }
@@ -1047,8 +1024,6 @@ MapState :: struct {
     sanctuary: SanctuaryState = .{};
     homecoming: ?Homecoming = null;
     pan_tail: f32 = 0.0;
-    // The pointer that scrubs a constellation wire of the sanctuary.
-    sanctuary_pointer: ?u64 = null;
     // The horizontal axis of the 2D pan: `pan.x` is the scroll_x of the map.
     pan: MapPanRail = .{};
     follow: MapNoteFollow = .{};
@@ -1241,6 +1216,58 @@ MapState :: struct {
             if self.stage_cutout_alpha[s] < 0.999 return true;
         }
         false
+    }
+
+    pull_wire :: (self: *MapState, wire: MapWireHit, ptr: u64, pos: Point, start: bool, frame: Frame, haptics: bool) -> ?SanctuaryNotes {
+        m := self.metrics_for(self.cached_layout, frame);
+        match wire {
+            case .river: |grab| {
+                if start {
+                    slot := self.gesture.find(ptr) ?? return null;
+                    self.begin_string_grab(grab.span_lv, ptr, slot.p.down_pos, grab.u, grab.wire);
+                }
+                if notch := self.move_string_grab(grab.span_lv, pos, m.scale_s) {
+                    if !haptics return null;
+                    match notch {
+                        case .strong: haptic_medium_at(0.68);
+                        case .medium: haptic_soft(0.42);
+                        case .light:  haptic_soft(0.20);
+                    }
+                }
+            }
+            case .home: |h| {
+                if start {
+                    self.homecoming = null;
+                    self.pan_tail = 0.0;
+                    self.return_to_wire(frame, m);
+                    self.sanctuary.begin_pull(h, self.view_norm(frame, m));
+                }
+                cam := self.camera_for(frame, *m);
+                return self.sanctuary.drag(map_flat_norm(cam.unproject(pos), m, frame, self.scroll_y));
+            }
+        }
+        null
+    }
+
+    release_wire :: (self: *MapState, wire: MapWireHit, ptr: u64, frame: Frame, session: *Session, clock: f32) -> ?f32 {
+        match wire {
+            case .home: self.sanctuary.end_drag();
+            case .river: |grab| {
+                if !self.is_string_grab_ptr(ptr) return null;
+                m := self.metrics_for(self.cached_layout, frame);
+                cam := self.camera_for(frame, *m);
+                self.spawn_pluck(cam.unproject(self.string_grab_down), clock);
+                tau := self.release_string_grab(grab.span_lv, clock);
+                _ = self.start_unlocked_playback(grab.span_lv, session, MAP_PLAYBACK_STEP16_S, tau, clock);
+                return tau;
+            }
+        }
+        null
+    }
+
+    cancel_wire :: (self: *MapState, ptr: u64) {
+        self.cancel_string_grab(ptr);
+        self.sanctuary.end_drag();
     }
 
     begin_string_grab :: (self: *MapState, lv: i64, ptr: u64, screen_pos: Point, u_raw: f32 = 0.5, wire: i64 = 2) {
@@ -1645,11 +1672,6 @@ MapState :: struct {
         self.pan.vel = 0.0;
     }
 
-    flash_single_note :: (self: *MapState, lv: i64, note_idx: i64, clock: f32) {
-        self.playback.single_flash = MapSingleNoteFlash{ lv = lv, note_idx = note_idx, clock = clock };
-        self.playback_active = true;
-    }
-
     scroll :: (self: *MapState) -> Point => Point{ x = self.pan.x, y = self.scroll_y };
 
     // A pluck ring that spreads on the water under the flat screen point `flat`.
@@ -1775,7 +1797,7 @@ MapState :: struct {
     }
 
     player_panning :: (self: *MapState) -> bool =>
-        self.sanctuary_pointer == null and (self.pan_tail > 0.0 or (self.dragging and self.drag_moved > DRAG_TAP_SLOP)
+        self.sanctuary.held == null and (self.pan_tail > 0.0 or (self.dragging and self.drag_moved > DRAG_TAP_SLOP)
             or math.abs(self.pan.vel) > 24.0 or math.abs(self.scroll_vel) > 24.0);
 
     // The Home wire uses corridor pixels. The flock uses map points before the camera projection.
@@ -1873,7 +1895,7 @@ MapState :: struct {
 
     tick_homecoming :: (self: *MapState, dt: f32, frame: Frame, reduce: bool) {
         h := self.homecoming ?? return;
-        if self.dragging or self.pinch_active or self.sanctuary_pointer != null {
+        if self.dragging or self.pinch_active or self.sanctuary.held != null {
             self.homecoming = null;
             return;
         }
@@ -1919,7 +1941,7 @@ MapState :: struct {
                 }
             }
         }
-        if self.sanctuary_pointer != null {
+        if self.sanctuary.held != null {
             self.scroll_y = math.clamp(m.top_pad + self.sanctuary.camera.y * m.art_h - frame.size.height * 0.5, 0.0, m.max_scroll);
             self.scroll_vel = 0.0;
         }
@@ -2149,6 +2171,8 @@ MapState :: struct {
         self.pan.dragging = false;
 
         self.medallions.reset();
+        self.gesture.cancel_all();
+        self.sanctuary.end_drag();
         self.pinch_active = false;
         self.user_zoom = math.clamp(self.user_zoom, MAP_USER_ZOOM_MIN, MAP_USER_ZOOM_MAX);
         self.cancel_string_grab(null);
@@ -2306,7 +2330,7 @@ MapState :: struct {
         playback_gliding := self.playback.active and self.playback.camera_assist;
         if self.homecoming == null and !self.dragging and !playback_gliding and !self.globes.has_active_pointer()
             and self.gesture.active_count() == 0
-            and self.auto_scroll_target == null and self.fold_clear_target == null and self.sanctuary_pointer == null {
+            and self.auto_scroll_target == null and self.fold_clear_target == null and self.sanctuary.held == null {
             if hp := self.hover_pos {
                 if !self.hover_over_hud(hp) {
                     edge_drive = map_edge_pan_drive(hp, frame);
@@ -2844,6 +2868,7 @@ MapState :: struct {
         }
         self.medallions.cancel_all(scale);
         self.cancel_string_grab(null);
+        self.sanctuary.end_drag();
         self.pinch_active = false;
     }
 
@@ -4029,7 +4054,6 @@ MAP_WIRE_HIT_R        :f32: 22.0;
 MAP_PLUCK_RINGS       :: 6;
 MAP_PLUCK_RING_S      :f32: 0.9;
 MAP_NOTE_FOLLOW_SHARE :f32: 0.35;
-MAP_STRUM_SPACING_MS  :f64: 14.0;
 
 // A pluck ring on the water, at `at` in map space: x + scroll_x, y + scroll_y.
 MapPluckRing :: struct {
@@ -4588,36 +4612,6 @@ fill_map_wire_perches :: (
     }
 }
 
-MapStaffHit :: struct {
-    lv: i64;
-    hit: StaffWireHit;
-}
-
-// The nearest discovered staff wire under the screen point `screen` (strictly between unlocked rocks).
-map_staff_hit :: (screen: Point, m: MapMetrics, frame: Frame, scroll_y: f32, cam: *MapCamera, unlocked: i64, all_cleared: bool = false) -> ?MapStaffHit {
-    open_n := map_staff_span_count(unlocked, all_cleared);
-    best : ?MapStaffHit = null;
-    best_d : f32 = MAP_WIRE_HIT_R * m.scale_s + 1.0;
-    for lv in 1..(open_n + 1) {
-        span := map_staff_span(lv, m, frame, scroll_y, 0.0, false, cam);
-        if h := staff_wire_hit(*span, cam, screen, MAP_WIRE_HIT_R * m.scale_s, 0.10) {
-            if h.dist < best_d {
-                best_d = h.dist;
-                best = MapStaffHit{ lv = lv, hit = h };
-            }
-        }
-    }
-    best
-}
-
-// The wire hit of `sh` as the gesture arbiter takes it: the wire sounds the nearest section note of its span.
-map_wire_hit_for :: (sh: MapStaffHit) -> MapWireHit =>
-    MapWireHit{
-        note = MapWireNote{ wire = sh.hit.wire, note = river_wire_note(sh.lv, sh.hit.wire) },
-        tangent = sh.hit.tangent,
-        span_lv = sh.lv,
-    };
-
 // Keep the spans from the displayed frame so hit testing includes sway, dips and partial unlocks.
 MapStrings :: struct {
     spans: [LEVEL_COUNT]?StaffSpan = @default;
@@ -4628,39 +4622,31 @@ MapStrings :: struct {
     at :: (self: *MapStrings, p: Point, scroll: Point) -> Point =>
         self.cam.project(self.cam.unproject(p).add(scroll.sub(self.scroll))).pos;
 
-    strum :: (self: *MapStrings, a: Point, b: Point, map: *MapState, clock: f32, reduce: bool,
-        keys: *[STRING_VOICES]StringKey) -> i64 {
-        if a.x == b.x and a.y == b.y return 0;
-        times : [STRING_VOICES]f32 = ---;
-        n : i64 = 0;
-        for i in 0..LEVEL_COUNT {
-            span := self.spans[i] ?? continue;
-            for k in 0..STAFF_WIRES {
-                hit := staff_crossing(*span, *self.cam, k, a, b) ?? continue;
-                j := n;
-                while j > 0 and times[j - 1] > hit.t {
-                    if j < STRING_VOICES {
-                        times[j] = times[j - 1];
-                        keys.*[j] = keys.*[j - 1];
-                    }
-                    j -= 1;
-                }
-                if j == STRING_VOICES continue;
-                times[j] = hit.t;
-                keys.*[j] = StringKey{ wire = k, note = river_wire_note(i + 1, k) };
-                n = math.min(n + 1, STRING_VOICES);
-                if !reduce {
-                    p := a.add(b.sub(a).scale(hit.t));
-                    map.spawn_pluck(self.cam.unproject(p).add(self.scroll.sub(map.scroll())), clock);
-                    pl := (*map.string_pulls[i]) as *MapStringPull;
-                    pl.wave_since = clock;
-                    pl.wave_amp = 0.42;
-                    pl.wire = k;
-                    pl.u = hit.u;
-                }
+    pick :: (self: *MapStrings, map: *MapState, session: *Session, screen: Point, frame: Frame, m: MapMetrics, cam: *MapCamera) -> ?MapWireHit {
+        if session.shrine_mate_unlocked() {
+            visible := if h := map.homecoming { home_wires_visible(h.ascent ?? 0.0) > 0.0 } else { true };
+            if visible {
+                at := map_flat_norm(cam.unproject(screen), m, frame, map.scroll_y);
+                if h := sanctuary_wire_hit(at) { return .home(h); }
             }
         }
-        n
+        river := self.hit(screen, map.scroll(), m.scale_s) ?? return null;
+        if river.span_lv > map_staff_span_count(session.unlocked(), session.all_cleared()) return null;
+        .river(river)
+    }
+
+    hit :: (self: *MapStrings, screen: Point, scroll: Point, scale: f32) -> ?RiverGrab {
+        p := self.at(screen, scroll);
+        best : ?RiverGrab = null;
+        radius := MAP_WIRE_HIT_R * scale;
+        for i in 0..LEVEL_COUNT {
+            span := self.spans[i] ?? continue;
+            if h := staff_wire_hit(*span, *self.cam, p, radius, 0.10) {
+                best = RiverGrab{ span_lv = i + 1, wire = h.wire, u = h.u };
+                radius = h.dist;
+            }
+        }
+        best
     }
 }
 

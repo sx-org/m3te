@@ -530,7 +530,6 @@ inline match @host.os {
 @import "src/game/river_sections.sx";
 @import "src/game/sanctuary.sx";
 @import "src/game/homecoming.sx";
-@import "src/audio/strings.sx";
 @import "src/game/swipe_back.sx";
 @import "src/game/app_input.sx";
 @import "src/game/map_swift.sx";
@@ -1721,15 +1720,6 @@ MapUpResult :: struct {
     to_ui: bool = true;
 }
 
-// The map point under the screen point `screen` of the map at rest.
-private map_sanctuary_point :: (screen: Point, root_frame: Frame, m: MapMetrics) -> Point {
-    flat := app_map_unproject_screen_point(
-        screen, *g_map_state.persp, root_frame,
-        m.plate_x, m.plate_w, m.pano_x, m.pano_w, m.art_h, m.top_pad, m.path_cx,
-        g_map_state.scroll_y, null);
-    map_flat_norm(flat, m, root_frame, g_map_state.scroll_y)
-}
-
 private play_sanctuary_notes :: (notes: SanctuaryNotes, pan: f32) {
     if !g_session.save.sfx_on or g_capture return;
     for k in 0..notes.count() {
@@ -1739,39 +1729,41 @@ private play_sanctuary_notes :: (notes: SanctuaryNotes, pan: f32) {
     haptic_soft(0.12);
 }
 
-// A pointer that lands on a constellation wire of the open sanctuary scrubs the piece from the note
-// under it.
-private map_sanctuary_down :: (d: PointerEvent, root_frame: Frame, m: MapMetrics) -> bool {
-    if g_trans_dir != .idle or !g_session.shrine_mate_unlocked() or g_map_state.sanctuary_pointer != null return false;
-    if h := g_map_state.homecoming {
-        if home_wires_visible(h.ascent ?? 0.0) == 0.0 return false;
-    }
-    at := map_sanctuary_point(d.position, root_frame, m);
-    notes := g_map_state.sanctuary.begin_drag(at, g_map_state.view_norm(root_frame, m)) ?? return false;
-    g_map_state.homecoming = null;
-    g_map_state.pan_tail = 0.0;
-    g_map_state.return_to_wire(root_frame, m);
-    g_map_state.sanctuary_pointer = d.pointer.value;
-    play_sanctuary_notes(notes, screen_x_pan(d.position.x, root_frame, 0.36));
-    true
+private preview_wire :: (pos: Point, frame: Frame) -> ?MapWireHit {
+    map := g_map_state;
+    m := map.metrics_for(map.cached_layout, frame);
+    cam := map.camera_for(frame, *m);
+    g_map_strings.pick(map, g_session, pos, frame, m, *cam)
 }
 
-private map_sanctuary_move :: (d: PointerEvent, root_frame: Frame, m: MapMetrics) -> bool {
-    held := g_map_state.sanctuary_pointer ?? return false;
-    if held != d.pointer.value return false;
-    if notes := g_map_state.sanctuary.drag(map_sanctuary_point(d.position, root_frame, m)) {
-        play_sanctuary_notes(notes, screen_x_pan(d.position.x, root_frame, 0.36));
+private map_drag_wire :: (action: MapGestureAction, d: PointerEvent, frame: Frame) {
+    wire := match action {
+        case .wire_pull_start: |w| w;
+        case .wire_pull_move: |w| w;
+        else: return;
+    };
+    if notes := g_map_state.pull_wire(wire, d.pointer.value, d.position, action == .wire_pull_start, frame, !g_capture) {
+        play_sanctuary_notes(notes, screen_x_pan(d.position.x, frame, 0.36));
     }
-    true
 }
 
-// Whether `ptr` scrubbed the sanctuary. It lets the wire go.
-private map_sanctuary_up :: (ptr: u64) -> bool {
-    held := g_map_state.sanctuary_pointer ?? return false;
-    if held != ptr return false;
-    g_map_state.sanctuary_pointer = null;
-    g_map_state.sanctuary.end_drag();
-    true
+private map_release_wire :: (wire: MapWireHit, ptr: u64, frame: Frame, clock: f32) {
+    tau := g_map_state.release_wire(wire, ptr, frame, g_session, clock) ?? return;
+    sfx_on := g_session.save.sfx_on and !g_capture;
+    if sfx_on { audio_silence_river_strings(); }
+    if !g_capture {
+        if tau >= 0.72 {
+            haptic_medium_at(math.lerp(0.50 as f32, 0.80 as f32, (tau - 0.72) / 0.28));
+        } else {
+            haptic_soft(math.lerp(0.18 as f32, 0.48 as f32, tau / 0.72));
+        }
+    }
+    dispatch_map_playback_audio(frame, clock, sfx_on);
+}
+
+private cancel_map_gesture :: (id: u64) {
+    if g_map_state.gesture.holds_wire(id) { g_map_state.cancel_wire(id); }
+    _ = g_map_state.gesture.on_cancel(id);
 }
 
 // A pointer that leaves the map: the arbiter's release action on the stone, the wire or the pan it held.
@@ -1789,7 +1781,7 @@ private map_gesture_up :: (
     note_pan := screen_x_pan(d.position.x, root_frame, 0.36);
     unlocked_lv := g_session.unlocked();
     was_map_drag := g_map_state.dragging and g_map_state.pointer == d.pointer.value;
-    was_string_grab := g_map_state.is_string_grab_ptr(d.pointer.value);
+    if g_map_state.gesture.holds_wire(d.pointer.value) { out.to_ui = false; }
     med_up : MedUpOutcome = .none;
     if g_map_state.medallions.captures_pointer(d.pointer.value) {
         out.to_ui = false;
@@ -1834,24 +1826,7 @@ private map_gesture_up :: (
             // Pulling supports is disabled; direct bowstring pulls handle playback.
             g_map_state.cancel_string_grab(d.pointer.value);
         }
-        case .wire_pull_release: |wh| {
-            out.to_ui = false;
-            if !was_string_grab {
-                g_map_state.cancel_string_grab(d.pointer.value);
-                return out;
-            }
-            tau := g_map_state.release_string_grab(wh.span_lv, map_clock);
-            if sfx_on { audio_silence_river_strings(); }
-            _ = g_map_state.start_unlocked_playback(wh.span_lv, g_session, MAP_PLAYBACK_STEP16_S, tau, map_clock);
-            if !g_capture {
-                if tau >= 0.72 {
-                    haptic_medium_at(math.lerp(0.50 as f32, 0.80 as f32, (tau - 0.72) / 0.28));
-                } else {
-                    haptic_soft(math.lerp(0.18 as f32, 0.48 as f32, tau / 0.72));
-                }
-            }
-            dispatch_map_playback_audio(root_frame, map_clock, sfx_on);
-        }
+        case .wire_pull_release: |wire| map_release_wire(wire, d.pointer.value, root_frame, map_clock);
         case .pinch_end: {
             g_map_state.end_pinch();
             g_map_state.dragging = false;
@@ -1921,10 +1896,6 @@ private map_gesture_up :: (
                     map_clock, med_s, sfx_on, g_reduce_motion,
                 );
             }
-        }
-        case .wire_release: {
-            g_map_state.cancel_string_grab(d.pointer.value);
-            out.to_ui = false;
         }
         else: {
             if g_map_state.pointer == d.pointer.value {
@@ -3068,7 +3039,7 @@ private g_transition : DeviceTransition = .{};
 private g_launch : EditorLaunch = .{};
 private g_projection : PhoneProjection;
 private g_glass : *PhoneTargets = null;
-private g_editor_strings : MapStrings = .{};
+private g_map_strings : MapStrings = .{};
 private g_sky_return : ?Point = null;
 private g_editor_request : ?EditorAction = null;
 private g_progress : ProgressEditor = .{};
@@ -3171,6 +3142,8 @@ private editor_switch :: (action: EditorAction, surface: Frame) {
         g_editor.discard();
     }
     editor_end_pinch(*g_editor, g_map_state);
+    g_map_state.stop_all_pointers();
+    _ = g_map_state.stop_pull_playback();
     g_glass.release(g_renderer.gpu);
     g_device = .{};
     g_presented = .{};
@@ -3271,16 +3244,26 @@ private progress_input :: (ev: InputEvent, frame: Frame) {
     match ev {
         case .pointerDown: |p| {
             if g_progress.press != null return;
+            hit : MapHit = .empty;
             if map.gesture.active_count() == 0 {
                 g_progress.multi_touch = false;
                 if button := rail.hit(p.position) {
                     g_progress.press = RailPress{ pointer = p.pointer.value, button = button };
                     return;
                 }
-                if map_sanctuary_down(p, frame, map.metrics_for(map.cached_layout, frame)) return;
+                if wire := preview_wire(p.position, frame) {
+                    stop := progress_hit(map, g_session, frame, p.position, g_motion.clock, g_reduce_motion);
+                    if stop != .level { hit = .wire(wire); }
+                }
             }
-            action := map.gesture.on_down(p.pointer.value, p.position, map_gesture_ns(p.header.timeNs), .empty);
-            if action == .second_finger { g_progress.multi_touch = true; }
+            action := map.gesture.on_down(p.pointer.value, p.position, map_gesture_ns(p.header.timeNs), hit);
+            match action {
+                case .second_finger: |sf| {
+                    g_progress.multi_touch = true;
+                    if sf.cancel_wire { map.cancel_wire(sf.other); }
+                }
+                else: {}
+            }
             if action == .pan_start { map.on_pointer_down(p.pointer.value, p.position.y, p.position.x); }
         }
         case .pointerMove: |p| {
@@ -3288,8 +3271,8 @@ private progress_input :: (ev: InputEvent, frame: Frame) {
                 if press.pointer == p.pointer.value and rail.hit(p.position) != press.button { g_progress.press = null; }
                 return;
             }
-            if map_sanctuary_move(p, frame, map.metrics_for(map.cached_layout, frame)) return;
-            match map.gesture.on_move(p.pointer.value, p.position, map_gesture_ns(p.header.timeNs)) {
+            action := map.gesture.on_move(p.pointer.value, p.position, map_gesture_ns(p.header.timeNs));
+            match action {
                 case .pinch: |d| {
                     map.apply_pinch_zoom(d.scale, d.midpoint, d.pan, frame, g_safe_insets, g_fold, g_session);
                 }
@@ -3298,7 +3281,7 @@ private progress_input :: (ev: InputEvent, frame: Frame) {
                         map.on_pointer_move(p.pointer.value, p.position.y, g_delta_time, p.position.x);
                     }
                 }
-                else: {}
+                else: map_drag_wire(action, p, frame);
             }
         }
         case .pointerUp: |p| {
@@ -3309,8 +3292,14 @@ private progress_input :: (ev: InputEvent, frame: Frame) {
                 }
                 return;
             }
-            if map_sanctuary_up(p.pointer.value) return;
             action := map.gesture.on_up(p.pointer.value);
+            match action {
+                case .wire_pull_release: |wire| {
+                    map_release_wire(wire, p.pointer.value, frame, g_motion.clock);
+                    return;
+                }
+                else: {}
+            }
             if action == .pinch_end { map.end_pinch(); }
             scrolled := map.on_pointer_up(p.pointer.value);
             if action == .empty_tap and !scrolled and !g_progress.multi_touch {
@@ -3319,8 +3308,7 @@ private progress_input :: (ev: InputEvent, frame: Frame) {
                 }
             }
         }
-        case .pointerCancel: |p| {
-            _ = map_sanctuary_up(p.pointer.value);
+        case .pointerCancel: {
             g_progress.press = null;
             map.stop_all_pointers();
         }
@@ -3329,7 +3317,12 @@ private progress_input :: (ev: InputEvent, frame: Frame) {
             map.stop_all_pointers();
         }
         case .keyUp: |key| { if key.logical == .escape { g_editor_request = .discard; } }
-        case .scroll: |s| map.on_wheel(editor_wheel_pan(s.delta), frame, g_safe_insets, g_fold, g_session);
+        case .pointerHover: |p| {
+            if p.kind == .mouse and map.gesture.holds_wire(p.pointer.value) { cancel_map_gesture(p.pointer.value); }
+        }
+        case .scroll: |s| {
+            if map.gesture.active_count() == 0 { map.on_wheel(editor_wheel_pan(s.delta), frame, g_safe_insets, g_fold, g_session); }
+        }
         else: {}
     }
 }
@@ -3359,16 +3352,6 @@ private preview_pointer :: (p: PointerEvent, pos: Point) -> PointerEvent {
     local
 }
 
-private editor_strum :: (from: Point, to: Point, start: Point, frame: Frame) {
-    a := g_editor_strings.at(from, start);
-    b := g_editor_strings.at(to, g_map_state.scroll());
-    keys : [STRING_VOICES]StringKey = ---;
-    n := g_editor_strings.strum(a, b, g_map_state, g_motion.clock, g_reduce_motion, *keys);
-    if n > 0 and g_session.save.sfx_on and !g_capture {
-        audio_strum_river(keys[0..n], 12.0, 0.58, screen_x_pan(to.x, frame, 0.36), 0.88);
-    }
-}
-
 private editor_input :: (ev: InputEvent, frame: Frame) {
     if g_launch.running() {
         match ev {
@@ -3381,8 +3364,9 @@ private editor_input :: (ev: InputEvent, frame: Frame) {
     lay := g_editor_layout;
     panel := DevicePanel{ box = lay.controls, foldable = g_device.foldable() };
     globes := *g_map_state.globes;
+    gesture := *g_map_state.gesture;
     map_free := g_session.in_menu and !g_editor.is_board() and !g_device.night and !g_editor.sliding()
-        and g_device.pointer == null and g_editor.drag == null and !globes.has_active_pointer();
+        and gesture.active_count() == 0 and g_device.pointer == null and g_editor.drag == null and !globes.has_active_pointer();
     match ev {
         case .pinch: |pe| {
             pos := if map_free then preview_pick(pe.position) else null;
@@ -3390,15 +3374,12 @@ private editor_input :: (ev: InputEvent, frame: Frame) {
         }
         case .pointerHover: |p| {
             g_editor.hover = p.position;
-            if !map_free or !g_device.inspecting or g_editor.pinch_scale != null return;
-            a := preview_pick(p.position.sub(p.delta)) ?? return;
-            b := preview_pick(p.position) ?? return;
-            editor_strum(a, b, g_map_state.scroll(), frame);
+            if p.kind == .mouse and gesture.holds_wire(p.pointer.value) { cancel_map_gesture(p.pointer.value); }
         }
         case .pointerDown: |p| {
             g_editor.hover = null;
             editor_end_pinch(*g_editor, g_map_state);
-            if g_editor.drag != null or g_device.pointer != null return;
+            if g_editor.drag != null or g_device.pointer != null or gesture.active_count() > 0 return;
             id := p.pointer.value;
             if g_renderer.gpu != null and lay.panel_toggle().contains(p.position) {
                 g_editor.tucked = !g_editor.tucked;
@@ -3427,7 +3408,10 @@ private editor_input :: (ev: InputEvent, frame: Frame) {
                     _ = board_gesture(*local, frame, g_motion.clock);
                 } else if g_device.inspecting and g_session.in_menu {
                     if globes.on_pointer_down(id, pos, g_motion.clock, frame) return;
-                    if !g_device.night { g_editor.drag = EditorDrag{ id = id, kind = .pan(pos) }; }
+                    if g_device.night return;
+                    if wire := preview_wire(pos, frame) {
+                        _ = gesture.on_down(id, pos, map_gesture_ns(p.header.timeNs), .wire(wire));
+                    } else { g_editor.drag = EditorDrag{ id = id, kind = .pan(pos) }; }
                 } else {
                     g_editor.group += 1;
                     editor_pick(*g_editor, g_map_state, frame, current_board_grid_frame(frame), g_motion.clock,
@@ -3438,7 +3422,12 @@ private editor_input :: (ev: InputEvent, frame: Frame) {
             }
         }
         case .pointerMove: |p| {
-            if g_device.pointer != null {
+            if gesture.holds_wire(p.pointer.value) {
+                if pos := preview_pick(p.position) {
+                    action := gesture.on_move(p.pointer.value, pos, map_gesture_ns(p.header.timeNs));
+                    map_drag_wire(action, preview_pointer(p, pos), frame);
+                } else { cancel_map_gesture(p.pointer.value); }
+            } else if g_device.pointer != null {
                 panel.move(*g_device, p.position, p.pointer.value);
             } else if dr := g_editor.drag {
                 pos := match dr.kind {
@@ -3455,7 +3444,13 @@ private editor_input :: (ev: InputEvent, frame: Frame) {
             }
         }
         case .pointerUp: |p| {
-            if ptr := g_device.pointer {
+            if gesture.holds_wire(p.pointer.value) {
+                if preview_pick(p.position) == null { cancel_map_gesture(p.pointer.value); return; }
+                match gesture.on_up(p.pointer.value) {
+                    case .wire_pull_release: |wire| map_release_wire(wire, p.pointer.value, frame, g_motion.clock);
+                    else: {}
+                }
+            } else if ptr := g_device.pointer {
                 if ptr.id == p.pointer.value { g_device.pointer = null; }
             } else if dr := g_editor.drag {
                 if dr.id == p.pointer.value { g_editor.drag = null; }
@@ -3470,6 +3465,7 @@ private editor_input :: (ev: InputEvent, frame: Frame) {
         }
         case .pointerCancel: |p| {
             editor_end_pinch(*g_editor, g_map_state);
+            cancel_map_gesture(p.pointer.value);
             g_device.pointer = null;
             g_editor.drag = null;
             _ = globes.on_pointer_cancel(p.pointer.value);
@@ -3507,15 +3503,13 @@ private editor_input :: (ev: InputEvent, frame: Frame) {
                     g_map_state.apply_pinch_zoom(ratio, pos, Point{}, frame, g_safe_insets, g_fold, g_session);
                     g_map_state.end_pinch();
                 } else {
-                    start := g_map_state.scroll();
                     g_map_state.on_wheel(editor_wheel_pan(s.delta), frame, g_safe_insets, g_fold, g_session);
-                    if g_device.inspecting { editor_strum(pos, pos, start, frame); }
                 }
             }
         }
         case .keyDown: |key| {
             if !g_device.inspecting and !g_editor.tucked return;
-            if g_device.pointer != null or g_editor.drag != null or g_drag.active or globes.has_active_pointer() return;
+            if gesture.active_count() > 0 or g_device.pointer != null or g_editor.drag != null or g_drag.active or globes.has_active_pointer() return;
             mods := key.header.modifiers;
             if mods.control or mods.meta or mods.alt return;
             if key.logical == .left or key.logical == .right {
@@ -3525,6 +3519,10 @@ private editor_input :: (ev: InputEvent, frame: Frame) {
             }
         }
         case .keyUp: |key| {
+            if gesture.active_count() > 0 {
+                if key.logical == .escape { g_map_state.stop_all_pointers(); }
+                return;
+            }
             if key.logical == .space and g_renderer.gpu != null and g_editor.drag == null
                 and g_device.pointer == null and !globes.has_active_pointer() and !g_drag.active {
                 editor_end_pinch(*g_editor, g_map_state);
@@ -3651,7 +3649,7 @@ private build_app :: (root_frame: Frame) -> AppZoom {
                 app_menu_interactive(g_session.in_menu), g_ripples, g_guide,
                 g_fold, hinge_ptr, g_along, g_across, g_reduce_motion, g_swift_state, g_shrine_mesh,
                 0, zoom_frame, g_trans_level, g_sprite_cells,
-                if g_editor.active and g_device.inspecting then *g_editor_strings else null),
+                *g_map_strings),
             clip = page_clip,
         });
     }
@@ -5337,8 +5335,8 @@ private frame :: () {
                             case .pointerMove:   true;
                             case .pointerUp:     true;
                             case .pointerCancel: true;
-                            case .pointerHover:  g_map_state.dragging or g_map_state.globes.has_active_pointer() or g_map_state.medallions.active_level != null or g_map_state.string_grab_span != null;
-                            case .pointerLeave:  g_map_state.dragging or g_map_state.globes.has_active_pointer() or g_map_state.medallions.active_level != null or g_map_state.string_grab_span != null;
+                            case .pointerHover:  g_map_state.dragging or g_map_state.globes.has_active_pointer() or g_map_state.medallions.active_level != null or g_map_state.gesture.active_count() > 0;
+                            case .pointerLeave:  g_map_state.dragging or g_map_state.globes.has_active_pointer() or g_map_state.medallions.active_level != null or g_map_state.gesture.active_count() > 0;
                             case .scroll:        true;
                             case .pinch:         true;
                             else:                false;
@@ -5371,9 +5369,7 @@ private frame :: () {
                                     g_map_move_last_ptr = d.pointer.value;
                                     g_map_move_last_ns = d.header.timeNs;
                                     if !g_map_state.globes.has_active_pointer() { g_before_pull = g_session.save; }
-                                    if map_sanctuary_down(d, root_frame, map_m) {
-                                        push_to_ui = false;
-                                    } else if g_map_state.globes_pointer_down(d.pointer.value, d.position, map_clock, root_frame, map_m, g_session) {
+                                    if g_map_state.globes_pointer_down(d.pointer.value, d.position, map_clock, root_frame, map_m, g_session) {
                                         update_peel(root_frame.size.height);
                                         push_to_ui = false;
                                     } else {
@@ -5397,7 +5393,6 @@ private frame :: () {
                                         map_node_anchors_for_metrics(map_m, root_frame, *anchors_map, *radii, g_session);
                                         hit : MapHit = .empty;
                                         support_hit : ?MapSupportHit = null;
-                                        staff_hit : ?MapStaffHit = null;
                                         if in_plate and !catching {
                                             if down_zoom == null {
                                                 if target := map_hit_stone_or_support(
@@ -5406,9 +5401,8 @@ private frame :: () {
                                                 ) {
                                                     support_hit = target.support;
                                                     hit = .stone(target.lv);
-                                                } else if sh := map_staff_hit(d.position, map_m, root_frame, g_map_state.scroll_y, *map_cam, unlocked_lv, g_session.all_cleared()) {
-                                                    staff_hit = sh;
-                                                    hit = .wire(map_wire_hit_for(sh));
+                                                } else if wire := g_map_strings.pick(g_map_state, g_session, d.position, root_frame, map_m, *map_cam) {
+                                                    hit = .wire(wire);
                                                 }
                                             } else if lv := g_map_state.medallions.hit_level(flat_pos, g_map_state.scroll_y, anchors_map[0..LEVEL_COUNT], radii[0..LEVEL_COUNT], med_s) {
                                                 hit = .stone(lv);
@@ -5445,33 +5439,11 @@ private frame :: () {
                                                 }
                                                 push_to_ui = false;
                                             }
-                                            case .wire_note: |w| {
-                                                if g_session.save.sfx_on and !g_capture {
-                                                    audio_pluck_river(w.wire, w.note, 0.58, screen_x_pan(d.position.x, root_frame, 0.36), 0.88);
-                                                }
-                                                if !g_capture { haptic_soft(0.16); }
-                                                if sh := staff_hit {
-                                                    g_map_state.begin_string_grab(sh.lv, d.pointer.value, d.position, sh.hit.u, sh.hit.wire);
-                                                    mel_n := river_section_melody_notes(sh.lv, save_level_stars(g_session.save, sh.lv));
-                                                    best_i : i64 = 0;
-                                                    best_d : f32 = 1e9;
-                                                    for ni in 0..mel_n {
-                                                        du := math.abs(river_section_rendered_note_u(sh.lv, ni) - sh.hit.u);
-                                                        if du < best_d { best_d = du; best_i = ni; }
-                                                    }
-                                                    if mel_n > 0 { g_map_state.flash_single_note(sh.lv, best_i, map_clock); }
-                                                }
-                                                g_map_state.spawn_pluck(flat_pos, map_clock);
-                                                push_to_ui = false;
-                                            }
                                             case .second_finger: |sf| {
                                                 if sf.cancel_stone != null {
                                                     g_map_state.medallions.on_pointer_cancel(sf.other, med_s);
                                                 }
-                                                if sf.cancel_wire {
-                                                    g_map_state.cancel_string_grab(sf.other);
-                                                }
-                                                if ch := sf.choke { audio_rest_river(ch.wire, ch.note, MAP_GESTURE_CHOKE_MS); }
+                                                if sf.cancel_wire { g_map_state.cancel_wire(sf.other); }
                                                 if !g_map_state.dragging {
                                                     g_map_state.on_pointer_down(d.pointer.value, flat_pos.y, flat_pos.x);
                                                 }
@@ -5489,9 +5461,7 @@ private frame :: () {
                                         else math.max(g_delta_time, 0.001 as f32);
                                     g_map_move_last_ptr = d.pointer.value;
                                     g_map_move_last_ns = d.header.timeNs;
-                                    if map_sanctuary_move(d, root_frame, map_m) {
-                                        push_to_ui = false;
-                                    } else if g_map_state.globes.on_pointer_move(d.pointer.value, d.position, map_clock) {
+                                    if g_map_state.globes.on_pointer_move(d.pointer.value, d.position, map_clock) {
                                         update_peel(root_frame.size.height);
                                         push_to_ui = false;
                                     } else {
@@ -5522,73 +5492,7 @@ private frame :: () {
                                                 ev_map_ready = false;
                                                 push_to_ui = false;
                                             }
-                                            case .pull_start: {}
-                                            case .pull_move: {}
-                                            case .wire_pull_start: |wh| {
-                                                if g_map_state.is_string_grab_ptr(d.pointer.value) {
-                                                    notch := g_map_state.move_string_grab(wh.span_lv, d.position, med_s);
-                                                    if !g_capture {
-                                                        if n := notch {
-                                                            match n {
-                                                                case .strong: haptic_medium_at(0.68);
-                                                                case .medium: haptic_soft(0.42);
-                                                                case .light:  haptic_soft(0.20);
-                                                            }
-                                                        } else {
-                                                            haptic_soft(0.18);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            case .wire_pull_move: |wh| {
-                                                if g_map_state.is_string_grab_ptr(d.pointer.value) {
-                                                    if n := g_map_state.move_string_grab(wh.span_lv, d.position, med_s) {
-                                                        if !g_capture {
-                                                            match n {
-                                                                case .strong: haptic_medium_at(0.68);
-                                                                case .medium: haptic_soft(0.42);
-                                                                case .light:  haptic_soft(0.24);
-                                                            }
-                                                        }
-                                                        if g_session.save.sfx_on and !g_capture {
-                                                            sec_n := river_section(wh.span_lv).len;
-                                                            n_idx : i64 = match n {
-                                                                case .light:  0;
-                                                                case .medium: 1;
-                                                                case .strong: 2;
-                                                            };
-                                                            idx_t := math.clamp(n_idx, 0 as i64, math.max(0 as i64, sec_n - 1));
-                                                            midi_t := river_section_note(wh.span_lv, idx_t);
-                                                            t_vel : f32 = match n {
-                                                                case .light:  0.16;
-                                                                case .medium: 0.24;
-                                                                case .strong: 0.34;
-                                                            };
-                                                            t_warm : f32 = match n {
-                                                                case .light:  0.94;
-                                                                case .medium: 0.82;
-                                                                case .strong: 0.65;
-                                                            };
-                                                            audio_pluck_river(river_wire_for(midi_t), midi_t, t_vel, screen_x_pan(d.position.x, root_frame, 0.32), t_warm);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            case .choke_to_pan: |w| {
-                                                audio_rest_river(w.wire, w.note, MAP_GESTURE_CHOKE_MS);
-                                                if !g_map_state.dragging {
-                                                    g_map_state.on_pointer_down(d.pointer.value, flat_pos.y, flat_pos.x);
-                                                }
-                                            }
-                                            case .wire_to_pan: {
-                                                if !g_map_state.dragging {
-                                                    g_map_state.on_pointer_down(d.pointer.value, flat_pos.y, flat_pos.x);
-                                                }
-                                            }
-                                            case .strum: {
-                                                // String swipe playback disabled so support pulls and panning stay unobstructed.
-                                            }
-                                            else: {}
+                                            else: map_drag_wire(action, d, root_frame);
                                         }
                                         if kind_before != .pan { push_to_ui = false; }
                                     }
@@ -5597,55 +5501,51 @@ private frame :: () {
                                     if g_map_move_last_ptr == d.pointer.value {
                                         g_map_move_last_ptr = null;
                                     }
-                                    if map_sanctuary_up(d.pointer.value) {
-                                        push_to_ui = false;
-                                    } else {
-                                        grev := g_map_state.globes.on_pointer_up(d.pointer.value, d.position, map_clock, g_reduce_motion);
-                                        match grev {
-                                            case .toggle: |gidx| {
-                                                if gidx == GLOBE_SFX {
-                                                    g_session.toggle_sfx();
-                                                } else {
-                                                    g_session.toggle_music();
-                                                }
-                                                audio_set_volumes(g_session.save.sfx_volume, g_session.save.music_volume);
-                                                audio_apply_settings(
-                                                    g_session.save.sfx_on and !g_capture,
-                                                    g_session.save.music_on and !g_capture);
-                                                if !g_session.save.sfx_on { g_combo_motif.cancel(); }
-                                                audio_set_cord_stretch(0.0, 0.0, 0.0);
-                                                if !g_capture { haptic_tap(); }
-                                                sfx_ui_tap(screen_x_pan(g_map_state.globes.globes[gidx].pos.x, root_frame, 0.42), 0.72);
-                                                g_pos := map_cam.unproject(g_map_state.globes.globes[gidx].pos);
-                                                g_map_state.notify_swift_noise(
-                                                    .globe_mute, g_pos, 0.64, false, null,
-                                                    map_clock, med_s, g_session.save.sfx_on and !g_capture, g_reduce_motion,
-                                                );
-                                                push_to_ui = false;
+                                    grev := g_map_state.globes.on_pointer_up(d.pointer.value, d.position, map_clock, g_reduce_motion);
+                                    match grev {
+                                        case .toggle: |gidx| {
+                                            if gidx == GLOBE_SFX {
+                                                g_session.toggle_sfx();
+                                            } else {
+                                                g_session.toggle_music();
                                             }
-                                            case .catch_release: {
-                                                audio_set_cord_stretch(0.0, 0.0, 0.0);
-                                                push_to_ui = false;
+                                            audio_set_volumes(g_session.save.sfx_volume, g_session.save.music_volume);
+                                            audio_apply_settings(
+                                                g_session.save.sfx_on and !g_capture,
+                                                g_session.save.music_on and !g_capture);
+                                            if !g_session.save.sfx_on { g_combo_motif.cancel(); }
+                                            audio_set_cord_stretch(0.0, 0.0, 0.0);
+                                            if !g_capture { haptic_tap(); }
+                                            sfx_ui_tap(screen_x_pan(g_map_state.globes.globes[gidx].pos.x, root_frame, 0.42), 0.72);
+                                            g_pos := map_cam.unproject(g_map_state.globes.globes[gidx].pos);
+                                            g_map_state.notify_swift_noise(
+                                                .globe_mute, g_pos, 0.64, false, null,
+                                                map_clock, med_s, g_session.save.sfx_on and !g_capture, g_reduce_motion,
+                                            );
+                                            push_to_ui = false;
+                                        }
+                                        case .catch_release: {
+                                            audio_set_cord_stretch(0.0, 0.0, 0.0);
+                                            push_to_ui = false;
+                                        }
+                                        case .drag_release: |gidx| {
+                                            if gidx == GLOBE_SFX {
+                                                g_session.set_sfx_volume(g_session.save.sfx_volume, !g_capture);
+                                            } else {
+                                                g_session.set_music_volume(g_session.save.music_volume, !g_capture);
                                             }
-                                            case .drag_release: |gidx| {
-                                                if gidx == GLOBE_SFX {
-                                                    g_session.set_sfx_volume(g_session.save.sfx_volume, !g_capture);
-                                                } else {
-                                                    g_session.set_music_volume(g_session.save.music_volume, !g_capture);
-                                                }
-                                                audio_set_volumes(g_session.save.sfx_volume, g_session.save.music_volume);
-                                                audio_apply_settings(
-                                                    g_session.save.sfx_on and !g_capture,
-                                                    g_session.save.music_on and !g_capture);
-                                                if !g_session.save.sfx_on { g_combo_motif.cancel(); }
-                                                audio_set_cord_stretch(0.0, 0.0, 0.0);
-                                                push_to_ui = false;
-                                            }
-                                            case .none: {
-                                                up := map_gesture_up(d, root_frame, map_m, map_cam, map_clock, med_s, hinge_ptr);
-                                                if up.screen_changed { ev_map_ready = false; }
-                                                if !up.to_ui { push_to_ui = false; }
-                                            }
+                                            audio_set_volumes(g_session.save.sfx_volume, g_session.save.music_volume);
+                                            audio_apply_settings(
+                                                g_session.save.sfx_on and !g_capture,
+                                                g_session.save.music_on and !g_capture);
+                                            if !g_session.save.sfx_on { g_combo_motif.cancel(); }
+                                            audio_set_cord_stretch(0.0, 0.0, 0.0);
+                                            push_to_ui = false;
+                                        }
+                                        case .none: {
+                                            up := map_gesture_up(d, root_frame, map_m, map_cam, map_clock, med_s, hinge_ptr);
+                                            if up.screen_changed { ev_map_ready = false; }
+                                            if !up.to_ui { push_to_ui = false; }
                                         }
                                     }
                                 }
@@ -5653,13 +5553,8 @@ private frame :: () {
                                     if g_map_move_last_ptr == d.pointer.value {
                                         g_map_move_last_ptr = null;
                                     }
-                                    if g_map_state.gesture.on_cancel(d.pointer.value) == .pinch_end {
-                                        g_map_state.end_pinch();
-                                    }
-                                    g_map_state.cancel_string_grab(d.pointer.value);
-                                    if map_sanctuary_up(d.pointer.value) {
-                                        push_to_ui = false;
-                                    } else if g_map_state.globes.on_pointer_cancel(d.pointer.value) {
+                                    cancel_map_gesture(d.pointer.value);
+                                    if g_map_state.globes.on_pointer_cancel(d.pointer.value) {
                                         audio_set_cord_stretch(0.0, 0.0, 0.0);
                                         push_to_ui = false;
                                     } else if g_map_state.medallions.captures_pointer(d.pointer.value) {
@@ -5675,10 +5570,7 @@ private frame :: () {
                                         if g_map_move_last_ptr == d.pointer.value {
                                             g_map_move_last_ptr = null;
                                         }
-                                        if g_map_state.gesture.on_cancel(d.pointer.value) == .pinch_end {
-                                            g_map_state.end_pinch();
-                                        }
-                                        g_map_state.cancel_string_grab(d.pointer.value);
+                                        cancel_map_gesture(d.pointer.value);
                                         if g_map_state.globes.on_pointer_cancel(d.pointer.value) {
                                             audio_set_cord_stretch(0.0, 0.0, 0.0);
                                         }
@@ -5696,6 +5588,7 @@ private frame :: () {
                                     audio_set_cord_stretch(0.0, 0.0, 0.0);
                                 }
                                 case .scroll: |s| {
+                                    if g_map_state.gesture.holds_wire(s.pointer.value) continue;
                                     if g_guide != null and g_guide.active != .map_start { g_guide.yield(); }
                                     if s.header.modifiers.control or s.header.modifiers.meta {
                                         step := if s.precise then s.delta.y * 0.008 else s.delta.y * 0.12;
@@ -5725,6 +5618,7 @@ private frame :: () {
                                     if g_guide != null and g_guide.active != .map_start { g_guide.yield(); }
                                     match pe.phase {
                                         case .began: {
+                                            g_map_state.stop_all_pointers(med_s);
                                             g_map_pinch_prev_scale = 1.0;
                                             g_map_state.pinch_active = true;
                                         }

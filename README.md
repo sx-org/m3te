@@ -72,8 +72,8 @@ On the map, pinch the trackpad to zoom around the pointer or scroll with two fin
 
 ### Design
 
-- In **River**, use the arrows on the painted strip to switch stages. Select a number to jump to that stone. Drag the stone on the map to move it.
-- In **Art**, drag a cutout on the map or select its thumbnail. The thumbnails include hidden objects and objects behind other scenery. Use the arrows above the position pad to reach the next group.
+- In **River**, use the arrows on the painted strip to switch stages. Select a number to jump to that stone. Drag the stone to move it. Select the rock or the support and drag its gold corner to adjust the size. The stone keeps enough space for the foot of the support.
+- In **Art**, drag a cutout on the map or select its thumbnail. The thumbnails include hidden objects and objects behind other scenery. Drag the gold corner to resize it. Select **+ Place**, use the arrows beside it to browse the section, choose a thumbnail and click the map to plant a copy. **Remove** deletes the selected copy.
 - In **World**, choose the music and light for each stage or adjust the sun, shrine and swallows. **Cords** changes the globes and the timing of the river music.
 - In **Board**, set the level rules and play the board in the preview. Tap the level name to restart.
 - In **Cells**, pick a square in the preview or on the small board. Choose an opening piece from the tray or select **Auto** to let the level choose. Use **Obstacle** to change the obstacle and **Tile** to fill or cut squares at the ends of a column. Each column must have one continuous run of tiles.
@@ -85,6 +85,8 @@ Drag on the X and Y pad to move a stone, cutout, sun or shrine. One **Undo** rev
 ### Mobile progress editor
 
 On the map, drag the sound effects globe to the opposite edge of the screen. Release it when **Release to edit** appears. Pull back before release to cancel. You can also pull both globes down together. Both gestures reveal the controls along the right edge. You can still pan and pinch the map.
+
+Tap the pencil on the rail to edit the map. Select a stone, support or painted object. Drag the corner to resize it or tap **+** and **−** for five percentage points at a time. Tap the percentage to reset the size. Tap **+ Add**, pick a thumbnail and tap the map to place it. **Save** keeps the design and **Cancel** restores it. Both return to the progress controls.
 
 Tap a numbered stone to set the current level. The upper arrow completes that level and plays the next unlock. For example, at 5 it unlocks 6. Tap the numbered jewel to replay the scene. The lower arrow reverses one step. Continue past 26 to the Shrine and Home. Tap **×** to close the mechanism and restore your campaign. These changes are temporary.
 

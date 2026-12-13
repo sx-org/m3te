@@ -91,7 +91,6 @@ MapGemPop :: struct {
 MapWirePerch :: struct {
     pos: Point;
     slope: f32;
-    mate: ?Point = null;
 }
 
 // A physical perch seat on a map cutout landmark (mountain peak, crag, spire, tree, arch, lantern, bridge).
@@ -487,6 +486,8 @@ MapSwift :: struct {
     pioneer: PioneerSparrow = .{};
     mate: ?SparrowBody = null;
     mate_side: f32 = 1.0;
+    mate_perch_id: ?i64 = null;
+    mate_course: ?Point = null;
     mate_hero: HeroDynamics = .{};
     level_flocks: [LEVEL_COUNT][MAP_LEVEL_FLOCK_SLOTS]LevelSparrow;
     pioneer_bone_cache: SwiftBoneCache = .{};
@@ -862,6 +863,8 @@ MapSwift :: struct {
         if !self.sim_initialized return;
         if member_idx == 0 {
             self.mate = null;
+            self.mate_perch_id = null;
+            self.mate_course = null;
             self.pioneer.state = .shrine_hosted;
             self.pioneer.state_age = 0.0;
             self.pioneer.perch_id = null;
@@ -1854,40 +1857,30 @@ map_landmark_perch_cutout :: (pid: i64) -> ?i64 {
     pid - SWIFT_LANDMARK_PERCH_BASE
 }
 
+private level_perch :: (input: *MapSwiftInput, idx: i64, scroll_y: f32) -> Point {
+    seat := input.anchor_crowns[idx] ?? input.node_pts[idx].add(input.med_offsets[idx])
+        .sub(Point{ x = 0.0, y = input.node_radii[idx] * 0.96 });
+    Point{ x = seat.x, y = seat.y + scroll_y }
+}
+
 private eval_perch_by_id :: (pid: i64, input: *MapSwiftInput, scroll_y: f32, s: f32) -> ?SwiftPerch {
     if pid < 0 or pid >= SWIFT_PERCH_MAX return null;
     pts := input.node_pts;
-    radii := input.node_radii;
-    med_offsets := *input.med_offsets;
     if pid < LEVEL_COUNT {
-        if cr := input.anchor_crowns[pid] {
-            return SwiftPerch{
-                id = pid,
-                kind = .medallion_rim,
-                pos = Point{ x = cr.x, y = cr.y + scroll_y },
-                z = 0.14,
-                outlook_yaw = 0.0,
-                medallion_lv = pid + 1,
-                preferred_lv = pid + 1,
-                peak_h = 0.85,
-            };
+        // In the river scene the old medallion rim can lie over open water.
+        if input.landmark_perches_ready and input.anchor_crowns[pid] == null return null;
+        if ulv := input.unlocked {
+            if pid >= ulv return null;
         }
-        // Exclude locked rocks once anchor crowns are populated for unlocked stones.
-        if input.anchor_crowns[0] != null {
-            if ulv := input.unlocked {
-                if pid >= ulv return null;
-            }
-        }
-        c := Point{ x = pts[pid].x + med_offsets[pid].x, y = pts[pid].y + med_offsets[pid].y + scroll_y };
-        r := radii[pid];
         return SwiftPerch{
             id = pid,
             kind = .medallion_rim,
-            pos = Point{ x = c.x, y = c.y - r * 0.96 },
+            pos = level_perch(input, pid, scroll_y),
             z = 0.14,
             outlook_yaw = 0.0,
             medallion_lv = pid + 1,
             preferred_lv = pid + 1,
+            peak_h = if input.anchor_crowns[pid] != null then 0.85 else 0.0,
         };
     }
     if pid < SWIFT_WIRE_PERCH_BASE {
@@ -2441,6 +2434,7 @@ private rescale_world_layout :: (self: *MapSwift, node0_map_x: f32, node0_map_y:
     if mate := self.mate {
         rescale_body(*mate, ax, ay, node0_map_x, node0_map_y, ratio);
         self.mate = mate;
+        if course := self.mate_course { self.mate_course = course.scale(ratio); }
     }
     p.wp = rescale_pt(p.wp, ax, ay, node0_map_x, node0_map_y, ratio);
     p.migrate_gem_pos = rescale_pt(p.migrate_gem_pos, ax, ay, node0_map_x, node0_map_y, ratio);
@@ -2521,44 +2515,38 @@ map_swift_terrain_clearance_z :: (pos_map: Point, vel: Point, input: *MapSwiftIn
     max_z
 }
 
-private can_share_wire :: (pid: i64, input: *MapSwiftInput, vb: PioneerViewBand, scroll_y: f32) -> bool {
-    lv := map_wire_perch_lv(pid) ?? return false;
-    wire := input.wire_perches[lv - 1] ?? return false;
-    seat := wire.mate ?? return false;
-    !vb.valid or (seat.x >= vb.safe_left and seat.x <= vb.safe_right
-        and seat.y + scroll_y >= vb.safe_top and seat.y + scroll_y <= vb.safe_bot)
-}
+private in_rest_area :: (vb: PioneerViewBand, pos: Point) -> bool =>
+    !vb.valid or (pos.y >= vb.safe_top and pos.y <= vb.safe_bot and pos.x >= vb.safe_left and pos.x <= vb.safe_right);
 
-// Picks the highest visible peak perch in the viewport (or Level 1 when guiding a brand-new player).
-private pick_highest_viewport_perch :: (
-    p: *PioneerSparrow,
-    input: *MapSwiftInput,
-    scroll_y: f32,
-    s: f32,
-    vb: PioneerViewBand,
-    want_guide: bool,
+private rest_perch :: (
+    p: *PioneerSparrow, input: *MapSwiftInput, scroll_y: f32, s: f32,
+    vb: PioneerViewBand, want_guide: bool, beside: ?SwiftPerch = null,
 ) -> ?SwiftPerch {
-    best_pr : ?SwiftPerch = null;
-    shared := false;
+    best : ?SwiftPerch = null;
     best_score : f32 = 0.0;
     for pid in 0..SWIFT_PERCH_MAX {
+        if input.landmark_perches_ready and map_wire_perch_lv(pid) != null continue;
         pr := eval_perch_by_id(pid, input, scroll_y, s) ?? continue;
         if p.avoid_med_lv != null and pr.medallion_lv == p.avoid_med_lv continue;
         if want_guide and pr.medallion_lv != 1 continue;
-        if vb.valid and (pr.pos.y < vb.safe_top + 14.0 * s or pr.pos.y > vb.safe_bot - 14.0 * s
-            or pr.pos.x < vb.safe_left + 12.0 * s or pr.pos.x > vb.safe_right - 12.0 * s) continue;
-        // Strongly prefer the highest mountain/crag/spire peak visible in the viewport.
-        score := -pr.peak_h * 240.0 * s + pr.pos.distance(p.body.pos) * 0.22;
-        together := input.paired and can_share_wire(pid, input, vb, scroll_y);
-        if shared and !together continue;
-        if p.last_perch_id == pr.id { score += 58.0 * s; }
-        if best_pr == null or (together and !shared) or score < best_score {
-            shared = together;
+        if !in_rest_area(vb, pr.pos) continue;
+        score := pr.pos.distance(p.body.pos) * 0.40 - pr.peak_h * 155.0 * s;
+        if p.last_perch_id == pr.id and (input.all_cleared or pr.medallion_lv != input.frontier) { score += 100.0 * s; }
+        if lead := beside {
+            gap := lead.pos.distance(pr.pos);
+            if gap < 45.0 * s or gap > 270.0 * s continue;
+            score = math.abs(gap - 98.0 * s) + math.abs(pr.pos.y - lead.pos.y) * 0.40;
+        }
+        if pid < LEVEL_COUNT and input.level_stars[pid] > 0 {
+            if beside != null continue;
+            score += 240.0 * s;
+        }
+        if best == null or score < best_score {
             best_score = score;
-            best_pr = pr;
+            best = pr;
         }
     }
-    best_pr
+    best
 }
 
 // Steps one expressive drum-driven dance choreography inside the current section, climbing smoothly over mountains.
@@ -2705,8 +2693,10 @@ private step_pioneer :: (
             } else {
                 p.scroll_dist_perched = math.max(0.0 as f32, p.scroll_dist_perched - 28.0 * s * dt);
             }
-            perch_leaving := p.body.pos.y < vb.safe_top + 12.0 * s or p.body.pos.y > vb.safe_bot - 12.0 * s
-                or p.body.pos.x < vb.safe_left + 10.0 * s or p.body.pos.x > vb.safe_right - 10.0 * s;
+            seat_id := if p.state == .landing then p.target_perch_id else p.perch_id;
+            perch_leaving := if id := seat_id {
+                if seat := eval_perch_by_id(id, input, scroll_y, s) { !in_rest_area(vb, seat.pos) } else { true }
+            } else { !in_rest_area(vb, p.body.pos) };
             should_rise := perch_leaving or scrolling_fast or p.scroll_dist_perched > 22.0 * s;
             if should_rise {
                 p.last_perch_id = p.perch_id;
@@ -2773,10 +2763,7 @@ private step_pioneer :: (
         case .migrate_trail: {
             // Organic multi-bound migration along the saga trail within SWALLOW_V_MAX.
             to_idx := math.clamp(p.migrate_to_lv, 1, LEVEL_COUNT) - 1;
-            dest_rim := Point{
-                x = input.node_pts[to_idx].x + input.med_offsets[to_idx].x,
-                y = input.node_pts[to_idx].y + input.med_offsets[to_idx].y + scroll_y - input.node_radii[to_idx] * 0.96,
-            };
+            dest_rim := level_perch(input, to_idx, scroll_y);
             live_gem := if p.migrate_is_crossing then crossing_gem_map_pos(input.node_pts, p.migrate_to_lv, scroll_y, s) else Point.zero();
             p.migrate_gem_pos = live_gem;
             target := if p.migrate_is_crossing and !self.unlock_gem_fired then live_gem else dest_rim;
@@ -2832,10 +2819,7 @@ private step_pioneer :: (
 
         case .migrate_arrive: {
             to_idx := math.clamp(p.migrate_to_lv, 1, LEVEL_COUNT) - 1;
-            dest_rim := Point{
-                x = input.node_pts[to_idx].x + input.med_offsets[to_idx].x,
-                y = input.node_pts[to_idx].y + input.med_offsets[to_idx].y + scroll_y - input.node_radii[to_idx] * 0.96,
-            };
+            dest_rim := level_perch(input, to_idx, scroll_y);
             p_vel := clamped_med_vel(input.med_offsets[to_idx], self.prev_med_offsets[to_idx], s, dt);
             just_landed := sparrow_step_landing(*p.body, prof, dest_rim, p_vel, 0.14, 0.0, false, s, cs, dt);
             if just_landed or p.body.land_phase == .touchdown or p.body.land_phase == .perched {
@@ -3129,8 +3113,13 @@ private step_pioneer :: (
         and (!vb.valid or (p.body.pos.y > vb.safe_top and p.body.pos.y < vb.safe_bot)) {
         guide := input.frontier == 1 and !input.all_cleared and input.guide_dip > 0.5 * s and home_on_screen;
         if guide or p.rhythm_phrase_t >= p.rhythm_phrase_dur or p.body.stamina <= 0.24 {
-            if pr := pick_highest_viewport_perch(p, input, scroll_y, s, vb, guide) {
+            if pr := rest_perch(p, input, scroll_y, s, vb, guide) {
                 p.target_perch_id = pr.id;
+                if input.paired {
+                    if second := rest_perch(p, input, scroll_y, s, vb, false, pr) {
+                        self.mate_perch_id = second.id;
+                    }
+                }
                 p.scroll_dist_perched = 0.0;
                 self.pioneer_dance = null;
                 sparrow_begin_landing(*p.body, pr.pos, pr.outlook_yaw);
@@ -3162,37 +3151,34 @@ private step_pioneer :: (
     record_pioneer_trail(p, dt);
 }
 
-private pair_span :: (p: *PioneerSparrow) -> ?i64 {
-    id := (if p.state == .landing then p.target_perch_id else p.perch_id) ?? return null;
-    map_wire_perch_lv(id)
-}
-
 private duet_beat :: (input: *MapSwiftInput) -> f32 {
     beat := if r := input.rhythm { r.sample.beat_clock } else { (input.clock as f64) * 2.0 };
     (beat - math.floor(beat / 16.0) * 16.0) as f32
 }
 
 private mate_play :: (beat: f32) -> f32 =>
-    smoothstep(9.0, 11.0, beat) * (1.0 - smoothstep(11.0, 13.0, beat));
+    smoothstep(8.0, 11.0, beat) * (1.0 - smoothstep(11.0, 14.0, beat));
 
-private step_mate :: (mate: *SparrowBody, p: *PioneerSparrow, wing: f32, input: *MapSwiftInput,
+private step_mate :: (self: *MapSwift, mate: *SparrowBody, input: *MapSwiftInput,
     scroll_y: f32, s: f32, cs: f32, dt: f32) {
-    prof := sparrow_profile_pioneer();
+    p := *self.pioneer;
+    prof := sparrow_profile_mate();
     if p.state == .landing or p.state == .perched {
-        if lv := pair_span(p) {
-            if w := input.wire_perches[lv - 1] {
-                if pt := w.mate {
-                    seat := Point{ x = pt.x, y = pt.y + scroll_y };
-                    yaw := sparrow_heading_yaw(w.pos.x - pt.x, w.pos.y - pt.y);
-                    if mate.land_phase == .none { sparrow_begin_landing(mate, seat, yaw); }
-                    _ = sparrow_step_landing(mate, prof, seat, Point.zero(), 0.14, yaw, false, s, cs, dt);
-                    return;
-                }
+        if id := self.mate_perch_id {
+            if pr := eval_perch_by_id(id, input, scroll_y, s) {
+                center := p.body.pos.sub(pr.pos);
+                yaw := sparrow_heading_yaw(center.x, center.y);
+                if mate.land_phase == .none { sparrow_begin_landing(mate, pr.pos, yaw); }
+                _ = sparrow_step_landing(mate, prof, pr.pos, Point.zero(), pr.z, yaw, false, s, cs, dt);
+                self.mate_course = null;
+                return;
             }
         }
     }
-    if mate.land_phase != .none { prepare_flight_launch(mate, 32.0 * s, 1.15, false); }
+    self.mate_perch_id = null;
+    if mate.land_phase != .none { prepare_flight_launch(mate, 32.0 * s, 0.88, false); }
 
+    wing := self.mate_side;
     lead := *p.body;
     // Take the tangent of the last turn. A bank turns the body before it turns the trail.
     forward := sparrow_fwd_dir(lead.heading);
@@ -3209,29 +3195,32 @@ private step_mate :: (mate: *SparrowBody, p: *PioneerSparrow, wing: f32, input: 
     phrase := duet_beat(input);
     tease := mate_play(phrase);
     sway := math.sin(phrase * math.TAU / 4.0);
-    gap := lead.pos.distance(mate.pos);
-    along := (-47.0 + 62.0 * tease) * s;
-    offset := side.scale((33.0 + 11.0 * tease + 5.0 * sway) * s).add(forward.scale(along));
+    along := (-51.0 + 65.0 * tease) * s;
+    offset := side.scale((39.0 + 7.0 * tease + 3.0 * sway) * s).add(forward.scale(along));
     target := lead.pos.add(offset);
+    drift := lead.vel;
     if p.state == .perched {
         angle := phrase * math.TAU / 8.0;
-        target = lead.pos.add(Point{ x = 68.0 * math.cos(angle) * s, y = 42.0 * math.sin(angle) * s });
+        target = lead.pos.add(Point{ x = 90.0 * math.cos(angle) * s, y = 56.0 * math.sin(angle) * s });
+        drift = Point.zero();
     }
-    gap_vec := target.sub(mate.pos);
-    desired := gap_vec.scale(4.0).add(lead.vel);
-    if gap < 50.0 * s {
-        away := mate.pos.sub(lead.pos);
-        desired = desired.add(away.scale(21.0 * (1.0 - smoothstep(21.0 * s, 50.0 * s, gap))));
-    }
-    yaw := sparrow_heading_yaw(desired.x, desired.y, lead.heading);
-    speed := math.hypot(desired.x, desired.y);
+    desired := target.sub(mate.pos).scale(2.45).add(drift);
+    away := mate.pos.sub(lead.pos);
+    gap := mate.pos.distance(lead.pos);
+    desired = desired.add(away.scale(6.0 * (1.0 - smoothstep(18.0 * s, 56.0 * s, gap))));
+    // Smooth the requested velocity, before banking, so small changes of lead do not reverse the turn.
+    course := self.mate_course ?? mate.vel;
+    course = course.add(desired.sub(course).scale(1.0 - math.exp(-dt / 0.22)));
+    self.mate_course = course;
+    yaw := sparrow_heading_yaw(course.x, course.y, mate.heading);
     turn := math.abs(swift_wrap_pi(yaw - mate.heading));
-    speed = math.lerp(math.min(speed, SWALLOW_V_MAX * s), SWALLOW_V_MIN * s, smoothstep(0.90, 2.2, turn));
-    lift := math.max(0.94 as f32, lead.z + 0.10) + 0.40 * tease + 0.10 * sway;
+    cruise := math.min(math.hypot(course.x, course.y), SWALLOW_V_MAX * s);
+    speed := math.lerp(cruise, SWALLOW_V_MIN * s, smoothstep(0.52, 1.95, turn));
+    lift := math.max(0.95 as f32, lead.z + 0.08) + 0.34 * tease + 0.05 * sway;
     height := math.max(lift, map_swift_terrain_clearance_z(mate.pos, mate.vel, input));
-    phase_error := swift_wrap_pi((lead.wing_phase - mate.wing_phase - 0.09 - lead.flap_hz * dt) * math.TAU);
-    sparrow_step_flight(mate, prof, yaw, 1.26, speed, height, lead.is_tucking,
-        lead.flap_hz + phase_error * 0.65, s, cs, dt, 1.0 + 0.14 * tease);
+    phase_error := swift_wrap_pi((lead.wing_phase - mate.wing_phase - 0.12 - lead.flap_hz * dt) * math.TAU);
+    sparrow_step_flight(mate, prof, yaw, 0.90, speed, height, false,
+        lead.flap_hz + phase_error * 0.32, s, cs, dt, 0.76 + 0.08 * tease);
     look := sparrow_heading_yaw(lead.pos.x - mate.pos.x, lead.pos.y - mate.pos.y, mate.heading);
     glance := math.clamp(swift_wrap_pi(look - mate.heading), -0.65 as f32, 0.65 as f32);
     mate.head_yaw += (glance - mate.head_yaw) * tease * (1.0 - math.exp(-dt / 0.05));
@@ -3634,6 +3623,8 @@ private swift_step_world :: (self: *MapSwift, input: *MapSwiftInput, scroll_y: f
     step_motes(self, dt, s);
     if !input.paired {
         self.mate = null;
+        self.mate_perch_id = null;
+        self.mate_course = null;
     } else if !input.pioneer_skip and self.pioneer.state != .shrine_hosted and self.mate == null {
         self.mate = SparrowBody{ pos = self.pioneer.body.pos.add(Point{ x = 42.0 * s, y = 25.0 * s }),
             heading = self.pioneer.body.heading, z = self.pioneer.body.z, rng = 0x85A308D3 };
@@ -3647,7 +3638,7 @@ private swift_step_world :: (self: *MapSwift, input: *MapSwiftInput, scroll_y: f
     }
     step_pioneer(self, input, scroll_y, s, cs, dt, ev);
     if mate := self.mate {
-        step_mate(*mate, *self.pioneer, self.mate_side, input, scroll_y, s, cs, dt);
+        step_mate(self, *mate, input, scroll_y, s, cs, dt);
         self.mate = mate;
     }
     p := *self.pioneer;
@@ -4193,23 +4184,12 @@ map_swift_collect :: (
             if pm.visible {
                 ay := pm.cs_eff * (pm.pose.gy - 0.42 * pm.pose.z);
                 if ay >= mask_box.origin.y - cull_pad and ay <= mask_box.maxY() + cull_pad {
-                    p_perch_v : ?f32 = null;
-                    if sw := swift {
-                        if sw.sim_initialized and (sw.pioneer.state == .perched or sw.pioneer.state == .startle_stiffen or sw.pioneer.state == .takeoff) {
-                            if pid := sw.pioneer.perch_id {
-                                if ci := map_landmark_perch_cutout(pid) {
-                                    p_perch_v = world_props[ci].v_base + 3e-5;
-                                }
-                            }
-                        }
-                    }
                     vis[vis_n] = RenderWorldBird{
                         is_pioneer = true,
                         scale_mul = 1.0,
                         pm = pm,
                         ground_x = cs * p_pose.gx,
                         ground_y = cs * p_pose.gy,
-                        perch_v = p_perch_v,
                         sort_z = pm.pose.z,
                         crest_glint = p_glint,
                         wing_phase = p_wph,
@@ -4314,13 +4294,29 @@ map_swift_collect :: (
     for i in 0..vis_n {
         if vis[i].is_pioneer or vis[i].is_mate {
             if sw := swift {
-                if lv := pair_span(*sw.pioneer) {
-                    vis[i].perch = lv - 1;
+                id := if vis[i].is_mate then sw.mate_perch_id
+                    else if sw.pioneer.state == .landing then sw.pioneer.target_perch_id else sw.pioneer.perch_id;
+                if pid := id {
+                    if ci := map_landmark_perch_cutout(pid) {
+                        vis[i].perch_v = world_props[ci].v_base + 3e-5;
+                    } else if lv := map_wire_perch_lv(pid) {
+                        vis[i].perch = lv - 1;
+                    } else if pid < LEVEL_COUNT {
+                        vis[i].perch = pid;
+                    }
                     continue;
                 }
             }
         }
-        if vis[i].perch_v != null continue;
+        if !vis[i].is_pioneer and !vis[i].is_mate and input.anchor_crowns[vis[i].level_idx] != null {
+            if sw := swift {
+                ls : *LevelSparrow = *sw.level_flocks[vis[i].level_idx][vis[i].slot_idx];
+                if ls.state == .perched or ls.state == .landing {
+                    vis[i].perch = vis[i].level_idx;
+                    continue;
+                }
+            }
+        }
         if p := map_swift_perch(input, Point{ x = vis[i].ground_x, y = vis[i].ground_y }) {
             vis[i].perch = p;
             vis[i].ground_y = input.node_pts[p].y;

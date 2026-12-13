@@ -628,6 +628,7 @@ def build_stage_placements(all_props: list[list[ExtractedProp]]) -> list[CutoutP
         wind_amp: float = 0.012,
         pop_lift: float = 1.12,
         cast_shadow: bool = True,
+        perch_uv: tuple[float, float] | None = None,
         flip: bool = False,
         warm_shift: float = 0.0,
         is_gate: bool = False,
@@ -680,6 +681,7 @@ def build_stage_placements(all_props: list[list[ExtractedProp]]) -> list[CutoutP
             pop_lift=pop_lift,
             phase=phase,
             cast_shadow=cast_shadow,
+            perch_uv=perch_uv,
             flip=flip,
             warm_shift=warm_shift,
             is_gate=is_gate,
@@ -749,6 +751,7 @@ def build_stage_placements(all_props: list[list[ExtractedProp]]) -> list[CutoutP
         wind_amp: float = 0.016,
         pop_lift: float = 1.12,
         cast_shadow: bool = True,
+        perch_uv: tuple[float, float] | None = None,
         flip: bool = False,
         warm_shift: float = 0.0,
     ) -> None:
@@ -782,7 +785,8 @@ def build_stage_placements(all_props: list[list[ExtractedProp]]) -> list[CutoutP
             raise ValueError(side)
         add_prop(
             name, st, pidx, u_c, v_base, world_h_px,
-            wind_amp=wind_amp, pop_lift=pop_lift, cast_shadow=cast_shadow, flip=flip, warm_shift=warm_shift,
+            wind_amp=wind_amp, pop_lift=pop_lift, cast_shadow=cast_shadow,
+            perch_uv=perch_uv, flip=flip, warm_shift=warm_shift,
         )
 
     # --- Stage 1: Winter — Morning Dew (st=0, v in [0.8333, 1.0]) ---
@@ -833,7 +837,7 @@ def build_stage_placements(all_props: list[list[ExtractedProp]]) -> list[CutoutP
     place_bank("s3_peach_l_near",    2, 3, 0.56, "L_near", 365.0, wind_amp=0.022, pop_lift=1.20, flip=True, warm_shift=0.02)
     place_bank("s3_poppies_r_near",  2, 6, 0.62, "R_near", 230.0, wind_amp=0.016, pop_lift=1.08)
     place_bank("s3_apple_r_mid",     2, 2, 0.68, "R_mid",  370.0, wind_amp=0.022, pop_lift=1.20, flip=True, warm_shift=-0.02)
-    place_bank("s3_boulders_l_mid",  2, 9, 0.74, "L_mid",  245.0, wind_amp=0.000, pop_lift=1.12)
+    place_bank("s3_boulders_l_mid",  2, 9, 0.74, "L_mid",  245.0, wind_amp=0.000, pop_lift=1.12, perch_uv=(0.392, 0.235))
     place_bank("s3_cypress_l_bot",   2, 4, 0.82, "L_near", 405.0, wind_amp=0.022, pop_lift=1.24, flip=True)
     place_bank("s3_rose_wall_r_bot", 2, 7, 0.90, "R_near", 240.0, wind_amp=0.006, pop_lift=1.10, flip=True)
 

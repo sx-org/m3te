@@ -1,0 +1,366 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/gpu/api.sx";
+@import "modules/gpu/types.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/renderer.sx";
+@import "src/game/progress.sx";
+@import "candy.sx";
+
+private engrave :: (rc: *RenderContext, logo: u32, ready: bool, pressed: bool) {
+    x : f32 = 96.0;
+    y : f32 = 30.0;
+    icon_x : f32 = 40.0;
+    url_x : f32 = 106.0;
+    rc.addRoundedRect(Frame.make(16.0, 46.0, 160.0, 58.0), RadialGradient{
+        center = .{ x = 0.5, y = 0.5 }, radius = .{ width = 0.50, height = 0.50 },
+        stops = .[ GradientStop{ at = 0.0, color = Color.rgba(20, 21, 48, 120) },
+            GradientStop{ at = 0.55, color = Color.rgba(20, 21, 48, 80) },
+            GradientStop{ at = 1.0, color = Color.rgba(20, 21, 48, 0) } ] }, 2.0);
+    peak := if ready then 156.0 as f32 else 56.0 as f32;
+    rc.addRoundedRect(Frame.make(x - 73.0, y - 30.0, 146.0, 60.0), RadialGradient{
+        center = .{ x = 0.5, y = 0.5 }, radius = .{ width = 0.5, height = 0.5 },
+        stops = .[ GradientStop{ at = 0.0, color = Color.rgba(255, 252, 224, peak as u8) },
+            GradientStop{ at = 0.28, color = Color.rgba(255, 226, 142, (peak * 0.50) as u8) },
+            GradientStop{ at = 0.62, color = Color.rgba(255, 226, 142, (peak * 0.15) as u8) },
+            GradientStop{ at = 1.0, color = Color.rgba(255, 226, 142, 0) } ],
+    }, 2.0);
+    draw_styled_text(rc, x, y + 1.0, "peal", 31.0, Color.rgba(115, 64, 15, 188), font_display(), false, 0.07, .center);
+    draw_styled_text(rc, x, y, "peal", 31.0, Color.rgba(255, 252, 224, 255), font_display(), false, 0.07, .center);
+    if logo != 0 {
+        rc.addImage(Frame.make(icon_x - 11.0, 63.0, 22.0, 22.0), logo);
+    }
+    ink := if pressed then Color.rgba(250, 216, 151, 255) else Color.rgba(246, 254, 255, 245);
+    draw_styled_text(rc, url_x, 75.0, "swipelab.com", 14.0, Color.rgba(20, 21, 48, 205), font_hud(), false, 0.01, .center);
+    draw_styled_text(rc, url_x, 74.0, "swipelab.com", 14.0, ink, font_hud(), false, 0.01, .center);
+}
+
+private BENDS :: 72;
+private BASE_VERTICES :: 4;
+private VERTICES :: BASE_VERTICES + 2 * (BENDS + 1);
+private INDEX_COUNT :: (BENDS + 1) * 6;
+
+private make_indices :: (gpu: GPU) -> IndexHandle {
+    indices := context.allocator.alloc(u32, INDEX_COUNT);
+    defer context.allocator.free(indices);
+    for row in 0..BENDS + 1 {
+        a := if row == 0 then 0 as u32 else (BASE_VERTICES + 2 * (row - 1)) as u32;
+        for k, i in .[ a, a + 1, a + 2, a + 2, a + 1, a + 3 ], 0.. { indices[row * 6 + i] = k; }
+    }
+    buffer := gpu.createIndexBuffer(INDEX_COUNT * 4);
+    if buffer != 0 { gpu.updateIndexBuffer(buffer, *indices[0], INDEX_COUNT * 4); }
+    buffer
+}
+
+private vertex :: (pt: math.Vec3, n: math.Vec3, x: f32, t: f32) -> MeshVertex =>
+    .{ position = .[ pt.x, pt.y, pt.z ], normal = .[ n.x, n.y, n.z ], uv = .[ x, t ] };
+
+private shape_glass :: (verts: []MeshVertex, f: BentGlass, size: Size) {
+    for col in 0..2 {
+        x := size.width * col as f32;
+        flat := math.Vec3{ z = 1.0 };
+        verts[col] = vertex(.{ x = x, y = size.height }, flat, x, size.height);
+        verts[2 + col] = vertex(.{ x = x }, flat, x, 0.0);
+    }
+    if f.clear return;
+    // Each row runs parallel to the crease. Draw from the contact line to the lifted tip
+    // so the turned face covers the near side of the bend.
+    for j in 0..BENDS + 1 {
+        d := if j == BENDS then f.reach else math.min(f.reach, 7.0 * f.radius) * j as f32 / (BENDS - 1) as f32;
+        along := f.reach - d;
+        s := f.section(d);
+        row := BASE_VERTICES + 2 * j;
+        u := along / f.axis.x;
+        v := along / f.axis.y;
+        verts[row] = vertex(f.position(0.0, v, s), s.normal, 0.0, v);
+        verts[row + 1] = vertex(f.position(u, 0.0, s), s.normal, u, 0.0);
+    }
+}
+
+private MESH_ES :: @string GLSL
+#version 300 es
+layout(location = 0) in vec3 position;
+layout(location = 1) in vec3 normal;
+layout(location = 2) in vec2 coord;
+uniform mat4 uProj;
+out vec3 world;
+out vec3 axis;
+out vec2 st;
+void main() {
+    gl_Position = uProj * vec4(position, 1.0);
+    world = position;
+    axis = normal;
+    st = coord;
+}
+GLSL;
+
+private GLASS_ES :: @string GLSL
+#version 300 es
+precision highp float;
+in vec3 world;
+in vec3 axis;
+in vec2 st;
+out vec4 color;
+uniform sampler2D uTex;
+uniform sampler2D uTex1;
+layout(std140) uniform uFrag0 { vec4 screen; vec4 sheet; vec4 corner; vec4 anchor; };
+#define float2 vec2
+#define float3 vec3
+#define float4 vec4
+#define READ(p) texture(uTex, vec2((p).x, 1.0 - (p).y)).rgb
+#define INK(p) texture(uTex1, vec2((p).x, 1.0 - (p).y))
+#define DISCARD discard
+#define DY(p) (-dFdy(p))
+#define OUTPUT(c) color = c
+void main() {
+GLSL;
+
+private GLASS_METAL :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+struct Node { packed_float3 p; packed_float3 n; packed_float2 st; };
+struct Surface { float4 position [[position]]; float3 world; float3 axis; float2 st; };
+vertex Surface vmain(uint i [[vertex_id]], device const Node* nodes [[buffer(0)]],
+                     constant float4x4& proj [[buffer(1)]]) {
+    float3 p = float3(nodes[i].p);
+    return { proj * float4(p, 1.0), p, float3(nodes[i].n), float2(nodes[i].st) };
+}
+constexpr sampler linearSampler(filter::linear, address::clamp_to_edge);
+#define READ(p) image.sample(linearSampler, p).rgb
+#define INK(p) inscription.sample(linearSampler, p)
+#define DISCARD discard_fragment()
+#define dFdx dfdx
+#define DY(p) dfdy(p)
+#define OUTPUT(c) return c
+fragment float4 fmain(Surface v [[stage_in]], texture2d<float> image [[texture(0)]],
+                      texture2d<float> inscription [[texture(1)]], constant float4* params [[buffer(0)]]) {
+    float3 world = v.world;
+    float3 axis = v.axis;
+    float2 st = v.st;
+    float4 screen = params[0];
+    float4 sheet = params[1];
+    float4 corner = params[2];
+    float4 anchor = params[3];
+MSL;
+
+private GLASS_LIGHT :: @string SHADER
+    float2 slope = float2(corner.z,sheet.z);
+    float2 uv = (world.xy + slope * world.z) / screen.xy;
+    float3 c;
+    if (sheet.x == 0.0) {
+        c = READ(uv);
+        float u = corner.x > 0.0 ? world.x : screen.x-world.x;
+        float2 p = float2(u,world.y);
+        float2 line = float2(anchor.x,corner.w);
+        float depth = dot(p,line) - corner.y;
+        if (depth < 0.0) {
+            float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+            c = mix(float3(luma), c, 1.32);
+            c += (c - 0.33) * 0.38 * (1.0 - c);
+            c += 0.058 * smoothstep(0.52, 0.94, luma) * (1.0 - c);
+            c *= 1.0 - 0.12 * exp(-abs(depth)*0.055);
+        } else {
+            float2 back = p - float2(abs(slope.x),slope.y) * anchor.w;
+            back -= line * (2.0*(dot(back,line)-corner.y)+2.0*anchor.z);
+            float shadow = min(back.x,back.y);
+            c *= 1.0 - 0.23 * smoothstep(-0.49*anchor.z,0.28*anchor.z,shadow) * smoothstep(0.0,0.6*anchor.z,depth);
+        }
+    } else {
+        float3 n = normalize(axis);
+        float bend = corner.y - dot(st,float2(anchor.x,corner.w));
+        float facing = -n.z;
+        float radius = min(5.5,corner.y*0.035);
+        float2 delta = st - radius;
+        float dist = radius + max(0.0,min(delta.x,delta.y)) - length(min(delta,float2(0.0)));
+        float2 grad = float2(dFdx(dist), DY(dist));
+        float inv = 1.0 / max(0.001,length(grad));
+        float edge = dist * inv * sheet.y;
+        if (dist < 0.0 || st.x > screen.x || st.y > screen.y) { DISCARD; }
+        float3 eye = normalize(float3(-slope,1.0));
+        if (dot(eye,n) < 0.0) n = -n;
+        float cosI = clamp(dot(eye, n), 0.0, 1.0);
+        float fresnel = 0.04 + 0.96 * pow(1.0 - cosI, 5.0);
+        float3 ray = refract(-eye, n, 1.0 / 1.52);
+        float lens = exp(-0.15 * edge);
+        float contact = smoothstep(0.0,0.32*anchor.z,bend);
+        float2 offset = (ray.xy / max(0.35, -ray.z) + eye.xy / eye.z) * (4.0 + min(7.0,0.076*world.z));
+        offset += 14.0*lens * grad * inv;
+        float2 tap = uv + screen.w * offset / screen.xy;
+        float2 blur = (0.65 + 1.75*lens) / screen.xy;
+        c = 0.44*READ(tap) + 0.14*(READ(tap + blur) + READ(tap - blur)
+            + READ(tap + float2(blur.x,-blur.y)) + READ(tap - float2(blur.x,-blur.y)));
+        float2 prism = screen.w * offset * (0.032 + 0.043*lens) / screen.xy;
+        c.r = mix(c.r, READ(tap + prism).r, 0.74);
+        c.b = mix(c.b, READ(tap - prism).b, 0.74);
+        float3 refl = reflect(-eye, n);
+        float2 reflected = uv + screen.w * refl.xy * world.z * 1.5 / screen.xy;
+        float3 sky = READ(reflected) * 0.51 + float3(0.35, 0.42, 0.48);
+        float light = refl.z + 0.28*refl.x - 0.18*refl.y;
+        float window = smoothstep(-0.88, -0.65, light) * (1.0 - smoothstep(-0.6, -0.22, light));
+        float stripe = exp(-29.0*abs(light + 0.60)) + 0.43*exp(-18.0*abs(light - 0.83));
+        float3 tint = float3(0.87, 0.97, 1.0);
+        c *= mix(tint, float3(1.0), 0.72*cosI);
+        float2 printUV = float2((st.y / sheet.w - 92.0) * -corner.x + 96.0, 108.0 - st.x / sheet.w) / float2(192.0,104.0);
+        if (screen.z > 0.0 && facing > 0.0 && min(printUV.x,printUV.y)>0.0 && max(printUV.x,printUV.y)<1.0) {
+            float4 ink = INK(printUV);
+            if (printUV.y < 0.54) {
+                float glow = 0.0;
+                for (int j = -2; j <= 2; j++) {
+                    for (int i = -2; i <= 2; i++) {
+                        float2 off = float2(float(i),float(j));
+                        float4 sampleInk = INK(printUV + off*float2(2.1/192.0,2.1/104.0));
+                        float a = sampleInk.r;
+                        glow += a * (0.078 - 0.008*dot(off,off));
+                    }
+                }
+                glow *= 1.0-smoothstep(0.38,0.54,printUV.y);
+                c = mix(c, float3(1.0,0.70,0.18), screen.z*glow);
+                c += (1.0-c) * float3(1.0,0.53,0.10) * screen.z*glow;
+            }
+            c = c * (1.0 - screen.z * ink.a) + screen.z * ink.rgb;
+        }
+        c = mix(c, sky, 0.065 + 0.56*fresnel);
+        c += (1.0-c) * tint * (0.12*smoothstep(0.0,0.95,facing));
+        float sweep = refl.x + 0.35*refl.y + 0.11*refl.z;
+        float glint = smoothstep(0.02, 0.04, sweep) * (1.0 - smoothstep(0.04, 0.20, sweep));
+        c *= 1.0 - 0.17 * exp(-0.23*abs(edge-9.0));
+        c += (1.0-c) * tint * (0.19*glint + 0.30*window + 0.44*stripe);
+        c = mix(READ(uv), c, contact);
+        float gleam = exp(-1.5*abs(edge-1.0)) + 0.36*exp(-0.44*abs(edge-7.5));
+        c *= 1.0 - 0.38 * exp(-0.56*abs(edge-4.1));
+        c += (1.0-c) * gleam;
+    }
+    OUTPUT(float4(clamp(c, 0.0, 1.0), 1.0));
+}
+SHADER;
+
+CoverGlass :: struct {
+    shader: ?ShaderHandle = null;
+    source: ?RenderTargetHandle = null;
+    engraving: ?RenderTargetHandle = null;
+    ready: bool = false;
+    pressed: bool = false;
+    width: i32 = 0;
+    height: i32 = 0;
+    indices: ?IndexHandle = null;
+    buffers: [3]?BufferHandle = @default;
+
+    release :: (self: *CoverGlass, gpu: GPU) {
+        if rt := self.source { gpu.destroyRenderTarget(rt); }
+        if mark := self.engraving { gpu.destroyRenderTarget(mark); }
+        if sh := self.shader { gpu.destroyShader(sh); }
+        if ib := self.indices { gpu.destroyIndexBuffer(ib); }
+        for item in self.buffers { if vb := item { gpu.destroyBuffer(vb); } }
+        self.* = .{};
+    }
+
+    bake :: (self: *CoverGlass, renderer: *UIRenderer, logo: u32, ready: bool, pressed: bool) -> ?TextureHandle {
+        gpu := renderer.gpu ?? return null;
+        if old := self.engraving {
+            if self.ready == ready and self.pressed == pressed { return gpu.renderTargetColor(old); }
+        } else {
+            self.engraving = gpu.createRenderTarget(576, 312, .rgba8, .none);
+        }
+        mark := self.engraving ?? return null;
+        tree := RenderTree.init();
+        defer tree.deinit();
+        rc := RenderContext.init(*tree);
+        engrave(*rc, logo, ready, pressed);
+        if !renderer.renderToTarget(mark, 192.0, 104.0, 3.0, *tree) {
+            gpu.destroyRenderTarget(mark);
+            self.engraving = null;
+            return null;
+        }
+        self.ready = ready;
+        self.pressed = pressed;
+        gpu.renderTargetColor(mark)
+    }
+
+    mesh :: (self: *CoverGlass, gpu: GPU, f: BentGlass, size: Size) -> ?BufferHandle {
+        if self.indices == null {
+            ib := make_indices(gpu);
+            if ib == 0 return null;
+            self.indices = ib;
+        }
+        count := if f.clear then BASE_VERTICES else VERTICES;
+        bytes := @sizeOf(MeshVertex) * count;
+        for *slot in self.buffers {
+            if vb := slot.* {
+                if gpu.bufferInFlight(vb) continue;
+            } else {
+                vb := gpu.createBuffer(@sizeOf(MeshVertex) * VERTICES);
+                if vb == 0 return null;
+                slot.* = vb;
+            }
+            verts := context.allocator.alloc(MeshVertex, count);
+            defer context.allocator.free(verts);
+            shape_glass(verts, f, size);
+            gpu.updateBuffer(slot.*?!, *verts[0], bytes);
+            return slot.*;
+        }
+        null
+    }
+
+    render :: (self: *CoverGlass, renderer: *UIRenderer, scene: *RenderTree, size: Size, dpi: f32, f: BentGlass,
+        reduce: bool, clear: ClearColor, logo: u32, ready: bool, pressed: bool, target: ?RenderTargetHandle = null) -> bool {
+        gpu := renderer.gpu ?? return false;
+        if self.shader == null {
+            es := gpu.rowsRunUp();
+            code := concat(if es then GLASS_ES else GLASS_METAL, "\n", GLASS_LIGHT);
+            defer context.allocator.free(code);
+            sh := if es then gpu.createShader(MESH_ES, code) else gpu.createShader(code, "");
+            if sh == 0 return false;
+            self.shader = sh;
+        }
+        w := math.round(size.width * dpi) as i32;
+        h := math.round(size.height * dpi) as i32;
+        if self.source == null or self.width != w or self.height != h {
+            if old := self.source { gpu.destroyRenderTarget(old); }
+            self.source = gpu.createRenderTarget(w, h, .rgba8, .none);
+            self.width = w;
+            self.height = h;
+        }
+        rt := self.source ?? return false;
+        if !renderer.renderToTarget(rt, size.width, size.height, dpi, scene, clear) return false;
+        tex := gpu.renderTargetColor(rt) ?? return false;
+        vb := self.mesh(gpu, f, size) ?? return false;
+        ink := tex;
+        visible : f32 = 0.0;
+        if f.readable() {
+            ink = self.bake(renderer, logo, ready, pressed) ?? return false;
+            visible = f.inscription();
+        }
+        if dest := target { if !gpu.beginPass(dest, clear) return false; }
+        defer { if target != null { gpu.endPass(); } }
+        gpu.setDepthMode(.disabled);
+        gpu.setCullMode(.none);
+        gpu.setBlendMode(.opaque);
+        gpu.disableScissor();
+        gpu.setShader(self.shader?!);
+        gpu.setTexture(0, tex);
+        gpu.setTexture(1, ink);
+        gpu.setVertexBuffer(vb);
+        gpu.setIndexBuffer(self.indices?!);
+        proj := math.Mat4.identity();
+        proj.data[0] = 2.0 / size.width;
+        proj.data[5] = -2.0 / size.height;
+        proj.data[10] = 0.0;
+        proj.data[8] = proj.data[0] * f.sign() * f.oblique.x;
+        proj.data[9] = proj.data[5] * f.oblique.y;
+        proj.data[12] = -1.0;
+        proj.data[13] = 1.0;
+        gpu.setVertexConstants(1, *proj.data[0], @sizeOf(math.Mat4));
+        params : [16]f32 = .[ size.width, size.height, visible, if reduce then 0.0 else 1.0,
+            0.0, 1.0 / dpi, f.oblique.y, f.scale,
+            f.sign(), f.reach, f.sign() * f.oblique.x, f.axis.y, f.axis.x, 0.0, f.radius, f.section(f.reach).rise ];
+        gpu.setFragmentConstants(0, *params[0], @sizeOf([16]f32));
+        gpu.drawIndexed(0, 6);
+        if !f.clear {
+            params[4] = 1.0;
+            gpu.setFragmentConstants(0, *params[0], @sizeOf([16]f32));
+            gpu.drawIndexed(6, BENDS * 6);
+        }
+        true
+    }
+}

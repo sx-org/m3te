@@ -3060,9 +3060,9 @@ private g_peel : Peel = .{};
 private g_before_pull : SaveData = .{};
 
 private update_peel :: (height: f32) {
-    was_paired := g_peel.paired;
+    was_active := g_peel.active();
     g_peel.update(*g_map_state.globes, height);
-    if !was_paired and g_peel.paired {
+    if !was_active and g_peel.active() {
         g_session.save.music_volume = g_before_pull.music_volume;
         g_session.save.sfx_volume = g_before_pull.sfx_volume;
         g_session.save.music_on = g_before_pull.music_on;
@@ -3150,6 +3150,7 @@ private editor_switch :: (action: EditorAction, surface: Frame) {
     g_map_state.stop_all_pointers();
     _ = g_map_state.stop_pull_playback();
     g_glass.release(g_renderer.gpu);
+    g_peel = .{};
     g_device = .{};
     g_presented = .{};
     g_transition = .{};
@@ -3343,6 +3344,7 @@ private progress_edge :: (frame: Frame) -> ?f32 {
     }
     t := if g_editor_request == .reveal then 1.0 as f32 else g_peel.fraction;
     if t <= 0.0 return null;
+    if g_peel.across { return t * math.min(196.0 as f32, frame.size.height * 0.34); }
     left := globe_screen_pos(*g_map_state.globes, *g_map_state.globes.globes[0]);
     right := globe_screen_pos(*g_map_state.globes, *g_map_state.globes.globes[1]);
     math.max(0.0 as f32, math.min(t * math.min(210.0 as f32, frame.size.height * 0.34), math.min(left.y, right.y) - 30.0))
@@ -3416,6 +3418,7 @@ private editor_input :: (ev: InputEvent, frame: Frame) {
                     local := InputEvent.pointerDown(preview_pointer(p, pos));
                     _ = board_gesture(*local, frame, g_motion.clock);
                 } else if g_device.inspecting and g_session.in_menu {
+                    if !globes.has_active_pointer() { g_before_pull = g_session.save; }
                     if globes.on_pointer_down(id, pos, g_motion.clock, frame) return;
                     if g_device.night return;
                     hit := preview_hit(pos, frame);
@@ -3455,7 +3458,7 @@ private editor_input :: (ev: InputEvent, frame: Frame) {
                 local := if pos := preview_pick(p.position) { InputEvent.pointerMove(preview_pointer(p, pos)) } else { InputEvent.pointerCancel(p) };
                 _ = board_gesture(*local, frame, g_motion.clock);
             } else if pos := preview_pick(p.position) {
-                _ = globes.on_pointer_move(p.pointer.value, pos, g_motion.clock);
+                if globes.on_pointer_move(p.pointer.value, pos, g_motion.clock) { update_peel(frame.size.height); }
             }
         }
         case .pointerUp: |p| {
@@ -3483,8 +3486,13 @@ private editor_input :: (ev: InputEvent, frame: Frame) {
                 _ = board_gesture(*local, frame, g_motion.clock);
             } else if globes.captures_pointer(p.pointer.value) {
                 if pos := preview_pick(p.position) {
-                    _ = globes.on_pointer_up(p.pointer.value, pos, g_motion.clock, g_reduce_motion);
-                } else { _ = globes.on_pointer_cancel(p.pointer.value); }
+                    _ = globes.on_pointer_move(p.pointer.value, pos, g_motion.clock);
+                    update_peel(frame.size.height);
+                    if g_peel.active() {
+                        if g_peel.release(globes, false) { g_device.inspecting = false; g_editor.tucked = false; }
+                    } else { _ = globes.on_pointer_up(p.pointer.value, pos, g_motion.clock, g_reduce_motion); }
+                } else if g_peel.active() { _ = g_peel.release(globes, true); }
+                else { _ = globes.on_pointer_cancel(p.pointer.value); }
             }
         }
         case .pointerCancel: |p| {
@@ -3492,11 +3500,12 @@ private editor_input :: (ev: InputEvent, frame: Frame) {
             cancel_map_gesture(p.pointer.value);
             g_device.pointer = null;
             g_editor.drag = null;
-            _ = globes.on_pointer_cancel(p.pointer.value);
+            if globes.on_pointer_cancel(p.pointer.value) { g_peel = .{}; }
             if g_editor.tab == .board { _ = board_gesture(*ev, frame, g_motion.clock); }
         }
         case .pointerLeave: {
             g_editor.hover = null;
+            g_peel = .{};
             editor_end_pinch(*g_editor, g_map_state);
             g_editor.drag = null;
             g_device.pointer = null;
@@ -3769,7 +3778,7 @@ private build_app :: (root_frame: Frame) -> AppZoom {
                 globe_screen_pos(*g_map_state.globes, *g_map_state.globes.globes[0]),
                 globe_screen_pos(*g_map_state.globes, *g_map_state.globes.globes[1]),
             ],
-            ready = g_peel.fraction >= 0.82, zone = level(g_session.level).zone, chrome_tex = g_assets.chrome_tex,
+            across = g_peel.across, ready = g_peel.ready(), zone = level(g_session.level).zone, chrome_tex = g_assets.chrome_tex,
         } });
     }
     AppZoom{ pages = pages, cover_r_spine = cover_r_spine, cover_r_outer = cover_r_outer }
@@ -4912,7 +4921,7 @@ private frame :: () {
         g_editor_request = null;
         editor_switch(request, root_frame);
     }
-    if g_peel.paired and (g_back_last_w != g_viewport_w or g_back_last_h != g_viewport_h) {
+    if g_peel.active() and (g_back_last_w != g_viewport_w or g_back_last_h != g_viewport_h) {
         _ = g_peel.release(*g_map_state.globes, true);
     }
     if g_editor.active {
@@ -5216,32 +5225,36 @@ private frame :: () {
                     editor_input(input_ev, root_frame);
                     continue;
                 }
-                if g_peel.paired {
+                if g_session.in_menu and g_map_state.globes.has_active_pointer() {
                     match input_ev {
-                        case .pointerDown: continue;
+                        case .pointerDown: if g_peel.active() continue;
                         case .pointerUp: |p| {
                             if g_map_state.globes.captures_pointer(p.pointer.value) {
                                 _ = g_map_state.globes.on_pointer_move(p.pointer.value, p.position, g_motion.clock);
                                 update_peel(root_frame.size.height);
-                                if g_peel.release(*g_map_state.globes, false) {
-                                    g_editor_request = .reveal;
-                                    if !g_capture { haptic_tap(); }
+                                if g_peel.active() {
+                                    across := g_peel.across;
+                                    if g_peel.release(*g_map_state.globes, false) {
+                                        mobile := @host.os == .ios or @host.os == .android;
+                                        g_editor_request = if across and !mobile then .open else .reveal;
+                                        if !g_capture { haptic_soft(0.28); }
+                                    }
+                                    continue;
                                 }
-                                continue;
                             }
                         }
                         case .pointerCancel: |p| {
-                            if g_map_state.globes.captures_pointer(p.pointer.value) {
+                            if g_peel.active() and g_map_state.globes.captures_pointer(p.pointer.value) {
                                 _ = g_peel.release(*g_map_state.globes, true);
                                 continue;
                             }
                         }
                         case .pointerHover: |p| {
-                            if p.kind == .mouse and g_map_state.globes.captures_pointer(p.pointer.value) {
+                            if g_peel.active() and p.kind == .mouse and g_map_state.globes.captures_pointer(p.pointer.value) {
                                 _ = g_peel.release(*g_map_state.globes, true);
                             }
                         }
-                        case .pointerLeave: { _ = g_peel.release(*g_map_state.globes, true); }
+                        case .pointerLeave: if g_peel.active() { _ = g_peel.release(*g_map_state.globes, true); }
                         else: {}
                     }
                 }
@@ -6089,7 +6102,7 @@ private frame :: () {
             prev_sfx_on := g_session.save.sfx_on;
             prev_music_on := g_session.save.music_on;
             for gi in 0..GLOBE_COUNT {
-                if g_peel.paired break;
+                if g_peel.active() break;
                 if gp := globe_pull_volume(*g_map_state.globes, gi) {
                     if !g_capture {
                         if gi == GLOBE_SFX {

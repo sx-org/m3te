@@ -49,7 +49,7 @@ M3TE_EDITOR=1 ./sx-out/macos/M3te
 
 The live map fills the window for one second. The camera pulls back to reveal the 16-inch MacBook Pro, which transforms into a landscape iPad and then an open landscape iPhone Duo. The Duo turns to portrait and folds shut. Its cover becomes the MacBook display, and the editor controls slide in. The sequence plays once.
 
-Click or press **Space** to skip to the MacBook. Reduce Motion opens there immediately. During play, press **Tab** on the world map to open the editor directly.
+Click or press **Space** to skip to the MacBook. Reduce Motion opens there immediately. During play, press **Tab** on the world map or drag the sound effects globe across the screen to the opposite edge and release it.
 
 ### Device preview
 
@@ -84,7 +84,7 @@ Drag on the X and Y pad to move a stone, cutout, sun or shrine. One **Undo** rev
 
 ### Mobile progress editor
 
-On the map, put one finger on each globe and pull both down. When **Release to edit** appears, lift both fingers to reveal the controls along the right edge. Let go early to cancel. You can still pan and pinch the map.
+On the map, drag the sound effects globe to the opposite edge of the screen. Release it when **Release to edit** appears. Pull back before release to cancel. You can also pull both globes down together. Both gestures reveal the controls along the right edge. You can still pan and pinch the map.
 
 Tap a numbered stone to set the current level. The upper arrow completes that level and plays the next unlock. For example, at 5 it unlocks 6. Tap the numbered jewel to replay the scene. The lower arrow reverses one step. Continue past 26 to the Shrine and Home. Tap **×** to close the mechanism and restore your campaign. These changes are temporary.
 

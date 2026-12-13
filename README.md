@@ -49,7 +49,7 @@ M3TE_EDITOR=1 ./sx-out/macos/M3te
 
 The live map fills the window for one second. The camera pulls back to reveal the 16-inch MacBook Pro, which transforms into a landscape iPad and then an open landscape iPhone Duo. The Duo turns to portrait and folds shut. Its cover becomes the MacBook display, and the editor controls slide in. The sequence plays once.
 
-Click or press **Space** to skip to the MacBook. Reduce Motion opens there immediately. During play, press **Tab** on the world map or drag the sound effects globe horizontally to the opposite edge, then pull down and release when **peal** glows gold.
+Click or press **Space** to skip to the MacBook. Reduce Motion opens there immediately. During play, press **Tab** on the world map or drag the sound effects globe horizontally to the opposite edge, then pull down and release to open the editor.
 
 ### Device preview
 
@@ -86,7 +86,7 @@ Drag on the X and Y pad to move a stone, cutout, sun or shrine. One **Undo** rev
 
 ### Mobile progress editor
 
-Pull both globes down to adjust the two volumes independently. To open the editor, drag the sound effects globe horizontally to the opposite edge of the map. Keep the same finger on the screen and pull down. The corner of the glass follows your finger. Release when **peal** glows gold. Move back up before release to cancel. The controls appear along the right edge. You can still pan and pinch the map.
+Pull both globes down to adjust the two volumes independently. To open the editor, drag the sound effects globe horizontally to the opposite edge of the map. Keep the same finger on the screen and pull down. The corner of the glass follows your finger. On iPhone, a soft tap marks the turn. Pull down until you feel a second tap, then release. Move back up before release to cancel. The controls appear along the right edge. You can still pan and pinch the map.
 
 While you hold the glass open, tap the icon or **swipelab.com** with a second finger to open [Swipelab](https://swipelab.com/) in the system browser. The link disappears when you release the globe.
 

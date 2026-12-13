@@ -84,7 +84,9 @@ Drag on the X and Y pad to move a stone, cutout, sun or shrine. One **Undo** rev
 
 ### Mobile progress editor
 
-On the map, drag the sound effects globe to the opposite edge of the screen. Release it when **Release to edit** appears. Pull back before release to cancel. You can also pull both globes down together. Both gestures reveal the controls along the right edge. You can still pan and pinch the map.
+On the map, drag the sound effects globe to the opposite edge of the screen. Release it when **Release to edit** appears. Pull back before release to cancel. You can also pull both globes down together. Both gestures lift the clear film and reveal the controls along the right edge. You can still pan and pinch the map.
+
+While you hold the sound effects globe across the screen, tap **SWIPELAB.** or **swipelab.com** with a second finger to open [Swipelab](https://swipelab.com/) in the system browser. The link leaves with the film when you release the globe.
 
 Tap the pencil on the rail to edit the map. Select a stone, support or painted object. Drag the corner to resize it or tap **+** and **−** for five percentage points at a time. Tap the percentage to reset the size. Tap **+ Add**, pick a thumbnail and tap the map to place it. **Save** keeps the design and **Cancel** restores it. Both return to the progress controls.
 

@@ -7,54 +7,70 @@
 FRAME_PACE_TOUCH_HOLD_S :f32: 0.4;
 FRAME_PACE_SETTLE_S :f32: 0.35;
 
-FRAME_RATE_CALM :: FrameRateRange{ min = 30.0, max = 60.0, preferred = 60.0 };
-FRAME_RATE_IDLE :: FrameRateRange{ min = 24.0, max = 30.0, preferred = 30.0 };
+FRAME_RATE_ACTIVE :: FrameRateRange{ min = 30.0, max = 60.0, preferred = 60.0 };
+FRAME_RATE_CALM :: FrameRateRange{ min = 24.0, max = 30.0, preferred = 30.0 };
+FRAME_RATE_IDLE :: FrameRateRange{ min = 20.0, max = 20.0, preferred = 20.0 };
 
-FramePace :: enum {
-    display_max;
-    calm;
-    idle;
-}
+FramePace :: enum { active; calm; idle; }
 
-// The rates a frame asks the platform for: null asks for the display's maximum.
-frame_rate_for :: (pace: FramePace) -> ?FrameRateRange => match pace {
-    case .display_max: null;
+frame_rate_for :: (pace: FramePace) -> FrameRateRange => match pace {
+    case .active: FRAME_RATE_ACTIVE;
     case .calm: FRAME_RATE_CALM;
     case .idle: FRAME_RATE_IDLE;
 };
 
-private pace_rank :: (pace: FramePace) -> i64 => match pace {
-    case .display_max: 0;
-    case .calm: 1;
-    case .idle: 2;
-};
+FrameLimit :: enum { normal; warm; hot; }
+
+ios_frame_limit :: (state: i64, power_save: bool) -> FrameLimit {
+    if state >= 2 return .hot;
+    if state == 1 or power_save return .warm;
+    .normal
+}
+
+android_frame_limit :: (state: ?i32, power_save: bool) -> FrameLimit {
+    if thermal := state {
+        if thermal >= 3 return .hot;
+        if thermal > 0 return .warm;
+    }
+    if power_save then .warm else .normal
+}
 
 private slower :: (pace: FramePace) -> FramePace => match pace {
-    case .display_max: .calm;
-    case .calm: .idle;
-    case .idle: .idle;
+    case .active: .calm;
+    else: .idle;
 };
 
-// The pace a scene asks for: the display's maximum while anything on it
-// moves fast, else the calm pace on the Map, where swallows cruise, and on a
-// Board that shows a guide tip. A Board with no tip asks for the idle pace:
-// its gems and perched birds move at 2.2 Hz or slower.
 scene_pace :: (moves_fast: bool, on_map: bool, guide_tip: bool) -> FramePace {
-    if moves_fast return .display_max;
+    if moves_fast return .active;
     if on_map or guide_tip then .calm else .idle
 }
 
-// A frame paces at the display's maximum while the latest touch is less than
-// FRAME_PACE_TOUCH_HOLD_S old. Else it goes to the pace its scene asks for on
-// the frame that asks for a faster one, and steps one pace slower for each
-// FRAME_PACE_SETTLE_S that its scene asks for a slower one. The platform
-// starts at the display's maximum.
 FramePacer :: struct {
     touch_left: f32 = 0.0;
     settle_s: f32 = 0.0;
-    pace: FramePace = .display_max;
+    scene: FramePace = .active;
+    pace: FramePace = .active;
+    sent: bool = false;
+    limit: FrameLimit = .normal;
+    cooler_samples: i64 = 0;
+    next_sample_ns: ?i64 = null;
 
-    // A hover or a pointer that leaves the root is no touch.
+    sample_due :: (self: *FramePacer, now_ns: i64) -> bool {
+        if next := self.next_sample_ns { if now_ns < next return false; }
+        self.next_sample_ns = now_ns + 2000000000;
+        true
+    }
+
+    // Lower the rate immediately. A brief dip between thermal states must not raise it.
+    sample :: (self: *FramePacer, limit: FrameLimit) {
+        if (limit as i64) < (self.limit as i64) {
+            self.cooler_samples += 1;
+            if self.cooler_samples < 5 return;
+        }
+        self.cooler_samples = 0;
+        self.limit = limit;
+    }
+
     note_input :: (self: *FramePacer, ev: InputEvent) {
         match ev {
             case .pointerHover: {}
@@ -63,26 +79,47 @@ FramePacer :: struct {
         }
     }
 
-    // The pace to ask for, for a frame `dt` after the one before whose scene
-    // asks for `want`, as it changes; null while the frame keeps the pace
-    // asked for last.
     step :: (self: *FramePacer, want: FramePace, dt: f32) -> ?FramePace {
-        touched := self.touch_left > 0.0;
+        goal : FramePace = if self.touch_left > 0.0 then .active else want;
         self.touch_left = math.max(0.0, self.touch_left - dt);
-        goal : FramePace = if touched then .display_max else want;
-        was := self.pace;
-        if pace_rank(goal) <= pace_rank(self.pace) {
+        if (goal as i64) <= (self.scene as i64) {
             self.settle_s = 0.0;
-            self.pace = goal;
+            self.scene = goal;
         } else {
             self.settle_s += dt;
             if self.settle_s >= FRAME_PACE_SETTLE_S {
                 self.settle_s = 0.0;
-                self.pace = slower(self.pace);
+                self.scene = slower(self.scene);
             }
         }
-        if self.pace == was { return null; }
-        self.pace
+        next := match self.limit {
+            case .normal: self.scene;
+            case .warm: slower(self.scene);
+            case .hot: FramePace.idle;
+        };
+        if self.sent and self.pace == next return null;
+        self.sent = true;
+        self.pace = next;
+        next
+    }
+}
+
+// SDL's browser callbacks always run at the panel rate. Keep a deadline across
+// callbacks so a 90 Hz display can average 60 fps without a busy wait.
+BrowserPacer :: struct {
+    next_ns: ?i64 = null;
+    pace: FramePace = .active;
+
+    due :: (self: *BrowserPacer, now: i64, pace: FramePace) -> bool {
+        period := (1000000000.0 / frame_rate_for(pace).preferred) as i64;
+        due_ns := self.next_ns ?? now;
+        if self.pace != pace or now >= due_ns + period {
+            due_ns = now;
+            self.pace = pace;
+        }
+        if now + 1000000 < due_ns return false;
+        self.next_ns = due_ns + period;
+        true
     }
 }
 

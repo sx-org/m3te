@@ -32,6 +32,17 @@ inline match @host.os {
         private g_ios_orient_size : Size = .{ width = 0.0, height = 0.0 };
         private g_ios_orient_safe : EdgeInsets = .{};
 
+        private PhoneProcess :: @ObjcClass("NSProcessInfo", extends = NSObject) @extern() {
+            processInfo :: () -> *PhoneProcess;
+            thermalState :: (self: *Self) -> i64;
+            isLowPowerModeEnabled :: (self: *Self) -> BOOL;
+        }
+
+        private phone_frame_limit :: () -> ?FrameLimit {
+            info := PhoneProcess.processInfo();
+            ios_frame_limit(info.thermalState(), info.isLowPowerModeEnabled() != 0)
+        }
+
         private BrowserApplication :: @ObjcClass("UIApplication", extends = NSObject) @extern() {
             sharedApplication :: () -> *BrowserApplication;
             openURL_options_completionHandler :: (self: *Self, url: *NSURL, options: *NSDictionary, completion: ?*void);
@@ -515,6 +526,44 @@ inline match @host.os {
             env
         }
 
+        private PowerManager :: @JniClass("android/os/PowerManager") @extern() {
+            isPowerSaveMode :: (self: *Self) -> bool;
+            getCurrentThermalStatus :: (self: *Self) -> i32;
+        }
+
+        private phone_frame_limit :: () -> ?FrameLimit {
+            env := android_render_env() ?? return null;
+            if !android_push_local_frame(env, 8) return null;
+            defer jniPopLocalFrame(env);
+            push .{ jni = env } {
+                android_back_ref_lock();
+                svc := if activity := g_android_activity_ref {
+                    sxAndroidSystemService(activity as *JContext, "power")
+                } else { null };
+                android_back_ref_unlock();
+                if jniExceptionCheck(env) {
+                    jniExceptionClear(env);
+                    return null;
+                }
+                service := svc ?? return null;
+                power := (service as *void) as *PowerManager;
+                saving := power.isPowerSaveMode();
+                if jniExceptionCheck(env) {
+                    jniExceptionClear(env);
+                    return null;
+                }
+                status : ?i32 = null;
+                if g_android_back_sdk >= 29 {
+                    status = power.getCurrentThermalStatus();
+                    if jniExceptionCheck(env) {
+                        jniExceptionClear(env);
+                        return null;
+                    }
+                }
+                return android_frame_limit(status, saving);
+            }
+        }
+
         private android_post_back_sync :: () {
             env := android_render_env() ?? return;
             android_back_ref_lock();
@@ -637,6 +686,9 @@ private g_viewport_h : f32 = 600.0;
 private g_safe_insets : EdgeInsets;
 private g_in_background : bool = false;
 private g_frame_pacer : FramePacer = .{};
+inline if @host.os == .wasm {
+    private g_touch_browser : ?BrowserPacer = null;
+}
 private g_polling_events : bool = false;
 
 private g_root : *UiRoot = null;
@@ -4952,7 +5004,6 @@ private emit_g3_layout_dump :: (root_frame: Frame, dpi: f32) {
     }
 }
 
-// Whether anything on screen moves fast enough to pace the frame at the display's maximum.
 private frame_moves_fast :: () -> bool {
     // A metronome flash at the idle pace starts up to a frame late.
     if g_rhythm_metronome return true;
@@ -4986,6 +5037,13 @@ private render_scene :: (proj_w: f32, proj_h: f32) {
 private frame :: () {
     plat := g_plat ?? return;
     t_frame_start := time.monoNs();
+    inline if @host.os == .wasm {
+        if web := g_touch_browser {
+            show := web.due(t_frame_start, g_frame_pacer.pace);
+            g_touch_browser = web;
+            if !show return;
+        }
+    }
 
     inline if @host.os == .android {
         c.pthread_mutex_lock(*gAndroidPlat.uiMutex);
@@ -5458,6 +5516,7 @@ private frame :: () {
             }
             case .foreground: {
                 g_in_background = false;
+                g_frame_pacer.next_sample_ns = null;
                 audio_on_foreground();
                 gyro_on_foreground();
                 hinge_ios_invalidate_cache();
@@ -6802,6 +6861,11 @@ private frame :: () {
         }
     }
 
+    inline if @host.os == .ios or @host.os == .android {
+        if !g_in_background and g_frame_pacer.sample_due(t_frame_start) {
+            if limit := phone_frame_limit() { g_frame_pacer.sample(limit); }
+        }
+    }
     guide_tip := g_guide != null and g_guide.shows_tip();
     if pace := g_frame_pacer.step(scene_pace(frame_moves_fast(), g_session.in_menu, guide_tip), g_delta_time) {
         plat.setFrameRate(frame_rate_for(pace));
@@ -9672,6 +9736,11 @@ main :: () {
         if g_editor_request == .open and g_renderer.gpu != null and !g_capture {
             g_device.select_model(.macbook);
             g_launch.next(.game);
+        }
+    }
+    inline if @host.os == .wasm {
+        if c.emscripten_run_script_int("matchMedia('(any-pointer: coarse)').matches || navigator.maxTouchPoints > 0 ? 1 : 0") != 0 {
+            g_touch_browser = .{};
         }
     }
     plat.runFrameLoop(frame);

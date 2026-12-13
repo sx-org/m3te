@@ -633,19 +633,6 @@ map_bounce_step :: (e: *f32, vel: *f32, dt: f32, reduce_motion: bool) {
     vel.* = vv;
 }
 
-// Hyperbolic rubber-band mapping: slope c0 at the edge, smoothly saturating at max_over.
-private rubber_over_from_raw :: (raw: f32, max_over: f32, c0: f32) -> f32 {
-    if raw <= 0.0 return 0.0;
-    num := max_over * c0 * raw;
-    num / (max_over + c0 * raw)
-}
-
-private rubber_raw_from_over :: (over: f32, max_over: f32, c0: f32) -> f32 {
-    if over <= 0.0 return 0.0;
-    clamped := math.min(over, max_over - 0.5);
-    (max_over * clamped) / (c0 * math.max(0.5, max_over - clamped))
-}
-
 MAP_EDGE_PAN_ZONE_Y_FRAC :f32: 0.125;
 MAP_EDGE_PAN_ZONE_Y_MIN  :f32: 58.0;
 MAP_EDGE_PAN_ZONE_Y_MAX  :f32: 124.0;
@@ -716,37 +703,6 @@ map_unlocked_min_scroll :: (m: MapMetrics, frame: Frame, session: *Session) -> f
     gate_min := gate_y - frame.size.height * 0.24;
     rock_min := rock_y - frame.size.height * 0.44;
     math.clamp(math.min(gate_min, rock_min), 0.0, m.max_scroll)
-}
-
-private apply_elastic_scroll_delta :: (
-    cur_y: f32, delta_scroll: f32, min_scroll: f32, max_scroll: ?f32, max_over: f32, c0: f32,
-) -> f32 {
-    if delta_scroll == 0.0 return cur_y;
-    y := cur_y;
-    rem := delta_scroll;
-
-    if y < min_scroll {
-        raw_top := rubber_raw_from_over(min_scroll - y, max_over, c0);
-        next_raw := raw_top - rem;
-        if next_raw > 0.0 return min_scroll - rubber_over_from_raw(next_raw, max_over, c0);
-        y = min_scroll;
-        rem = -next_raw;
-    } else if ms := max_scroll {
-        if y > ms {
-            raw_bot := rubber_raw_from_over(y - ms, max_over, c0);
-            next_raw := raw_bot + rem;
-            if next_raw > 0.0 return ms + rubber_over_from_raw(next_raw, max_over, c0);
-            y = ms;
-            rem = next_raw;
-        }
-    }
-
-    next_y := y + rem;
-    if next_y < min_scroll return min_scroll - rubber_over_from_raw(min_scroll - next_y, max_over, c0);
-    if ms := max_scroll {
-        if next_y > ms return ms + rubber_over_from_raw(next_y - ms, max_over, c0);
-    }
-    next_y
 }
 
 private insets_equal :: (a: EdgeInsets, b: EdgeInsets) -> bool =>
@@ -1129,8 +1085,10 @@ MapState :: struct {
     pending_silence_strings: bool = false;
     unlock_audio_stage: MapUnlockAudioStage = .idle;
 
-    metrics_for :: (self: *MapState, spec: MapLayoutSpec, frame: Frame) -> MapMetrics =>
-        map_metrics_for_spec(spec, frame, self.pan.x, self.user_zoom);
+    metrics_for :: (self: *MapState, spec: MapLayoutSpec, frame: Frame) -> MapMetrics {
+        cam := self.persp.camera(frame.origin.x, spec.plate_rect.size.width, frame.size.height, frame.origin.y);
+        map_metrics_for_spec(spec, frame, self.pan.x, self.user_zoom, cam.ground_width)
+    }
 
     // Applies an incremental pinch scale and two-finger midpoint pan, anchoring the map point under `midpoint`.
     apply_pinch_zoom :: (
@@ -1177,10 +1135,7 @@ MapState :: struct {
         new_scroll := frame.origin.y + m_new.top_pad + norm_y * m_new.art_h - flat_cur.y;
         self.scroll_y = math.clamp(new_scroll, min_s, m_new.max_scroll);
 
-        top_w := if cam_new.active
-            then m_new.plate_w / math.max(0.55 as f32, cam_new.scale_at_screen_y(frame.origin.y))
-            else m_new.plate_w;
-        self.pan.room = math.max(0.0 as f32, map_pan_room(top_w, m_new.pano_w) - 16.0 * m_new.scale_s);
+        self.pan.fit(m_new.pan_extent, m_new.scale_s);
         new_pan_x := (frame.origin.x + spec.plate_safe_cx) - (flat_cur.x - (norm_x - 0.5) * m_new.col_w);
         self.pan.x = math.clamp(new_pan_x, -self.pan.room, self.pan.room);
 
@@ -2016,13 +1971,8 @@ MapState :: struct {
 
         mid_n := river_span_u_norm(lv_cl, 0.50);
         tgt_y := math.clamp(m.top_pad + mid_n.y * m.art_h - frame.size.height * 0.50, min_s, m.max_scroll);
-        cam_p := self.camera_for(frame, *m);
-        top_w := if cam_p.active
-            then m.plate_w / math.max(0.55 as f32, cam_p.scale_at_screen_y(frame.origin.y))
-            else m.plate_w;
-        pan_room := math.max(0.0 as f32, map_pan_room(top_w, m.pano_w) - 16.0 * m.scale_s);
-        self.pan.room = pan_room;
-        tgt_x := math.clamp((mid_n.x - 0.5) * m.col_w, -pan_room, pan_room);
+        self.pan.fit(m.pan_extent, m.scale_s);
+        tgt_x := math.clamp((mid_n.x - 0.5) * m.col_w, -self.pan.room, self.pan.room);
 
         self.initialized = true;
         self.bounce_edge = null;
@@ -2152,11 +2102,7 @@ MapState :: struct {
         self.edge_bounced_y = null;
         self.edge_pan_live = false;
 
-        cam_pan := self.camera_for(frame, *m);
-        top_w := if cam_pan.active
-            then m.plate_w / math.max(0.55 as f32, cam_pan.scale_at_screen_y(frame.origin.y))
-            else m.plate_w;
-        self.pan.room = math.max(0.0 as f32, map_pan_room(top_w, m.pano_w) - 16.0 * m.scale_s);
+        self.pan.fit(m.pan_extent, m.scale_s);
         band := self.pan_corridor_band(frame, m);
         lo := math.clamp(band.x, -self.pan.room, self.pan.room);
         hi := math.clamp(band.y, -self.pan.room, self.pan.room);
@@ -2665,12 +2611,7 @@ MapState :: struct {
     }
 
     tick_pan :: (self: *MapState, step: f32, frame: Frame, m: MapMetrics, edge_x: f32 = 0.0) -> bool {
-        // Use the tilted top-of-screen width so horizontal pan stays inside the panoramic art.
-        cam_pan := self.camera_for(frame, *m);
-        top_w := if cam_pan.active
-            then m.plate_w / math.max(0.55 as f32, cam_pan.scale_at_screen_y(frame.origin.y))
-            else m.plate_w;
-        self.pan.room = math.max(0.0 as f32, map_pan_room(top_w, m.pano_w) - 16.0 * m.scale_s);
+        self.pan.fit(m.pan_extent, m.scale_s);
         if self.follow.target != null and !self.dragging {
             next := self.follow.step(self.scroll(), if self.progress != null then step * 5.0 else step);
             self.pan.x = math.clamp(next.x, -self.pan.room, self.pan.room);
@@ -2705,7 +2646,7 @@ MapState :: struct {
             if bx := self.edge_bounced_x {
                 bound_x : f32 = if bx == .neg then -self.pan.room else self.pan.room;
                 over_x := self.pan.x - bound_x;
-                max_over_x := math.min(96.0, self.pan.room * 0.45);
+                max_over_x := math.min(self.pan.reserve, self.pan.room * 0.45);
                 rem := step;
                 while rem > 1e-6 {
                     h := math.min(rem, MAP_BOUNCE_SUB_DT);
@@ -3732,20 +3673,26 @@ MapMetrics :: struct {
     top_pad: f32;
     scale_s: f32;
     max_scroll: f32;
+    pan_extent: f32;
 }
 
 // `scroll_x` pans the map art and its nodes left by that many points; `user_zoom` scales the overview camera.
-map_metrics_for_spec :: (spec: MapLayoutSpec, frame: Frame, scroll_x: f32, user_zoom: f32 = 1.0) -> MapMetrics {
+map_metrics_for_spec :: (spec: MapLayoutSpec, frame: Frame, scroll_x: f32, user_zoom: f32 = 1.0, ground_width: ?f32 = null) -> MapMetrics {
     plate_x := frame.origin.x + spec.plate_rect.origin.x;
     plate_w := spec.plate_rect.size.width;
     z := math.clamp(user_zoom, MAP_USER_ZOOM_OVER_MIN, MAP_USER_ZOOM_OVER_MAX);
-    s := spec.scale_s * z;
-    path_cx := frame.origin.x + spec.plate_safe_cx - scroll_x;
-    // Center 768px portrait trail corridor keeps exact 1:1 proportions across portrait, fold, and landscape;
-    // the 2688px panorama (3.5x trail width) expands organically into wide viewports with zero horizontal stretch.
+    w := ground_width ?? plate_w;
+    // At the widest view the full panorama must still cover the far corners.
+    s := math.max(spec.scale_s * z, w / (402.0 * MAP_PORTRAIT_ZOOM * MAP_PANO_MULT));
     trail_w := 402.0 * s * MAP_PORTRAIT_ZOOM;
-    trail_x := path_cx - trail_w * 0.5;
     pano_w := trail_w * MAP_PANO_MULT;
+    center := plate_x + 0.5 * plate_w;
+    room := map_pan_room(w, pano_w);
+    offset := math.clamp(frame.origin.x + spec.plate_safe_cx - center, -room, room);
+    extent := room - math.abs(offset);
+    pan := if ground_width != null then math.clamp(scroll_x, -extent, extent) else scroll_x;
+    path_cx := center + offset - pan;
+    trail_x := path_cx - trail_w * 0.5;
     pano_x := path_cx - pano_w * 0.5;
     art_h := trail_w * MAP_ASPECT;
     top_pad := MAP_TOP_PAD * s;
@@ -3763,6 +3710,7 @@ map_metrics_for_spec :: (spec: MapLayoutSpec, frame: Frame, scroll_x: f32, user_
         top_pad = top_pad,
         scale_s = s,
         max_scroll = max_scroll,
+        pan_extent = extent,
     }
 }
 
@@ -4015,11 +3963,8 @@ map_compute_family_targets :: (
     spec := if map_state != null
         then map_state.resolve_layout(frame, safe, fold, reduce_motion)
         else solve_map_layout(frame.size.width, frame.size.height, safe, fold);
-    m := map_metrics_for_spec(
-        spec, frame,
-        (if map_state != null then map_state.pan.x else 0.0),
-        (if map_state != null then map_state.user_zoom else 1.0),
-    );
+    m := if map_state != null then map_state.metrics_for(spec, frame)
+        else map_metrics_for_spec(spec, frame, 0.0);
     s := m.scale_s;
     scroll_y := if map_state != null then map_state.scroll_y else 0.0;
     cam := if map_state != null then map_state.camera_for(frame, *m) else MapCamera{};
@@ -8424,11 +8369,8 @@ private WorldMapCanvas :: @OpenVariant(View) {
         if b.size.width <= 0.0 or b.size.height <= 0.0 return;
 
         spec := self.spec;
-        m_base := map_metrics_for_spec(
-            spec, b,
-            (if self.map_state != null then self.map_state.pan.x else 0.0),
-            (if self.map_state != null then self.map_state.user_zoom else 1.0),
-        );
+        m_base := if self.map_state != null then self.map_state.metrics_for(spec, b)
+            else map_metrics_for_spec(spec, b, 0.0);
         plate_f := Frame.make(b.origin.x + spec.plate_rect.origin.x, b.origin.y, spec.plate_rect.size.width, b.size.height);
 
         zoom_active := false;
@@ -9777,11 +9719,8 @@ build_menu :: (
     }
 
     scroll_y := if map_state != null then map_state.scroll_y else 0.0;
-    m := map_metrics_for_spec(
-        layout_spec, frame,
-        (if map_state != null then map_state.pan.x else 0.0),
-        (if map_state != null then map_state.user_zoom else 1.0),
-    );
+    m := if map_state != null then map_state.metrics_for(layout_spec, frame)
+        else map_metrics_for_spec(layout_spec, frame, 0.0);
     globes_ptr : *GlobeSim = null;
     if map_state != null { globes_ptr = *map_state.globes; }
 

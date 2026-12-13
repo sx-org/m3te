@@ -11,7 +11,7 @@ Game logic, rendering, input, UI, audio mixing (the `sx` std mixer), music strea
 
 Swap adjacent gems or tap special pieces to trigger Rockets, Bombs, Seekers, Disco Balls, and two-piece Mega Combos. Use drag-hold or tap-preview on adjacent normal gems at 3 or more moves remaining to make a 2-move tactical non-matching swap. Wordless diegetic light-and-focus overlays guide first-time play across the map, swaps, specials, and tactical moves. Clear 26 calibrated river stones across 5 stages of a scrolling 6-stage world map, one Fur Elise phrase per stone, then defeat the Guardian at the Shrine to open the Stars sanctuary. The game saves unlocked levels, star ratings, high scores, seen guidance flags, and audio settings locally on the device.
 
-Put the `sx` compiler on `PATH`. Helper scripts in `scripts/` and `tools/regen_goldens.sh` also read `SX` (`export SX=/path/to/sx`). Run all commands from the repository root.
+Use an SX build with the [renderer and GPU cleanup APIs](https://git.swipelab.com/sx/sx/pulls/563). Put the `sx` compiler on `PATH`. Helper scripts in `scripts/` and `tools/regen_goldens.sh` also read `SX` (`export SX=/path/to/sx`). Run all commands from the repository root.
 
 ---
 
@@ -29,10 +29,74 @@ sx build --target aarch64-linux-android26 main.sx
 
 Logic tests live in `tests/*.test.sx` and run through `sx test`.
 
+After a macOS build, run `scripts/check_memory.sh` to check the map, board and editor with Apple’s `leaks` tool. Each scene runs for 600 benchmark frames. The check fails if a leaked allocation has a game frame in its stack. The reports in `.sx-tmp/` also show system allocations.
+
 Web (wasm) build status:
 
 - `sx build --target wasm main.sx` (wasm32) currently fails in upstream `sx` (`library/modules/ui/renderer.sx`) with an `i64` to `isize` cast error on `glBufferData`.
 - `sx build --target wasm64-unknown-emscripten main.sx` passes `sx` compilation and requires Emscripten (`emcc`) on `PATH` to compile C sources and link.
+
+---
+
+## Live editor
+
+Run these commands from the repository root to open the desktop editor on macOS.
+
+```bash
+sx build main.sx
+M3TE_EDITOR=1 ./sx-out/macos/M3te
+```
+
+The live map fills the window for one second. The camera pulls back to reveal the 16-inch MacBook Pro, which transforms into a landscape iPad and then an open landscape iPhone Duo. The Duo turns to portrait and folds shut. Its cover becomes the MacBook display, and the editor controls slide in. The sequence plays once.
+
+Click or press **Space** to skip to the MacBook. Reduce Motion opens there immediately. During play, press **Tab** on the world map or drag the sound effects globe horizontally to the opposite edge, then pull down and release to open the editor.
+
+### Device preview
+
+Use the default macOS Metal renderer for the 3D preview. In **Device**, move the pointer over a model to see its full name and screen size in points. Click a model to reshape the device around the live game. Select an orientation to turn the device. The live scene rotates into the new viewport without a fade. The globe mounts follow the rim. With Reduce Motion on, both changes take effect immediately. Drag outside the screen to change the view. Drag a globe to test its cord. Switch to **Design** to move objects on the glass. The device settings apply to both the map and the board. OpenGL supports the flat design view.
+
+Press **Space** or click the panel icon beside the screen size to hide or show the controls. The game keeps running. The wide preview keeps a slider below the device when there is room. It adjusts the hinge on a foldable, the lid on a laptop or the elevation on other devices. In **Device** or with the panel hidden, use **Left** and **Right** for 1° steps. Hold **Shift** for 10° steps.
+
+On the map, pinch the trackpad to zoom around the pointer or scroll with two fingers to pan. In **Device**, press a river string, pull it to the first tension notch and release it to play the song from that section. Let the string relax below the notch before release to keep it silent. A stronger pull plays it louder. Touch a vibrating string to stop the song. The strings between its two supports start to settle on contact. The low notes linger a little longer than the high notes. You can pull the same string and release it to play again. Hold a string farther along the river to stop the song when it reaches that section. This also works while you pull the string. Lift before the melody arrives to let it pass. If another finger still touches the same section, a firm release stays silent. You can move the map while the song plays. Turn on sound effects to hear the song.
+
+After you clear all 26 stones, pull a river string to play through to the Shrine. When the last note arrives, the view pulls back over the first bar of **Duel**. The Shrine sits in the upper right with space above the Guardian's perch. Pan or pinch to take control of the camera. After you defeat the Guardian, the music at Home stays in place.
+
+- The phone profiles are **iPhone Duo**, **iPhone 17**, **iPhone 8 / SE**, **Galaxy Fold** and **Pixel 8**. The 8 and SE share a 375 × 667 screen.
+- **iPad Air 11″** simulates an 820 × 1180 point screen with tablet insets. Use the same orientation and motion controls as on a phone.
+- **MacBook Pro 16″** simulates a full-screen game at 1728 × 1117 points. Drag **Lid** from 0° to 135° or use the presets. Drag the camera globe to orbit the laptop. Select **Front**, **Left**, **Right** or **Above** for a fixed view. **Reset camera** keeps the lid angle. **Display only** enlarges the screen and shows a close-up of the notch. The gold line marks the 37-point top inset. Select **Laptop** to return to the same lid angle and camera position.
+- On a phone or tablet, select an orientation. Use **Auto rotate** to lock or unlock it. On a foldable, select **Closed** or **Open** for a fixed position. Select **Closing** or **Opening** to move from the current angle, or drag **Hinge**. Select **Pause** to inspect the fold and **Resume** to continue in the same direction. The phone keeps its pose and the same game continues on the active screen.
+- On **iPhone Duo**, try **Closed** followed by **Opening**. The cover dims as it tilts away. On the inner display, the moving half softens while the half you hold stays in focus. Hold **Hinge** to inspect the transition at any angle. Release it to let the image sharpen. Reduce Motion disables this effect.
+- On a foldable, both screens show the same live game whenever you can see them. Each uses its own layout. **Auto** sends input to the cover as it moves across the inner screen, or when you turn the phone around. Select **Cover screen** to use the outside display at the current hinge angle. Select **Inner screen** to return to the inside. The caption identifies the active screen and its size.
+- Select **World** to keep the camera fixed. The horizon, compass rose and shadow show the phone's position. **Follow** moves the camera to keep the game visible as you adjust **Elevation**. The globe in the lower left follows the device as you move the camera. Its red **N** marks the top of the device in its original orientation.
+- In **Rotation**, drag the globe to tilt or turn the device. Drag around its rim to roll it. The gold equator moves with the device. The white wings stay level. The device holds its pose when you release it. You can also use the small globe while working in **Design**. The X, Y and Z sliders adjust gravity in the device axes.
+- Select **Gyroscope** for continuous rotation in radians per second or **Acceleration** for linear acceleration in g. Drag the globe face to set X and Y together. Turn the rim for Z. Scroll over a slider to fine-tune its value. **Zero** clears the selected sensor. **Reset pose** stops motion and restores upright portrait.
+- On the map in **Device**, drag **Tilt** beside the small globe up past 0° to reveal the sky above Home. Drag back to restore the map. This works with the panel hidden. You can also click the little star or **Night sky** to preview −32°. Adjust **Elevation** and **Pull** separately to see how tilt and overscroll reveal the stars. Select **Return to map** to go back to your previous position. Scroll over a hinge or camera slider to adjust by one degree, or over **Pull** to adjust by one point.
+
+### Design
+
+- In **River**, use the arrows on the painted strip to switch stages. Select a number to jump to that stone. Drag the stone to move it. Select the rock or the support and drag its gold corner to adjust the size. The stone keeps enough space for the foot of the support.
+- In **Art**, drag a cutout on the map or select its thumbnail. The thumbnails include hidden objects and objects behind other scenery. Drag the gold corner to resize it. Select **+ Place**, use the arrows beside it to browse the section, choose a thumbnail and click the map to plant a copy. **Remove** deletes the selected copy.
+- In **World**, choose the music and light for each stage or adjust the sun, shrine and swallows. **Cords** changes the globes and the timing of the river music.
+- In **Board**, set the level rules and play the board in the preview. Tap the level name to restart.
+- In **Cells**, pick a square in the preview or on the small board. Choose an opening piece from the tray or select **Auto** to let the level choose. Use **Obstacle** to change the obstacle and **Tile** to fill or cut squares at the ends of a column. Each column must have one continuous run of tiles.
+
+Drag on the X and Y pad to move a stone, cutout, sun or shrine. One **Undo** reverses the whole drag. Scroll over a setting, drag its slider or use the minus and plus buttons. Turn the center cog to adjust the selected setting. Tap the page number or press **Tab** for more settings. **Reset** restores the original value of the selected setting. **Undo** and **Redo** work across tabs.
+
+**Save** (Enter) checks the opening boards and applies your design to regular play. Playtest each level to check that you can win it. **Discard** (Escape) cancels changes since you opened the editor. Preview games leave campaign progress intact. Native builds store edits in `design.txt` beside the campaign save. Set `M3TE_SAVE_DIR` to try a design in a separate directory.
+
+### Mobile progress editor
+
+Pull both globes down to adjust the two volumes independently. To open the editor, drag the sound effects globe horizontally to the opposite edge of the map. Keep the same finger on the screen and pull down. The corner of the glass lifts toward the sound effects globe and follows it as you drag. On iPhone, a soft tap marks the turn. Pull down until you feel a second tap, then release. Move back up before release to cancel. The controls appear along the right edge. You can still pan and pinch the map.
+
+While you hold the glass open, tap the icon or **swipelab.com** with a second finger to open [Swipelab](https://swipelab.com/) in the system browser. The link disappears when you release the globe.
+
+Tap the pencil on the rail to edit the map. Select a stone, support or painted object. Drag the corner to resize it or tap **+** and **−** for five percentage points at a time. Tap the percentage to reset the size. Tap **+ Add**, pick a thumbnail and tap the map to place it. **Save** keeps the design and **Cancel** restores it. Both return to the progress controls.
+
+Tap a numbered stone to set the current level. The upper arrow completes that level and plays the next unlock. For example, at 5 it unlocks 6. Tap the numbered jewel to replay the scene. The lower arrow reverses one step. Continue past 26 to the Shrine and Home. Tap **×** to close the mechanism and restore your campaign. These changes are temporary.
+
+Replay **Home** to see white Mate join Pioneer above the Shrine. The final notes of *Für Elise* light one star for each stone. The stars form wings and settle on five curved wires. The birds land on the middle wire and sing in turn. Drag along a wire to play its notes and light the stars. Drag elsewhere or pinch to take control of the camera. Reduce Motion takes you straight to the perch after the reunion.
+
+On macOS, run `M3TE_REPLAY_HOME=1 ./sx-out/macos/M3te` to open the progress editor at the Guardian victory with your sound settings. Tap **Home** to replay it.
 
 ---
 
@@ -163,7 +227,7 @@ On `simctl launch`, prefix each variable with `SIMCTL_CHILD_` and pass `--termin
 
 On debuggable Android builds, `SxApp.onCreate` reads `--es` launch intent extras: `m3te_scene`, `m3te_time`, `m3te_annotate`, `m3te_t`, `m3te_tips`, `m3te_motion`, and `m3te_bench`. Release Android builds ignore these intent extras.
 
-Three additional environment variables control runtime behavior without entering capture mode. `M3TE_OPENGL=1` selects OpenGL on macOS, and `M3TE_SAVE_DIR=<path>` overrides the local save directory. `M3TE_RHYTHM_METRONOME=1` (on Android, the intent extra `m3te_rhythm_metronome=1`) shows a disc in the top-right corner that flashes on each beat of the playing stage, and in gold with a screen-edge flash on each downbeat. The flashes follow the song clock after the output latency, so they show whether the picture and the sound agree on a device or over Bluetooth.
+`M3TE_OPENGL=1` selects OpenGL on macOS, and `M3TE_SAVE_DIR=<path>` overrides the local save directory. `M3TE_RHYTHM_METRONOME=1` (on Android, the intent extra `m3te_rhythm_metronome=1`) shows a disc in the top-right corner that flashes on each beat of the playing stage, and in gold with a screen-edge flash on each downbeat. The flashes follow the song clock after the output latency, so they show whether the picture and the sound agree on a device or over Bluetooth.
 
 Example capture of a resting board on iOS Simulator:
 

@@ -1,0 +1,2452 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/test.sx";
+@import "modules/gpu/api.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/surface.sx";
+@import "modules/ui/types.sx";
+inline if @host.os == .macos {
+    @import "modules/gpu/offscreen_metal.sx";
+    @import "modules/ui/font.sx";
+    @import "modules/ui/glyph_cache.sx";
+    @import "modules/ui/fluent/identity.sx";
+    @import "modules/gpu/types.sx";
+    @import "src/game/swift3d.sx";
+    @import "src/views/board_view.sx";
+    @import "src/views/candy.sx";
+}
+@import "src/game/design.sx";
+@import "src/game/editor.sx";
+@import "src/game/levels.sx";
+@import "src/game/board.sx";
+@import "src/game/globes.sx";
+@import "src/game/map_zoom.sx";
+@import "src/save/design_file.sx";
+@import "src/views/editor_view.sx";
+@import "src/views/phone_view.sx";
+@import "src/views/cover_glass.sx";
+@import "src/views/editor_input.sx";
+@import "src/game/session.sx";
+@import "src/save/save.sx";
+@import "src/game/map_cutouts_data.sx";
+@import "src/views/menu.sx";
+@import "src/game/stage_tiles.sx";
+@import "src/game/stages.sx";
+@import "src/game/device.sx";
+@import "src/game/progress.sx";
+@import "src/game/layout_tier.sx";
+@import "src/game/map_perspective.sx";
+@import "src/game/shrine3d.sx";
+@import "src/game/homecoming.sx";
+@import "src/game/hero_rig.sx";
+@import "src/game/sanctuary.sx";
+@import "src/game/shrine_guardian.sx";
+@import "src/game/river_staff.sx";
+@import "src/platform/hinge.sx";
+@import "src/platform/gyro.sx";
+@import "src/views/progress_input.sx";
+
+@test("a stone drag is one undo step and discard restores the saved placement") {
+    e := Editor{};
+    defer e.deinit();
+    e.set(.stone_x, 8);
+    e.set(.stone_y, 14);
+    e.set(.stone_x, 72);
+    try test.expect(level_map_norm(1).x > STONE_ORIGINS[0].x);
+    e.history(false);
+    try test.expectEqual(level_map_norm(1), STONE_ORIGINS[0]);
+    e.history(true);
+    try test.expectEqual(e.value(.stone_x), 72);
+    e.discard();
+    try test.expectEqual(level_map_norm(1), STONE_ORIGINS[0]);
+}
+
+@test("slow pointer movements on a selected stone accumulate from the start of the drag") {
+    e := Editor{ level_index = 1 };
+    defer e.deinit();
+    defer e.discard();
+    map := MapState{};
+    defer map.deinit();
+    sess := Session{ preview = true };
+    for i in 0..LEVEL_COUNT { sess.save.stars[i] = 3; }
+    lay := EditorLayout.make(Frame.make(0.0, 0.0, 1180.0, 800.0), .{}, *e);
+    editor_focus(*e, *map, lay.preview, .{}, *sess);
+    box := editor_selection(*e, *map, lay.preview, .{}, 1.0, false) ?? return test.fail("Stone is outside the preview");
+    start := Point{ x = box.midX(), y = box.midY() };
+    e.level_index = 0;
+    editor_pick(*e, *map, lay.preview, .{}, 1.0, false, start, 32);
+    try test.expectEqual(e.level_index, 1);
+    for i in 1..161 {
+        editor_drag(*e, lay, *map, start.add(Point{ x = (i as f32) * 0.125 }), 32);
+    }
+    try test.expect(e.value(.stone_x) > 0);
+    e.history(false);
+    try test.expectEqual(level_map_norm(2), STONE_ORIGINS[1]);
+}
+
+@test("dragging SFX leaves Music free and both volumes track their own fingers") {
+    bounds := Frame.make(0.0, 0.0, 402.0, 874.0);
+    sim := GlobeSim{};
+    defer sim.deinit();
+    sim.reset(bounds);
+    a := globe_screen_pos(*sim, *sim.globes[GLOBE_SFX]);
+    b := globe_screen_pos(*sim, *sim.globes[GLOBE_MUSIC]);
+    peel := Peel{};
+    try test.expect(sim.on_pointer_down(41, a, 0.0, bounds));
+    _ = sim.on_pointer_move(41, a.add(.{ x = -76.0, y = 22.0 }), 0.1);
+    peel.update(*sim, bounds.size.height);
+    try test.expect(!peel.active());
+    try test.expect(sim.on_pointer_down(56, b, 0.12, bounds));
+    _ = sim.on_pointer_move(41, a.add(.{ y = 120.0 }), 0.2);
+    _ = sim.on_pointer_move(56, b.add(.{ y = 48.0 }), 0.2);
+    peel.update(*sim, bounds.size.height);
+    try test.expect(!peel.active());
+    sfx := try test.expectNonNull(globe_pull_volume(*sim, GLOBE_SFX));
+    music := try test.expectNonNull(globe_pull_volume(*sim, GLOBE_MUSIC));
+    try test.expect(sfx.volume > music.volume and music.volume > 0.0);
+    _ = sim.on_pointer_move(56, b.add(.{ y = 144.0 }), 0.3);
+    peel.update(*sim, bounds.size.height);
+    try test.expect(!peel.active() and !peel.ready());
+    try test.expectEqual((try test.expectNonNull(globe_pull_volume(*sim, GLOBE_SFX))).volume, sfx.volume);
+    _ = sim.on_pointer_up(56, b, 0.4);
+    try test.expect(sim.captures_pointer(41));
+    _ = sim.on_pointer_move(41, .{ x = 14.0, y = a.y }, 0.5);
+    peel.update(*sim, bounds.size.height);
+    _ = sim.on_pointer_move(41, .{ x = 14.0, y = a.y + 160.0 }, 0.6);
+    peel.update(*sim, bounds.size.height);
+    try test.expect(!peel.active());
+}
+
+@test("both globes settle on a face-up phone with a small sideways gravity reading and roll on tilt") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(32 * 1024 * 1024);
+        defer arena.deinit();
+        ident := Identity.init(arena);
+        push .{ allocator = arena, fluentUi = *ident } {
+            host := context.allocator.make(MetalOffscreen{});
+            if !host.open(402, 874) { try test.skip("No Metal device"); }
+            surface := host as PixelSurface;
+            defer surface.close();
+            setGlobalFont(*host.font);
+            defer setGlobalFont(null);
+            gpu := host.gpu as GPU;
+            assets := BoardAssets{};
+            assets.load(gpu);
+            defer assets.deinit(gpu);
+            frame := Frame.make(0.0, 0.0, 402.0, 874.0);
+            safe := EdgeInsets{ top = 62.0, bottom = 34.0 };
+            map := MapState{};
+            defer map.deinit(gpu);
+            map.stage_grounds.loaded(0, load_stage_ground(0, gpu));
+            _ = map.snap_layout(frame, safe);
+            sim := *map.globes;
+            flat := gyro_map_motion(-0.003, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, .portrait, -0.9999955);
+            dt : f32 = 1.0 / 60.0;
+            for i in 0..1200 {
+                map.persp.tick(dt, frame.size.width, frame.size.height, flat, false);
+                _ = sim.step(dt, frame, flat);
+            }
+            session := Session{ preview = true };
+            tree := RenderTree.init();
+            defer tree.deinit();
+            rc := RenderContext.init(*tree);
+            view := build_menu(*session, *map, *assets, safe, frame, 1.2, false);
+            view.layout(frame);
+            view.render(*rc, frame);
+            surface.render(*tree);
+            try test.expectGoldenPng(surface.readRgba(arena), surface.width(), surface.height(), "../goldens/flat_globes.png", 2);
+            for g, i in sim.globes, 0.. {
+                try test.expectApproxEqual(g.pos.x, g.anchor.x, 0.1 as f32);
+                try test.expect(g.on_glass and g.asleep);
+                try test.expect(globe_eyelet_pos(sim, i).y < g.pos.y);
+            }
+            tilt := gyro_map_motion(-0.15, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, .portrait, -0.988686);
+            for i in 0..30 { _ = sim.step(dt, frame, tilt); }
+            for g in sim.globes { try test.expect(g.pos.x < g.anchor.x - 5.0); }
+        }
+    }
+}
+
+@test("SFX and Music stretch equally for the same pull beyond each cord's rest length") {
+    bounds := Frame.make(0.0, 0.0, 402.0, 874.0);
+    stretch : [GLOBE_COUNT]f32 = .[ 0.0, 0.0 ];
+    for idx in .[ GLOBE_SFX, GLOBE_MUSIC ] {
+        sim := GlobeSim{};
+        defer sim.deinit();
+        sim.reset(bounds);
+        g : *Globe = *sim.globes[idx];
+        start := globe_screen_pos(*sim, g);
+        try test.expect(sim.on_pointer_down(1, start, 0.0, bounds));
+        _ = sim.on_pointer_move(1, .{ x = 25.0, y = start.y }, 0.2);
+        target := g.anchor.add(Point{ x = -0.8, y = 0.6 }.scale(g.rest_len + 255.0));
+        _ = sim.on_pointer_move(1, target, 0.4);
+        for i in 0..40 { _ = sim.step(0.016, bounds, .{}, false); }
+        stretch[idx] = g.pos.distance(g.anchor) - g.rest_len;
+    }
+    try test.expectApproxEqual(stretch[GLOBE_SFX], stretch[GLOBE_MUSIC], 0.05 as f32);
+}
+
+@test("the SFX gesture needs a horizontal crossing then a downward turn on the same drag") {
+    bounds := Frame.make(0.0, 0.0, 402.0, 874.0);
+    sim := GlobeSim{};
+    defer sim.deinit();
+    sim.reset(bounds);
+    peel := Peel{};
+    a := globe_screen_pos(*sim, *sim.globes[GLOBE_SFX]);
+    edge := Point{ x = 18.0, y = a.y + 6.0 };
+    try test.expect(sim.on_pointer_down(1, a, 0.0, bounds));
+    _ = sim.on_pointer_move(1, edge, 0.2);
+    peel.update(*sim, bounds.size.height);
+    try test.expect(!peel.active() and !peel.ready());
+    try test.expectNull(globe_pull_volume(*sim, GLOBE_SFX));
+    try test.expect(sim.on_pointer_cancel(1));
+    try test.expect(sim.on_pointer_down(1, a, 0.3, bounds));
+    _ = sim.on_pointer_move(1, edge.add(.{ y = 180.0 }), 0.5);
+    peel.update(*sim, bounds.size.height);
+    try test.expect(!peel.active());
+    try test.expect(sim.on_pointer_cancel(1));
+    b := globe_screen_pos(*sim, *sim.globes[GLOBE_MUSIC]);
+    try test.expect(sim.on_pointer_down(9, b, 0.51, bounds));
+    _ = sim.on_pointer_move(9, edge, 0.52);
+    peel.update(*sim, bounds.size.height);
+    _ = sim.on_pointer_move(9, edge.add(.{ y = 144.0 }), 0.55);
+    peel.update(*sim, bounds.size.height);
+    try test.expect(!peel.active() and globe_pull_volume(*sim, GLOBE_MUSIC) != null);
+    try test.expect(sim.on_pointer_cancel(9));
+    try test.expect(sim.on_pointer_down(2, a, 0.6, bounds));
+    _ = sim.on_pointer_move(2, edge, 0.9);
+    peel.update(*sim, bounds.size.height);
+    _ = sim.on_pointer_move(2, edge.add(.{ y = 4.0 }), 1.0);
+    peel.update(*sim, bounds.size.height);
+    try test.expect(!peel.active());
+    _ = sim.on_pointer_move(2, edge.add(.{ y = 32.0 }), 1.1);
+    peel.update(*sim, bounds.size.height);
+    try test.expect(peel.active() and !peel.ready());
+    try test.expectNull(globe_pull_volume(*sim, GLOBE_SFX));
+    _ = sim.on_pointer_move(2, edge.add(.{ y = 156.0 }), 1.2);
+    peel.update(*sim, bounds.size.height);
+    try test.expect(peel.release(*sim, false) and !sim.has_active_pointer());
+}
+
+@test("the iPhone SFX pull can turn before the bezel after an uneven start") {
+    bounds := Frame.make(0.0, 0.0, 402.0, 874.0);
+    map := MapState{};
+    defer map.deinit();
+    sess := Session{};
+    spec := map.snap_layout(bounds, .{ top = 62.0, bottom = 34.0 }, .{});
+    metrics := map.metrics_for(spec, bounds);
+    sim := *map.globes;
+    a := globe_screen_pos(sim, *sim.globes[GLOBE_SFX]);
+    peel := Peel{ corner = .{ radius = 62.0, continuous = true } };
+    try test.expect(map.globes_pointer_down(9, a, 0.0, bounds, metrics, *sess));
+    path : [8]Point = .[
+        a.add(.{ x = -3.0, y = 10.0 }), a.add(.{ x = -29.0, y = 18.0 }),
+        .{ x = 183.0, y = a.y + 44.0 }, .{ x = 92.0, y = a.y + 58.0 },
+        .{ x = 51.0, y = a.y + 64.0 }, .{ x = 57.0, y = a.y + 86.0 },
+        .{ x = 66.0, y = a.y + 121.0 }, .{ x = 73.0, y = a.y + 174.0 },
+    ];
+    for pt, i in path, 0.. {
+        try test.expect(sim.on_pointer_move(9, pt, (i + 1) as f32 * 0.04));
+        _ = sim.step(0.04, bounds, .{}, false);
+        peel.update(sim, bounds.size.height);
+        if i < 5 { try test.expect(!peel.active()); }
+        if i >= 5 {
+            peel.advance(sim, 0.04, true);
+            sheet := peel.sheet(bounds, .{}, .{}) ?? return test.fail("Missing glass after the turn");
+            inset := peel.corner.radius * (1.0 - math.sqrt(0.5 as f32));
+            visible := globe_for_render(sim, GLOBE_SFX);
+            try test.expect(sheet.project(inset, inset).distance(globe_screen_pos(sim, *visible)) < 0.1);
+        }
+    }
+    try test.expect(peel.release(sim, false));
+}
+
+@test("the mirrored SFX gesture keeps the link available to a second finger") {
+    bounds := Frame.make(0.0, 0.0, 402.0, 874.0);
+    sim := GlobeSim{};
+    defer sim.deinit();
+    sim.reset(bounds);
+    peel := Peel{};
+    sim.configure_map_hud(386.0, 36.0, 1.0, bounds, true, true, 16.0);
+    left := globe_screen_pos(*sim, *sim.globes[GLOBE_SFX]);
+    try test.expect(left.x < bounds.midX());
+    try test.expect(sim.on_pointer_down(3, left, 1.3, bounds));
+    _ = sim.on_pointer_move(3, .{ x = bounds.maxX() - 15.0, y = left.y }, 1.6);
+    peel.update(*sim, bounds.size.height);
+    _ = sim.on_pointer_move(3, .{ x = bounds.maxX() - 15.0, y = left.y + 170.0 }, 1.8);
+    peel.update(*sim, bounds.size.height);
+    for i in 0..40 {
+        _ = sim.step(1.0 / 60.0, bounds, .{}, false);
+        peel.advance(*sim, 1.0 / 60.0, false);
+    }
+    sheet := peel.sheet(bounds, .{}, .{}) ?? return test.fail("Missing glass");
+    tap := Point{ x = sheet.link().midX(), y = sheet.link().midY() };
+    try test.expect(sheet.height(0.0) > sheet.height(bounds.maxX()));
+    try test.expect(sheet.link().size.height >= 44.0 and bounds.contains(tap));
+    peel.press_link(11, tap, sheet);
+    try test.expect(!peel.release_link(12, tap, sheet));
+    try test.expect(peel.release_link(11, tap, sheet));
+    peel.press_link(15, tap, sheet);
+    peel.move_link(15, tap.add(.{ y = 33.0 }));
+    try test.expect(!peel.release_link(15, tap, sheet));
+    peel.press_link(16, tap, sheet);
+    try test.expect(peel.ready() and peel.pointer == 3);
+    try test.expect(!peel.release(*sim, true));
+    try test.expect(peel.sheet(bounds, .{}, .{}) == null and !peel.release_link(16, tap, sheet));
+    try test.expect(!sim.has_active_pointer());
+}
+
+@test("a saved design restores scenery, rules and a specific cell without changing the campaign") {
+    tmp := try test.tmpDir();
+    defer tmp.deinit();
+    save_init_dir(tmp.path);
+    defer save_init_dir("");
+    defer { game_design = .{}; sync_design(); }
+    saved := SaveData{};
+    save_record_level(*saved, 1, 2000, 2);
+    try test.expect(save_store(saved));
+    e := Editor{};
+    defer e.deinit();
+    e.select(.scenery);
+    e.set(.prop_size, 130);
+    e.set(.prop_x, 26);
+    src := MAP_CUTOUTS[e.prop];
+    try test.expect(world_props[e.prop].u1 > src.u1);
+    try test.expectEqual(world_props[e.prop].au1, src.au1);
+    e.select(.board);
+    e.set(.moves, 18);
+    e.set(.silver, 200000);
+    try test.expectEqual(e.value(.silver), e.value(.gold) - 50);
+    e.select(.cells);
+    e.set(.piece, (Gem.bomb as i64) + 1);
+    try test.expect(design_store());
+    game_design = .{};
+    design_load();
+    board := Board{};
+    board.init_level(level(1));
+    try test.expectEqual(board.move_limit, 18);
+    try test.expectEqual(board.cells[e.cell], Gem.bomb);
+    try test.expectEqual(level(2).moves, base_level(2).moves);
+    try test.expectEqual(game_design.get(.prop_size, e.prop), 130);
+    preview := Session{ preview = true };
+    preview.on_win_immediate(40000, 3);
+    try test.expectEqual(save_load().stars[0], 2 as u8);
+}
+
+@test("a malformed design cannot partially overwrite the current settings") {
+    try test.expectEqual(DIAL_COUNT, Dial.objective as i64 + 1);
+    d := GameDesign{};
+    try test.expect(!design_decode(*d, "m3te-design-1\nstone_x 0 42\nstone_x 26 10\n"));
+    try test.expectEqual(d.get(.stone_x), 0);
+}
+
+@test("dragging the design pad moves both axes in one undo and scrolling selects its row") {
+    e := Editor{};
+    defer e.deinit();
+    defer e.discard();
+    map := MapState{};
+    defer map.deinit();
+    lay := EditorLayout.make(Frame.make(0.0, 0.0, 800.0, 600.0), .{}, *e);
+    pad := lay.pad();
+    anchor := e.map_anchor();
+    start := Point{ x = pad.midX(), y = pad.midY() };
+    _ = editor_press(*e, lay, start, 1);
+    editor_drag(*e, lay, *map, start.add(.{ x = 7.0, y = 2.0 }), 1);
+    editor_drag(*e, lay, *map, start.add(.{ x = 21.0, y = -8.0 }), 1);
+    e.drag = null;
+    try test.expect(e.value(.stone_x) == 21 and e.value(.stone_y) == -8);
+    try test.expectApproxEqual(e.map_anchor().x, anchor.x + 21.0 / (MAP_CORRIDOR_W * MAP_PANO_MULT_ZOOM), 0.00001 as f32);
+    try test.expectApproxEqual(e.map_anchor().y, anchor.y - 8.0 / MAP_CORRIDOR_H, 0.00001 as f32);
+    e.history(false);
+    try test.expectEqual(level_map_norm(1), STONE_ORIGINS[0]);
+    row := lay.line(3);
+    editor_scroll(*e, lay, .{ x = row.midX(), y = row.midY() }, 1.0);
+    try test.expect(e.dial == .stone_y and e.value(.stone_y) == 1);
+    _ = editor_press(*e, lay, lay.cog(-1), 2);
+    try test.expectEqual(e.value(.stone_y), 0);
+    _ = editor_press(*e, lay, lay.cog(1), 3);
+    try test.expectEqual(e.value(.stone_y), 1);
+}
+
+@test("the river strip jumps between stages and stones without changing the selected tool") {
+    e := Editor{ dial = .stone_y };
+    defer e.deinit();
+    for h in .[ 600.0 as f32, 800.0 as f32 ] {
+        lay := EditorLayout.make(Frame.make(0.0, 0.0, 800.0, h), .{}, *e);
+        strip := lay.river_strip ?? return test.fail("Missing river strip");
+        try test.expect(strip.origin.y > lay.line(lay.rows + 1).maxY() and strip.maxY() < lay.line(lay.rows + 2).origin.y);
+        _ = editor_press(*e, lay, .{ x = strip.maxX() - 12.0, y = strip.origin.y + 12.0 }, 1);
+        try test.expect(e.level_index == 7 and e.focus and e.rebuild);
+        _ = editor_press(*e, lay, .{ x = strip.maxX() - 16.0, y = strip.maxY() - 16.0 }, 2);
+        try test.expect(e.level_index == 13 and e.dial == .stone_y);
+        _ = editor_press(*e, lay, .{ x = strip.origin.x + 12.0, y = strip.origin.y + 12.0 }, 3);
+        try test.expectEqual(e.level_index, 0);
+    }
+    e.select(.motion);
+    other := EditorLayout.make(Frame.make(0.0, 0.0, 800.0, 800.0), .{}, *e);
+    try test.expect(other.river_strip == null);
+}
+
+@test("the crown adjusts the selected value and the portrait page reaches the last board setting") {
+    e := Editor{};
+    defer e.deinit();
+    defer e.discard();
+    e.select(.board);
+    lay := EditorLayout.make(Frame.make(0.0, 0.0, 390.0, 844.0), EdgeInsets{ bottom = 34.0 }, *e);
+    map := MapState{};
+    defer map.deinit();
+    center := lay.crown();
+    _ = editor_press(*e, lay, center.add(Point{ x = 25.0 }), 10);
+    editor_drag(*e, lay, *map, center.add(Point{ y = 25.0 }), 10);
+    try test.expect(level(1).moves > base_level(1).moves);
+    e.drag = null;
+    while e.first_row + lay.rows < e.count() { editor_page(*e, lay.rows); }
+    last := lay.line(2 + e.count() - 1 - e.first_row);
+    _ = editor_press(*e, lay, Point{ x = last.maxX() - 8.0, y = last.midY() }, 11);
+    try test.expectEqual(e.dial, Dial.breathing);
+    try test.expectEqual(e.value(.breathing), 101);
+}
+
+@test("the board accepts a cut at the edge and refuses one that splits a column") {
+    e := Editor{};
+    defer e.deinit();
+    defer e.discard();
+    e.select(.cells);
+    e.cell = Board.idx(2, 0);
+    e.set(.tile, 2);
+    e.cell = Board.idx(2, 2);
+    e.set(.tile, 2);
+    try test.expect(e.message != null);
+    board := Board{};
+    board.init_level(level(1));
+    try test.expect(!board.active[Board.idx(2, 0)]);
+    try test.expect(board.active[Board.idx(2, 2)]);
+}
+
+@test("an unreachable bloom goal returns the editor to the affected level") {
+    e := Editor{};
+    defer e.deinit();
+    defer e.discard();
+    try test.expect(e.check_boards());
+    e.level_index = 8;
+    e.select(.board);
+    e.set(.bloom, BOARD_CELLS);
+    e.select(.scenery);
+    try test.expect(!e.check_boards());
+    try test.expectEqual(e.tab, EditorTab.board);
+    try test.expectEqual(e.level_index, 8);
+}
+
+@test("next, replay and rewind use the map unlock sequence and preserve the campaign") {
+    campaign := Session{};
+    progress_select(progress_level(5), *campaign);
+    campaign.save.stars[2] = 1;
+    session := campaign;
+    session.preview = true;
+    original := MapState{};
+    defer original.deinit();
+    editor := ProgressEditor{};
+    map := progress_map(*original, *editor);
+    defer progress_restore(map, *original);
+    frame := Frame.make(0.0, 0.0, 402.0, 874.0);
+    _ = map.snap_layout(frame, .{});
+    map.focus_level(5, frame, false, .{}, .{}, *session);
+    next := progress_next(progress_current(*session)) ?? return test.fail("Missing next stone");
+    progress_show(map, *session, next, true, frame, .{}, .{}, 1.0, false);
+    try test.expectEqual(session.unlocked(), 6);
+    try test.expectEqual(session.save.stars[2], 1);
+    try test.expect(map.unlock_anim_level == 6 and map.unlock_anim_pending);
+    map.start_pending_unlock(1.0, frame, .{}, .{}, *session);
+    progress_show(map, *session, progress_current(*session), true, frame, .{}, .{}, 3.0, false);
+    map.start_pending_unlock(3.0, frame, .{}, .{}, *session);
+    try test.expectEqual(map.unlock_anim_since, 3.0 as f32);
+    try test.expectEqual(campaign.unlocked(), 5);
+    try test.expect(original.unlock_anim_level == null);
+    back := progress_previous(progress_current(*session)) ?? return test.fail("Missing previous stone");
+    progress_show(map, *session, back, false, frame, .{}, .{}, 4.0, false);
+    try test.expectEqual(session.unlocked(), 5);
+    try test.expectEqual(session.save.stars[4], 0);
+    try test.expect(map.unlock_anim_level == null);
+}
+
+@test("the last stone awakens the Shrine and victory takes the camera Home") {
+    editor := ProgressEditor{};
+    map := MapState{ progress = *editor };
+    defer map.deinit();
+    session := Session{ preview = true };
+    frame := Frame.make(0.0, 0.0, 466.0, 678.0);
+    _ = map.snap_layout(frame, .{});
+    progress_select(progress_level(LEVEL_COUNT), *session);
+    shrine := progress_next(progress_current(*session)) ?? return test.fail("Missing Shrine");
+    progress_show(*map, *session, shrine, true, frame, .{}, .{}, 1.0, false);
+    _ = map.tick_shrine_awaken(0.02, 1.02, *session);
+    try test.expect(map.shrine_awaken.active);
+    home := progress_next(progress_current(*session)) ?? return test.fail("Missing Home");
+    progress_show(*map, *session, home, true, frame, .{}, .{}, 2.0, false);
+    try test.expect(map.homecoming != null and session.shrine_mate_unlocked());
+    for i in 1..901 {
+        map.shrine_choir.tick(1.0 / 30.0, 2.0 + i as f32 / 30.0, *map.shrine_anim, true, false, true, true, true, null, false);
+        map.tick(1.0 / 30.0, frame, 2.0 + i as f32 / 30.0, .{}, .{}, false, *session);
+    }
+    try test.expect(map.homecoming == null and map.sanctuary.pioneer.perch != null and map.sanctuary.mate.perch != null);
+    try test.expect(stage_of_v(map.view_norm(frame, map.metrics_for(map.cached_layout, frame)).y) == STARS_STAGE);
+    try test.expect(progress_next(progress_current(*session)) == null);
+    progress_show(*map, *session, shrine, false, frame, .{}, .{}, 33.0, false);
+    try test.expect(session.all_cleared() and !session.shrine_mate_unlocked());
+}
+
+@test("the Guardian's final chord meets the heartbeat through the descent handoff") {
+    for rate in .[ 24, 60, 120 ] {
+        co := ShrineChoirState{};
+        anim := ShrineAnimState{};
+        co.seed_battle_climax(0.0, false);
+        co.trigger_victory_sequence(0.0, false);
+        score := Homecoming{ start = Point.zero(), zoom = 1.0 };
+        dt := 1.0 / (rate as f32);
+        heard : i64 = 0;
+        previous : ?f32 = null;
+        for i in 1..(rate * 14) {
+            t := i as f32 * dt;
+            anim.tick(dt, 0.0, false, false);
+            co.tick(dt, t, *anim, true, false);
+            if note := score.take_note(*co) {
+                try test.expectEqual(note, SHRINE_BATTLE_WIN_IDX + heard);
+                if then_t := previous { try test.expect(t - then_t > 0.05); }
+                previous = t;
+                if heard == LEVEL_COUNT {
+                    try test.expect(co.mate_heart_pulse_fired);
+                    try test.expectApproxEqual(co.mate_ceremony_t, SHRINE_REUNION_T, dt);
+                }
+                heard += 1;
+            }
+        }
+        try test.expectEqual(heard, LEVEL_COUNT + 1);
+    }
+}
+
+@test("Mate carries her wings through the vertical turns in the Shrine duet") {
+    for rate in .[ 24, 60, 120 ] {
+        co := ShrineChoirState{};
+        anim := ShrineAnimState{};
+        co.seed_battle_climax(0.0, false);
+        co.trigger_victory_sequence(0.0, false);
+        dt := 1.0 / (rate as f32);
+        previous : ?math.Vec3 = null;
+        steep := false;
+        for i in 1..(rate * 14) {
+            anim.tick(dt, 0.0, false, false);
+            co.tick(dt, i as f32 * dt, *anim, true, false);
+            if !co.mate_ceremony_active continue;
+            mate := co.birds[SHRINE_IDX_MATE];
+            if mate.alpha <= 0.0 continue;
+            root := shrine_choir_hero_palette(*mate, math.Mat4.identity())[HERO_ROOT];
+            right := math.Vec3{ x = root.rows[0][0], y = root.rows[1][0], z = root.rows[2][0] }.normalize();
+            if last := previous { try test.expect(right.distance(last) < 10.0 * dt); }
+            previous = right;
+            if math.abs(mate.vel.y) > 0.92 * mate.vel.length() { steep = true; }
+        }
+        try test.expect(steep);
+    }
+}
+
+@test("a pan releases the camera and Reduce Motion skips the ascent") {
+    editor := ProgressEditor{};
+    map := MapState{ progress = *editor };
+    defer map.deinit();
+    session := Session{ preview = true };
+    frame := Frame.make(0.0, 0.0, 844.0, 390.0);
+    _ = map.snap_layout(frame);
+    progress_show(*map, *session, .home, true, frame, .{}, .{}, 0.0, false);
+    map.on_wheel(Point{ x = 0.0, y = 18.0 }, frame, .{}, .{}, *session);
+    try test.expect(map.homecoming == null and session.shrine_mate_unlocked());
+    progress_show(*map, *session, .home, true, frame, .{}, .{}, 1.0, true);
+    before := map.scroll_y;
+    for i in 1..91 {
+        clock := 1.0 + i as f32 / 30.0;
+        map.tick(1.0 / 30.0, frame, clock, .{}, .{}, true, *session);
+        _ = map.tick_shrine_choir(1.0 / 30.0, frame, clock, .{}, .{}, true, *session);
+        if map.homecoming != null { try test.expectEqual(before, map.scroll_y); }
+    }
+    try test.expect(map.homecoming == null and map.pair_at_home());
+    try test.expect(map.sanctuary.last_note == null);
+    try test.expect(map.sanctuary.mate.body.land_phase == .perched);
+    progress_show(*map, *session, .shrine, false, frame, .{}, .{}, 5.0, true);
+    try test.expect(!map.pair_at_home() and map.sanctuary.canon_n == 0);
+}
+
+@test("the first Home note sounds as the pair touch the wire") {
+    editor := ProgressEditor{};
+    map := MapState{ progress = *editor };
+    defer map.deinit();
+    session := Session{ preview = true };
+    frame := Frame.make(0.0, 0.0, 844.0, 390.0);
+    _ = map.snap_layout(frame);
+    progress_show(*map, *session, .home, true, frame, .{}, .{}, 0.0, false);
+    dt : f32 = 1.0 / 60.0;
+    for i in 1..1201 {
+        t := i as f32 * dt;
+        map.tick(dt, frame, t, .{}, .{}, false, *session);
+        _ = map.tick_shrine_choir(dt, frame, t, .{}, .{}, false, *session);
+        if map.sanctuary.pioneer.sang_at == null continue;
+        for bird in .[map.sanctuary.pioneer, map.sanctuary.mate] {
+            perch := try test.expectNonNull(bird.perch);
+            try test.expect(bird.body.pos.distance(map_corridor_px(perch)) < 1.0);
+            try test.expect(bird.body.land_phase == .touchdown);
+        }
+        return;
+    }
+    return test.fail("The pair did not play the Home cadence");
+}
+
+@test("a pan as Mate finishes descending takes both birds out of the Shrine") {
+    editor := ProgressEditor{};
+    map := MapState{ progress = *editor };
+    defer map.deinit();
+    session := Session{ preview = true };
+    frame := Frame.make(0.0, 0.0, 844.0, 390.0);
+    _ = map.snap_layout(frame);
+    progress_show(*map, *session, .home, true, frame, .{}, .{}, 0.0, false);
+    dt : f32 = 1.0 / 60.0;
+    for i in 1..900 {
+        t := i as f32 * dt;
+        pan := map.shrine_choir.mate_ceremony_phase() == .meeting;
+        if pan { map.on_wheel(Point{ x = 0.0, y = -8.0 }, frame, .{}, .{}, *session); }
+        map.tick(dt, frame, t, .{}, .{}, false, *session);
+        _ = map.tick_swift(dt, frame, t, .{}, .{}, false, *session, null, false);
+        _ = map.tick_shrine_choir(dt, frame, t, .{}, .{}, false, *session);
+        if !pan continue;
+        try test.expect(!map.shrine_choir.hosts_pioneer() and !map.pair_at_home());
+        try test.expect(map.swift.pioneer.state == .follow_viewport);
+        mate := try test.expectNonNull(map.swift.mate);
+        try test.expect(mate.pos.distance(map.swift.pioneer.body.pos) > 1.0);
+        return;
+    }
+    return test.fail("Mate did not reach Pioneer");
+}
+
+@test("after a short pan both birds fly back to the Home wire") {
+    editor := ProgressEditor{};
+    map := MapState{ progress = *editor };
+    defer map.deinit();
+    session := Session{ preview = true };
+    frame := Frame.make(0.0, 0.0, 466.0, 678.0);
+    _ = map.snap_layout(frame);
+    progress_show(*map, *session, .home, true, frame, .{}, .{}, 0.0, false);
+    dt : f32 = 1.0 / 30.0;
+    for i in 1..960 {
+        t := i as f32 * dt;
+        if i > 620 and i <= 632 { map.on_wheel(Point{ x = 0.0, y = -5.0 }, frame, .{}, .{}, *session); }
+        map.tick(dt, frame, t, .{}, .{}, false, *session);
+        _ = map.tick_swift(dt, frame, t, .{}, .{}, false, *session, null, false);
+        _ = map.tick_shrine_choir(dt, frame, t, .{}, .{}, false, *session);
+        if i == 632 { try test.expect(!map.pair_at_home() and map.swift.mate != null); }
+    }
+    try test.expect(map.pair_at_home() and map.swift.mate == null);
+    for bird in .[map.sanctuary.pioneer, map.sanctuary.mate] {
+        seat := try test.expectNonNull(bird.perch);
+        try test.expect(bird.body.pos.distance(map_corridor_px(seat)) < 1.0);
+    }
+}
+
+private RiverView :: enum { pan; supports; banks; press; }
+
+private check_river_view :: (shot: RiverView, width: i64, height: i64, file: string) -> !test.TestError {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(32 * 1024 * 1024);
+        defer arena.deinit();
+        ident := Identity.init(arena);
+        push .{ allocator = arena, fluentUi = *ident } {
+            host := context.allocator.make(MetalOffscreen{});
+            if !host.open(width as i32, height as i32) { try test.skip("No Metal device"); }
+            surface := host as PixelSurface;
+            defer surface.close();
+            setGlobalFont(*host.font);
+            defer setGlobalFont(null);
+            gpu := host.gpu as GPU;
+            assets := BoardAssets{};
+            assets.load(gpu);
+            defer assets.deinit(gpu);
+            map := MapState{};
+            defer map.deinit(gpu);
+            session := Session{ preview = true };
+            for i in 0..LEVEL_COUNT { session.save.stars[i] = 3; }
+            tree := RenderTree.init();
+            defer tree.deinit();
+            rc := RenderContext.init(*tree);
+            for st in 0..STONE_STAGE_COUNT {
+                map.stage_grounds.loaded(st, load_stage_ground(st, gpu));
+            }
+            if shot == .pan {
+                for side, i in .[ -1.0 as f32, 1.0 ], 0.. {
+                    frame := Frame.make(0.0, i as f32 * 230.0, 696.0, 230.0);
+                    spec := map.snap_layout(frame);
+                    map.persp.sensor_roll = -side;
+                    map.persp.sensor_gz = 0.79;
+                    map.user_zoom = 0.84;
+                    map.focus_level(if i == 0 then 9 else 14, frame, false, .{}, .{}, *session);
+                    map.pan.x = 0.0;
+                    _ = map.tick_pan(0.0, frame, map.metrics_for(spec, frame));
+                    map.on_wheel(.{ x = -side * 1800.0 }, frame);
+                    rc.pushClip(frame);
+                    view := build_menu(*session, *map, *assets, .{}, frame, 1.1, false);
+                    view.layout(frame);
+                    view.render(*rc, frame);
+                    rc.popClip();
+                }
+            } else {
+                levels := if shot == .banks then .[ 5, 10, 13, 24, 6, 11, 16, 23 ]
+                    else .[ 3, 11, 19, 25, 2, 10, 18, 24 ];
+                for lv, i in levels, 0.. {
+                    map.persp.sensor_roll = if i < 4 then 0.0 else -0.75;
+                    map.persp.sensor_gz = if i < 4 then 0.0 else 0.75;
+                    x := (i % 4) as f32 * 180.0;
+                    y := (i / 4) as f32 * 140.0;
+                    frame := Frame.make(x - 143.0, y - 320.0, 466.0, 678.0);
+                    _ = map.snap_layout(frame);
+                    map.focus_level(lv, frame, false, .{}, .{}, *session);
+                    metrics := map.metrics_for(map.resolve_layout(frame), frame);
+                    map.pan.x = (MAP_NODE_NORMS[lv - 1].x - 0.5) * metrics.col_w;
+                    if shot != .supports {
+                        map.scroll_y = metrics.top_pad + MAP_NODE_NORMS[lv - 1].y * metrics.art_h - 372.0;
+                    } else {
+                        map.scroll_y -= 54.0;
+                    }
+                    if shot == .press {
+                        _ = map.gesture.on_down(1, .{}, 0, .stone(lv));
+                        if i < 4 { _ = map.gesture.on_up(1); }
+                        map.gesture.tick_press(0.10);
+                        map.gesture.cancel_all();
+                    }
+                    rc.pushClip(Frame.make(x, y, 180.0, 140.0));
+                    view := build_menu(*session, *map, *assets, .{}, frame, 1.1, false);
+                    view.layout(frame);
+                    view.render(*rc, frame);
+                    rc.popClip();
+                }
+            }
+            surface.render(*tree);
+            try test.expectGoldenPng(surface.readRgba(arena), width, height, file, 2);
+        }
+    }
+}
+
+@test("the river stays on its banks at both ends of a landscape pan") {
+    try check_river_view(.pan, 696, 460, "../goldens/river_pan.png");
+}
+
+@test("the near bank covers the foot of the stone on river bends") {
+    try check_river_view(.banks, 720, 280, "../goldens/river_banks.png");
+}
+
+@test("a pressed stone catches light where the current meets its rim") {
+    try check_river_view(.press, 720, 280, "../goldens/river_press.png");
+}
+
+@test("river supports sit in the stone with a seasonal edge around the exposed foot") {
+    try check_river_view(.supports, 720, 280, "../goldens/river_feet.png");
+}
+
+@test("white Mate joins Pioneer above the Shrine and follows him off the Home wire") {
+    try check_shrine_scene(false);
+}
+
+@test("the last river note opens a wide view of the Shrine") {
+    try check_shrine_scene(true);
+}
+
+private check_sky_projection :: (map: *MapState, frame: Frame, tree: *RenderTree) -> !test.TestError {
+    m := map.metrics_for(map.cached_layout, frame);
+    cam := map.camera_for(frame, *m);
+    sky := try test.expectNonNull(map.stage_grounds.ground[SKY_STAGE]);
+    match sky {
+        case .tiles: |tx| {
+            left := frame.maxX();
+            for node in tree.nodes {
+                if node.textureId != tx.ground[0] and node.textureId != tx.ground[1] continue;
+                if node.type == .water continue;
+                try test.expectEqual(node.type, .quad);
+                q := tree.quads.items[node.quad];
+                left = math.min(left, node.frame.origin.x);
+                for a in .[ 0, 2 ] {
+                    dx := math.abs(q.corners[a + 1].x - q.corners[a].x);
+                    du := math.abs(q.uvs[a + 1].x - q.uvs[a].x);
+                    k := cam.scale_at_screen_y(q.corners[a].y);
+                    try test.expectApproxEqual(dx, du * m.pano_w * 0.5 * k, 0.01 as f32);
+                }
+            }
+            try test.expect(left <= frame.origin.x);
+        }
+        case .procedural: { try test.fail("Missing sky tiles"); }
+    }
+}
+
+private check_shrine_scene :: (duel: bool) -> !test.TestError {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(32 * 1024 * 1024);
+        defer arena.deinit();
+        ident := Identity.init(arena);
+        push .{ allocator = arena, fluentUi = *ident } {
+            host := context.allocator.make(MetalOffscreen{});
+            width : i32 = if duel then 874 else 466;
+            height : i32 = if duel then 402 else 678;
+            safe : EdgeInsets = if duel then .{ left = 62.0, right = 62.0, bottom = 21.0 } else .{};
+            if !host.open(width, height) { try test.skip("No Metal device"); }
+            surface := host as PixelSurface;
+            defer surface.close();
+            setGlobalFont(*host.font);
+            defer setGlobalFont(null);
+            gpu := host.gpu as GPU;
+            assets := BoardAssets{};
+            assets.load(gpu);
+            defer assets.deinit(gpu);
+            bank := context.allocator.make(SwiftMeshBank{});
+            mesh := context.allocator.make(ShrineMeshData{});
+            palette : [GPU_MAX_BONES]BoneMatrix;
+            try test.expect(shrine_upload_combined_mesh(bank, mesh, *host.renderer));
+            swift := SwiftRenderState{ bank = bank, palette = *palette, gpu_ready = true };
+            defer swift.deinit();
+            editor := ProgressEditor{};
+            map := MapState{ progress = *editor, clamp_to_unlocked_stages = duel };
+            defer map.deinit(gpu);
+            session := Session{ preview = true };
+            for stage in .[ 2, 3, SKY_STAGE, STARS_STAGE ] {
+                map.stage_grounds.loaded(stage, load_stage_ground(stage, gpu));
+            }
+            frame := Frame.make(0.0, 0.0, width as f32, height as f32);
+            _ = map.snap_layout(frame, safe);
+            if duel {
+                progress_show(*map, *session, .shrine, false, frame, safe, .{}, 0.0, false);
+                map.progress = null;
+                map.focus_level(LEVEL_COUNT, frame, false, safe, .{}, *session);
+                _ = map.start_unlocked_playback(LEVEL_COUNT, *session, MAP_PLAYBACK_STEP16_S, 0.75, 0.0);
+            } else {
+                map.focus_level(LEVEL_COUNT, frame, false, safe, .{}, *session);
+                progress_show(*map, *session, .home, true, frame, safe, .{}, 0.0, false);
+            }
+            dt : f32 = 1.0 / 30.0;
+            last := if duel then ((map.playback.end_clock + 2.25) / dt) as i64 else 1245;
+            for i in 1..(last + 1) {
+                t := i as f32 * dt;
+                if !duel and i > 620 and i <= 800 { map.on_wheel(Point{ x = 0.0, y = -14.0 }, frame, safe, .{}, *session); }
+                map.tick(dt, frame, t, safe, .{}, false, *session);
+                _ = map.tick_swift(dt, frame, t, safe, .{}, false, *session, null, false);
+                _ = map.tick_shrine_choir(dt, frame, t, safe, .{}, false, *session);
+                if duel {
+                    if i != last and i != 87 continue;
+                } else if i != 250 and i != 480 and i != 600 and i != 644 and i != last continue;
+                tree := RenderTree.init();
+                defer tree.deinit();
+                rc := RenderContext.init(*tree);
+                view := build_menu(*session, *map, *assets, safe, frame, t, false,
+                    null, null, .{}, null, 0.0, 0.0, false, *swift, mesh);
+                view.layout(frame);
+                view.render(*rc, frame);
+                if duel { try check_sky_projection(*map, frame, *tree); }
+                surface.render(*tree);
+                path := if duel and i == 87 then "../goldens/duel_pullback.png"
+                    else if duel then "../goldens/duel_arrival.png"
+                    else if i == 250 then "../goldens/guardian_reunion.png"
+                    else if i == 480 then "../goldens/guardian_flight.png"
+                    else if i == 600 then "../goldens/guardian_home.png"
+                    else if i == 644 then "../goldens/guardian_pan.png" else "../goldens/guardian_rest.png";
+                try test.expectGoldenPng(surface.readRgba(arena), width as i64, height as i64, path, 2);
+            }
+        }
+    }
+}
+
+@test("the Duo rail clears the cover cluster and the horizontal fold") {
+    for name in .[ "duo_cover", "duo_inner_portrait", "duo_inner_landscape" ] {
+        d := parse_display_override(name) ?? return test.fail("Missing display");
+        rail := ProgressRail.make(Frame.make(0.0, 0.0, d.width, d.height), d.safe, d.fold);
+        try test.expect(rail.pitch >= 44.0);
+        left := d.fold.orientation == .vertical;
+        tip_x := if left then d.width - 96.0 else 34.0 as f32;
+        peel := Peel{ fraction = 1.0, pointer = 1, travel = 1.0, from_left = left, tip = .{ x = tip_x, y = 304.0 } };
+        frame := Frame.make(0.0, 0.0, d.width, d.height);
+        sheet := peel.sheet(frame, d.safe, d.fold) ?? return test.fail("Missing glass");
+        try test.expect(sheet.readable() and sheet.link().maxX() <= d.width - d.safe.right);
+        if d.fold.orientation == .vertical { try test.expect(sheet.link().origin.x > d.fold.pos + d.fold.band_half); }
+        tip := sheet.project(0.0, 0.0);
+        try test.expect(tip.x > 4.0 and tip.x < d.width - 4.0 and tip.y > 55.0);
+        if d.fold.orientation == .horizontal { try test.expect(sheet.link().maxY() < d.fold.pos - d.fold.band_half); }
+        try test.expect(!sheet.roll_off(frame, 0.0).readable());
+        try test.expect(sheet.roll_off(frame, 1.0).height(0.0) > d.height);
+        if cl := d.fold.cover_cluster { try test.expect(rail.top.y - rail.pitch * 0.5 > cl.maxY()); }
+        if d.fold.orientation == .horizontal { try test.expect(rail.top.y - rail.pitch * 0.5 > d.fold.pos + d.fold.band_half); }
+        for i in 0..5 {
+            pt := rail.center(i as RailButton);
+            try test.expect(rail.hit(pt) == i as RailButton);
+            try test.expect(pt.y + 22.0 < d.height - d.safe.bottom);
+        }
+    }
+}
+
+@test("a click on a tilted display maps back to the same point in game space") {
+    for i in 0..PHONE_NAMES.len {
+        device := Device{ model = i as PhoneModel, angle = 124.0, elevation = -24.0 };
+        for o in PHONE_ORIENTS {
+            device.orient(o);
+            d := device.display();
+            pr := PhoneProjection.make(*device, d, Frame.make(0.0, 0.0, 720.0, 800.0));
+            for j in 0..pr.count {
+                pl := pr.planes[j];
+                at := Point{ x = pl.bounds.midX(), y = pl.bounds.midY() };
+                pt := pr.pick(pr.project(pl, at)) ?? return test.fail("Missed the display");
+                try test.expect(pt.distance(at) < 0.002);
+            }
+        }
+    }
+}
+
+@test("the editor pulls back from the game, folds the Duo and settles once on the MacBook") {
+    stage := Frame.make(0.0, 0.0, 1180.0, 800.0);
+    d := Device{ model = .macbook };
+    change := DeviceTransition{};
+    launch := EditorLaunch{ phase = .game };
+    launch.advance(*d, *change, 0.99, false);
+    try test.expect(launch.phase == .game and launch.controls() == 0.0);
+    order := .[ LaunchPhase.pullback, LaunchPhase.desktop, LaunchPhase.tablet, LaunchPhase.landscape,
+        LaunchPhase.portrait, LaunchPhase.closing, LaunchPhase.closed, LaunchPhase.returning,
+        LaunchPhase.controls, LaunchPhase.ready ];
+    index := 0;
+    corner := Point{};
+    dt := 1.0 as f32 / 60.0;
+    for i in 0..600 {
+        previous := launch.phase;
+        angle := d.angle;
+        d.tick(dt);
+        launch.advance(*d, *change, dt, false);
+        shown := change.advance(*d, dt, false);
+        spec := launch.display(*shown, stage, *change);
+        pr := PhoneProjection.make(*shown, spec, stage);
+        launch.frame(*pr, stage);
+        if launch.phase != previous {
+            try test.expect(index < order.len and launch.phase == order[index]);
+            index += 1;
+        }
+        if change.moving() continue;
+        match launch.phase {
+            case .desktop: try test.expect(shown.model == .macbook);
+            case .tablet: try test.expect(shown.model == .ipad and spec.width > spec.height);
+            case .landscape: try test.expect(shown.model == .duo and shown.angle == 180.0 and spec.width > spec.height);
+            case .portrait: try test.expect(shown.model == .duo and shown.angle == 180.0 and spec.width < spec.height);
+            case .closing: try test.expect(shown.angle <= angle);
+            case .closed: {
+                try test.expect(shown.angle == 0.0 and pr.cover != null);
+                corner = pr.project(pr.cover?!, .{});
+            }
+            case .returning: {
+                if previous == .closed {
+                    try test.expect(change.swap and corner.distance(pr.project(pr.planes[0], .{})) < 0.2);
+                }
+                if deck := pr.keyboard {
+                    end := Point{ x = deck.bounds.maxX(), y = deck.bounds.maxY() };
+                    try test.expect(stage.contains(pr.project(deck, end, -MAC_BASE)));
+                }
+            }
+            else: {}
+        }
+    }
+    try test.expect(index == order.len and !launch.running() and launch.controls() == 1.0 and d.model == .macbook);
+}
+
+@test("a turn keeps one live scene under the same point on the glass") {
+    stage := Frame.make(0.0, 0.0, 720.0, 800.0);
+    d := Device{};
+    change := DeviceTransition{};
+    _ = change.advance(*d, 0.0, false);
+    d.orient(.landscape_top_left);
+    first := change.advance(*d, 0.14499, false);
+    before := PhoneProjection.make(*first, first.display(), stage);
+    corner := before.project(before.planes[0], .{ x = 70.0, y = 110.0 });
+    held := try test.expectNonNull(before.pick(corner));
+    next := change.advance(*d, 0.00002, false);
+    after := PhoneProjection.make(*next, next.display(), stage);
+    try test.expect(!change.swap and change.outgoing == 0.0);
+    try test.expect(held.distance(try test.expectNonNull(after.pick(corner))) < 0.5);
+    mid := change.advance(*d, 0.07499, false);
+    top := mid.pose().rotate(.{ y = 1.0 });
+    try test.expect(top.x < -0.7 and top.y > 0.7);
+    pr := PhoneProjection.make(*mid, mid.display(), stage);
+    center := Point{ x = pr.screen.midX(), y = pr.screen.midY() };
+    hit := try test.expectNonNull(pr.pick(pr.project(pr.planes[0], center.add(.{ x = 100.0 }))));
+    delta := hit.sub(.{ x = pr.layout.midX(), y = pr.layout.midY() });
+    try test.expect(delta.x > 10.0 and delta.y > 10.0);
+    try test.expectApproxEqual(delta.distance(.{}), 100.0 as f32, 0.01 as f32);
+    done := change.advance(*d, 0.23, false);
+    try test.expect(!change.moving() and done.attitude == d.attitude);
+}
+
+@test("a half turn keeps the closed Duo cover filled and the globes on its rim") {
+    d := Device{ model = .duo, angle = 0.0 };
+    stage := Frame.make(0.0, 0.0, 780.0, 640.0);
+    change := DeviceTransition{};
+    _ = change.advance(*d, 0.0, false);
+    d.orient(.portrait_upside_down);
+    middle := change.advance(*d, 0.2575, false);
+    pr := PhoneProjection.make(*middle, middle.display(), stage);
+    try test.expect(pr.cover != null and pr.layout.size.width < pr.layout.size.height);
+    pins := try test.expectNonNull(editor_rim_mounts(*middle, *pr));
+    to_glass := try test.expectNonNull(pr.to_scene.inverse());
+    for pin in pins {
+        p := to_glass.apply(pin);
+        r := pr.radius;
+        inside := Point{ x = math.clamp(p.x, r, pr.screen.maxX() - r), y = math.clamp(p.y, r, pr.screen.maxY() - r) };
+        try test.expectApproxEqual(p.distance(inside), r, 0.01 as f32);
+    }
+    late := change.advance(*d, 0.09, false);
+    last := PhoneProjection.make(*late, late.display(), stage);
+    try test.expect(last.texture_size == pr.texture_size and last.layout != pr.layout);
+    for x in .[ 0.0 as f32, last.screen.maxX() ] {
+        for y in .[ 0.0 as f32, last.screen.maxY() ] {
+            try test.expect(last.layout.expand(0.01).contains(last.to_scene.apply(.{ x = x, y = y })));
+        }
+    }
+}
+
+@test("a closed Duo opens before it changes shape and the Fold returns to the selected angle") {
+    d := Device{ model = .duo, angle = 0.0 };
+    change := DeviceTransition{};
+    _ = change.advance(*d, 0.0, false);
+    d.select_model(.fold);
+    opening := change.advance(*d, 0.12, false);
+    try test.expect(opening.model == .duo and opening.angle > 0.0 and opening.angle < 180.0);
+    flat := change.advance(*d, 0.34, false);
+    try test.expect(flat.model == .fold and flat.angle == 180.0 and !flat.display().fold.is_cover);
+    closing := change.advance(*d, 0.42, false);
+    try test.expect(closing.angle < 180.0 and closing.angle > 0.0 and d.angle == 0.0);
+    closed := change.advance(*d, 0.13, false);
+    try test.expect(closed.display().fold.is_cover and !change.moving());
+}
+
+@test("the MacBook grows from the phone and picking follows the changing glass") {
+    d := Device{};
+    change := DeviceTransition{};
+    _ = change.advance(*d, 0.0, false);
+    d.select_model(.macbook);
+    mid := change.advance(*d, 0.30, false);
+    pr := PhoneProjection.make(*mid, mid.display(), Frame.make(0.0, 0.0, 900.0, 800.0));
+    try test.expect(pr.body.size.width > 402.0 and pr.body.size.width < MAC_WIDTH);
+    try test.expect(pr.deck_amount > 0.0 and pr.deck_amount < 1.0);
+    deck := try test.expectNonNull(pr.keyboard);
+    lid := pr.planes[0];
+    try test.expectEqual(lid.world(lid.pivot, 0.0), deck.world(deck.pivot, 0.0));
+    hit := try test.expectNonNull(pr.pick(pr.project(lid, .{ x = pr.body.midX(), y = pr.body.midY() })));
+    try test.expect(hit.distance(.{ x = MAC_WIDTH * 0.5, y = MAC_HEIGHT * 0.5 }) < 0.01);
+    d.select_model(.se);
+    _ = change.advance(*d, 0.02, false);
+    d.select_model(.ipad);
+    for i in 0..60 { _ = change.advance(*d, 0.02, false); }
+    try test.expect(!change.moving() and change.source?!.model == .ipad);
+    d.orient(.landscape_top_right);
+    _ = change.advance(*d, 0.13, false);
+    settled := change.advance(*d, 0.01, true);
+    try test.expect(!change.moving() and change.outgoing == 0.0 and settled.attitude == d.attitude);
+}
+
+@test("a trackpad pinch holds the picked map point and stops when the pointer leaves the glass") {
+    d := Device{ elevation = 65.0 };
+    spec := d.display();
+    pr := PhoneProjection.make(*d, spec, Frame.make(0.0, 0.0, 680.0, 800.0));
+    frame := pr.screen;
+    e := Editor{ active = true, level_index = 4 };
+    defer e.deinit();
+    scene := MapState{ clamp_to_unlocked_stages = false };
+    defer scene.deinit();
+    sess := Session{ preview = true };
+    editor_focus(*e, *scene, frame, spec.safe, *sess);
+    scene.tick(1.0 / 60.0, frame, 1.0, spec.safe, .{}, false, *sess);
+    scene.pan.x = 0.0;
+    cursor := pr.project(pr.planes[0], .{ x = frame.midX() + 16.0, y = frame.midY() - 90.0 });
+    pos := try test.expectNonNull(pr.pick(cursor));
+    before := scene.metrics_for(scene.cached_layout, frame);
+    cam := scene.camera_for(frame, *before);
+    anchor := map_flat_norm(cam.unproject(pos), before, frame, scene.scroll_y);
+    editor_pinch(*e, *scene, .{ phase = .began }, pos, frame, spec.safe, .{}, *sess);
+    for scale in .[ 1.2 as f32, 1.3, 0.9 ] {
+        editor_pinch(*e, *scene, .{ phase = .changed, scale = scale }, pos, frame, spec.safe, .{}, *sess);
+        try test.expectApproxEqual(scene.user_zoom, scale, 0.0001 as f32);
+        after := scene.metrics_for(scene.cached_layout, frame);
+        lens := scene.camera_for(frame, *after);
+        try test.expect(map_flat_norm(lens.unproject(pos), after, frame, scene.scroll_y).distance(anchor) < 0.0001);
+    }
+    editor_pinch(*e, *scene, .{ phase = .changed }, null, frame, spec.safe, .{}, *sess);
+    editor_pinch(*e, *scene, .{ phase = .changed, scale = 1.2 }, pos, frame, spec.safe, .{}, *sess);
+    try test.expectApproxEqual(scene.user_zoom, 0.9 as f32, 0.0001 as f32);
+    try test.expect(!scene.pinch_active and e.pinch_scale == null);
+}
+
+@test("a two-finger scroll to the right moves the preview map left and keeps its vertical direction") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(24 * 1024 * 1024);
+        defer arena.deinit();
+        ident := Identity.init(arena);
+        push .{ allocator = arena, fluentUi = *ident } {
+            host := context.allocator.make(MetalOffscreen{});
+            if !host.open(320, 480) { try test.skip("No Metal device"); }
+            surface := host as PixelSurface;
+            defer surface.close();
+            setGlobalFont(*host.font);
+            try test.expect(host.font.addFace(FONT_HUD_PATH, FONT_HUD_FAMILY, WEIGHT_SEMIBOLD));
+            gpu := host.gpu as GPU;
+            assets := BoardAssets{};
+            assets.load(gpu);
+            defer assets.deinit(gpu);
+            d := Device{ elevation = 65.0 };
+            spec := d.display();
+            pr := PhoneProjection.make(*d, spec, Frame.make(0.0, 0.0, 320.0, 480.0));
+            scene := MapState{ clamp_to_unlocked_stages = false };
+            defer scene.deinit(gpu);
+            scene.stage_grounds.loaded(0, load_stage_ground(0, gpu));
+            sess := Session{ preview = true };
+            e := Editor{ active = true, level_index = 1 };
+            defer e.deinit();
+            editor_focus(*e, *scene, pr.screen, spec.safe, *sess);
+            scene.tick(1.0 / 60.0, pr.screen, 1.0, spec.safe, .{}, false, *sess);
+            start := scene.scroll();
+            scene.on_wheel(editor_wheel_pan(.{ x = 2.0, y = 0.5 }), pr.screen, spec.safe, .{}, *sess);
+            texture := PhoneTexture{};
+            defer texture.release(gpu);
+            rt := texture.begin(gpu, pr.screen.size) ?? return test.fail("Missing display texture");
+            glass := RenderContext.init(*texture.tree);
+            menu := build_menu(*sess, *scene, *assets, spec.safe, pr.screen, 1.0, false);
+            menu.layout(pr.screen);
+            menu.render(*glass, pr.screen);
+            try test.expect(host.renderer.renderToTarget(rt, spec.width, spec.height, 2.0, *texture.tree));
+            tree := RenderTree.init();
+            defer tree.deinit();
+            rc := RenderContext.init(*tree);
+            draw_phone(*rc, *d, .{ projection = *pr, texture = rt,
+                mounts = .[ scene.globes.globes[0].anchor, scene.globes.globes[1].anchor ] }, null);
+            surface.render(*tree);
+            try test.expectGoldenPng(surface.readRgba(arena), surface.width(), surface.height(), "../goldens/editor_pan.png");
+            try test.expect(scene.pan.x > start.x and scene.scroll_y < start.y);
+            scene.on_wheel(editor_wheel_pan(.{ x = -2.0, y = -0.5 }), pr.screen, spec.safe, .{}, *sess);
+            try test.expect(scene.scroll().distance(start) < 0.001);
+        }
+    }
+}
+
+@test("the peeled Duo cover keeps the level markers and progress rail on the river") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(24 * 1024 * 1024);
+        defer arena.deinit();
+        ident := Identity.init(arena);
+        push .{ allocator = arena, fluentUi = *ident } {
+            spec := parse_display_override("duo_cover") ?? return test.fail("Missing Duo cover");
+            frame := Frame.make(0.0, 0.0, spec.width, spec.height);
+            host := context.allocator.make(MetalOffscreen{});
+            if !host.open(spec.width as i32, spec.height as i32) { try test.skip("No Metal device"); }
+            surface := host as PixelSurface;
+            defer surface.close();
+            setGlobalFont(*host.font);
+            defer setGlobalFont(null);
+            try test.expect(host.font.addFace(FONT_HUD_PATH, FONT_HUD_FAMILY, WEIGHT_SEMIBOLD));
+            try test.expect(host.font.addFace(FONT_DISPLAY_PATH, FONT_DISPLAY_FAMILY, WEIGHT_BOLD));
+            gpu := host.gpu as GPU;
+            assets := BoardAssets{};
+            assets.load(gpu);
+            defer assets.deinit(gpu);
+            edit := ProgressEditor{};
+            scene := MapState{ progress = *edit, show_mounts = true, clamp_to_unlocked_stages = false };
+            defer scene.deinit(gpu);
+            scene.stage_grounds.loaded(0, load_stage_ground(0, gpu));
+            sess := Session{ preview = true };
+            stop := progress_level(5);
+            progress_select(stop, *sess);
+            e := Editor{ active = true, level_index = 4 };
+            defer e.deinit();
+            editor_focus(*e, *scene, frame, spec.safe, *sess, spec.fold);
+            tree := RenderTree.init();
+            defer tree.deinit();
+            rc := RenderContext.init(*tree);
+            view := build_menu(*sess, *scene, *assets, spec.safe, frame, 1.0, false, null, null, spec.fold);
+            view.layout(frame);
+            view.render(*rc, frame);
+            rail := ProgressView{ progress = *edit, stop = stop, rail = ProgressRail.make(frame, spec.safe, spec.fold),
+                zone = level(sess.level).zone, chrome_tex = assets.chrome_tex };
+            rail.render(*rc, frame);
+            surface.render(*tree);
+            try test.expectGoldenPng(surface.readRgba(arena), surface.width(), surface.height(), "../goldens/duo_editor.png", 2);
+            test_peel := Peel{ corner = .{ radius = spec.fold.corner_r_outer, continuous = true } };
+            sim := GlobeSim{};
+            defer sim.deinit();
+            layout := solve_map_layout(spec.width, spec.height, spec.safe, spec.fold);
+            sim.configure_map_hud(layout.globe_right_x, layout.globe_diam, layout.globe_k, frame, true,
+                layout.globe_on_left, layout.globe_left_x, layout.globe_wall_insets, true, layout.globe_behind_glass);
+            start := globe_screen_pos(*sim, *sim.globes[GLOBE_SFX]);
+            try test.expect(sim.on_pointer_down(41, start, 0.0, frame));
+            _ = sim.on_pointer_move(41, .{ x = 22.0, y = start.y }, 0.3);
+            test_peel.update(*sim, frame.size.height);
+            _ = sim.on_pointer_move(41, .{ x = 24.0, y = start.y + 42.0 }, 0.4);
+            test_peel.update(*sim, frame.size.height);
+            finger := Point{ x = 22.0, y = 495.0 };
+            _ = sim.on_pointer_move(41, finger, 0.6);
+            test_peel.update(*sim, frame.size.height);
+            glass := CoverGlass{};
+            defer glass.release(gpu);
+            for i in 0..36 {
+                _ = sim.step(0.016, frame, .{}, false);
+                test_peel.advance(*sim, 0.016, false);
+                if i != 8 continue;
+                opening := test_peel.sheet(frame, spec.safe, spec.fold) ?? return test.fail("Missing lift");
+                tree.clear();
+                scene.editor_sheet = opening;
+                scene.progress = null;
+                view.render(*rc, frame);
+                draw_globes_overlay(*rc, *sim, frame, true, true, 1.0);
+                mask := ProgressView{ progress = null, stop = stop, rail = rail.rail,
+                    sheet = opening, zone = rail.zone, chrome_tex = assets.chrome_tex };
+                mask.render(*rc, frame);
+                try test.expect(gpu.beginFrame(ClearColor.black()));
+                try test.expect(glass.render(*host.renderer, *tree, frame.size, 1.0, opening, false, ClearColor.black(), assets.swipelab_tex, false));
+                gpu.endFrame(0.0);
+                try test.expectGoldenPng(surface.readRgba(arena), surface.width(), surface.height(), "../goldens/duo_glass_lift.png", 2);
+            }
+            sheet := test_peel.sheet(frame, spec.safe, spec.fold) ?? return test.fail("Missing glass");
+            inset := sheet.corner.radius * (1.0 - math.sqrt(0.5 as f32));
+            visible := globe_for_render(*sim, GLOBE_SFX);
+            try test.expect(sheet.project(inset, inset).distance(globe_screen_pos(*sim, *visible)) < 0.1);
+            tree.clear();
+            scene.editor_sheet = sheet;
+            scene.progress = null;
+            view.render(*rc, frame);
+            draw_globes_overlay(*rc, *sim, frame, true, true, 1.0);
+            held := ProgressView{ progress = null, stop = stop, rail = rail.rail,
+                sheet = sheet, zone = rail.zone, chrome_tex = assets.chrome_tex };
+            held.render(*rc, frame);
+            try test.expect(gpu.beginFrame(ClearColor.black()));
+            try test.expect(glass.render(*host.renderer, *tree, frame.size, 1.0, sheet, false, ClearColor.black(), assets.swipelab_tex, false));
+            gpu.endFrame(0.0);
+            cover := surface.readRgba(arena);
+            // The lower edge crosses a stretch of dark water, clear of the lettering.
+            glints := 0;
+            for v in 66..114 {
+                rim := sheet.project(0.0, v as f32);
+                for i in 0..4 {
+                    y := math.floor(rim.y) as i32 - i;
+                    at := (y * surface.width() + rim.x as i32) * 4;
+                    if cover[at + 1] > 170 { glints += 1; }
+                    try test.expect(cover[at + 1] < 225);
+                }
+            }
+            try test.expect(glints >= 16 and glints <= 60);
+            warm := 0;
+            cool := 0;
+            for x in 0..80 {
+                pos := sheet.mark(x as f32 - 51.0);
+                for i in 0..18 {
+                    at := ((pos.y as i32 + i - 9) * surface.width() + pos.x as i32) * 4;
+                    split := cover[at] as i32 - cover[at + 2] as i32;
+                    if split > 22 { warm += 1; }
+                    if split < -60 { cool += 1; }
+                }
+            }
+            try test.expect(warm > 12 and cool > 12);
+            try test.expectGoldenPng(cover, surface.width(), surface.height(), "../goldens/duo_film.png", 2);
+            scene.progress = *edit;
+            scene.editor_sheet = null;
+            scene.show_mounts = false;
+            edit.art = true;
+            art := ArtLayout.make(frame, spec.safe, rail.rail);
+            plus := editor_part(art.bar, 0, 5);
+            _ = art_press(*e, *scene, frame, art, .{ x = plus.midX(), y = plus.midY() });
+            try test.expect(e.placing and e.map_stage() == 0);
+            right := editor_part(art.tray(), 7, 8);
+            _ = art_press(*e, *scene, frame, art, .{ x = right.midX(), y = right.midY() });
+            try test.expectEqual(e.art_start(), 90);
+            _ = art_press(*e, *scene, frame, art, .{ x = right.midX(), y = right.midY() });
+            rock := editor_part(art.tray(), 6, 8);
+            _ = art_press(*e, *scene, frame, art, .{ x = rock.midX(), y = rock.midY() });
+            try test.expectEqual(e.prop, 101);
+            tree.clear();
+            view.render(*rc, frame);
+            rail.art = ArtView{ editor = *e, layout = art, assets = *assets, ground = scene.stage_grounds.ground[0], target = null };
+            rail.render(*rc, frame);
+            surface.render(*tree);
+            try test.expectGoldenPng(surface.readRgba(arena), surface.width(), surface.height(), "../goldens/duo_art.png", 2);
+            game_design = .{};
+            defer { game_design.deinit(); game_design = .{}; sync_design(); }
+            pt := Point{ x = frame.midX() + 52.0, y = frame.midY() + 188.0 };
+            editor_pick(*e, *scene, frame, .{}, 1.0, false, pt, 5);
+            try test.expect(!e.placing and e.prop == MAP_CUTOUT_COUNT);
+            inc := EditorLayout.grid_slot(art.size, 0, 1, 3);
+            _ = art_press(*e, *scene, frame, art, .{ x = inc.midX(), y = inc.midY() });
+            try test.expectEqual(e.value(.prop_size), 105);
+            tree.clear();
+            view.render(*rc, frame);
+            rail.art = ArtView{ editor = *e, layout = art, assets = *assets, ground = scene.stage_grounds.ground[0],
+                target = editor_selection(*e, *scene, frame, .{}, 1.0, false) };
+            rail.render(*rc, frame);
+            surface.render(*tree);
+            try test.expectGoldenPng(surface.readRgba(arena), surface.width(), surface.height(), "../goldens/duo_resize.png", 2);
+            e.discard();
+        }
+    }
+}
+
+@test("Art keeps each thumbnail under the pointer and on the selected stage") {
+    e := Editor{};
+    defer e.deinit();
+    e.select(.scenery);
+    lay := EditorLayout.make(Frame.make(0.0, 0.0, 800.0, 600.0), .{}, *e);
+    box := lay.choices ?? return test.fail("Missing art thumbnails");
+    try test.expect(box.origin.y >= lay.line(lay.rows + 1).maxY() and box.maxY() <= lay.line(lay.rows + 2).origin.y);
+    for i in 0..MAP_CUTOUT_COUNT {
+        e.prop = i;
+        first := e.art_start();
+        try test.expect(first <= i and i < first + 6);
+        stage := e.map_stage();
+        for j in 0..6 {
+            slot := EditorLayout.grid_slot(box, j, 6, 1);
+            _ = editor_press(*e, lay, .{ x = slot.midX(), y = slot.midY() }, 1);
+            try test.expectEqual(e.prop, first + j);
+            try test.expectEqual(e.map_stage(), stage);
+            try test.expectEqual(e.art_start(), first);
+        }
+    }
+}
+
+@test("the small board targets one cell and the piece tray supports undo") {
+    e := Editor{};
+    defer e.deinit();
+    defer e.discard();
+    e.select(.cells);
+    lay := EditorLayout.make(Frame.make(0.0, 0.0, 800.0, 600.0), .{}, *e);
+    box := lay.choices ?? return test.fail("Missing opening pieces");
+    for i in 0..BOARD_CELLS {
+        cell := EditorLayout.grid_slot(lay.cell_grid(), i, BOARD_COLS, BOARD_ROWS);
+        _ = editor_press(*e, lay, .{ x = cell.midX(), y = cell.midY() }, 1);
+        try test.expectEqual(e.cell, i);
+    }
+    cell := EditorLayout.grid_slot(lay.cell_grid(), Board.idx(4, 3), BOARD_COLS, BOARD_ROWS);
+    _ = editor_press(*e, lay, .{ x = cell.midX(), y = cell.midY() }, 1);
+    bomb := Gem.bomb as i64 + 1;
+    slot := EditorLayout.grid_slot(box, bomb, 6, 2);
+    _ = editor_press(*e, lay, .{ x = slot.midX(), y = slot.midY() }, 1);
+    try test.expectEqual(e.value(.piece), bomb);
+    try test.expectEqual(game_design.get(.piece, Board.idx(3, 3)), 0);
+    e.history(false);
+    try test.expectEqual(e.value(.piece), 0);
+}
+
+@test("Art and Cells show the available objects and opening pieces") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(24 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            host := context.allocator.make(MetalOffscreen{});
+            if !host.open(732, 800) { try test.skip("No Metal device"); }
+            surface := host as PixelSurface;
+            defer surface.close();
+            try test.expect(host.font.addFace(FONT_HUD_PATH, FONT_HUD_FAMILY, WEIGHT_SEMIBOLD));
+            setGlobalFont(*host.font);
+            defer setGlobalFont(null);
+            gpu := host.gpu as GPU;
+            assets := BoardAssets{};
+            assets.load(gpu);
+            defer assets.deinit(gpu);
+            ground := load_stage_ground(0, gpu);
+            defer release_stage_ground(ground, gpu);
+            tree := RenderTree.init();
+            defer tree.deinit();
+            rc := RenderContext.init(*tree);
+            e := Editor{ active = true };
+            defer e.deinit();
+            for tab, i in .[ EditorTab.scenery, EditorTab.cells ], 0.. {
+                e.select(tab);
+                lay := EditorLayout.make(Frame.make(0.0, 0.0, 1180.0, 800.0), .{}, *e);
+                dx := i as f32 * 366.0 - lay.panel.origin.x;
+                lay.panel.origin.x += dx;
+                lay.controls.origin.x += dx;
+                lay.modes.origin.x += dx;
+                if box := lay.choices {
+                    box.origin.x += dx;
+                    lay.choices = box;
+                }
+                view := DesignView{ editor = *e, layout_spec = lay, assets = *assets, ground = ground, target = null };
+                view.render(*rc, lay.panel);
+            }
+            surface.render(*tree);
+            try test.expectGoldenPng(surface.readRgba(arena), 732, 800, "../goldens/editor_assets.png", 2);
+        }
+    }
+}
+
+@test("the device picker shows all seven models in the game font") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(8 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            host := context.allocator.make(MetalOffscreen{});
+            if !host.open(732, 800) { try test.skip("No Metal device"); }
+            surface := host as PixelSurface;
+            defer surface.close();
+            // The game loads its own faces without the system fonts that MetalOffscreen supplies.
+            host.font.deinit();
+            host.font.init();
+            try test.expect(host.font.addFace(FONT_HUD_PATH, FONT_HUD_FAMILY, WEIGHT_SEMIBOLD));
+            setGlobalFont(*host.font);
+            defer setGlobalFont(null);
+            tree := RenderTree.init();
+            defer tree.deinit();
+            rc := RenderContext.init(*tree);
+            e := Editor{ active = true };
+            defer e.deinit();
+            d := Device{ model = .duo };
+            lay := EditorLayout.make(Frame.make(0.0, 0.0, 1180.0, 800.0), .{}, *e);
+            pr := PhoneProjection.make(*d, d.display(), lay.stage);
+            gpu := host.gpu as GPU;
+            assets := BoardAssets{};
+            assets.load(gpu);
+            defer assets.deinit(gpu);
+            ground := load_stage_ground(0, gpu);
+            defer release_stage_ground(ground, gpu);
+            for i in 0..2 {
+                d.inspecting = i == 0;
+                panel := lay;
+                dx := i as f32 * 366.0 - lay.panel.origin.x;
+                panel.panel.origin.x += dx;
+                panel.controls.origin.x += dx;
+                panel.modes.origin.x += dx;
+                panel.stage.origin.x += dx;
+                if strip := lay.river_strip {
+                    strip.origin.x += dx;
+                    panel.river_strip = strip;
+                }
+                view := EditorView{ device = *d, editor = *e, projection = *pr, texture = null, mounts = null,
+                    layout_spec = panel, assets = *assets, ground = ground };
+                rc.pushClip(panel.panel);
+                view.render(*rc, panel.panel);
+                rc.popClip();
+            }
+            surface.render(*tree);
+            try test.expectGoldenPng(surface.readRgba(arena), surface.width(), surface.height(), "../goldens/device_picker.png");
+        }
+    }
+}
+
+@test("the panel slides without changing the simulated display or the selected tool") {
+    e := Editor{ active = true };
+    defer e.deinit();
+    e.select(.scenery);
+    e.dial = .wind;
+    e.focus = false;
+    e.rebuild = false;
+    frame := Frame.make(0.0, 0.0, 800.0, 600.0);
+    d := Device{ model = .duo, angle = 131.0 };
+    shown := EditorLayout.make(frame, .{}, *e);
+    pr := PhoneProjection.make(*d, d.display(), shown.stage);
+    e.tucked = true;
+    e.advance_panel(0.12, false);
+    middle := EditorLayout.make(frame, .{}, *e);
+    try test.expect(e.sliding() and middle.panel.origin.x == middle.stage.maxX());
+    try test.expect(middle.stage.size.width > shown.stage.size.width and middle.stage.size.width < frame.size.width);
+    e.advance_panel(0.2, false);
+    wide := EditorLayout.make(frame, .{}, *e);
+    try test.expect(!e.sliding() and wide.stage == frame);
+    full := PhoneProjection.make(*d, d.display(), wide.stage);
+    try test.expect(full.screen == pr.screen and full.scale > pr.scale);
+    e.tucked = false;
+    e.advance_panel(0.0, true);
+    try test.expectEqual(EditorLayout.make(frame, .{}, *e).stage, shown.stage);
+    try test.expect(e.dial == .wind and !e.focus and !e.rebuild);
+}
+
+@test("dragging Tilt through flat brings up the sky without moving the hinge") {
+    stage := Frame.make(0.0, 0.0, 800.0, 600.0);
+    d := Device{ model = .duo, angle = 148.0, elevation = 30.0 };
+    d.orient(.landscape_top_left);
+    d.sensors[3] = 0.6;
+    dial := StageDial.make(stage, *d, false);
+    b := dial.value ?? return test.fail("Missing tilt");
+    star := dial.star ?? return test.fail("Missing star");
+    bar := StageSlider.make(stage, *d) ?? return test.fail("Missing hinge");
+    try test.expect(star.maxX() < bar.box.origin.x);
+    start := Point{ x = b.midX(), y = b.midY() };
+    panel := DevicePanel{ box = stage, foldable = true };
+    try test.expect(dial.press(*d, start, 8));
+    panel.move(*d, start.sub(.{ y = 40.0 }), 8);
+    try test.expect(!d.night and d.elevation == 0.0);
+    panel.move(*d, start.sub(.{ y = 83.0 }), 8);
+    try test.expect(d.night and d.elevation == -32.0 and d.pitch_target == null);
+    panel.move(*d, start, 8);
+    try test.expect(!d.night and d.elevation == 30.0);
+    d.pointer = null;
+    pt := Point{ x = star.midX(), y = star.midY() };
+    try test.expect(dial.press(*d, pt, 8));
+    try test.expect(d.night and d.pitch_target == -32.0);
+    try test.expect(dial.press(*d, pt, 8));
+    try test.expect(!d.night and d.pitch_target == 90.0);
+    try test.expect(d.orientation == .landscape_top_left and d.angle == 148.0 and d.sensors[3] == 0.6);
+}
+
+@test("the board keeps Tilt and the laptop readout orbits without changing its lid") {
+    stage := Frame.make(0.0, 0.0, 492.0, 600.0);
+    d := Device{ model = .ipad };
+    panel := DevicePanel{ box = stage, foldable = false };
+    dial := StageDial.make(stage, *d, true);
+    b := dial.value ?? return test.fail("Missing iPad tilt");
+    start := Point{ x = b.midX(), y = b.midY() };
+    try test.expect(dial.star == null and dial.press(*d, start, 1));
+    panel.move(*d, start.sub(.{ y = 200.0 }), 1);
+    try test.expect(d.elevation == -45.0 and !d.night);
+    d.pointer = null;
+    wide := Frame.make(0.0, 0.0, 800.0, 600.0);
+    bar := StageSlider.make(wide, *d, true) ?? return test.fail("Missing board angle");
+    bar.slider.set(*d, -10.0);
+    try test.expect(!d.night);
+    bar = StageSlider.make(wide, *d, false) ?? return test.fail("Missing map angle");
+    bar.slider.set(*d, -12.0);
+    try test.expect(d.night);
+    d.select_model(.macbook);
+    d.mac.yaw = 166.0;
+    dial = StageDial.make(stage, *d, false);
+    try test.expect(dial.press(*d, start, 1));
+    panel.move(*d, start.add(.{ x = 40.0 }), 1);
+    try test.expect(d.mac.yaw == -164.0 and d.mac.lid == 105.0 and d.mac.pitch == 18.0);
+    d.pointer = null;
+    d.mac.display_only = true;
+    dial = StageDial.make(stage, *d, false);
+    try test.expect(dial.value == null and dial.star != null);
+}
+
+@test("the compact hinge pauses past halfway and resumes in the original direction") {
+    stage := Frame.make(0.0, 0.0, 800.0, 600.0);
+    d := Device{ model = .duo, angle = 180.0 };
+    bar := StageSlider.make(stage, *d) ?? return test.fail("Missing hinge");
+    button := Point{ x = bar.box.origin.x + 25.0, y = bar.box.midY() };
+    try test.expect(bar.press(*d, button, 1));
+    d.tick(0.75);
+    try test.expect(bar.press(*d, button, 1));
+    d.tick(0.5);
+    try test.expect(d.sweep_action() == "Resume" and d.angle == 60.0 and !d.moving());
+    panel := DevicePanel{ box = Frame.make(800.0, 0.0, 300.0, 600.0), foldable = true };
+    closing := editor_part(panel.sweep_row(), 1, 4);
+    panel.press(*d, .{ x = closing.midX(), y = closing.midY() }, 1, false);
+    d.tick(0.1);
+    try test.expect(d.angle < 60.0 and d.sweeping());
+    track := bar.slider.track;
+    try test.expect(bar.press(*d, .{ x = track.midX(), y = track.midY() }, 1));
+    try test.expectEqual(d.angle, 90.0 as f32);
+    panel.move(*d, .{ x = track.maxX(), y = 0.0 }, 1);
+    try test.expect(d.angle == 180.0 and d.sweep == null and !d.paused);
+    d.pointer = null;
+}
+
+@test("angle steps follow the device and leave a hidden laptop lid alone") {
+    stage := Frame.make(0.0, 0.0, 800.0, 600.0);
+    panel := DevicePanel{ box = Frame.make(800.0, 0.0, 300.0, 600.0), foldable = false };
+    d := Device{ model = .iphone, pitch_target = -32.0 };
+    panel.step_angle(*d, -10.0);
+    try test.expect(d.elevation == 80.0 and d.pitch_target == null);
+    d.select_model(.macbook);
+    lid := StageSlider.make(stage, *d) ?? return test.fail("Missing lid");
+    try test.expect(lid.slider.kind == .lid);
+    panel.step_angle(*d, 1.0);
+    try test.expectEqual(d.mac.lid, 106.0 as f32);
+    d.mac.display_only = true;
+    panel.step_angle(*d, -10.0);
+    try test.expectEqual(d.mac.lid, 106.0 as f32);
+    try test.expect(StageSlider.make(stage, *d) == null);
+}
+
+@test("the device picker keeps iPad rotation and motion separate from the MacBook camera") {
+    d := Device{ model = .duo, face = .cover, angle = 60.0, sweep = 180.0 };
+    panel := DevicePanel{ box = Frame.make(700.0, 60.0, 400.0, 665.0), foldable = true };
+    tablet := panel.model_button(PhoneModel.ipad as i64);
+    panel.press(*d, .{ x = tablet.midX(), y = tablet.midY() }, 1, false);
+    try test.expect(d.model == .ipad and d.sweep == null and d.face == .auto);
+    panel.foldable = d.foldable();
+    portrait := d.display();
+    try test.expect(portrait.width == 820.0 and portrait.height == 1180.0);
+    d.sensors[2] = HINGE_PI * 0.5;
+    d.tick(1.0);
+    landscape := d.display();
+    try test.expect(landscape.width == portrait.height and landscape.height == portrait.width);
+    try test.expectEqual(landscape.safe, portrait.safe);
+    pose := d.motion();
+    laptop := panel.model_button(PhoneModel.macbook as i64);
+    panel.press(*d, .{ x = laptop.midX(), y = laptop.midY() }, 1, false);
+    d.tick(1.0);
+    try test.expect(d.model == .macbook and !d.motion().active and !d.moving());
+    screen := d.display();
+    try test.expect(screen.width == 1728.0 and screen.height == 1117.0 and screen.safe.top == 37.0);
+    panel.press(*d, .{ x = tablet.midX(), y = tablet.midY() }, 1, false);
+    try test.expectEqual(d.display(), landscape);
+    try test.expectEqual(d.motion(), pose);
+}
+
+@test("the camera globe passes the back of the laptop and preserves the lid and phone pose") {
+    d := Device{ model = .macbook, mac = .{ lid = 90.0, yaw = 170.0, pitch = 20.0 } };
+    d.sensors[0] = 0.6;
+    before := d.pose();
+    panel := DevicePanel{ box = Frame.make(492.0, 48.0, 284.0, 544.0), foldable = false };
+    orb := panel.camera_orb();
+    panel.press(*d, orb.center, 1, false);
+    panel.move(*d, orb.center.add(.{ x = orb.face_radius(), y = orb.face_radius() }), 1);
+    d.pointer = null;
+    try test.expectApproxEqual(d.mac.yaw, -115.0 as f32, 0.01 as f32);
+    try test.expectEqual(d.mac.pitch, 80.0 as f32);
+    left := editor_part(panel.mac_row(7), 1, MAC_CAMERAS.len);
+    panel.press(*d, .{ x = left.midX(), y = left.midY() }, 1, false);
+    try test.expect(d.camera().conjugate().rotate(.{ z = 1.0 }).x < 0.0);
+    reset := panel.mac_camera_row(6);
+    panel.press(*d, .{ x = reset.midX(), y = reset.midY() }, 1, false);
+    try test.expect(d.mac.lid == 90.0 and d.mac.yaw == -18.0 and d.mac.pitch == 18.0);
+    try test.expect(d.pose() == before and d.sensors[0] == 0.6);
+    d.mac.display_only = true;
+    try test.expect(!orb.press(*d, orb.center, 1, .rotation));
+    try test.expect(panel.model_at(.{ x = panel.box.midX(), y = panel.slot(2.0).midY() }) == null);
+}
+
+@test("the MacBook lid pivots at the deck and only visible glass accepts clicks") {
+    d := Device{ model = .macbook };
+    stage := Frame.make(0.0, 0.0, 720.0, 800.0);
+    panel := DevicePanel{ box = Frame.make(720.0, 60.0, 400.0, 665.0), foldable = false };
+    open := PhoneProjection.make(*d, d.display(), stage);
+    deck := open.keyboard ?? return test.fail("Missing keyboard");
+    lid := open.planes[0];
+    center := Point{ x = open.screen.midX(), y = open.screen.midY() };
+    try test.expect(open.pick(open.project(lid, .{ x = center.x, y = 12.0 })) == null);
+    try test.expect(open.pick(open.project(lid, .{ x = center.x + 120.0, y = 12.0 })) != null);
+    slider := panel.track();
+    lid_y := panel.mac_row(1).midY();
+    panel.press(*d, .{ x = slider.origin.x, y = lid_y }, 1, false);
+    try test.expect(d.mac.lid == 0.0);
+    closed := PhoneProjection.make(*d, d.display(), stage);
+    try test.expectEqual(closed.keyboard, open.keyboard);
+    try test.expectEqual(closed.planes[0].world(lid.pivot, 0.0), deck.world(deck.pivot, 0.0));
+    try test.expect(closed.pick(closed.project(closed.planes[0], center)) == null);
+    panel.move(*d, .{ x = slider.maxX(), y = lid_y }, 1);
+    d.pointer = null;
+    try test.expect(d.mac.lid == 135.0);
+    mode := panel.mac_row(0);
+    panel.press(*d, .{ x = mode.midX() + 50.0, y = mode.midY() }, 1, false);
+    flat := PhoneProjection.make(*d, d.display(), stage);
+    try test.expect(flat.keyboard == null and flat.scale > open.scale);
+    try test.expect(flat.pick(flat.project(flat.planes[0], center)) != null);
+    panel.press(*d, .{ x = mode.midX() - 50.0, y = mode.midY() }, 1, false);
+    try test.expect(!d.mac.display_only and d.mac.lid == 135.0);
+}
+
+@test("hinge travel switches displays, gyro turns the screen and acceleration stays in device axes") {
+    d := Device{ model = .fold, angle = 0.0, sweep = 180.0 };
+    try test.expect(d.display().fold.is_cover);
+    d.tick(0.5);
+    try test.expect(d.hinge().status == .partially_open and d.display().fold.orientation == .vertical);
+    d.sensors[2] = HINGE_PI * 0.5;
+    d.tick(1.0);
+    d.sensors[3] = 0.5;
+    try test.expect(d.hinge().status == .fully_open and d.display().fold.orientation == .horizontal);
+    try test.expectEqual(d.orientation, ScreenOrient.landscape_top_left);
+    try test.expectApproxEqual(d.motion().g2.y, 1.0 as f32, 0.001 as f32);
+    try test.expectApproxEqual(d.motion().a_true.y, -0.5 as f32, 0.001 as f32);
+    d.night_sky(true);
+    for i in 0..120 { d.tick(1.0 / 60.0); }
+    motion := d.motion();
+    try test.expect(map_star_gaze_factor(motion.g2.y, motion.gz) > 0.9);
+    d.night_sky(false);
+    for i in 0..120 { d.tick(1.0 / 60.0); }
+    try test.expectEqual(d.reveal, 0.0 as f32);
+    try test.expectApproxEqual(d.motion().g2.y, 1.0 as f32, 0.001 as f32);
+}
+
+@test("the globe holds a heading while adjusting gravity and its rim rolls the physical device") {
+    d := Device{ automatic = false };
+    panel := DevicePanel{ box = Frame.make(492.0, 48.0, 284.0, 544.0), foldable = true };
+    orb := panel.orb();
+    panel.press(*d, orb.center, 1, false);
+    panel.move(*d, orb.center.add(.{ x = orb.face_radius() }), 1);
+    d.pointer = null;
+    d.tick(0.5);
+    try test.expectApproxEqual(d.pose().rotate(.{ z = 1.0 }).x, 1.0 as f32, 0.001 as f32);
+    d.set_axis(2, 0.5);
+    try test.expectApproxEqual(d.gravity().z, 0.5 as f32, 0.001 as f32);
+    try test.expect(d.pose().rotate(.{ z = 1.0 }).x > 0.86);
+    d.zero(.rotation);
+    d.sensors[0] = 1.0;
+    compass := AxisOrb.compass(Frame.make(0.0, 0.0, 480.0, 600.0));
+    try test.expect(compass.press(*d, compass.center.add(.{ x = compass.radius }), 2, .rotation));
+    panel.move(*d, compass.center.add(.{ y = -compass.radius }), 2);
+    try test.expect(compass.highlight(*d, null) == true and orb.highlight(*d, null) == null);
+    d.pointer = null;
+    d.tick(0.5);
+    try test.expect(d.orientation == .portrait and d.sensors[0] == 0.0);
+    try test.expectApproxEqual(d.gravity().x, -1.0 as f32, 0.001 as f32);
+    d.automatic = true;
+    d.tick(0.5);
+    try test.expectEqual(d.orientation, ScreenOrient.landscape_top_left);
+}
+
+@test("the motion globe separates XY drags, slow rim turns and zeroing each sensor") {
+    d := Device{};
+    panel := DevicePanel{ box = Frame.make(0.0, 48.0, 342.0, 744.0), foldable = true };
+    orb := panel.orb();
+    tabs := panel.motion_tabs();
+    panel.press(*d, .{ x = tabs.maxX() - 12.0, y = tabs.midY() }, 1, false);
+    panel.press(*d, orb.center, 2, false);
+    panel.move(*d, orb.center.add(.{ x = 0.5 * orb.face_radius(), y = 0.25 * orb.face_radius() }), 2);
+    d.pointer = null;
+    panel.press(*d, orb.center.add(.{ x = orb.radius }), 3, false);
+    for i in 1..21 {
+        panel.move(*d, orb.center.add(.{ x = orb.radius, y = -0.1 * i as f32 }), 3);
+    }
+    d.pointer = null;
+    try test.expect(d.sensors[3] == 1.0 and d.sensors[4] == -0.5 and d.sensors[5] > 0.03);
+    panel.press(*d, .{ x = tabs.midX(), y = tabs.midY() }, 4, false);
+    panel.press(*d, orb.center.add(.{ x = orb.radius }), 5, false);
+    panel.move(*d, orb.center.add(.{ y = -orb.radius }), 5);
+    d.pointer = null;
+    d.tick(0.5);
+    try test.expectEqual(d.orientation, ScreenOrient.landscape_top_left);
+    panel.nudge(*d, .{ x = tabs.maxX() - 10.0, y = panel.axis_row(3).midY() }, -1.0, false);
+    try test.expectApproxEqual(d.sensors[2], 1.99 as f32, 0.001 as f32);
+    zero := panel.axis_row(4);
+    panel.press(*d, .{ x = zero.midX(), y = zero.midY() }, 6, false);
+    try test.expect(d.sensors[2] == 0.0 and d.sensors[3] == 1.0);
+    d.zero(.acceleration);
+    try test.expect(d.sensors[3] == 0.0 and d.sensors[4] == 0.0 and d.sensors[5] == 0.0);
+}
+
+@test("fine scrolling takes over a fold or tilt and leaves hidden controls alone") {
+    d := Device{ model = .duo, angle = 106.3, sweep = 180.0 };
+    panel := DevicePanel{ box = Frame.make(492.0, 48.0, 284.0, 544.0), foldable = true };
+    x := panel.box.midX();
+    panel.nudge(*d, .{ x = x, y = panel.hinge_row().midY() }, -1.0, false);
+    try test.expect(d.sweep == null and d.angle == 105.0 and d.fold_blur > 0.0);
+    pull := Point{ x = x, y = panel.below_camera(3.0).midY() };
+    panel.nudge(*d, pull, 1.0, true);
+    try test.expect(!d.night);
+    panel.nudge(*d, pull, 1.0, false);
+    try test.expect(d.night and d.pull == 229.0);
+    panel.nudge(*d, .{ x = x, y = panel.below_camera(2.0).midY() }, -1.0, false);
+    try test.expect(d.pitch_target == null and d.elevation == 89.0);
+    d.select_model(.macbook);
+    panel.foldable = false;
+    d.mac.display_only = true;
+    lid := d.mac.lid;
+    row := Point{ x = x, y = panel.mac_row(1).midY() };
+    panel.nudge(*d, row, -1.0, false);
+    try test.expect(d.mac.lid == lid);
+    d.mac.display_only = false;
+    panel.nudge(*d, row, -1.0, false);
+    try test.expect(d.mac.lid == lid - 1.0);
+}
+
+@test("the gravity control tilts the phone and rotation lock holds the viewport") {
+    d := Device{ automatic = false };
+    d.set_gravity(0, -0.9);
+    d.tick(0.1);
+    try test.expectEqual(d.orientation, ScreenOrient.portrait);
+    try test.expectApproxEqual(d.motion().g2.x, -0.9 as f32, 0.001 as f32);
+    d.automatic = true;
+    d.tick(0.1);
+    try test.expectEqual(d.orientation, ScreenOrient.landscape_top_left);
+    try test.expectApproxEqual(d.gravity().length(), 1.0 as f32, 0.001 as f32);
+}
+
+@test("the cover uses its own layout and touch coordinates while the hinge moves") {
+    d := Device{ model = .duo, angle = 129.0 };
+    panel := DevicePanel{ box = Frame.make(700.0, 60.0, 400.0, 665.0), foldable = true };
+    panel.press(*d, .{ x = 1020.0, y = panel.face_row().midY() }, 1, false);
+    try test.expect(d.face == .cover and d.display().fold.is_cover);
+    try test.expectEqual(d.angle, 129.0 as f32);
+    d.sweep = 180.0;
+    d.tick(0.1);
+    view := d.display();
+    try test.expect(view.fold.cover_cluster != null and view.width == 466.0);
+    pr := PhoneProjection.make(*d, view, Frame.make(0.0, 0.0, 700.0, 800.0));
+    outside := pr.cover ?? return test.fail("Missing outer glass");
+    anchor := Point{ x = 349.0, y = 81.0 };
+    at := pr.project(outside, anchor);
+    try test.expect(at.x > pr.project(outside, .{ x = 60.0, y = anchor.y }).x);
+    hit := pr.pick(at) ?? return test.fail("Missed the outer glass");
+    try test.expect(hit.distance(anchor) < 0.002);
+    panel.press(*d, .{ x = 902.0, y = panel.face_row().midY() }, 1, false);
+    try test.expect(d.display().fold.orientation == .horizontal and d.sweep == 180.0);
+}
+
+@test("both visible displays keep their own layout as input moves to the cover") {
+    d := Device{ model = .fold, angle = 60.0 };
+    stage := Frame.make(0.0, 0.0, 720.0, 800.0);
+    inside := PhoneProjection.make(*d, d.display(), stage);
+    cover := inside.other_display(*d) ?? return test.fail("Missing cover behind the fold");
+    try test.expect(inside.cover == null and cover.fold.is_cover and cover.width == 337.0);
+    d.angle = 33.0;
+    outside := PhoneProjection.make(*d, d.display(), stage);
+    inner := outside.other_display(*d) ?? return test.fail("The exposed inner panel went dark");
+    try test.expect(outside.cover != null and inner.fold.orientation == .vertical);
+    try test.expectEqual(inside.screen.size.width, inner.width);
+    try test.expectEqual(outside.screen.size.width, cover.width);
+    d.angle = 180.0;
+    open := PhoneProjection.make(*d, d.display(), stage);
+    try test.expect(open.other_display(*d) == null);
+}
+
+@test("the second map layout shares the same location without moving the first") {
+    d := Device{ model = .duo, angle = 60.0 };
+    primary := d.display();
+    frame := Frame.make(0.0, 0.0, primary.width, primary.height);
+    projection := PhoneProjection.make(*d, primary, frame);
+    second := projection.other_display(*d) ?? return test.fail("No Duo inner display");
+    other := Frame.make(0.0, 0.0, second.width, second.height);
+    map := MapState{};
+    defer map.deinit();
+    spec := map.snap_layout(frame, primary.safe, primary.fold);
+    map.pan.x = 17.0;
+    map.scroll_y = 840.0;
+    before := map.metrics_for(spec, frame);
+    center := map_flat_norm(.{ x = frame.midX(), y = frame.midY() }, before, frame, map.scroll_y);
+    map.draw_path.moveTo(12.0, 29.0);
+    map.depth.push(0.5, .shrine);
+    map.globes.draw_paths[0].moveTo(3.0, 5.0);
+    mirror := editor_other_map(*map, frame, other, second.safe, second.fold);
+    defer context.allocator.free(mirror);
+    try test.expect(mirror.draw_path.points.len == 0 and mirror.depth.items.len == 0);
+    try test.expectEqual(mirror.globes.draw_paths[0].points.len, 0);
+    after := mirror.metrics_for(mirror.cached_layout, other);
+    location := map_flat_norm(.{ x = other.midX(), y = other.midY() }, after, other, mirror.scroll_y);
+    try test.expect(location.distance(center) < 0.0001);
+    try test.expectEqual(map.last_frame, frame);
+    try test.expectEqual(map.scroll_y, 840.0 as f32);
+    try test.expectEqual(mirror.last_frame, other);
+}
+
+@test("opening the Duo from the landscape cover swings the globes in depth") {
+    d := Device{ model = .duo, angle = 33.0 };
+    spec := d.display();
+    frame := Frame.make(0.0, 0.0, spec.width, spec.height);
+    map := MapState{};
+    defer map.deinit();
+    _ = map.snap_layout(frame, spec.safe, spec.fold);
+    hinge := HingeState{ status = .partially_open, theta = d.hinge().angle, alpha = 8.0 };
+    map.globes.step_hinge(1.0 / 60.0, *hinge, 0.0, -1.0, -1.0, false, spec.fold.hinge_axis(frame.size));
+    g := map.globes.globes[GLOBE_MUSIC];
+    try test.expectEqual(g.vel.x, 0.0 as f32);
+    try test.expect(g.vz != 0.0);
+}
+
+inline if @host.os == .macos {
+    private render_duo_map :: (host: *MetalOffscreen, targets: *PhoneTargets, d: *Device, pr: *PhoneProjection,
+        map: *MapState, sess: *Session, assets: *BoardAssets) -> (PhoneImage, !test.TestError) {
+        texture := targets.surface(pr);
+        rt := try test.expectNonNull(texture.begin(host.gpu as GPU, pr.texture_size));
+        glass := RenderContext.init(*texture.tree);
+        map.globes.rim_mounts = editor_rim_mounts(d, pr);
+        view := build_menu(sess, map, assets, pr.safe, pr.layout, 1.0, false, null, null, pr.fold);
+        view.layout(pr.layout);
+        view.render(*glass, pr.layout);
+        try test.expect(targets.render(*host.renderer, d, pr, false, .{}));
+        PhoneImage{ projection = pr, texture = rt }
+    }
+}
+
+private StagePreview :: enum { sky; wide; laptop; inset; morph; turn; design; pullback; }
+
+private editor_stage_snapshot :: (preview: StagePreview, path: string) -> !test.TestError {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(24 * 1024 * 1024);
+        defer arena.deinit();
+        ident := Identity.init(arena);
+        push .{ allocator = arena, fluentUi = *ident } {
+            host := context.allocator.make(MetalOffscreen{});
+            if !host.open(800, 600) { try test.skip("No Metal device"); }
+            surface := host as PixelSurface;
+            defer surface.close();
+            setGlobalFont(*host.font);
+            defer setGlobalFont(null);
+            try test.expect(host.font.addFace(FONT_HUD_PATH, FONT_HUD_FAMILY, WEIGHT_SEMIBOLD));
+            gpu := host.gpu as GPU;
+            assets := BoardAssets{};
+            assets.load(gpu);
+            defer assets.deinit(gpu);
+            scene := MapState{ clamp_to_unlocked_stages = false };
+            defer scene.deinit(gpu);
+            stage := if preview == .sky then STARS_STAGE else if preview == .design then 1 as i64 else 0 as i64;
+            scene.stage_grounds.loaded(stage, load_stage_ground(stage, gpu));
+            sess := Session{ preview = true };
+            for i in 0..LEVEL_COUNT { sess.save.stars[i] = 3; }
+            e := Editor{ active = true, tucked = preview == .wide or preview == .morph or preview == .turn or preview == .pullback };
+            if preview == .design { e.level_index = stage_first_stone(stage) - 1; }
+            e.advance_panel(0.0, true);
+            defer e.deinit();
+            frame := Frame.make(0.0, 0.0, 800.0, 600.0);
+            lay := EditorLayout.make(frame, .{}, *e);
+            d := Device{ model = .duo, angle = 146.0 };
+            targets := PhoneTargets{};
+            defer targets.release(gpu);
+            launch := EditorLaunch{};
+            if preview == .pullback {
+                d.select_model(.macbook);
+                launch = .{ phase = .pullback, elapsed = 0.60 };
+            } else if preview == .morph or preview == .turn {
+                if preview == .morph { d.select_model(.iphone); }
+                start := d.display();
+                initial := PhoneProjection.make(*d, start, lay.stage);
+                editor_focus(*e, *scene, initial.layout, start.safe, *sess, start.fold);
+                scene.globes.reset(initial.layout);
+                _ = try render_duo_map(host, *targets, *d, *initial, *scene, *sess, *assets);
+                change := DeviceTransition{};
+                _ = change.advance(*d, 0.0, false);
+                if preview == .morph { d.select_model(.macbook); }
+                else { d.orient(.landscape_top_left); }
+                d = change.advance(*d, if preview == .morph then 0.309 else 0.171, false);
+                targets.inner.transition(gpu, *change);
+                try test.expect((targets.inner.fade != null) == (preview == .morph));
+            } else if preview == .design {
+                d.select_model(.iphone);
+                d.inspecting = false;
+            } else if preview == .wide {
+                d.orient(.landscape_top_left);
+            } else if preview == .sky {
+                panel := DevicePanel{ box = lay.controls, foldable = true };
+                e.hover = .{ x = panel.hinge_row().midX(), y = panel.hinge_row().midY() };
+                d.night = true;
+                d.elevation = -32.0;
+                d.reveal = 1.0;
+            } else {
+                d.select_model(.macbook);
+                d.mac.display_only = preview == .inset;
+                if preview == .laptop {
+                    panel := DevicePanel{ box = lay.controls, foldable = false };
+                    icon := panel.model_button(PhoneModel.ipad as i64);
+                    e.hover = .{ x = icon.midX(), y = icon.midY() };
+                }
+            }
+            change := DeviceTransition{};
+            display := launch.display(*d, lay.stage, *change);
+            pr := PhoneProjection.make(*d, display, lay.stage);
+            launch.frame(*pr, lay.stage);
+            editor_focus(*e, *scene, pr.layout, pr.safe, *sess, pr.fold);
+            scene.pan.x = 0.0;
+            map_start : ?Point = null;
+            if preview == .wide {
+                dt := 1.0 as f32 / 60.0;
+                for i in 0..10 { scene.tick(dt, pr.layout, 0.0, pr.safe, pr.fold, false, *sess); }
+                scene.pan.x = 0.0;
+                scene.pan.vel = 0.0;
+                map_start = scene.scroll();
+                d.night = true;
+                d.reveal = 1.0;
+                home := editor_sky_scroll(*scene, pr.layout, *d, null);
+                scene.tick(dt, pr.layout, dt, pr.safe, pr.fold, false, *sess);
+                d.night = false;
+                d.reveal = 0.0;
+                try test.expect(editor_sky_scroll(*scene, pr.layout, *d, home) == null);
+                scene.tick(dt, pr.layout, dt * 2.0, pr.safe, pr.fold, false, *sess);
+            }
+            if preview == .sky { scene.scroll_y = -d.pull; }
+            scene.globes.reset(pr.layout);
+            for i in 0..90 {
+                scene.persp.tick(0.03, pr.layout.size.width, pr.layout.size.height, d.motion(), false);
+                scene.globes.set_dark_space(d.reveal, 0.03, false, false);
+                _ = scene.globes.step_fixed(d.motion(), false);
+            }
+            phone := try render_duo_map(host, *targets, *d, *pr, *scene, *sess, *assets);
+            tree := RenderTree.init();
+            defer tree.deinit();
+            rc := RenderContext.init(*tree);
+            view := EditorView{ device = *d, editor = *e, projection = *pr, texture = phone.texture, fade = targets.inner.fade,
+                controls = launch.controls(),
+                mounts = .[ scene.globes.globes[0].anchor, scene.globes.globes[1].anchor ], layout_spec = lay,
+                assets = *assets, ground = scene.stage_grounds.ground[stage] };
+            view.render(*rc, frame);
+            surface.render(*tree);
+            if preview == .laptop { try test.expectEqual(d.model, PhoneModel.macbook); }
+            try test.expectGoldenPng(surface.readRgba(arena), 800, 600, path, 2);
+            if start := map_start { try test.expect(scene.scroll().distance(start) < 0.01); }
+        }
+    }
+}
+
+@test("the launch pullback reveals the laptop around the live game before the controls") {
+    try editor_stage_snapshot(.pullback, "../goldens/editor_launch.png");
+}
+
+@test("the Spring design panel meets the preview at a flush brass edge") {
+    try editor_stage_snapshot(.design, "../goldens/editor_design.png");
+}
+
+@test("the keyboard extends beneath the changing glass during a device switch") {
+    try editor_stage_snapshot(.morph, "../goldens/editor_morph.png");
+}
+
+@test("the Duo rotates a single live map across both leaves") {
+    try editor_stage_snapshot(.turn, "../goldens/editor_turn.png");
+}
+
+@test("the tilted night sky fades the floor shadow and highlights the hinge slider") {
+    try editor_stage_snapshot(.sky, "../goldens/editor_sky.png");
+}
+
+@test("the wide preview returns to the same landscape map after visiting the stars") {
+    try editor_stage_snapshot(.wide, "../goldens/editor_wide.png");
+}
+
+@test("hovering over iPad shows its size while the MacBook stays on screen") {
+    try editor_stage_snapshot(.laptop, "../goldens/editor_camera.png");
+}
+
+@test("display only shows the game beneath the MacBook notch at the inset line") {
+    try editor_stage_snapshot(.inset, "../goldens/editor_inset.png");
+}
+
+@test("the Duo handoff defocuses the rotating panel and keeps the held map legible") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(24 * 1024 * 1024);
+        defer arena.deinit();
+        ident := Identity.init(arena);
+        push .{ allocator = arena, fluentUi = *ident } {
+            host := context.allocator.make(MetalOffscreen{});
+            if !host.open(840, 360) { try test.skip("No Metal device"); }
+            surface := host as PixelSurface;
+            defer surface.close();
+            setGlobalFont(*host.font);
+            defer setGlobalFont(null);
+            try test.expect(host.font.addFace(FONT_HUD_PATH, FONT_HUD_FAMILY, WEIGHT_SEMIBOLD));
+            gpu := host.gpu as GPU;
+            assets := BoardAssets{};
+            assets.load(gpu);
+            defer assets.deinit(gpu);
+            scene := MapState{ clamp_to_unlocked_stages = false };
+            defer scene.deinit(gpu);
+            scene.stage_grounds.loaded(0, load_stage_ground(0, gpu));
+            sess := Session{ preview = true };
+            for i in 0..LEVEL_COUNT { sess.save.stars[i] = 3; }
+            e := Editor{ active = true, level_index = 4 };
+            defer e.deinit();
+            tree := RenderTree.init();
+            defer tree.deinit();
+            rc := RenderContext.init(*tree);
+            targets : [2]PhoneTargets = @default;
+            defer { for *target in targets { target.release(gpu); } }
+            d := Device{ model = .duo, angle = 0.0, sweep = 180.0 };
+            d.orient(.landscape_top_left);
+            for dt, i in .[ 0.25 as f32, 0.50 as f32 ], 0.. {
+                d.tick(dt);
+                stage := Frame.make(420.0 * i as f32, 0.0, 420.0, 360.0);
+                spec := d.display();
+                pr := PhoneProjection.make(*d, spec, stage);
+                editor_focus(*e, *scene, pr.screen, spec.safe, *sess, spec.fold);
+                primary := try render_duo_map(host, *targets[i], *d, *pr, *scene, *sess, *assets);
+                other : ?PhoneImage = null;
+                if secondary := pr.other_display(*d) {
+                    q := context.allocator.make(PhoneProjection.make(*d, secondary, stage));
+                    map := editor_other_map(*scene, pr.screen, q.screen, secondary.safe, secondary.fold);
+                    other = try render_duo_map(host, *targets[i], *d, q, map, *sess, *assets);
+                }
+                draw_phone(*rc, *d, primary, other);
+            }
+            surface.render(*tree);
+            try test.expectGoldenPng(surface.readRgba(arena), 840, 360, "../goldens/duo_focus.png", 2);
+        }
+    }
+}
+
+@test("the Duo stays in transition near full extension and refocuses after the slider stops") {
+    d := Device{ model = .duo, angle = 155.0, sweep = 180.0 };
+    d.tick(0.016);
+    try test.expect(d.fold_blur > 0.0);
+    slider := AngleSlider{ kind = .hinge, track = Frame.make(0.0, 0.0, 180.0, 30.0) };
+    slider.press(*d, .{ x = 75.0 }, 1);
+    d.tick(0.016);
+    try test.expect(d.fold_blur > 0.99);
+    d.pointer = null;
+    d.tick(0.1);
+    try test.expect(d.fold_blur > 0.0 and d.fold_blur < 1.0 and d.moving());
+    d.tick(0.2);
+    try test.expect(d.fold_blur == 0.0 and !d.moving());
+    d.select_model(.fold);
+    d.sweep = 0.0;
+    d.tick(0.1);
+    try test.expect(d.fold_blur == 0.0);
+}
+
+@test("the Duo keeps the globe mounts aligned from the landscape cover to the portrait inner screen") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(12 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            host := context.allocator.make(MetalOffscreen{});
+            if !host.open(640, 380) { try test.skip("No Metal device"); }
+            surface := host as PixelSurface;
+            defer surface.close();
+            targets := PhoneTargets{};
+            defer targets.release(host.gpu as GPU);
+            tree := RenderTree.init();
+            defer tree.deinit();
+            rc := RenderContext.init(*tree);
+            d := Device{ model = .duo };
+            map := MapState{};
+            defer map.deinit();
+            for angle, row in .[ 0.0 as f32, 180.0 as f32 ], 0.. {
+                d.angle = angle;
+                spec := d.display();
+                pr := PhoneProjection.make(*d, spec, Frame.make(0.0, 0.0, 640.0, 1080.0));
+                _ = map.snap_layout(pr.screen, spec.safe, spec.fold);
+                texture := targets.surface(*pr);
+                rt := texture.begin(host.gpu as GPU, pr.screen.size) ?? return test.fail("Missing display texture");
+                glass := RenderContext.init(*texture.tree);
+                draw_globes_overlay(*glass, *map.globes, pr.screen, true, true, 1.0);
+                try test.expect(host.renderer.renderToTarget(rt, spec.width, spec.height, 2.0, *texture.tree,
+                    .{ r = 0.13, g = 0.25, b = 0.34, a = 1.0 }));
+                // Stack the top edges at the same camera scale.
+                plane := pr.cover ?? (if pr.planes[0].has_cover then pr.planes[0] else pr.planes[1]);
+                pr.scale = 0.8;
+                pr.center.y += 40.0 + 190.0 * row as f32 - pr.project(plane, .{ x = pr.screen.midX() }).y;
+                draw_phone(*rc, *d, .{ projection = *pr, texture = rt,
+                    mounts = .[ map.globes.globes[0].anchor, map.globes.globes[1].anchor ] }, null);
+            }
+            surface.render(*tree);
+            try test.expectGoldenPng(surface.readRgba(arena), 640, 380, "../goldens/duo_globes.png");
+        }
+    }
+}
+
+@test("the Duo cover and rear lenses stay on their panels when the display rotates") {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(8 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            host := context.allocator.make(MetalOffscreen{});
+            if !host.open(480, 360) { try test.skip("No Metal device"); }
+            surface := host as PixelSurface;
+            defer surface.close();
+            rt := host.gpu.createRenderTarget(8, 8, .rgba8, .none) ?? return test.fail("Missing cover texture");
+            defer host.gpu.destroyRenderTarget(rt);
+            try test.expect(host.gpu.beginPass(rt, .{ r = 0.2, g = 0.5, b = 0.6, a = 1.0 }));
+            host.gpu.endPass();
+
+            d := Device{ model = .duo, angle = 153.0, automatic = false };
+            d.sensors[1] = HINGE_PI;
+            d.tick(1.0);
+            d.sensors[1] = 0.0;
+            d.sensors[2] = HINGE_PI * 0.5;
+            d.tick(1.0);
+            // Only the layout changes when rotation unlocks at this pose.
+            for automatic in .[ false, true ] {
+                d.automatic = automatic;
+                d.tick(0.0);
+                try test.expectEqual(d.orientation, if automatic then ScreenOrient.landscape_top_left else ScreenOrient.portrait);
+                pr := PhoneProjection.make(*d, d.display(), Frame.make(0.0, 0.0, 480.0, 360.0));
+                tree := RenderTree.init();
+                defer tree.deinit();
+                rc := RenderContext.init(*tree);
+                draw_phone(*rc, *d, .{ projection = *pr, texture = rt }, null);
+                surface.render(*tree);
+                try test.expectGoldenPng(surface.readRgba(arena), 480, 360, "../goldens/duo_cameras.png");
+            }
+        }
+    }
+}
+
+@test("turning an open Fold around exposes its cover and leaves the camera panel inactive") {
+    d := Device{ model = .fold };
+    d.sensors[1] = HINGE_PI;
+    d.tick(1.0);
+    spec := d.display();
+    try test.expect(spec.fold.is_cover and spec.width == 337.0);
+    pr := PhoneProjection.make(*d, spec, Frame.make(0.0, 0.0, 720.0, 800.0));
+    for plane in pr.planes {
+        if plane.has_cover continue;
+        center := Point{ x = plane.bounds.midX(), y = plane.bounds.midY() };
+        try test.expect(pr.pick(pr.project(plane, center, -pr.thickness)) == null);
+    }
+    d.tick(1.0);
+    try test.expect(d.display().fold.orientation == .vertical);
+}
+
+@test("the world camera holds its view of the floor while the phone tilts past flat") {
+    d := Device{ elevation = -32.0 };
+    motion := d.motion();
+    follow := d.camera_pitch();
+    panel := DevicePanel{ box = Frame.make(0.0, 0.0, 400.0, 720.0), foldable = false };
+    panel.press(*d, .{ x = 320.0, y = panel.camera_row().midY() }, 1, false);
+    d.tick(0.18);
+    mid := d.camera_pitch();
+    d.tick(0.30);
+    fixed := d.camera_pitch();
+    try test.expect(follow > mid and mid > fixed);
+    try test.expectEqual(d.motion(), motion);
+    try test.expectApproxEqual(d.top_elevation(), -32.0 * HINGE_PI / 180.0, 0.001 as f32);
+    stage := Frame.make(0.0, 0.0, 736.0, 800.0);
+    down := PhoneProjection.make(*d, d.display(), stage);
+    d.elevation = 90.0;
+    up := PhoneProjection.make(*d, d.display(), stage);
+    try test.expectEqual(d.camera_pitch(), fixed);
+    try test.expectEqual(down.scale, up.scale);
+    try test.expectEqual(down.center, up.center);
+    try test.expect(down.planes[0].normal.z < 0.0 and up.planes[0].normal.z > 0.0);
+}
+
+@test("the same Duo hinge and held panel pass through closure without a camera jump") {
+    d := Device{ model = .duo, angle = 0.0, elevation = 48.0 };
+    d.orient(.landscape_top_right);
+    stage := Frame.make(0.0, 0.0, 740.0, 800.0);
+    shut := PhoneProjection.make(*d, d.display(), stage);
+    try test.expect(shut.count == 2 and shut.cover != null);
+    screen := shut.cover ?? return test.fail("Missing closed cover");
+    p := Point{ x = 349.0, y = 81.0 };
+    at := shut.project(screen, p);
+    hit := shut.pick(at) ?? return test.fail("The other panel obscures the cover");
+    try test.expect(hit.distance(p) < 0.002);
+    d.angle = 1.5;
+    ajar := PhoneProjection.make(*d, d.display(), stage);
+    outer := ajar.cover ?? return test.fail("The cover disappeared as the hinge moved");
+    try test.expect(ajar.project(outer, p).distance(at) < 12.0);
+    d.angle = 90.0;
+    try test.expect(!d.display().fold.is_cover);
+    d.angle = 180.0;
+    open := PhoneProjection.make(*d, d.display(), stage);
+    try test.expectEqual(open.body, shut.body);
+    try test.expectEqual(open.focal, shut.focal);
+    for a in open.planes {
+        if a.has_cover continue;
+        for b in shut.planes {
+            if !b.has_cover { try test.expectEqual(a, b); }
+        }
+    }
+}
+
+@test("opening and closing continue at the current angle and stop at the limit") {
+    d := Device{ model = .fold, angle = 180.0, elevation = 32.0 };
+    panel := DevicePanel{ box = Frame.make(0.0, 0.0, 400.0, 760.0), foldable = true };
+    opening := Point{ x = 250.0, y = panel.sweep_row().midY() };
+    closing := Point{ x = 150.0, y = opening.y };
+    panel.press(*d, opening, 1, false);
+    try test.expectEqual(d.angle, 180.0 as f32);
+    panel.press(*d, closing, 1, false);
+    d.tick(0.5);
+    partial := d.angle;
+    panel.press(*d, opening, 1, false);
+    try test.expectEqual(d.angle, partial);
+    d.tick(0.1);
+    try test.expect(d.angle > partial);
+    panel.press(*d, closing, 1, false);
+    d.tick(1.0);
+    panel.press(*d, closing, 1, false);
+    try test.expectEqual(d.angle, 0.0 as f32);
+    try test.expectEqual(d.elevation, 32.0 as f32);
+}
+
+@test("placed section art keeps its own scale and survives save, removal and undo") {
+    game_design = .{};
+    defer { game_design.deinit(); game_design = .{}; sync_design(); }
+    e := Editor{ prop = 95 };
+    defer e.deinit();
+    e.select(.scenery);
+    here := e.map_anchor();
+    e.place(.{ x = 0.47, y = here.y });
+    copy := e.prop;
+    try test.expectEqual(copy, MAP_CUTOUT_COUNT);
+    try test.expect(math.abs(e.map_anchor().x - 0.47) < 0.001);
+    e.group += 1;
+    e.set(.prop_size, 112);
+    try test.expectEqual(game_design.get(.prop_size, 95), 100);
+    saved := design_encode(*game_design);
+    defer context.allocator.free(saved);
+    e.place(.{ x = 0.6, y = here.y });
+    e.prop = copy;
+    e.remove_copy();
+    try test.expect(math.abs(e.map_anchor().x - here.x) < 0.001);
+    e.history(false);
+    try test.expectEqual(e.value(.prop_size), 112);
+    e.history(true);
+    e.discard();
+    try test.expectEqual(game_design.copies.len, 0);
+    try test.expect(design_decode(*game_design, saved));
+    sync_design();
+    try test.expectEqual(game_design.prop_source(copy), 95);
+    try test.expectEqual(game_design.get(.prop_size, copy), 112);
+    try test.expect(!design_decode(*game_design, "m3te-design-1\nplace 95\nplace 108\n"));
+    try test.expectEqual(game_design.copies.len, 1);
+}
+
+@test("the map corner resizes the selected support separately from its stone") {
+    e := Editor{ level_index = 1, dial = .support };
+    defer e.deinit();
+    defer e.discard();
+    map := MapState{};
+    defer map.deinit();
+    sess := Session{ preview = true };
+    for i in 0..LEVEL_COUNT { sess.save.stars[i] = 3; }
+    lay := EditorLayout.make(Frame.make(0.0, 0.0, 1180.0, 800.0), .{}, *e);
+    editor_focus(*e, *map, lay.preview, .{}, *sess);
+    box := editor_selection(*e, *map, lay.preview, .{}, 1.0, false) ?? return test.fail("Missing support");
+    corner := Point{ x = box.maxX(), y = box.origin.y };
+    editor_pick(*e, *map, lay.preview, .{}, 1.0, false, corner, 33);
+    editor_drag(*e, lay, *map, corner.add(.{ x = 10.0, y = -10.0 }), 33);
+    try test.expectEqual(e.value(.support), 110);
+    try test.expectEqual(e.value(.stone_size), 100);
+    e.history(false);
+    e.set(.stone_size, 125);
+    after := editor_selection(*e, *map, lay.preview, .{}, 1.0, false) ?? return test.fail("Missing support");
+    try test.expect(math.abs(after.size.height - box.size.height) < 0.1);
+}
+
+@test("the glass inscription stays in reach across displays and orientations") {
+    for profile in 0..PHONE_NAMES.len {
+        d := Device{ model = profile as PhoneModel };
+        for orientation in PHONE_ORIENTS {
+            d.orient(orientation);
+            for angle in .[ 0.0 as f32, 180.0 as f32 ] {
+                if angle > 0.0 and !d.foldable() continue;
+                d.angle = angle;
+                spec := d.display();
+                bounds := Frame.make(0.0, 0.0, spec.width, spec.height);
+                layout := solve_map_layout(spec.width, spec.height, spec.safe, spec.fold);
+                pr := PhoneProjection.make(*d, spec, Frame.make(0.0, 0.0, 720.0, 800.0));
+                far := if layout.globe_on_left then spec.width - layout.globe_wall_insets.right - 28.0 else layout.globe_wall_insets.left + 28.0;
+                finger := Point{ x = far, y = math.min(310.0 as f32, spec.height - 65.0) };
+                peel := Peel{ fraction = 1.0, pointer = 4, travel = 1.0, from_left = layout.globe_on_left,
+                    tip = finger, corner = pr.glass_corner(d.model) };
+                sheet := peel.sheet(bounds, spec.safe, spec.fold) ?? return test.fail("Missing glass");
+                try test.expect(sheet.readable());
+                try test.expectEqual(sheet.corner.radius, pr.radius);
+                inset := pr.radius * (1.0 - math.sqrt(0.5 as f32));
+                try test.expect(sheet.project(inset, inset).distance(finger) < 0.1);
+                if d.model == .duo or d.model == .iphone or d.model == .ipad {
+                    try test.expectApproxEqual(sheet.corner.extent() * (1.0 - math.pow(0.5 as f32, 1.0 / 3.0)),
+                        pr.radius * (1.0 - math.sqrt(0.5 as f32)), 0.001 as f32);
+                } else if d.model == .fold or d.model == .pixel {
+                    try test.expectEqual(sheet.corner.extent(), pr.radius);
+                }
+                for x in .[ -56.0 as f32, 0.0 as f32, 56.0 as f32 ] {
+                    at := sheet.mark(x);
+                    try test.expect(bounds.contains(at) and sheet.link_hit(at));
+                    if cluster := spec.fold.cover_cluster { try test.expect(!cluster.contains(at)); }
+                    if spec.fold.orientation == .vertical { try test.expect(math.abs(at.x - spec.fold.pos) > spec.fold.band_half); }
+                    if spec.fold.orientation == .horizontal { try test.expect(at.y < spec.fold.pos - spec.fold.band_half); }
+                }
+            }
+        }
+    }
+}
+
+@test("the glass keeps its dimensions and bend radius as the finger moves") {
+    frame := Frame.make(0.0, 0.0, 400.0, 800.0);
+    corners : [5]Point = .[ .{ x = 230, y = 61 }, .{ x = 119, y = 175 }, .{ x = 28, y = 260 },
+        .{ x = 91, y = 509 }, .{ x = 305, y = 759 } ];
+    radius : ?f32 = null;
+    for corner in corners {
+        peel := Peel{ pointer = 1, travel = 1.0, tip = corner };
+        f := peel.sheet(frame, .{}, .{}) ?? return test.fail("Missing corner");
+        try test.expect(f.project(0.0, 0.0).distance(corner) < 0.1);
+        if r := radius { try test.expectApproxEqual(f.radius, r, 0.001 as f32); }
+        radius = f.radius;
+        for axis in .[ Point{ x = 1.0 }, Point{ y = 1.0 } ] {
+            length := if axis.x > 0.0 then frame.size.width else frame.size.height;
+            total : f32 = 0.0;
+            prev := f.point(0.0, 0.0);
+            last := corner;
+            for k in 1..801 {
+                st := axis.scale(length * k as f32 / 800.0);
+                p := f.point(st.x, st.y);
+                screen := f.project(st.x, st.y);
+                try test.expect(screen.distance(last) <= length / 800.0 + 0.001);
+                total += math.hypot(math.hypot(p.x - prev.x, p.y - prev.y), p.z - prev.z);
+                last = screen;
+                prev = p;
+            }
+            try test.expectApproxEqual(total, length, 0.02 as f32);
+        }
+        try test.expectEqual(f.project(400.0, 800.0), Point{ x = 0.0, y = 800.0 });
+        release := f.roll_off(frame, 0.5);
+        try test.expectEqual(release.axis, f.axis);
+        try test.expectEqual(release.radius, f.radius);
+        try test.expect(release.reach > f.reach);
+    }
+}
+
+@test("the glass rolls out to the visible SFX globe and follows its spring") {
+    bounds := Frame.make(0.0, 0.0, 402.0, 874.0);
+    sim := GlobeSim{};
+    defer sim.deinit();
+    sim.reset(bounds);
+    peel := Peel{};
+    a := globe_screen_pos(*sim, *sim.globes[GLOBE_SFX]);
+    try test.expect(sim.on_pointer_down(1, a.add(.{ x = 10.0 }), 0.0, bounds));
+    _ = sim.on_pointer_move(1, .{ x = 24.0, y = a.y }, 0.2);
+    for i in 0..15 { _ = sim.step(0.016, bounds, .{}, false); }
+    peel.update(*sim, bounds.size.height);
+    finger := Point{ x = 34.0, y = a.y + 150.0 };
+    _ = sim.on_pointer_move(1, finger, 0.4);
+    peel.update(*sim, bounds.size.height);
+    _ = sim.step(0.016, bounds, .{}, false);
+    peel.advance(*sim, 0.016, false);
+    mount := Point{ x = bounds.size.width };
+    bent := peel.sheet(bounds, .{}, .{}) ?? return test.fail("Missing bend");
+    try test.expect(bent.project(0.0, 0.0).distance(mount) < 20.0);
+    for i in 0..7 {
+        _ = sim.step(0.016, bounds, .{}, false);
+        peel.advance(*sim, 0.016, false);
+    }
+    middle := peel.sheet(bounds, .{}, .{}) ?? return test.fail("Missing lift");
+    swept := middle.project(0.0, 0.0).distance(mount);
+    try test.expect(swept > 50.0 and swept < 0.95 * mount.distance(finger));
+    for i in 0..32 {
+        _ = sim.step(0.016, bounds, .{}, false);
+        peel.advance(*sim, 0.016, false);
+    }
+    still := peel.sheet(bounds, .{}, .{}) ?? return test.fail("Missing glass");
+    try test.expect(still.readable());
+    tip := still.project(0.0, 0.0);
+    try test.expect(tip.distance(finger) > 8.0);
+    try test.expect(tip.distance(sim.globes[GLOBE_SFX].pos) < 0.1);
+    try test.expect(still.point(0.0, 0.0).z > still.point(100.0, 100.0).z);
+    for f in .[ still, still.roll_off(bounds, 0.4) ] {
+        step := f.height(320.0) - f.height(280.0);
+        try test.expect(step > 0.0);
+        try test.expect(math.abs(f.height(360.0) - f.height(320.0) - step) < 0.002);
+    }
+    for x in .[ -53.0 as f32, 0.0 as f32, 55.0 as f32 ] {
+        at := still.mark(x);
+        try test.expect(still.link_hit(at));
+        try test.expect(!still.link_hit(at.add(.{ y = 34.0 })));
+    }
+    moved := Point{ x = 66.0, y = a.y + 213.0 };
+    _ = sim.on_pointer_move(1, moved, 1.4);
+    peel.update(*sim, bounds.size.height);
+    _ = sim.step(0.016, bounds, .{}, false);
+    peel.advance(*sim, 0.016, false);
+    lifted := peel.sheet(bounds, .{}, .{}) ?? return test.fail("Missing lift");
+    next := lifted.project(0.0, 0.0);
+    try test.expect(next.y > tip.y and next.y < moved.y);
+    peel.advance(*sim, 0.016, true);
+    snap := peel.sheet(bounds, .{}, .{}) ?? return test.fail("Missing still glass");
+    try test.expect(snap.project(0.0, 0.0).distance(next) < 0.1);
+    _ = sim.on_pointer_move(1, .{ x = 132.0, y = a.y }, 1.5);
+    peel.update(*sim, bounds.size.height);
+    try test.expect(!peel.release(*sim, false));
+    peel.advance(*sim, 0.016, false);
+    returning := peel.sheet(bounds, .{}, .{}) ?? return test.fail("Glass disappeared on release");
+    try test.expect(!returning.readable() and returning.reach < snap.reach);
+    for i in 0..40 { peel.advance(*sim, 0.016, false); }
+    try test.expect(peel.sheet(bounds, .{}, .{}) == null);
+}
+
+@test("Duo focus shader compilation releases its source strings") {
+    inline if @host.os == .macos {
+        tracker := mem.TrackingAllocator.init();
+        push .{ allocator = tracker } {
+            host := context.allocator.make(MetalOffscreen{});
+            defer context.allocator.free(host);
+            if !host.open(128, 128) { try test.skip("No Metal device"); }
+            surface := host as PixelSurface;
+            defer surface.close();
+            gpu := host.gpu as GPU;
+            d := Device{ model = .duo, angle = 90.0, fold_blur = 0.5 };
+            spec := d.display();
+            pr := PhoneProjection.make(*d, spec, Frame.make(0.0, 0.0, 128.0, 128.0));
+            targets := PhoneTargets{};
+            defer targets.release(gpu);
+            texture := targets.surface(*pr);
+            _ = try test.expectNonNull(texture.begin(gpu, .{ width = 32.0, height = 32.0 }));
+            try test.expect(targets.render(*host.renderer, *d, *pr, false, ClearColor.black()));
+        }
+        try test.expectEqual(tracker.leakCount(), 0);
+    }
+}

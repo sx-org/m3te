@@ -1,0 +1,435 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/ui/types.sx";
+@import "src/platform/gyro.sx";
+@import "river_staff.sx";
+@import "board.sx";
+@import "river_sections.sx";
+@import "shrine3d.sx";
+
+PUZZLE_WIRE_NOTES : [STAFF_WIRES]i64 : .[64, 67, 71, 74, 77];
+
+PuzzlePull :: struct {
+    down: Point;
+    u: f32;
+    wire: i64;
+    scale: f32;
+    offset: Point = .{};
+    tension: f32 = 0.0;
+
+    move :: (self: *PuzzlePull, p: Point) {
+        d := p.distance(self.down);
+        radius := STRING_PULL_MAX_PX * self.scale;
+        self.offset = p.sub(self.down).scale(radius / (1.05 * radius + d));
+        self.tension = string_tension(d, self.scale);
+    }
+
+    armed :: (self: *PuzzlePull) -> bool => self.tension >= STRING_LIGHT_TENSION;
+}
+
+PuzzleRelease :: struct {
+    pull: PuzzlePull;
+    time: f32;
+}
+
+PuzzlePhrase :: struct {
+    queued: f32;
+    start: f32;
+    count: i64;
+    step: f32;
+    intensity: f32;
+    next: i64 = 0;
+    origin: ?f64 = null;
+
+    onset :: (self: *PuzzlePhrase, lv: i64, i: i64) -> f32 {
+        sec := river_section(lv);
+        self.step * ((FUR_ELISE_SCORE[sec.start + i].onset16 - FUR_ELISE_SCORE[sec.start].onset16) as f32)
+    }
+
+    end :: (self: *PuzzlePhrase, lv: i64) -> f32 {
+        last := FUR_ELISE_SCORE[river_section(lv).start + self.count - 1];
+        self.start + self.onset(lv, self.count - 1) + self.step * (fur_elise_dur16(last) as f32)
+    }
+}
+
+private PuzzleEnding :: struct {
+    won: bool;
+    start: f32;
+    until: ?f32 = null;
+    wires: ?f32 = null;
+}
+
+private NOTE_DROP_S :f32: 0.65;
+private NOTE_STAGGER_S :f32: 0.052;
+private WIRE_DROP_S :f32: 0.73;
+private WIRE_STAGGER_S :f32: 0.055;
+private LOSS_HOLD_S :f32: 0.50;
+private WIN_BURST_S :f32: 0.70;
+private STEP_S :f32: 1.0 / 240.0;
+
+private MAX_NOTES :: 10;
+
+NoteImpact :: struct {
+    midi: i64;
+    gain: f32;
+    pan: f32;
+}
+
+FallingNote :: struct {
+    delay: f32;
+    pos: Point = .{};
+    velocity: Point = .{};
+    active: bool = false;
+    landed: bool = false;
+    grounded: bool = false;
+    below: bool = false;
+    gain: f32 = 0.16;
+    last_hit: ?f32 = null;
+    sound: ?NoteImpact = null;
+
+    angle: f32 = 0.0;
+    spin: f32 = 0.0;
+    mass: f32 = 1.0;
+    rebound: f32 = 0.0;
+    stem: f32 = 1.0;
+    sharp: bool = false;
+    rest_angle: ?f32 = null;
+
+    // The notehead is heavier than the stem. Both turn about the same centre of mass.
+    head :: (self: *FallingNote) -> Point {
+        c := math.cos(self.angle);
+        s := math.sin(self.angle);
+        self.pos.add(Point{
+            x = self.stem * (1.2 * c + 5.6 * s),
+            y = self.stem * (1.2 * s - 5.6 * c),
+        })
+    }
+
+    // Projection of the head, stem tip, flag and accidental onto a surface normal.
+    extent :: (self: *FallingNote, x: f32, y: f32) -> f32 {
+        d := self.stem;
+        base := d * (1.2 * x - 5.6 * y);
+        edge := math.max(3.9 as f32, d * (-2.9 * x + 13.8 * y) + 1.0);
+        edge = math.max(edge, (4.1 - d * 2.9) * x + d * 7.9 * y + 1.0);
+        if self.sharp {
+            edge = math.max(edge, -6.0 * x + 2.4 * math.abs(x) + 3.6 * math.abs(y) + 0.6);
+        }
+        if self.mass >= 3.0 { edge = math.max(edge, 5.85 * x - 0.4 * y + 1.15); }
+        base + edge
+    }
+
+    height :: (self: *FallingNote) -> f32 => self.extent(math.sin(self.angle), math.cos(self.angle));
+
+    turn :: (self: *FallingNote, twist: f32) {
+        if target := self.rest_angle {
+            self.spin += ((target - self.angle) * 780.0 - 42.0 * self.spin) * STEP_S;
+            if math.abs(target - self.angle) < 0.002 and math.abs(self.spin) < 0.06 {
+                self.angle = target;
+                self.spin = 0.0;
+                return;
+            }
+        }
+        self.angle += (self.spin - twist) * STEP_S;
+    }
+
+    settle :: (self: *FallingNote) {
+        if self.rest_angle != null return;
+        // The lowest centre of mass on this side puts two parts of the symbol on the surface.
+        side := math.floor((self.angle + self.spin * 0.04) / math.PI) * math.PI + math.PI * 0.5;
+        best := side;
+        height := self.extent(math.sin(side), math.cos(side));
+        for i in 0..41 {
+            angle := side + ((i as f32) - 20.0) * 0.025;
+            h := self.extent(math.sin(angle), math.cos(angle));
+            if h < height {
+                best = angle;
+                height = h;
+            }
+        }
+        self.rest_angle = best;
+    }
+
+    bounce_side :: (self: *FallingNote) {
+        if !self.grounded { self.spin = self.spin * 0.56 + self.velocity.x * 0.037 / self.mass; }
+        self.velocity.x *= -(0.13 + self.rebound);
+    }
+
+    strike :: (self: *FallingNote, time: f32, midi: i64, speed: f32, pan: f32) {
+        if speed < 24.0 return;
+        if t := self.last_hit { if time - t < 0.042 return; }
+        self.last_hit = time;
+        self.sound = NoteImpact{ midi = midi, gain = self.gain, pan = pan };
+        self.gain *= 0.42;
+    }
+
+    flash :: (self: *FallingNote, clock: f32) -> f32 {
+        at := self.last_hit ?? return 0.0;
+        0.36 * math.clamp(1.0 - (clock - at) / 0.10, 0.0, 1.0)
+    }
+}
+
+// The origin is at the staff centreline on the top edge of the board.
+NoteSpace :: struct {
+    left: f32;
+    right: f32;
+    bottom: f32;
+    board_left: f32;
+    board_right: f32;
+
+    constrain :: (self: *NoteSpace, body: *FallingNote, midi: i64, time: f32) {
+        pan := math.clamp(body.pos.x / (self.right - self.left), -0.55 as f32, 0.55 as f32);
+        c := math.cos(body.angle);
+        s := math.sin(body.angle);
+        left := self.left + body.extent(-c, s);
+        right := self.right - body.extent(c, -s);
+        h := body.extent(s, c);
+        if !body.landed and !body.below and body.pos.y + h >= 0.0 {
+            body.below = (self.board_left - self.left >= 21.0 and body.pos.x < self.board_left)
+                or (self.right - self.board_right >= 21.0 and body.pos.x > self.board_right);
+        }
+        if body.below and body.pos.x > self.board_left and body.pos.x < self.board_right {
+            body.pos.x = if body.pos.x < 0.0 then self.board_left else self.board_right;
+            body.strike(time, midi, math.abs(body.velocity.x), pan);
+            body.bounce_side();
+        }
+        if body.pos.x < left or body.pos.x > right {
+            body.pos.x = math.clamp(body.pos.x, left, right);
+            body.strike(time, midi, math.abs(body.velocity.x), pan);
+            body.bounce_side();
+        }
+        floor := (if body.below then self.bottom else 0.0 as f32) - h;
+        if body.pos.y < floor and !body.grounded return;
+        body.pos.y = floor;
+        if body.velocity.y < 0.0 { body.grounded = false; return; }
+        body.landed = true;
+        body.strike(time, midi, body.velocity.y, pan);
+        if body.velocity.y > 44.0 {
+            body.grounded = false;
+            body.rest_angle = null;
+            // An off-centre landing turns the note about the contact point.
+            arm := (body.extent(s + c * 0.01, c - s * 0.01) - h) * 100.0;
+            kick := (-arm * body.velocity.y * 0.0045 + body.velocity.x * 0.034) / body.mass;
+            body.spin = math.clamp(body.spin * 0.48 + kick, -13.0 as f32, 13.0 as f32);
+            body.velocity.y *= -body.rebound;
+            body.velocity.x *= 0.68;
+        } else {
+            body.velocity.y = 0.0;
+            body.velocity.x *= 0.82;
+            if math.abs(body.velocity.x) < 1.0 { body.velocity.x = 0.0; }
+            body.grounded = true;
+            body.settle();
+        }
+    }
+}
+
+private collide_notes :: (a: *FallingNote, b: *FallingNote) {
+    d := b.pos.sub(a.pos);
+    if a.grounded and b.grounded {
+        if math.abs(d.y) >= 12.0 return;
+        d.y = 0.0;
+    }
+    distance := d.distance(Point.zero());
+    gap : f32 = if a.grounded and b.grounded then 17.0 else 12.0;
+    if distance >= gap return;
+    normal := if distance > 0.0001 then d.scale(1.0 / distance) else Point{ x = 1.0, y = 0.0 };
+    // A note on a pile has landed even if it cannot reach the board.
+    if a.landed and normal.y < -0.5 { b.landed = true; }
+    if b.landed and normal.y > 0.5 { a.landed = true; }
+    // A vertical pair rolls off the lower note instead of balancing on its stem.
+    if (a.grounded or b.grounded) and math.abs(normal.x) < 0.02 {
+        normal.x = if d.x < 0.0 then -0.02 else 0.02;
+    }
+    share_a := b.mass / (a.mass + b.mass);
+    share_b := 1.0 - share_a;
+    separation := normal.scale(gap - distance);
+    a.pos = a.pos.sub(separation.scale(share_a));
+    b.pos = b.pos.add(separation.scale(share_b));
+    relative := a.velocity.sub(b.velocity);
+    closing := relative.x * normal.x + relative.y * normal.y;
+    if closing <= 0.0 return;
+    impulse := normal.scale((1.0 + math.min(a.rebound, b.rebound)) * closing);
+    a.velocity = a.velocity.sub(impulse.scale(share_a));
+    b.velocity = b.velocity.add(impulse.scale(share_b));
+    tangent := (relative.y * normal.x - relative.x * normal.y) * 0.036;
+    if !a.grounded { a.spin -= tangent * share_a; }
+    if !b.grounded { b.spin -= tangent * share_b; }
+}
+
+PuzzleMusic :: struct {
+    count: i64 = 0;
+    last_add: ?f32 = null;
+    first_added: i64 = 0;
+    pull: ?PuzzlePull = null;
+    release: ?PuzzleRelease = null;
+    phrase: ?PuzzlePhrase = null;
+    ending: ?PuzzleEnding = null;
+    notes: [MAX_NOTES]FallingNote;
+    ticks: i64 = 0;
+
+    discover :: (self: *PuzzleMusic, lv: i64, total: i64, remaining: i64, score: i64, target: i64, clock: f32) {
+        if self.ending != null return;
+        n := river_section(lv).len;
+        done := if total > 0 then total - remaining else score;
+        goal := if total > 0 then total else math.max(1, target);
+        found := math.clamp((done * n + goal - 1) / goal, 0, if done >= goal then n else n - 1);
+        if found <= self.count return;
+        self.first_added = self.count;
+        self.last_add = clock;
+        self.count = found;
+    }
+
+    replay :: (self: *PuzzleMusic, clock: f32, intensity: f32, lead: f32 = 0.0) {
+        self.phrase = PuzzlePhrase{ queued = clock, start = clock + lead, count = self.count, step = MAP_PLAYBACK_STEP16_S, intensity = intensity };
+    }
+
+    finish :: (self: *PuzzleMusic, lv: i64, won: bool, clock: f32) {
+        self.pull = null;
+        self.release = null;
+        self.phrase = null;
+        if won {
+            self.count = river_section(lv).len;
+            self.replay(clock, 0.74, 0.28);
+            if ph := self.phrase {
+                self.ending = .{ won = true, start = clock, until = ph.end(lv) + WIN_BURST_S };
+            }
+            return;
+        }
+        self.ending = .{ won = false, start = clock };
+        self.ticks = 0;
+        if self.count == 0 {
+            self.release_wires(clock + 0.24);
+            return;
+        }
+        // The fall has its own shuffle so a loss cannot change the next board.
+        rng := rng_seeded(((clock * 100000.0) as i64) ^ (lv * 7919));
+        for i in 0..self.count {
+            j := rng.next_range(i + 1);
+            if i != j { self.notes[i] = self.notes[j]; }
+            self.notes[j] = FallingNote{
+                delay = 0.16 + (i as f32) * NOTE_STAGGER_S,
+                velocity = .{ x = (rng.next_range(201) - 100) as f32, y = 0.0 },
+            };
+        }
+        sec := river_section(lv);
+        for i in 0..self.count {
+            note := FUR_ELISE_SCORE[sec.start + i];
+            body := (*self.notes[i]) as *FallingNote;
+            body.mass = fur_elise_dur16(note) as f32;
+            body.rebound = math.clamp(0.21 + 0.009 * ((note.midi - 60) as f32), 0.20 as f32, 0.45 as f32);
+            body.stem = if staff_position(note.midi) >= 5 then 1.0 else -1.0;
+            body.sharp = midi_is_sharp(note.midi);
+            direction : f32 = if rng.next_range(2) == 0 then -1.0 else 1.0;
+            body.spin = direction * (4.2 + 0.01 * (rng.next_range(560) as f32)) / math.sqrt(body.mass);
+        }
+    }
+
+    release_wires :: (self: *PuzzleMusic, time: f32) {
+        end := self.ending ?? return;
+        end.wires = time;
+        end.until = time + WIRE_DROP_S + WIRE_STAGGER_S * (STAFF_WIRES - 1) + LOSS_HOLD_S;
+        self.ending = end;
+    }
+
+    dropping :: (self: *PuzzleMusic) -> bool {
+        end := self.ending ?? return false;
+        if end.won or self.count == 0 return false;
+        if wires := end.wires { return end.start + (self.ticks as f32) * STEP_S < wires + WIRE_DROP_S; }
+        true
+    }
+
+    advance :: (self: *PuzzleMusic, lv: i64, clock: f32, space: NoteSpace, motion: MotionSample = .{}) {
+        end := self.ending ?? return;
+        if end.won or self.count == 0 return;
+        // Gravity keeps a downward component even on a flat phone. The glass moves under a free note.
+        gravity := Point{ x = 0.0, y = 1000.0 };
+        twist : f32 = 0.0;
+        if motion.active {
+            gravity.x = math.clamp(610.0 * motion.g2.x - 840.0 * motion.a_true.x, -860.0 as f32, 860.0 as f32);
+            gravity.y = math.clamp(720.0 + 280.0 * motion.g2.y - 790.0 * motion.a_true.y, 540.0 as f32, 1580.0 as f32);
+            twist = math.clamp(motion.omega_z, -5.0 as f32, 5.0 as f32);
+        }
+        while ((self.ticks + 1) as f32) * STEP_S <= clock - end.start {
+            if self.ready(end.start + (self.ticks as f32) * STEP_S) return;
+            self.ticks += 1;
+            elapsed := (self.ticks as f32) * STEP_S;
+            time := end.start + elapsed;
+            for i in 0..self.count {
+                body := (*self.notes[i]) as *FallingNote;
+                if elapsed < body.delay continue;
+                body.active = true;
+                body.turn(if body.grounded then 0.0 else twist);
+                if !body.grounded {
+                    body.velocity.x += gravity.x * STEP_S;
+                    body.velocity.y += gravity.y * STEP_S;
+                }
+                body.pos = body.pos.add(body.velocity.scale(STEP_S));
+                space.constrain(body, river_section_note(lv, i), time);
+            }
+            landed := true;
+            for i in 0..self.count {
+                a := (*self.notes[i]) as *FallingNote;
+                if !a.active { landed = false; continue; }
+                for j in 0..i {
+                    b := (*self.notes[j]) as *FallingNote;
+                    if b.active { collide_notes(a, b); }
+                }
+            }
+            for i in 0..self.count {
+                body := (*self.notes[i]) as *FallingNote;
+                if !body.active continue;
+                space.constrain(body, river_section_note(lv, i), time);
+                if !body.landed { landed = false; }
+            }
+            // A pile wedged against the glass must not hold up the strings.
+            if end.wires == null and (landed or elapsed >= 1.15 + NOTE_STAGGER_S * ((self.count - 1) as f32)) {
+                self.release_wires(time + 0.045);
+                end = self.ending ?? return;
+            }
+        }
+    }
+
+    take_impact :: (self: *PuzzleMusic, i: i64) -> ?NoteImpact {
+        hit := self.notes[i].sound;
+        self.notes[i].sound = null;
+        hit
+    }
+
+    ready :: (self: *PuzzleMusic, clock: f32) -> bool {
+        end := self.ending ?? return false;
+        until := end.until ?? return false;
+        clock >= until
+    }
+
+    burst :: (self: *PuzzleMusic, clock: f32) -> f32 {
+        end := self.ending ?? return 0.0;
+        if !end.won return 0.0;
+        until := end.until ?? return 0.0;
+        math.clamp(1.0 - (until - clock) / WIN_BURST_S, 0.0 as f32, 1.0 as f32)
+    }
+
+    note_fall :: (self: *PuzzleMusic, i: i64, clock: f32) -> f32 {
+        end := self.ending ?? return 0.0;
+        if end.won return 0.0;
+        math.clamp((clock - end.start - self.notes[i].delay) / NOTE_DROP_S, 0.0, 1.0)
+    }
+
+    wire_fall :: (self: *PuzzleMusic, wire: i64, clock: f32) -> f32 {
+        end := self.ending ?? return 0.0;
+        wires := end.wires ?? return 0.0;
+        math.clamp((clock - wires - (wire as f32) * WIRE_STAGGER_S) / WIRE_DROP_S, 0.0, 1.0)
+    }
+
+    glow :: (self: *PuzzleMusic, lv: i64, i: i64, clock: f32) -> f32 {
+        if ph := self.phrase {
+            t := clock - ph.start - ph.onset(lv, i);
+            if i < ph.count and t >= 0.0 and t <= 0.63 {
+                return math.min(1.0 as f32, t * 38.0) * math.exp(-t * 4.7) * 1.45;
+            }
+        }
+        added := self.last_add ?? return 0.0;
+        if i < self.first_added return 0.0;
+        dt := clock - added - ((i - self.first_added) as f32) * 0.048;
+        if dt < 0.0 or dt >= 0.6 return 0.0;
+        math.exp(-dt * 5.2)
+    }
+}

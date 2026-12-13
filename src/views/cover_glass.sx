@@ -1,0 +1,519 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/slice.sx";
+@import "modules/ffi/opengl.sx";
+@import "modules/ui/font.sx";
+@import "modules/gpu/api.sx";
+@import "modules/gpu/types.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/renderer.sx";
+@import "src/game/progress.sx";
+@import "candy.sx";
+
+private engrave :: (rc: *RenderContext, logo: u32) {
+    if logo != 0 { rc.addImage(Frame.make(36.0, 7.5, 17.0, 17.0), logo); }
+    draw_styled_text(rc, 105.0, 16.0, "swipelab.com", 12.5, COLOR_WHITE, font_hud(), false, 0.035, .center);
+}
+
+private BENDS :: 72;
+private BASE_VERTICES :: 4;
+private VERTICES :: BASE_VERTICES + 2 * (BENDS + 1);
+private INDEX_COUNT :: (BENDS + 1) * 6;
+
+private make_indices :: () -> []u32 {
+    indices := context.allocator.alloc(u32, INDEX_COUNT);
+
+    for row in 0..BENDS + 1 {
+        a := if row == 0 then 0 as u32 else (BASE_VERTICES + 2 * (row - 1)) as u32;
+        for k, i in .[ a, a + 1, a + 2, a + 2, a + 1, a + 3 ], 0.. { indices[row * 6 + i] = k; }
+    }
+    indices
+}
+
+private vertex :: (pt: math.Vec3, n: math.Vec3, x: f32, t: f32) -> MeshVertex =>
+    .{ position = .[ pt.x, pt.y, pt.z ], normal = .[ n.x, n.y, n.z ], uv = .[ x, t ] };
+
+private shape_glass :: (verts: []MeshVertex, f: BentGlass, size: Size) {
+    for col in 0..2 {
+        x := size.width * col as f32;
+        flat := math.Vec3{ z = 1.0 };
+        verts[col] = vertex(.{ x = x, y = size.height }, flat, x, size.height);
+        verts[2 + col] = vertex(.{ x = x }, flat, x, 0.0);
+    }
+    if f.clear return;
+    // Split the strip where each side ends so the mesh keeps the four original corners.
+    w := size.width * f.axis.x;
+    h := size.height * f.axis.y;
+    end := w + h;
+    near := math.max(0.0 as f32, f.reach - end);
+    first := math.max(near, f.reach - math.max(w, h));
+    second := math.max(near, f.reach - math.min(w, h));
+    span := math.min(f.reach - near, 7.0 * f.radius);
+    split := 0;
+    for j in 0..BENDS + 1 {
+        k := j - split;
+        d := if k >= BENDS - 2 then f.reach else near + span * k as f32 / (BENDS - 3) as f32;
+        if split == 0 and d >= first {
+            d = first;
+            split += 1;
+        } else if split == 1 and d >= second {
+            d = second;
+            split += 1;
+        }
+        along := math.clamp(f.reach - d, 0.0, end);
+        s := f.section(d);
+        row := BASE_VERTICES + 2 * j;
+        lo := if along > h or f.axis.y == 0.0 {
+            Point{ x = (along - h) / f.axis.x, y = size.height }
+        } else { Point{ x = 0.0, y = along / f.axis.y } };
+        hi := if along > w or f.axis.x == 0.0 {
+            Point{ x = size.width, y = (along - w) / f.axis.y }
+        } else { Point{ x = along / f.axis.x, y = 0.0 } };
+        verts[row] = vertex(f.position(lo.x, lo.y, s), s.normal, lo.x, lo.y);
+        verts[row + 1] = vertex(f.position(hi.x, hi.y, s), s.normal, hi.x, hi.y);
+    }
+}
+
+private MESH_ES :: @string GLSL
+#version 300 es
+layout(location = 0) in vec3 position;
+layout(location = 1) in vec3 normal;
+layout(location = 2) in vec2 coord;
+uniform mat4 uProj;
+out vec3 world;
+out vec3 axis;
+out vec2 st;
+void main() {
+    gl_Position = uProj * vec4(position, 1.0);
+    world = position;
+    axis = normal;
+    st = coord;
+}
+GLSL;
+
+private GLASS_ES :: @string GLSL
+#version 300 es
+precision highp float;
+in vec3 world;
+in vec3 axis;
+in vec2 st;
+out vec4 color;
+uniform sampler2D uTex;
+uniform sampler2D uTex1;
+layout(std140) uniform uFrag0 { vec4 screen; vec4 sheet; vec4 corner; vec4 anchor; vec4 profile; };
+#define float2 vec2
+#define float3 vec3
+#define float4 vec4
+#define READ(p) texture(uTex, vec2((p).x, 1.0 - (p).y)).rgb
+#define INK(p) texture(uTex1, vec2((p).x, 1.0 - (p).y))
+#define DISCARD discard
+#define DY(p) (-dFdy(p))
+#define OUTPUT(c) color = c
+void main() {
+GLSL;
+
+private GLASS_METAL :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+struct Node { packed_float3 p; packed_float3 n; packed_float2 st; };
+struct Surface { float4 position [[position]]; float3 world; float3 axis; float2 st; };
+vertex Surface vmain(uint i [[vertex_id]], device const Node* nodes [[buffer(0)]],
+                     constant float4x4& proj [[buffer(1)]]) {
+    float3 p = float3(nodes[i].p);
+    return { proj * float4(p, 1.0), p, float3(nodes[i].n), float2(nodes[i].st) };
+}
+constexpr sampler linearSampler(filter::linear, address::clamp_to_edge);
+#define READ(p) image.sample(linearSampler, p).rgb
+#define INK(p) inscription.sample(linearSampler, p)
+#define DISCARD discard_fragment()
+#define dFdx dfdx
+#define DY(p) dfdy(p)
+#define OUTPUT(c) return c
+fragment float4 fmain(Surface v [[stage_in]], texture2d<float> image [[texture(0)]],
+                      texture2d<float> inscription [[texture(1)]], constant float4* params [[buffer(0)]]) {
+    float3 world = v.world;
+    float3 axis = v.axis;
+    float2 st = v.st;
+    float4 screen = params[0];
+    float4 sheet = params[1];
+    float4 corner = params[2];
+    float4 anchor = params[3];
+    float4 profile = params[4];
+MSL;
+
+private GLASS_LIGHT :: @string SHADER
+    float2 uv = world.xy / screen.xy;
+    float3 c;
+    if (sheet.x == 0.0) {
+        c = READ(uv);
+        float u = corner.x > 0.0 ? world.x : screen.x-world.x;
+        float2 p = float2(u,world.y);
+        float2 line = float2(anchor.x,corner.w);
+        float depth = dot(p,line) - corner.y;
+        if (depth < 0.0) {
+            float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+            c = mix(float3(luma), c, 1.32);
+            c += (c - 0.33) * 0.38 * (1.0 - c);
+            c += 0.058 * smoothstep(0.52, 0.94, luma) * (1.0 - c);
+            c *= 1.0 - 0.12 * exp(-abs(depth)*0.055);
+        } else {
+            float2 back = p - line * (2.0*depth + 2.0*anchor.z);
+            float2 border = min(back,screen.xy-back);
+            float shadow = min(border.x,border.y);
+            c *= 1.0 - 0.23 * smoothstep(-0.49*anchor.z,0.28*anchor.z,shadow) * smoothstep(0.0,0.6*anchor.z,depth);
+        }
+    } else {
+        float3 n = normalize(axis);
+        float bend = corner.y - dot(st,float2(anchor.x,corner.w));
+        float facing = -n.z;
+        float2 border = min(st,screen.xy-st);
+        float2 delta = max(float2(0.0),profile.x-border);
+        float dist = min(border.x,border.y);
+        if (min(delta.x,delta.y) > 0.0) {
+            float reach = profile.y > 0.0 ? pow(dot(delta*delta,delta),1.0/3.0) : length(delta);
+            dist = profile.x-reach;
+        }
+        float2 grad = float2(dFdx(dist), DY(dist));
+        float inv = 1.0 / max(0.001,length(grad));
+        float edge = dist * inv * sheet.y;
+        if (dist < 0.0) { DISCARD; }
+        float3 eye = float3(0.0,0.0,1.0);
+        if (dot(eye,n) < 0.0) n = -n;
+        float contact = smoothstep(0.0,0.42*anchor.z,bend);
+        float2 rim = grad * inv;
+        // Filter the cut across one physical pixel, even on a foreshortened rim.
+        float width = profile.z;
+        float cut = clamp((width-edge)/sheet.y+0.5,0.0,1.0);
+        float facet = clamp((profile.w-edge)/sheet.y+0.5,0.0,1.0);
+        float3 normal = normalize(n - float3(rim, 0.0) * (0.39*facet));
+        float cosI = clamp(dot(eye,normal),0.0,1.0);
+        float fresnel = 0.042 + 0.958*pow(1.0-cosI,5.0);
+        float3 ray = refract(-eye,normal,1.0/1.52);
+        float path = (5.0 + 7.0*abs(axis.z) + 4.0*facet) / max(0.66,-dot(ray,normal));
+        float2 offset = ray.xy*path;
+        float2 curve = float2(corner.x*anchor.x,corner.w);
+        float lift = clamp(world.z/(2.0*anchor.z),0.0,1.0);
+        offset += curve * (0.31*anchor.z*lift*dot(axis.xy,curve));
+        offset += rim * (5.4*facet);
+        float2 tap = uv + screen.w * offset / screen.xy;
+        float2 chroma = screen.w * offset * (0.012+0.047*facet+0.018*fresnel) / screen.xy;
+        float2 blur = (0.30 + 0.34*fresnel) / screen.xy;
+        float3 transmit = READ(tap);
+        transmit.r = READ(tap+chroma).r;
+        transmit.b = READ(tap-chroma).b;
+        c = 0.64*transmit + 0.09*(READ(tap+blur)+READ(tap-blur)
+            + READ(tap+float2(blur.x,-blur.y))+READ(tap-float2(blur.x,-blur.y)));
+        float3 reflected = reflect(-eye,normal);
+        float2 mirror = uv + screen.w*reflected.xy*(world.z+12.0)/screen.xy;
+        float3 scene = 0.5*READ(mirror) + 0.25*(READ(mirror+blur*4.0)+READ(mirror-blur*4.0));
+        float horizon = smoothstep(-0.55,0.80,reflected.z-0.18*reflected.y);
+        float3 sky = mix(float3(0.13,0.19,0.27),float3(0.91,0.97,1.0),horizon);
+        float light = dot(reflected,float3(0.24,-0.46,0.86)) + 0.20*uv.y - 0.11*uv.x;
+        float shine = exp(-22.0*abs(light-0.30)) + 0.36*exp(-12.0*abs(light+0.64));
+        float3 tint = float3(0.86,0.96,1.0);
+        c *= mix(float3(1.0),tint,0.16 + 0.22*facet);
+        c = mix(c, mix(scene,sky,0.54),0.046+0.73*fresnel);
+        c += (1.0-c)*tint*(0.29*shine + 0.065*lift + 0.61*pow(1.0-cosI,9.0));
+        c = mix(READ(uv), c, contact);
+        float skyward = dot(reflect(-eye,n),float3(0.24,-0.46,0.86));
+        float catchLight = smoothstep(0.15,0.94,abs(skyward));
+        float edgeLight = 0.12+0.20*abs(dot(rim,float2(-0.47,-0.88)))+0.21*catchLight;
+        c *= 1.0-(0.10+0.16*catchLight)*(facet-cut);
+        c = mix(c,float3(0.92,0.99,1.0),edgeLight*cut);
+        if (edge < 3.0*width) {
+            // A finite slit spreads the rim highlight by a different width at each wavelength.
+            float3 phase = max(float3(0.001),abs(edge/width-0.5)*float3(2.64,3.14,3.72));
+            float3 spread = sin(phase)/phase;
+            c += (1.0-c)*spread*spread*edgeLight*0.24;
+        }
+        float2 baseline = sheet.zw;
+        float2 down = float2(-baseline.y,baseline.x);
+        float2 fromInk = st / sheet.x - float2(corner.z,anchor.y);
+        float2 label = float2(96.0 - corner.x*dot(fromInk,baseline),16.0 + dot(fromInk,down));
+        float2 pitch = 1.0 / float2(192.0,32.0);
+        float2 printUV = label*pitch;
+        if (screen.z > 0.0 && facing > 0.0 && min(printUV.x,printUV.y)>0.0 && max(printUV.x,printUV.y)<1.0) {
+            float4 ink = INK(printUV);
+            // Project the view ray onto the back of the bend, in the engraving's coordinates.
+            float2 tangent = float2(corner.x*eye.x,eye.y) - float2(anchor.x,corner.w) *
+                (dot(eye.xy,curve)*(1.0-axis.z) + dot(axis.xy,curve)*eye.z);
+            float2 incident = float2(corner.x*dot(tangent,baseline),-dot(tangent,down));
+            float2 prism = pitch*incident*(0.94*screen.w/sheet.x);
+            float4 red = INK(printUV-prism);
+            float4 blue = INK(printUV+prism);
+            float2 stepUV = pitch*0.34;
+            float2 wall = float2(
+                INK(printUV+float2(stepUV.x,0.0)).a-INK(printUV-float2(stepUV.x,0.0)).a,
+                INK(printUV+float2(0.0,stepUV.y)).a-INK(printUV-float2(0.0,stepUV.y)).a);
+            float2 local = down * wall.y - corner.x * baseline * wall.x;
+            local.x *= corner.x;
+            float2 shift = local-curve*(1.0-axis.z)*dot(local,curve);
+            shift *= screen.w*3.6/screen.xy;
+            float3 glass = float3(READ(tap+0.93*shift).r,READ(tap+shift).g,READ(tap+1.09*shift).b);
+            float3 spectrum = float3(red.a,ink.a,blue.a);
+            float3 scatter = spectrum-dot(spectrum,float3(0.25,0.50,0.25));
+            float3 glimmer = 0.70*sky+0.30*scene;
+            float facetLight = dot(wall,float2(-0.48,-0.88));
+            float3 groove = mix(c,glass,0.54*min(1.0,length(wall)));
+            groove += (1.0-groove)*glimmer*max(facetLight,0.0)*0.97
+                - groove*max(-facetLight,0.0)*0.40;
+            groove += scatter*(0.30+0.23*abs(glimmer-groove));
+            groove += (1.0-groove)*spectrum*anchor.w*screen.w*sky;
+            c = mix(c,groove,screen.z);
+        }
+    }
+    OUTPUT(float4(clamp(c, 0.0, 1.0), 1.0));
+}
+SHADER;
+
+private GlassImage :: struct {
+    target: RenderTargetHandle;
+    texture: TextureHandle;
+
+    create :: (renderer: *UIRenderer, w: i32, h: i32) -> ?GlassImage {
+        rt := renderer.passTarget(null, w, h) ?? return null;
+        GlassImage{ target = rt.target, texture = rt.texture }
+    }
+
+    release :: (self: GlassImage, gpu: ?GPU) {
+        if g := gpu { g.destroyRenderTarget(self.target); }
+        else {
+            t := self;
+            glDeleteFramebuffers(1, *t.target);
+            glDeleteTextures(1, *t.texture);
+        }
+    }
+
+    draw :: (self: GlassImage, renderer: *UIRenderer, tree: *RenderTree, size: Size, dpi: f32, clear: ClearColor) -> bool {
+        if renderer.gpu != null { return renderer.renderToTarget(self.target, size.width, size.height, dpi, tree, clear); }
+        old := renderer.dpiScale;
+        defer { renderer.dpiScale = old; }
+        renderer.dpiScale = dpi;
+        glBindFramebuffer(GL_FRAMEBUFFER, self.target);
+        glViewport(0, 0, math.round(size.width * dpi) as i32, math.round(size.height * dpi) as i32);
+        glDisable(GL_SCISSOR_TEST);
+        glClearColor(clear.r, clear.g, clear.b, clear.a);
+        glClear(GL_COLOR_BUFFER_BIT);
+        renderer.start(size.width, size.height, renderer.whiteTexture);
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        renderer.process(tree);
+        if gFont != null { gFont.uploadAtlasToGpu(); }
+        renderer.flush();
+        true
+    }
+}
+
+// SDL and WebGL use the UI renderer's current GL context without an SX GPU handle.
+private GlassGL :: struct {
+    vao: u32;
+    vertices: u32;
+    indices: u32;
+    constants: u32;
+
+    program :: (frag: string) -> u32 {
+        inline if @host.os == .wasm { return createProgram(MESH_ES, frag); }
+        vertex_src := concat("#version 330 core", MESH_ES[slice.indexOf(MESH_ES, '\n' as u8)?! as i64..]);
+        defer context.allocator.free(vertex_src);
+        fragment_src := concat("#version 330 core", frag[slice.indexOf(frag, '\n' as u8)?! as i64..]);
+        defer context.allocator.free(fragment_src);
+        createProgram(vertex_src, fragment_src)
+    }
+
+    create :: (shader: u32) -> GlassGL {
+        glUseProgram(shader);
+        glUniform1i(glGetUniformLocation(shader, "uTex".ptr), 0);
+        glUniform1i(glGetUniformLocation(shader, "uTex1".ptr), 1);
+        glUniformBlockBinding(shader, glGetUniformBlockIndex(shader, "uFrag0".ptr), 5);
+        gl : GlassGL = ---;
+        glGenVertexArrays(1, *gl.vao);
+        glGenBuffers(1, *gl.vertices);
+        glGenBuffers(1, *gl.indices);
+        glGenBuffers(1, *gl.constants);
+        glBindVertexArray(gl.vao);
+        glBindBuffer(GL_ARRAY_BUFFER, gl.vertices);
+        glVertexAttribPointer(0, 3, GL_FLOAT, 0, @sizeOf(MeshVertex), null);
+        glVertexAttribPointer(1, 3, GL_FLOAT, 0, @sizeOf(MeshVertex), glOffset(12));
+        glVertexAttribPointer(2, 2, GL_FLOAT, 0, @sizeOf(MeshVertex), glOffset(24));
+        for i in 0..3 { glEnableVertexAttribArray(i as u32); }
+        data := make_indices();
+        defer context.allocator.free(data);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gl.indices);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, INDEX_COUNT * 4, *data[0], GL_STATIC_DRAW);
+        gl
+    }
+
+    release :: (self: *GlassGL) {
+        glDeleteVertexArrays(1, *self.vao);
+        glDeleteBuffers(1, *self.vertices);
+        glDeleteBuffers(1, *self.indices);
+        glDeleteBuffers(1, *self.constants);
+    }
+
+    draw :: (self: *GlassGL, shader: u32, tex: u32, ink: u32, proj: *math.Mat4, params: *[20]f32, verts: []MeshVertex, scale: f32) {
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_BLEND);
+        glUseProgram(shader);
+        glActiveTexture(GL_TEXTURE0 + 1);
+        glBindTexture(GL_TEXTURE_2D, ink);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glBindVertexArray(self.vao);
+        glBindBuffer(GL_ARRAY_BUFFER, self.vertices);
+        glBufferData(GL_ARRAY_BUFFER, (@sizeOf(MeshVertex) * verts.len) as isize, *verts[0], GL_DYNAMIC_DRAW);
+        glUniformMatrix4fv(glGetUniformLocation(shader, "uProj".ptr), 1, 0, *proj.data[0]);
+        glBindBuffer(GL_UNIFORM_BUFFER, self.constants);
+        glBufferData(GL_UNIFORM_BUFFER, @sizeOf([20]f32), *params[0], GL_DYNAMIC_DRAW);
+        glBindBufferBase(GL_UNIFORM_BUFFER, 5, self.constants);
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, null);
+        if verts.len > BASE_VERTICES {
+            params[4] = scale;
+            glBufferData(GL_UNIFORM_BUFFER, @sizeOf([20]f32), *params[0], GL_DYNAMIC_DRAW);
+            glDrawElements(GL_TRIANGLES, BENDS * 6, GL_UNSIGNED_INT, glOffset(24));
+        }
+    }
+}
+
+CoverGlass :: struct {
+    shader: ?ShaderHandle = null;
+    gl: ?GlassGL = null;
+    source: ?GlassImage = null;
+    engraving: ?GlassImage = null;
+    width: i32 = 0;
+    height: i32 = 0;
+    indices: ?IndexHandle = null;
+    buffers: [3]?BufferHandle = @default;
+
+    release :: (self: *CoverGlass, gpu: ?GPU) {
+        if rt := self.source { rt.release(gpu); }
+        if mark := self.engraving { mark.release(gpu); }
+        if g := gpu {
+            if sh := self.shader { g.destroyShader(sh); }
+            if ib := self.indices { g.destroyIndexBuffer(ib); }
+            for item in self.buffers { if vb := item { g.destroyBuffer(vb); } }
+        } else if gl := self.gl {
+            gl.release();
+            glDeleteProgram(self.shader?!);
+        }
+        self.* = .{};
+    }
+
+    bake :: (self: *CoverGlass, renderer: *UIRenderer, logo: u32) -> ?TextureHandle {
+        if old := self.engraving { return old.texture; }
+        mark := GlassImage.create(renderer, 768, 128) ?? return null;
+        tree := RenderTree.init();
+        defer tree.deinit();
+        rc := RenderContext.init(*tree);
+        old := gFont.dpiScale;
+        gFont.setDpiScale(4.0);
+        defer { gFont.setDpiScale(old); }
+        engrave(*rc, logo);
+        if !mark.draw(renderer, *tree, .{ width = 192.0, height = 32.0 }, 4.0, ClearColor.transparent()) {
+            mark.release(renderer.gpu);
+            return null;
+        }
+        self.engraving = mark;
+        mark.texture
+    }
+
+    mesh :: (self: *CoverGlass, gpu: GPU, verts: []MeshVertex) -> ?BufferHandle {
+        if self.indices == null {
+            ib := gpu.createIndexBuffer(INDEX_COUNT * 4);
+            if ib == 0 return null;
+            indices := make_indices();
+            defer context.allocator.free(indices);
+            gpu.updateIndexBuffer(ib, *indices[0], INDEX_COUNT * 4);
+            self.indices = ib;
+        }
+        bytes := @sizeOf(MeshVertex) * verts.len;
+        for *slot in self.buffers {
+            if vb := slot.* {
+                if gpu.bufferInFlight(vb) continue;
+            } else {
+                vb := gpu.createBuffer(@sizeOf(MeshVertex) * VERTICES);
+                if vb == 0 return null;
+                slot.* = vb;
+            }
+            gpu.updateBuffer(slot.*?!, *verts[0], bytes);
+            return slot.*;
+        }
+        null
+    }
+
+    render :: (self: *CoverGlass, renderer: *UIRenderer, scene: *RenderTree, size: Size, dpi: f32, f: BentGlass,
+        reduce: bool, clear: ClearColor, logo: u32, pressed: bool, target: ?RenderTargetHandle = null) -> bool {
+        out := renderer.boundFramebuffer();
+        if self.shader == null {
+            es := renderer.gpu == null or renderer.gpu.rowsRunUp();
+            code := concat(if es then GLASS_ES else GLASS_METAL, "\n", GLASS_LIGHT);
+            defer context.allocator.free(code);
+            sh := if g := renderer.gpu {
+                if es then g.createShader(MESH_ES, code) else g.createShader(code, "")
+            } else { GlassGL.program(code) };
+            if sh == 0 return false;
+            self.shader = sh;
+            if renderer.gpu == null { self.gl = GlassGL.create(sh); }
+        }
+        w := math.round(size.width * dpi) as i32;
+        h := math.round(size.height * dpi) as i32;
+        if self.source == null or self.width != w or self.height != h {
+            if old := self.source { old.release(renderer.gpu); }
+            self.source = GlassImage.create(renderer, w, h);
+            self.width = w;
+            self.height = h;
+        }
+        rt := self.source ?? return false;
+        if !rt.draw(renderer, scene, size, dpi, clear) return false;
+        tex := rt.texture;
+        visible := f.inscription();
+        ink := if visible > 0.0 then self.bake(renderer, logo) ?? return false else tex;
+        count := if f.clear then BASE_VERTICES else VERTICES;
+        verts := context.allocator.alloc(MeshVertex, count);
+        defer context.allocator.free(verts);
+        shape_glass(verts, f, size);
+        proj := math.Mat4.identity();
+        proj.data[0] = 2.0 / size.width;
+        proj.data[5] = -2.0 / size.height;
+        proj.data[10] = 0.0;
+        proj.data[12] = -1.0;
+        proj.data[13] = 1.0;
+        glint := math.max(0.51 as f32, 0.90 / dpi);
+        baseline := f.lettering();
+        center := f.inscription_center();
+        params : [20]f32 = .[ size.width, size.height, visible, if reduce then 0.0 else 1.0,
+            0.0, 1.0 / dpi, baseline.x, baseline.y,
+            f.sign(), f.reach, center.x, f.axis.y,
+            f.axis.x, center.y, f.radius, if pressed then 0.86 else 0.0,
+            f.corner.extent(), if f.corner.continuous then 1.0 else 0.0, glint, 1.85 * glint ];
+        if gl := self.gl {
+            glBindFramebuffer(GL_FRAMEBUFFER, out);
+            glViewport(0, 0, w, h);
+            gl.draw(self.shader?!, tex, ink, *proj, *params, verts, f.scale);
+            return true;
+        }
+        gpu := renderer.gpu?!;
+        vb := self.mesh(gpu, verts) ?? return false;
+        if dest := target { if !gpu.beginPass(dest, clear) return false; }
+        defer { if target != null { gpu.endPass(); } }
+        gpu.setDepthMode(.disabled);
+        gpu.setCullMode(.none);
+        gpu.setBlendMode(.opaque);
+        gpu.disableScissor();
+        gpu.setShader(self.shader?!);
+        gpu.setTexture(0, tex);
+        gpu.setTexture(1, ink);
+        gpu.setVertexBuffer(vb);
+        gpu.setIndexBuffer(self.indices?!);
+        gpu.setVertexConstants(1, *proj.data[0], @sizeOf(math.Mat4));
+        gpu.setFragmentConstants(0, *params[0], @sizeOf([20]f32));
+        gpu.drawIndexed(0, 6);
+        if !f.clear {
+            params[4] = f.scale;
+            gpu.setFragmentConstants(0, *params[0], @sizeOf([20]f32));
+            gpu.drawIndexed(6, BENDS * 6);
+        }
+        true
+    }
+}

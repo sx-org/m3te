@@ -85,6 +85,34 @@ private start_music :: () -> !test.TestError {
     }
 }
 
+@test("the Shrine cue restarts Duel immediately even when it already leads") {
+    try start_music();
+    defer mixer_unload_bank();
+    duel := stage_track(200.0, 200.0, 0.5, RATE);
+    defer context.allocator.free(duel);
+    mixer_set_stage_bytes(.stage5, duel, mixer.Tempo{ bpm = 120.0 });
+    out := context.allocator.alloc(f32, 2 * 60000);
+    defer context.allocator.free(out);
+    mixer_set_music_track(.stage5);
+    mixer_set_music_on(true);
+    render(out, 60000);
+    before := try test.expectNonNull(mixer_song_time(0));
+    try test.expect(before.frame > 59000.0);
+    mixer_set_music_track(.stage5, .duel);
+    render(out, BLOCK);
+    t := try test.expectNonNull(mixer_song_time(0));
+    try test.expectEqual(t.track, 5);
+    try test.expectEqual(t.frame, 0.0);
+    mixer_set_music_track(.stage5);
+    render(out, BLOCK);
+    next := try test.expectNonNull(mixer_song_time(0));
+    try test.expectEqual(next.frame, BLOCK as f64);
+    mixer_set_music_track(.stage5, .river);
+    render(out, 60000);
+    try test.expectNull(mixer_song_time(0));
+    try test.expect(rms(out, 0, 50000, 9600) < 0.001);
+}
+
 @test("a stage change crossfades on the next downbeat with equal power") {
     try start_music();
     defer mixer_unload_bank();
@@ -257,6 +285,47 @@ private bank_render :: (bank: *StringBank, frames: i64) -> []f32 {
     c := bank_render(*bank, 4800);
     context.allocator.free(c);
     try test.expectEqual(bank.voices_sounding(), 2);
+}
+
+@test("a held section blocks a queued pluck at its sample and lifting restores it") {
+    bank := StringBank.init();
+    defer bank.deinit();
+    key := StringKey{ wire = 1, note = 64 };
+    try test.expect(bank.pluck(.{ key = key, hz = river_note_hz(64), time = .at{ 1024.5 } }));
+    context.allocator.free(bank_render(*bank, 512));
+    try test.expect(bank.hold(1024.5));
+    muted := bank_render(*bank, 1024);
+    defer context.allocator.free(muted);
+    try test.expectEqual(rms(muted, 0, 0, 1024), 0.0);
+    try test.expect(bank.pluck(.{ key = key, hz = river_note_hz(64), time = .at{ 2100.0 } }));
+    try test.expect(bank.hold(2100.0));
+    context.allocator.free(bank_render(*bank, 564));
+    try test.expect(bank.hold(null));
+    free := bank_render(*bank, 2048);
+    defer context.allocator.free(free);
+    try test.expect(rms(free, 0, 0, 2048) > 0.001);
+}
+
+@test("the pedal damps the treble before the bass and cancels queued plucks") {
+    bank := StringBank.init();
+    defer bank.deinit();
+    try test.expect(bank.pluck(.{ key = .{ wire = 1, note = 40 }, hz = river_note_hz(40), pan = -1.0 }));
+    try test.expect(bank.pluck(.{ key = .{ wire = 2, note = 76 }, hz = river_note_hz(76), pan = 1.0 }));
+    try test.expect(bank.pluck(.{ key = .{ wire = 3, note = 65 }, hz = river_note_hz(65), time = .at{ 9600.0 } }));
+    held := bank_render(*bank, 4800);
+    defer context.allocator.free(held);
+    try test.expect(bank.silence(.pedal));
+    tail := bank_render(*bank, 16800);
+    defer context.allocator.free(tail);
+    bass := rms(tail, 0, 0, 960);
+    treble := rms(tail, 1, 0, 960);
+    try test.expect(bass > 0.4 * rms(held, 0, 3840, 960));
+    try test.expect(treble > 0.4 * rms(held, 1, 3840, 960));
+    bass_decay := rms(tail, 0, 2880, 960) / bass;
+    treble_decay := rms(tail, 1, 2880, 960) / treble;
+    try test.expect(bass_decay < 0.4 and bass_decay > 2.0 * treble_decay);
+    try test.expectEqual(bank.voices_sounding(), 0);
+    try test.expectEqual(rms(tail, 0, 15840, 960), 0.0);
 }
 
 @test("a choked string is silent 15 ms after the rest") {
@@ -591,7 +660,7 @@ private pcm_tone :: (hz: f64) -> []f32 {
     try test.expect(!mixer_music_playlist());
 }
 
-@test("Fur Elise section 1 string playback respects scheduled damper release and instant silence") {
+@test("stopping the river melody damps the current note and clears the next one") {
     try start_music();
     defer mixer_unload_bank();
     mixer_set_music_on(false);
@@ -609,9 +678,29 @@ private pcm_tone :: (hz: f64) -> []f32 {
 
     for _ in 0..6 { render(out, BLOCK); }
     try test.expect(mixer_strings_sounding() >= 1);
-    // Silence before the second note fires must damp active voices and drop the pending future pluck.
-    try test.expect(mixer_silence_strings());
+    try test.expect(mixer_silence_strings(.pedal));
     for _ in 0..80 { render(out, BLOCK); }
     try test.expectEqual(mixer_strings_sounding(), 0);
     try test.expect(mixer_sfx_quiet());
+}
+
+@test("A note that bounces keeps its pitch as its sound decays") {
+    try start_music();
+    defer mixer_unload_bank();
+    mixer_set_music_on(false);
+    audio := GameAudio{ loaded = true };
+    g_audio = *audio;
+    defer { g_audio = null; }
+    out := context.allocator.alloc(f32, 2 * 6000);
+    defer context.allocator.free(out);
+    peak := 0.01;
+    gains : [3]f32 = .[0.16, 0.0672, 0.028224];
+    for gain in gains {
+        audio_note_impact(0, 76, gain, 0.0);
+        render(out, 6000);
+        amplitude := tone(out, 0, 256, 2000, river_note_hz(76));
+        try test.expect(amplitude > 0.00005 and amplitude < peak);
+        try test.expect(amplitude > tone(out, 0, 256, 2000, river_note_hz(74)) * 4.0);
+        peak = amplitude;
+    }
 }

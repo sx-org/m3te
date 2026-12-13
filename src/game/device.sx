@@ -1,0 +1,1515 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/ui/types.sx";
+@import "layout_tier.sx";
+@import "flight_spline.sx";
+@import "src/platform/hinge.sx";
+@import "src/platform/gyro.sx";
+
+DisplayFace :: enum { auto; inner; cover; }
+PhoneModel :: enum { duo; iphone; se; fold; pixel; ipad; macbook; }
+PHONE_NAMES : [7]string : .[ "iPhone Duo", "iPhone 17", "iPhone 8 / SE", "Galaxy Fold", "Pixel 8", "iPad Air 11\"", "MacBook Pro 16\"" ];
+PHONE_ORIENTS : [4]ScreenOrient : .[ .portrait, .landscape_top_left, .landscape_top_right, .portrait_upside_down ];
+
+display_radius :: (model: PhoneModel) -> f32 => match model {
+    case .se: 2.0 as f32;
+    case .iphone: 56.0 as f32;
+    case .duo: 37.0 as f32;
+    case .fold: 28.0 as f32;
+    case .pixel: 39.0 as f32;
+    case .ipad: 22.0 as f32;
+    case .macbook: 18.0 as f32;
+};
+
+// At 2×, the 16-inch panel has five points per millimeter.
+MAC_WIDTH : f32 : 1728.0;
+MAC_HEIGHT : f32 : 1117.0;
+MAC_BORDER : f32 : (355.7 * 5.0 - MAC_WIDTH) * 0.5;
+MAC_DEPTH : f32 : 248.1 * 5.0;
+MAC_CHIN : f32 : MAC_DEPTH - MAC_HEIGHT - MAC_BORDER;
+MAC_BASE : f32 : 63.0;
+MAC_LID_MAX : f32 : 135.0;
+MAC_LID_STOPS : [4]f32 : .[ 0.0, 90.0, 105.0, MAC_LID_MAX ];
+MAC_NOTCH :: Frame.make((MAC_WIDTH - 185.0) * 0.5, 0.0, 185.0, 32.0);
+
+MacCamera :: struct {
+    name: string;
+    yaw: f32;
+    pitch: f32;
+}
+
+MAC_CAMERAS : [4]MacCamera : .[
+    .{ name = "Front", yaw = 0.0, pitch = 0.0 },
+    .{ name = "Left", yaw = 65.0, pitch = 18.0 },
+    .{ name = "Right", yaw = -65.0, pitch = 18.0 },
+    .{ name = "Above", yaw = 0.0, pitch = 75.0 },
+];
+
+MacBookView :: struct {
+    lid: f32 = 105.0;
+    yaw: f32 = -18.0;
+    pitch: f32 = 18.0;
+    display_only: bool = false;
+
+    orbit :: (self: *MacBookView, delta: Point) {
+        self.yaw += delta.x;
+        self.yaw -= 360.0 * math.floor((self.yaw + 180.0) / 360.0);
+        self.pitch = math.clamp(self.pitch + delta.y, 0.0, 80.0);
+    }
+
+    look :: (self: *MacBookView, preset: MacCamera) {
+        self.yaw = preset.yaw;
+        self.pitch = preset.pitch;
+    }
+}
+
+// Apple iPhone Duo dimensional drawing, sheets 1 and 4. The hinge bisects the open housing.
+DUO_HALF_WIDTH_MM : f32 : 164.60 * 0.5;
+DUO_HEIGHT_MM : f32 : 117.80;
+DUO_INNER_BORDER_MM : f32 : 3.45;
+DUO_COVER_WIDTH_MM : f32 : 77.17;
+DUO_COVER_HEIGHT_MM : f32 : 112.28;
+DUO_COVER_BORDER_MM : f32 : 2.71;
+DUO_MM : f32 : 951.0 / (2.0 * (DUO_HALF_WIDTH_MM - DUO_INNER_BORDER_MM));
+
+private orientation_angle :: (o: ScreenOrient) -> f32 => match o {
+    case .portrait: 0.0;
+    case .portrait_upside_down: HINGE_PI;
+    case .landscape_top_left: 0.5 * HINGE_PI;
+    case .landscape_top_right: -0.5 * HINGE_PI;
+};
+
+private turn_z :: (a: f32) -> math.Quat => math.Quat.fromAxisAngle(.{ z = 1.0 }, a);
+
+MotionControl :: enum { rotation; gyroscope; acceleration; }
+
+AxisOrb :: struct {
+    center: Point;
+    radius: f32;
+    on_stage: bool = false;
+
+    face_radius :: (self: AxisOrb) -> f32 => self.radius * 0.79;
+
+    contains :: (self: AxisOrb, p: Point) -> bool => self.center.distance(p) <= self.radius + 5.0;
+
+    rim :: (self: AxisOrb, p: Point) -> bool => self.center.distance(p) > self.face_radius();
+
+    highlight :: (self: AxisOrb, d: *Device, hover: ?Point) -> ?bool {
+        if pointer := d.pointer {
+            match pointer.drag {
+                case .orb: |drag| if drag.orb.on_stage == self.on_stage { return drag.rim; }
+                else: {}
+            }
+            return null;
+        }
+        p := hover ?? return null;
+        if self.contains(p) then d.model != .macbook and self.rim(p) else null
+    }
+
+    compass :: (stage: Frame) -> AxisOrb {
+        r := math.min(29.0 as f32, math.min(stage.size.height * 0.04, stage.size.width * 0.06));
+        AxisOrb{ center = .{ x = stage.origin.x + r + 12.0, y = stage.maxY() - r - 10.0 }, radius = r, on_stage = true }
+    }
+
+    press :: (self: AxisOrb, d: *Device, p: Point, id: u64, mode: MotionControl) -> bool {
+        if !self.contains(p) return false;
+        if d.model == .macbook {
+            if d.mac.display_only return false;
+            d.pointer = DevicePointer{ id = id, drag = .orb(.{ orb = self, mode = mode, last = p, rim = false }) };
+            return true;
+        }
+        if mode == .rotation {
+            d.pitch_target = null;
+            d.zero(.gyroscope);
+        }
+        drag := OrbDrag{ orb = self, mode = mode, last = p, rim = self.rim(p) };
+        if !drag.rim and mode != .rotation { drag.move(d, p); }
+        d.pointer = DevicePointer{ id = id, drag = .orb(drag) };
+        true
+    }
+}
+
+private OrbDrag :: struct {
+    orb: AxisOrb;
+    mode: MotionControl;
+    last: Point;
+    rim: bool;
+
+    move :: (self: OrbDrag, d: *Device, p: Point) {
+        v := p.sub(self.orb.center);
+        radius := self.orb.face_radius();
+        if d.model == .macbook {
+            d.mac.orbit(p.sub(self.last).scale(75.0 / radius));
+            return;
+        }
+        if self.rim {
+            u := self.last.sub(self.orb.center);
+            if u.distance(.{}) < 1.0 or v.distance(.{}) < 1.0 return;
+            delta := math.atan2(u.y * v.x - u.x * v.y, u.x * v.x + u.y * v.y);
+            if self.mode == .rotation {
+                d.turn(turn_z(delta));
+            } else {
+                // Keep sub-step turns between pointer samples.
+                i := if self.mode == .gyroscope then 2 as i64 else 5 as i64;
+                limit := d.axis_limit();
+                d.sensors[i] = math.clamp(d.sensors[i] + delta * limit / (0.75 * HINGE_PI), -limit, limit);
+            }
+        } else if self.mode == .rotation {
+            delta := p.sub(self.last).scale(1.0 / radius);
+            d.turn(math.Quat.fromAxisAngle(.{ x = delta.y, y = delta.x }, delta.distance(.{}) * HINGE_PI * 0.5));
+        } else {
+            scale := d.axis_limit() / math.max(radius, v.distance(.{}));
+            d.set_axis(0, v.x * scale);
+            d.set_axis(1, -v.y * scale);
+        }
+    }
+}
+
+AngleKind :: enum { hinge; lid; elevation; }
+
+preview_angle :: (d: *Device) -> ?AngleKind {
+    if d.model == .macbook { return if d.mac.display_only then null else .lid; }
+    if d.foldable() then .hinge else .elevation
+}
+
+AngleSlider :: struct {
+    kind: AngleKind;
+    track: Frame;
+    reveal_sky: bool = false;
+
+    value :: (self: AngleSlider, d: *Device) -> f32 => match self.kind {
+        case .hinge: d.angle;
+        case .lid: d.mac.lid;
+        case .elevation: d.elevation;
+    };
+
+    low :: (self: AngleSlider) -> f32 => if self.kind == .elevation then -45.0 else 0.0;
+
+    high :: (self: AngleSlider) -> f32 => match self.kind {
+        case .hinge: 180.0;
+        case .lid: MAC_LID_MAX;
+        case .elevation: 90.0;
+    };
+
+    fraction :: (self: AngleSlider, angle: f32) -> f32 => (angle - self.low()) / (self.high() - self.low());
+
+    set :: (self: AngleSlider, d: *Device, value: f32) {
+        v := math.clamp(math.round(value), self.low(), self.high());
+        match self.kind {
+            case .hinge: {
+                d.set_sweep(null);
+                d.angle = v;
+                if d.model == .duo and v > 0.0 and v < 180.0 { d.fold_blur = 1.0; }
+            }
+            case .lid: d.mac.lid = v;
+            case .elevation: d.tilt(v, self.reveal_sky);
+        }
+    }
+
+    move :: (self: AngleSlider, d: *Device, p: Point) {
+        t := (p.x - self.track.origin.x) / self.track.size.width;
+        self.set(d, math.lerp(self.low(), self.high(), t));
+    }
+
+    press :: (self: AngleSlider, d: *Device, p: Point, id: u64) {
+        d.pointer = DevicePointer{ id = id, drag = .angle(self) };
+        self.move(d, p);
+    }
+}
+
+DeviceDrag :: enum {
+    angle: AngleSlider;
+    readout: ReadoutDrag;
+    azimuth;
+    viewpoint;
+    overscroll;
+    sensor: i64;
+    orb: OrbDrag;
+    rotate: Point;
+}
+
+DevicePointer :: struct {
+    id: u64;
+    drag: DeviceDrag;
+}
+
+private ReadoutDrag :: struct {
+    start: Point;
+    value: f32;
+    map: bool;
+    vertical: ?bool = null;
+
+    move :: (self: ReadoutDrag, d: *Device, p: Point) -> ReadoutDrag {
+        delta := p.sub(self.start);
+        if self.vertical == null and delta.distance(.{}) < 2.0 return self;
+        vertical := self.vertical ?? (math.abs(delta.y) > math.abs(delta.x));
+        distance := if vertical then delta.y else delta.x;
+        v := self.value + math.round(distance * 0.75);
+        if d.model == .macbook {
+            d.mac.orbit(.{ x = v - d.mac.yaw });
+        } else { d.tilt(v, self.map); }
+        ReadoutDrag{ ..self, vertical = vertical }
+    }
+}
+
+StageDial :: struct {
+    orb: AxisOrb;
+    value: ?Frame;
+    star: ?Frame;
+    map: bool;
+
+    make :: (stage: Frame, d: *Device, board: bool) -> StageDial {
+        orb := AxisOrb.compass(stage);
+        x := orb.center.x + orb.radius + 6.0;
+        y := stage.maxY() - 40.0;
+        visible := d.model != .macbook or !d.mac.display_only;
+        w := math.min(72.0 as f32, stage.size.width * 0.43 - x);
+        end := if visible then x + math.max(0.0 as f32, w) else stage.origin.x + 8.0;
+        map := d.inspecting and !board;
+        return .{
+            orb = orb,
+            map = map,
+            value = if visible and w >= 48.0 then Frame.make(x, y, w, 36.0) else null,
+            star = if map and end + 36.0 < stage.midX() then Frame.make(end, y, 36.0, 36.0) else null,
+        };
+    }
+
+    press :: (self: StageDial, d: *Device, p: Point, id: u64) -> bool {
+        if self.orb.press(d, p, id, .rotation) return true;
+        if b := self.star {
+            if b.contains(p) { d.night_sky(!d.night); return true; }
+        }
+        if b := self.value {
+            if b.contains(p) {
+                d.pointer = DevicePointer{ id = id, drag = .readout(.{
+                    start = p, value = if d.model == .macbook then d.mac.yaw else d.elevation,
+                    map = self.map,
+                }) };
+                return true;
+            }
+        }
+        false
+    }
+}
+
+StageSlider :: struct {
+    box: Frame;
+    slider: AngleSlider;
+
+    make :: (stage: Frame, d: *Device, board: bool = false) -> ?StageSlider {
+        kind := preview_angle(d) ?? return null;
+        w := math.min(272.0 as f32, stage.size.width - 388.0);
+        if w < 166.0 return null;
+        box := Frame.make(stage.midX() - w * 0.5, stage.maxY() - 40.0, w, 36.0);
+        return .{
+            box = box,
+            slider = .{
+                track = Frame.make(box.origin.x + 64.0, box.origin.y, w - 113.0, box.size.height),
+                kind = kind,
+                reveal_sky = d.inspecting and !board,
+            },
+        };
+    }
+
+    press :: (self: StageSlider, d: *Device, p: Point, id: u64) -> bool {
+        if !self.box.contains(p) return false;
+        track := self.slider.track;
+        if p.x < track.origin.x - 8.0 and self.slider.kind == .hinge {
+            d.toggle_sweep();
+        } else if p.x >= track.origin.x - 8.0 and p.x <= track.maxX() + 8.0 {
+            self.slider.press(d, p, id);
+        }
+        true
+    }
+}
+
+SceneTurn :: struct {
+    from: ScreenOrient;
+    angle: f32;
+    progress: f32;
+    rotation: Affine;
+
+    make :: (a: *Device, b: *Device, progress: f32) -> SceneTurn {
+        angle := orientation_angle(b.orientation) - orientation_angle(a.orientation);
+        if angle > HINGE_PI { angle -= math.TAU; }
+        if angle < -HINGE_PI { angle += math.TAU; }
+        if math.abs(angle) == HINGE_PI {
+            end := quat_hemisphere(b.attitude, a.attitude);
+            angle = if a.attitude.conjugate().mul(end).z < 0.0 then -HINGE_PI else HINGE_PI;
+        }
+        SceneTurn{ from = a.orientation, angle = angle, progress = progress, rotation = Affine.rotation(angle * (1.0 - progress)) }
+    }
+}
+
+Device :: struct {
+    model: PhoneModel = .iphone;
+    mac: MacBookView = .{};
+    face: DisplayFace = .auto;
+    follow: bool = true;
+    camera_blend: f32 = 1.0;
+    orientation: ScreenOrient = .portrait;
+    automatic: bool = true;
+    angle: f32 = 180.0;
+    sweep: ?f32 = null;
+    paused: bool = false;
+    fold_blur: f32 = 0.0;
+    attitude: math.Quat = .{ w = 1.0 };
+    sensors: [6]f32 = @default;
+    pointer: ?DevicePointer = null;
+    inspecting: bool = true;
+    control: MotionControl = .rotation;
+    elevation: f32 = 90.0;
+    pitch_target: ?f32 = null;
+    night: bool = false;
+    pull: f32 = 228.0;
+    reveal: f32 = 0.0;
+    presentation: ?Chassis = null;
+    scene_turn: ?SceneTurn = null;
+
+    pitch :: (self: *Device) -> f32 => (self.elevation - 90.0) * (math.DEG2RAD as f32);
+
+    pose :: (self: *Device) -> math.Quat =>
+        math.Quat.fromAxisAngle(.{ x = 1.0 }, self.pitch()).mul(self.attitude);
+
+    night_sky :: (self: *Device, enabled: bool) {
+        self.night = enabled;
+        if self.model == .macbook return;
+        self.attitude = turn_z(orientation_angle(self.orientation));
+        self.zero(.gyroscope);
+        self.pitch_target = if enabled then -32.0 else 90.0;
+    }
+
+    tilt :: (self: *Device, angle: f32, reveal_sky: bool) {
+        self.pitch_target = null;
+        self.elevation = math.clamp(angle, -45.0, 90.0);
+        if reveal_sky { self.night = self.elevation < 0.0; }
+    }
+
+    foldable :: (self: *Device) -> bool => self.model == .duo or self.model == .fold;
+
+    set_sweep :: (self: *Device, goal: ?f32) {
+        self.sweep = goal;
+        self.paused = false;
+    }
+
+    sweeping :: (self: *Device) -> bool => self.sweep != null and !self.paused;
+
+    toggle_sweep :: (self: *Device) {
+        if self.sweep != null { self.paused = !self.paused; }
+        else { self.set_sweep(if self.angle < 90.0 then 180.0 else 0.0); }
+    }
+
+    sweep_action :: (self: *Device) -> string {
+        if self.paused return "Resume";
+        if self.sweeping() return "Pause";
+        if self.angle < 90.0 then "Open" else "Close"
+    }
+
+    select_model :: (self: *Device, model: PhoneModel) {
+        if self.night and ((self.model == .macbook) != (model == .macbook)) {
+            self.night = false;
+            self.pitch_target = null;
+            self.elevation = 90.0;
+        }
+        self.model = model;
+        self.fold_blur = 0.0;
+        if !self.foldable() { self.face = .auto; }
+        self.set_sweep(null);
+    }
+
+    moving :: (self: *Device) -> bool {
+        if self.pointer != null or (self.reveal > 0.0 and self.reveal < 1.0) return true;
+        if self.model == .macbook return false;
+        self.sweeping() or self.fold_blur > 0.0 or self.pitch_target != null or (self.camera_blend > 0.0 and self.camera_blend < 1.0)
+            or self.sensors[0] != 0.0 or self.sensors[1] != 0.0 or self.sensors[2] != 0.0
+    }
+
+    hinge :: (self: *Device) -> HingeSample {
+        if !self.foldable() return .{};
+        a := self.angle * (math.DEG2RAD as f32);
+        HingeSample{ angle = a, status = hinge_status_from_angle(a) }
+    }
+
+    tracking :: (self: *Device) -> f32 => self.camera_blend * self.camera_blend * (3.0 - 2.0 * self.camera_blend);
+
+    camera_pitch :: (self: *Device) -> f32 {
+        if c := self.presentation { return c.pitch; }
+        if self.model == .macbook return if self.mac.display_only then 0.0 else self.mac.pitch * math.DEG2RAD;
+        0.14 - self.pitch() * 0.78 * self.tracking()
+    }
+
+    camera_yaw :: (self: *Device) -> f32 {
+        if c := self.presentation { return c.yaw; }
+        if self.model == .macbook then (if self.mac.display_only then 0.0 else self.mac.yaw * math.DEG2RAD) else -0.32
+    }
+
+    camera :: (self: *Device) -> math.Quat {
+        math.Quat.fromAxisAngle(.{ x = 1.0 }, self.camera_pitch())
+            .mul(math.Quat.fromAxisAngle(.{ y = 1.0 }, self.camera_yaw()))
+    }
+
+    screen_pose :: (self: *Device) -> math.Quat =>
+        self.pose().mul(turn_z(-orientation_angle(self.orientation)));
+
+    top_elevation :: (self: *Device) -> f32 {
+        axis := if turn := self.scene_turn {
+            math.Vec3{ x = -turn.rotation.b, y = turn.rotation.d }
+        } else { math.Vec3{ y = 1.0 } };
+        up := self.screen_pose().rotate(axis);
+        math.atan2(up.y, math.hypot(up.x, up.z))
+    }
+
+    cover_orientation :: (self: *Device) -> ScreenOrient {
+        if self.model != .duo or self.face == .cover return self.orientation;
+        // The left leaf becomes the upper leaf in the tabletop pose.
+        match self.orientation {
+            case .portrait: .landscape_top_right;
+            case .landscape_top_left: .portrait;
+            case .portrait_upside_down: .landscape_top_left;
+            case .landscape_top_right: .portrait_upside_down;
+        }
+    }
+
+    cover_direction :: (self: *Device) -> Point =>
+        gyro_map_screen(-1.0, 0.0, self.cover_orientation());
+
+    // The Duo chassis is wider than tall when its cover is in portrait.
+    hardware_point :: (self: *Device, size: Size, p: Point) -> Point => match self.cover_orientation() {
+        case .portrait: p;
+        case .portrait_upside_down: .{ x = size.width - p.x, y = size.height - p.y };
+        case .landscape_top_left: .{ x = p.y, y = size.height - p.x };
+        case .landscape_top_right: .{ x = size.width - p.y, y = p.x };
+    };
+
+    body_rotation :: (self: *Device) -> math.Quat {
+        if self.model != .macbook return self.screen_pose();
+        if self.mac.display_only return math.Quat.identity();
+        math.Quat.fromAxisAngle(.{ x = 1.0 }, (90.0 - self.mac.lid) * math.DEG2RAD)
+    }
+
+    fold_turn :: (self: *Device, angle: f32) -> math.Quat {
+        dir := self.cover_direction();
+        math.Quat.fromAxisAngle(.{ x = -dir.y, y = -dir.x }, angle)
+    }
+
+    flatten_time :: (self: *Device) -> f32 {
+        if !self.foldable() return 0.0;
+        if self.face == .cover return 0.24;
+        0.24 * (1.0 - self.angle / 180.0)
+    }
+
+    // The hand holds one panel. Only the other panel rotates around the spine.
+    panel_rotation :: (self: *Device, carries_cover: bool) -> math.Quat {
+        rotation := if c := self.presentation { c.rotation } else { self.body_rotation() };
+        q := self.camera().mul(rotation);
+        if !self.foldable() return q;
+        turn := if self.face == .cover and self.presentation == null {
+            if carries_cover then HINGE_PI else self.hinge().angle
+        } else {
+            if carries_cover then HINGE_PI - self.hinge().angle else 0.0 as f32
+        };
+        q.mul(self.fold_turn(turn))
+    }
+
+    cover_active :: (self: *Device) -> bool {
+        if !self.foldable() return false;
+        if self.hinge().status == .closed or (self.face == .cover and self.presentation == null) return true;
+        if self.face == .inner return false;
+        // The cover hides part of the inner screen as it swings across the held panel.
+        outside := -self.panel_rotation(true).rotate(.{ z = 1.0 }).z;
+        held := self.panel_rotation(false).rotate(.{ z = 1.0 }).z;
+        outside > 0.0 and outside >= held - outside
+    }
+
+    inner_display :: (self: *Device) -> DisplayOverride {
+        o := self.cover_orientation();
+        upright := o == .portrait or o == .portrait_upside_down;
+        spec := if self.model == .duo {
+            if upright then "duo_inner_landscape" else "duo_inner_portrait"
+        } else {
+            if upright then "fold_inner_portrait" else "fold_inner_landscape"
+        };
+        inner := parse_display_override(spec) ?? @panic("Missing inner display");
+        if self.model == .duo and o == .portrait_upside_down {
+            inner.safe.left = inner.safe.right;
+            inner.safe.right = 0.0;
+        }
+        inner
+    }
+
+    display :: (self: *Device) -> DisplayOverride {
+        if self.foldable() and !self.cover_active() return self.inner_display();
+        self.outer_display()
+    }
+
+    turn_start :: (self: *Device, turn: SceneTurn, cover: bool) -> DisplayOverride {
+        start := Device{ ..self.*, orientation = turn.from };
+        if self.foldable() and !cover then start.inner_display() else start.outer_display()
+    }
+
+    viewport :: (self: *Device, screen: DisplayOverride) -> DisplayOverride {
+        turn := self.scene_turn ?? return screen;
+        from := self.turn_start(turn, screen.fold.is_cover);
+        a := turn.rotation;
+        t := turn.progress;
+        // The live scene covers the four corners of the glass throughout the roll.
+        view := screen;
+        view.width = math.abs(a.a) * screen.width + math.abs(a.c) * screen.height;
+        view.height = math.abs(a.b) * screen.width + math.abs(a.d) * screen.height;
+        view.safe = .{
+            left = math.lerp(from.safe.left, screen.safe.left, t),
+            top = math.lerp(from.safe.top, screen.safe.top, t),
+            right = math.lerp(from.safe.right, screen.safe.right, t),
+            bottom = math.lerp(from.safe.bottom, screen.safe.bottom, t),
+        };
+        if t < 0.5 { view.fold = from.fold; }
+        if view.fold.orientation == .vertical { view.fold.pos = view.width * 0.5; }
+        if view.fold.orientation == .horizontal { view.fold.pos = view.height * 0.5; }
+        view
+    }
+
+    outer_display :: (self: *Device) -> DisplayOverride {
+        orient := self.cover_orientation();
+        side := orient == .landscape_top_left or orient == .landscape_top_right;
+        d := match self.model {
+            case .duo: parse_display_override("duo_cover") ?? @panic("Missing Duo cover");
+            case .fold: parse_display_override("fold_cover") ?? @panic("Missing Fold cover");
+            case .iphone: DisplayOverride{ width = 402.0, height = 874.0, safe = .{ top = 62.0, bottom = 34.0 } };
+            case .se: DisplayOverride{ width = 375.0, height = 667.0, safe = .{ top = 20.0 } };
+            case .pixel: DisplayOverride{ width = 412.0, height = 915.0, safe = .{ top = 32.0, bottom = 24.0 } };
+            case .ipad: DisplayOverride{ width = 820.0, height = 1180.0, safe = .{ top = 24.0, bottom = 20.0 } };
+            case .macbook: return DisplayOverride{ width = MAC_WIDTH, height = MAC_HEIGHT, safe = .{ top = 37.0 } };
+        };
+        if side {
+            w := d.width;
+            d.width = d.height;
+            d.height = w;
+            if self.model == .duo {
+                left := orient == .landscape_top_left;
+                d.safe = .{ top = if left then 84.0 else 0.0, bottom = if left then 21.0 else 84.0 };
+            } else if self.model != .ipad {
+                inset := if self.model == .se then 0.0 as f32 else d.safe.top;
+                d.safe = .{ left = inset, right = inset, bottom = if self.model == .se then 0.0 else 21.0 };
+            }
+        } else if orient == .portrait_upside_down and self.model == .duo {
+            d.safe = .{ left = 84.0, bottom = 34.0 };
+        }
+        if cl := d.fold.cover_cluster {
+            c := self.hardware_point(.{ width = d.width, height = d.height }, .{ x = cl.midX(), y = cl.midY() });
+            w := if side then cl.size.height else cl.size.width;
+            h := if side then cl.size.width else cl.size.height;
+            d.fold.cover_cluster = Frame.make(c.x - w * 0.5, c.y - h * 0.5, w, h);
+        }
+        d
+    }
+
+    orient :: (self: *Device, o: ScreenOrient) {
+        self.orientation = o;
+        self.attitude = turn_z(orientation_angle(o));
+        self.sensors = @default;
+    }
+
+    gravity :: (self: *Device) -> math.Vec3 => self.pose().conjugate().rotate(.{ y = -1.0 });
+
+    turn :: (self: *Device, q: math.Quat) {
+        // The elevation control supplies the first rotation in world space.
+        pitch := math.Quat.fromAxisAngle(.{ x = 1.0 }, self.pitch());
+        self.attitude = pitch.conjugate().mul(q).mul(self.pose()).normalize();
+    }
+
+    axis_limit :: (self: *Device) -> f32 => match self.control {
+        case .rotation: 1.0;
+        case .gyroscope: 3.0;
+        case .acceleration: 2.0;
+    };
+
+    axes :: (self: *Device) -> [3]f32 {
+        if self.control == .rotation {
+            g := self.gravity();
+            return .[ g.x, g.y, g.z ];
+        }
+        i := if self.control == .gyroscope then 0 as i64 else 3 as i64;
+        .[ self.sensors[i], self.sensors[i + 1], self.sensors[i + 2] ]
+    }
+
+    set_axis :: (self: *Device, i: i64, raw: f32) {
+        limit := self.axis_limit();
+        v := math.round(math.clamp(raw, -limit, limit) * 100.0) * 0.01;
+        match self.control {
+            case .rotation: {
+                self.zero(.gyroscope);
+                self.set_gravity(i, v);
+            }
+            case .gyroscope: self.sensors[i] = v;
+            case .acceleration: self.sensors[i + 3] = v;
+        }
+    }
+
+    zero :: (self: *Device, mode: MotionControl) {
+        if mode == .rotation {
+            self.pitch_target = null;
+            self.elevation = 90.0;
+            self.attitude = math.Quat.identity();
+            self.orientation = .portrait;
+            self.zero(.gyroscope);
+            return;
+        }
+        start := if mode == .gyroscope then 0 as i64 else 3 as i64;
+        for i in start..start + 3 { self.sensors[i] = 0.0; }
+    }
+
+    set_gravity :: (self: *Device, axis: i64, v: f32) {
+        dir := match axis {
+            case 0: math.Vec3{ x = 1.0 };
+            case 1: math.Vec3{ y = 1.0 };
+            else: math.Vec3{ z = 1.0 };
+        };
+        g := self.gravity();
+        rest := g.sub(dir.scale(dir.dot(g)));
+        if rest.length() < 0.001 {
+            rest = if axis == 1 then math.Vec3{ z = -1.0 } else math.Vec3{ y = -1.0 };
+        }
+        next := dir.scale(v).add(rest.normalize().scale(math.sqrt(math.max(0.0 as f32, 1.0 - v * v))));
+        // Change just the tilt. Gravity alone cannot recover the globe's heading.
+        cross := next.cross(g);
+        w := 1.0 + next.dot(g);
+        tilt := if w < 0.000001 then math.Quat.fromAxisAngle(next.cross(rest), HINGE_PI) else
+            math.Quat{ x = cross.x, y = cross.y, z = cross.z, w = w }.normalize();
+        self.pitch_target = null;
+        self.attitude = self.attitude.mul(tilt).normalize();
+    }
+
+    tick :: (self: *Device, dt: f32) {
+        self.reveal = math.clamp(self.reveal + (if self.night then 1.0 as f32 else -1.0 as f32) * dt * 1.35, 0.0, 1.0);
+        if self.model == .macbook return;
+        self.camera_blend = math.clamp(self.camera_blend + dt * (if self.follow then 2.8 as f32 else -2.8 as f32), 0.0, 1.0);
+        if goal := self.pitch_target {
+            self.elevation = math.lerp(self.elevation, goal, 1.0 - math.exp(-dt * 4.6));
+            if math.abs(goal - self.elevation) < 0.1 { self.elevation = goal; self.pitch_target = null; }
+        }
+        if goal := self.sweep {
+            step := if self.paused then 0.0 as f32 else 160.0 * dt;
+            self.angle += math.clamp(goal - self.angle, -step, step);
+            if self.angle == goal { self.set_sweep(null); }
+        }
+        if self.model == .duo {
+            dragging := if ptr := self.pointer {
+                match ptr.drag {
+                    case .angle: |slider| slider.kind == .hinge;
+                    else: false;
+                }
+            } else { false };
+            if self.angle <= 0.0 or self.angle >= 180.0 {
+                self.fold_blur = 0.0;
+            } else if dragging or self.sweeping() {
+                self.fold_blur = 1.0;
+            } else {
+                self.fold_blur = math.max(0.0 as f32, self.fold_blur - dt * 4.5);
+            }
+        }
+        omega := math.Vec3{ x = self.sensors[0], y = self.sensors[1], z = self.sensors[2] };
+        speed := omega.length();
+        if speed > 0.0 {
+            self.attitude = self.attitude.mul(math.Quat.fromAxisAngle(omega, speed * dt)).normalize();
+        }
+        if self.automatic {
+            g := self.attitude.conjugate().rotate(.{ y = -1.0 });
+            if math.abs(g.x) > math.max(0.60 as f32, math.abs(g.y) + 0.13) {
+                self.orientation = if g.x < 0.0 then .landscape_top_left else .landscape_top_right;
+            } else if math.abs(g.y) > math.max(0.60 as f32, math.abs(g.x) + 0.13) {
+                self.orientation = if g.y < 0.0 then .portrait else .portrait_upside_down;
+            }
+        }
+    }
+
+    motion :: (self: *Device) -> MotionSample {
+        if self.model == .macbook return .{};
+        g := self.gravity();
+        m := gyro_map_motion(g.x, g.y, -self.sensors[3], -self.sensors[4],
+            self.sensors[0], self.sensors[1], self.sensors[2], self.orientation, g.z, -self.sensors[5]);
+        if turn := self.scene_turn {
+            m.g2 = turn.rotation.apply(m.g2);
+            m.a_true = turn.rotation.apply(m.a_true);
+            omega := turn.rotation.apply(.{ x = m.omega_x, y = m.omega_y });
+            m.omega_x = omega.x;
+            m.omega_y = omega.y;
+        }
+        m
+    }
+}
+
+// The glass changes shape in world space. The game still lays out at native display sizes.
+Chassis :: struct {
+    width: f32;
+    height: f32;
+    border: Point;
+    chin: f32;
+    radius: f32;
+    shell_radius: f32;
+    thickness: f32;
+    pitch: f32;
+    yaw: f32;
+    rotation: math.Quat;
+    tracking: f32;
+    deck: f32;
+    inset: f32;
+    detail: f32 = 1.0;
+
+    measure :: (d: *Device) -> Chassis {
+        body := if d.foldable() then d.inner_display() else d.outer_display();
+        laptop := d.model == .macbook;
+        border := Point{ x = 12.0, y = 12.0 };
+        if d.model == .duo { border = .{ x = DUO_INNER_BORDER_MM * DUO_MM, y = DUO_INNER_BORDER_MM * DUO_MM }; }
+        if d.model == .se {
+            if body.width > body.height { border.x = 78.0; } else { border.y = 78.0; }
+        }
+        if laptop { border = .{ x = MAC_BORDER, y = MAC_BORDER }; }
+        if d.model == .ipad { border = .{ x = 54.0, y = 54.0 }; }
+        radius := display_radius(d.model);
+        thickness := match d.model {
+            case .duo: 5.2 * DUO_MM;
+            case .fold: 18.0 as f32;
+            case .ipad: 31.7 as f32;
+            case .macbook: 21.0 as f32;
+            else: 28.0 as f32;
+        };
+        Chassis{ width = body.width, height = body.height, border = border,
+            chin = if laptop then MAC_CHIN else border.y, thickness = thickness, radius = radius,
+            shell_radius = if d.model == .se then 52.0 else if d.model == .duo then radius + border.x else radius + 12.0,
+            pitch = d.camera_pitch(), yaw = d.camera_yaw(), rotation = d.body_rotation(),
+            tracking = if laptop then 1.0 else d.tracking(), deck = if laptop and !d.mac.display_only then 1.0 else 0.0,
+            inset = if laptop and d.mac.display_only then 1.0 else 0.0 }
+    }
+
+    blend :: (a: Chassis, b: Chassis, t: f32) -> Chassis {
+        Chassis{ width = math.lerp(a.width, b.width, t), height = math.lerp(a.height, b.height, t),
+            border = a.border.add(b.border.sub(a.border).scale(t)), chin = math.lerp(a.chin, b.chin, t),
+            radius = math.lerp(a.radius, b.radius, t), shell_radius = math.lerp(a.shell_radius, b.shell_radius, t),
+            thickness = math.lerp(a.thickness, b.thickness, t), pitch = math.lerp(a.pitch, b.pitch, t),
+            yaw = math.lerp(a.yaw, b.yaw, t), rotation = quat_nlerp(a.rotation, b.rotation, t),
+            tracking = math.lerp(a.tracking, b.tracking, t), deck = math.lerp(a.deck, b.deck, t),
+            inset = math.lerp(a.inset, b.inset, t) }
+    }
+}
+
+private ramp :: (t: f32, start: f32, end: f32) -> f32 {
+    u := math.clamp((t - start) / (end - start), 0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+private same_layout :: (a: *Device, b: *Device) -> bool =>
+    a.model == b.model and (if a.model == .macbook then a.mac.display_only == b.mac.display_only else a.orientation == b.orientation);
+
+DeviceTransition :: struct {
+    source: ?Device = null;
+    destination: ?Device = null;
+    time: f32 = 0.0;
+    swap: bool = false;
+    outgoing: f32 = 0.0;
+
+    moving :: (self: *DeviceTransition) -> bool => self.destination != null;
+
+    advance :: (self: *DeviceTransition, requested: *Device, dt: f32, reduced: bool) -> Device {
+        self.swap = false;
+        self.outgoing = 0.0;
+        if reduced or self.source == null {
+            self.* = .{ source = requested.* };
+            return requested.*;
+        }
+        a := self.source?!;
+        b := self.destination ?? requested.*;
+        if same_layout(*a, *b) {
+            self.source = requested.*;
+            return requested.*;
+        }
+        // Finish the current turn faster if a newer selection is waiting. Only keep the latest request.
+        current := same_layout(*b, requested);
+        if current { b = requested.*; }
+        self.destination = b;
+        spin := a.model == b.model and a.model != .macbook;
+        start := a.flatten_time();
+        end := start + 0.52;
+        duration := if spin then 0.44 as f32 else end + b.flatten_time();
+        before := self.time;
+        self.time += dt * (if current then 1.0 as f32 else 2.5);
+        t := self.time;
+        if t >= duration {
+            self.* = .{ source = b };
+            return b;
+        }
+        handoff := start + 0.185;
+        d := if spin or t >= handoff then b else a;
+        if !spin and t >= handoff {
+            self.swap = before < handoff;
+            self.outgoing = 1.0 - ramp(t, handoff, handoff + 0.135);
+        }
+        u := ramp(t, 0.0, duration);
+        d.attitude = quat_nlerp(a.attitude, b.attitude, u);
+        d.elevation = math.lerp(a.elevation, b.elevation, u);
+        d.reveal = math.lerp(a.reveal, b.reveal, u);
+        if spin {
+            d.scene_turn = SceneTurn.make(*a, *b, ramp(t, 0.075, duration));
+            d.angle = math.lerp(a.angle, b.angle, u);
+            d.camera_blend = math.lerp(a.camera_blend, b.camera_blend, u);
+        } else {
+            // Join different hinge axes on a single flat sheet before the new leaves bend.
+            c := Chassis.blend(Chassis.measure(*a), Chassis.measure(*b), ramp(t, start, end));
+            if a.model != b.model {
+                c.detail = if t < handoff then 1.0 - ramp(t, start, handoff) else ramp(t, handoff, end);
+            }
+            if d.foldable() and d.flatten_time() > 0.0 {
+                amount := if t < handoff then 1.0 - ramp(t, 0.0, start) else ramp(t, end, duration);
+                if d.face == .cover {
+                    c.rotation = c.rotation.mul(d.fold_turn(d.hinge().angle * amount));
+                }
+                d.angle = math.lerp(180.0, d.angle, amount);
+                d.fold_blur *= amount;
+            }
+            d.presentation = c;
+        }
+        d
+    }
+}
+
+LaunchPhase :: enum { game; pullback; desktop; tablet; landscape; portrait; closing; closed; returning; controls; ready; }
+
+EditorLaunch :: struct {
+    phase: LaunchPhase = .ready;
+    closed: Device = .{};
+    elapsed: f32 = 0.0;
+    swap: bool = false;
+
+    running :: (self: *EditorLaunch) -> bool => self.phase != .ready;
+
+    next :: (self: *EditorLaunch, phase: LaunchPhase) {
+        self.phase = phase;
+        self.elapsed = 0.0;
+    }
+
+    skip :: (self: *EditorLaunch, d: *Device, transition: *DeviceTransition) {
+        if self.phase == .controls return;
+        d.* = .{ model = .macbook };
+        transition.* = .{};
+        self.next(.controls);
+    }
+
+    advance :: (self: *EditorLaunch, d: *Device, transition: *DeviceTransition, dt: f32, reduced: bool) {
+        if !self.running() return;
+        if reduced {
+            self.skip(d, transition);
+            self.next(.ready);
+            return;
+        }
+        if transition.moving() return;
+        self.swap = false;
+        before := self.elapsed;
+        self.elapsed += dt;
+        match self.phase {
+            case .game: if self.elapsed >= 1.0 { self.next(.pullback); }
+            case .pullback: {
+                self.swap = before < 0.34 and self.elapsed >= 0.34;
+                if self.elapsed >= 1.05 { self.next(.desktop); }
+            }
+            case .desktop: if self.elapsed >= 0.55 {
+                d.select_model(.ipad);
+                d.orient(.landscape_top_left);
+                self.next(.tablet);
+            }
+            case .tablet: if self.elapsed >= 0.55 {
+                d.select_model(.duo);
+                self.next(.landscape);
+            }
+            case .landscape: if self.elapsed >= 0.60 {
+                d.orient(.portrait);
+                self.next(.portrait);
+            }
+            case .portrait: if self.elapsed >= 0.55 { self.next(.closing); }
+            case .closing: {
+                d.angle = 180.0 * (1.0 - ramp(self.elapsed, 0.0, 1.22));
+                d.fold_blur = ramp(self.elapsed, 0.0, 0.14) * (1.0 - ramp(self.elapsed, 1.04, 1.22));
+                if d.angle == 0.0 { self.next(.closed); }
+            }
+            case .closed: if self.elapsed >= 0.62 {
+                self.closed = d.*;
+                d.* = .{ model = .macbook };
+                transition.* = .{};
+                self.next(.returning);
+                self.swap = true;
+            }
+            case .returning: if self.elapsed >= 0.78 { self.next(.controls); }
+            case .controls: if self.elapsed >= 0.45 { self.next(.ready); }
+            case .ready: {}
+        }
+    }
+
+    controls :: (self: *EditorLaunch) -> f32 {
+        if self.phase == .ready return 1.0;
+        if self.phase == .controls return ramp(self.elapsed, 0.0, 0.45);
+        0.0
+    }
+
+    pullback :: (self: *EditorLaunch) -> f32 {
+        if self.phase == .game return 0.0;
+        if self.phase == .pullback return ramp(self.elapsed, 0.0, 1.05);
+        1.0
+    }
+
+    // The full-window map and the laptop use two fixed render sizes throughout the camera move.
+    display :: (self: *EditorLaunch, d: *Device, stage: Frame, change: *DeviceTransition) -> DisplayOverride {
+        if self.phase == .returning {
+            change.swap = self.swap;
+            change.outgoing = 1.0 - ramp(self.elapsed, 0.08, 0.26);
+            self.expand_cover(d);
+            return d.display();
+        }
+        if self.phase != .game and self.phase != .pullback return d.display();
+        t := self.pullback();
+        laptop := Chassis.measure(d);
+        flat := laptop;
+        flat.width = stage.size.width;
+        flat.height = stage.size.height;
+        flat.pitch = 0.0;
+        flat.yaw = 0.0;
+        flat.rotation = math.Quat.identity();
+        flat.radius = 0.0;
+        flat.deck = 0.0;
+        c := Chassis.blend(flat, laptop, t);
+        c.detail = ramp(t, 0.06, 0.43);
+        d.presentation = c;
+        if self.phase == .game or self.elapsed < 0.34 {
+            return DisplayOverride{ width = stage.size.width, height = stage.size.height };
+        }
+        change.swap = self.swap;
+        change.outgoing = 1.0 - ramp(self.elapsed, 0.34, 0.54);
+        d.display()
+    }
+
+    // The closed cover is the new lid. Keep its projection while the keyboard extends.
+    expand_cover :: (self: *EditorLaunch, d: *Device) {
+        shell := Chassis.measure(*self.closed);
+        cover := self.closed.outer_display();
+        scale := DUO_MM * DUO_COVER_WIDTH_MM / cover.height;
+        shell.width = cover.width * scale;
+        shell.height = cover.height * scale;
+        shell.border = .{ x = DUO_COVER_BORDER_MM * DUO_MM, y = DUO_COVER_BORDER_MM * DUO_MM };
+        shell.chin = shell.border.y;
+        shell.thickness *= 2.0;
+        shell.radius = 55.0 * scale;
+        c := Chassis.blend(shell, Chassis.measure(d), ramp(self.elapsed, 0.0, 0.78));
+        c.detail = ramp(self.elapsed, 0.12, 0.46);
+        d.presentation = c;
+    }
+
+    frame :: (self: *EditorLaunch, pr: *PhoneProjection, stage: Frame) {
+        if self.phase == .returning {
+            start := PhoneProjection.make(*self.closed, self.closed.display(), stage);
+            cover := start.cover?!;
+            t := ramp(self.elapsed, 0.0, 0.78);
+            pr.focal = math.lerp(start.focal, pr.focal, t);
+            pr.height_above_floor = math.lerp(start.height_above_floor, pr.height_above_floor, t);
+            shift := cover.offset.scale(1.0 - t);
+            pr.planes[0].offset = pr.planes[0].offset.add(shift);
+            if deck := pr.keyboard {
+                deck.offset = deck.offset.add(shift);
+                pr.keyboard = deck;
+            }
+            pr.fit(stage, 1.0);
+            // The folded housing extends beyond the cover glass at the spine.
+            blend := ramp(self.elapsed, 0.0, 0.18);
+            pr.center = start.center.add(pr.center.sub(start.center).scale(blend));
+            pr.scale = math.lerp(start.scale, pr.scale, blend);
+            return;
+        }
+        t := self.pullback();
+        if t == 1.0 return;
+        fit := math.min(stage.size.width / pr.screen.size.width, stage.size.height / pr.screen.size.height);
+        zoom := 1.0 - (1.0 - t) * (1.0 - t);
+        pr.scale = math.lerp(fit, pr.scale, zoom);
+        center := Point{ x = stage.midX(), y = stage.midY() };
+        pr.center = center.add(pr.center.sub(center).scale(zoom));
+    }
+}
+
+// One plane per half. The same perspective division and hinge axes drive rendering and picking.
+PhonePlane :: struct {
+    across: math.Vec3;
+    down: math.Vec3;
+    normal: math.Vec3;
+    bounds: Frame;
+    pivot: Point;
+    offset: math.Vec3 = .{};
+    scale: f32 = 1.0;
+    has_cover: bool = false;
+
+    world :: (self: PhonePlane, p: Point, depth: f32) -> math.Vec3 =>
+        self.offset.add(self.across.scale((p.x - self.pivot.x) * self.scale))
+            .add(self.down.scale((p.y - self.pivot.y) * self.scale)).add(self.normal.scale(depth));
+
+    center_depth :: (self: PhonePlane, thickness: f32) -> f32 =>
+        self.world(.{ x = self.bounds.midX(), y = self.bounds.midY() }, -0.5 * thickness).z;
+
+    faces_viewer :: (self: PhonePlane, focal: f32) -> bool =>
+        self.normal.z * focal > self.normal.dot(self.offset);
+
+    intersection :: (self: PhonePlane, dir: math.Vec3, eye: math.Vec3) -> ?Point {
+        dot := dir.dot(self.normal);
+        if math.abs(dot) < 0.00001 return null;
+        origin := eye.sub(self.offset);
+        v := dir.scale(-origin.dot(self.normal) / dot).add(origin);
+        p := Point{ x = v.dot(self.across) / self.scale + self.pivot.x, y = v.dot(self.down) / self.scale + self.pivot.y };
+        if !self.bounds.contains(p) return null;
+        p
+    }
+}
+
+PhoneProjection :: struct {
+    layout: Frame;
+    safe: EdgeInsets;
+    fold: FoldInfo;
+    texture_size: Size;
+    to_scene: Affine;
+    screen: Frame;
+    body: Frame;
+    cover: ?PhonePlane = null;
+    keyboard: ?PhonePlane = null;
+    notch: ?Frame = null;
+    chin: f32;
+    center: Point;
+    scale: f32;
+    focal: f32;
+    height_above_floor: f32;
+    planes: [2]PhonePlane;
+    count: i64;
+    border: Point;
+    radius: f32;
+    thickness: f32;
+    shell_radius: f32;
+    deck_amount: f32;
+    inset: f32;
+    detail: f32;
+
+    glass_corner :: (self: *PhoneProjection, model: PhoneModel) -> GlassCorner {
+        GlassCorner{ radius = self.radius, continuous = model == .duo or model == .iphone or model == .ipad or model == .se }
+    }
+
+    make :: (device: *Device, d: DisplayOverride, stage: Frame) -> PhoneProjection {
+        view := device.viewport(d);
+        layout := Frame.make(0.0, 0.0, view.width, view.height);
+        c := device.presentation ?? Chassis.measure(device);
+        vertical := device.cover_direction().x != 0.0;
+        w := c.width;
+        h := c.height;
+        body := Frame.make(0.0, 0.0, w, h);
+        screen := if d.fold.is_cover then Frame.make(0.0, 0.0, d.width, d.height) else body;
+        to_scene := Affine.scaling(view.width / screen.size.width, view.height / screen.size.height);
+        texture_size := layout.size;
+        if turn := device.scene_turn {
+            to_scene = Affine.translation(-screen.midX(), -screen.midY()).then(turn.rotation)
+                .then(Affine.translation(layout.midX(), layout.midY()));
+            // A single square target holds every angle without reallocating on each frame.
+            side := math.ceil(math.hypot(d.width, d.height));
+            texture_size = .{ width = side, height = side };
+        }
+        count := if device.foldable() then 2 as i64 else 1 as i64;
+        border := c.border;
+        f := math.max(w, h) * 2.9;
+        self := PhoneProjection{ screen = screen, layout = layout, safe = view.safe, fold = view.fold,
+            texture_size = texture_size, to_scene = to_scene,
+            body = body, center = .{}, scale = 1.0, focal = f,
+            planes = @default, count = count, border = border, chin = c.chin, shell_radius = c.shell_radius,
+            radius = if device.model == .duo and d.fold.is_cover then 55.0 else c.radius,
+            height_above_floor = math.hypot(w + 2.0 * border.x, h + 2.0 * border.y) * 0.52,
+            thickness = c.thickness, deck_amount = c.deck, inset = c.inset, detail = c.detail };
+        if device.model == .macbook {
+            self.notch = Frame.make((w - MAC_NOTCH.size.width) * 0.5, 0.0, MAC_NOTCH.size.width, MAC_NOTCH.size.height);
+        }
+        if c.deck > 0.0 {
+            camera := device.camera();
+            self.height_above_floor = math.lerp(self.height_above_floor, MAC_HEIGHT * 0.5 + MAC_BASE, c.deck);
+            foot := device.panel_rotation(false).rotate(.{ y = -h * 0.5 - c.chin });
+            hinge := camera.rotate(.{ y = -MAC_HEIGHT * 0.5, z = -MAC_DEPTH * 0.5 });
+            self.keyboard = PhonePlane{
+                across = camera.rotate(.{ x = 1.0 }), down = camera.rotate(.{ z = c.deck }),
+                normal = camera.rotate(.{ y = c.deck }),
+                bounds = Frame.make(-MAC_BORDER, 0.0, MAC_WIDTH + MAC_BORDER * 2.0, MAC_DEPTH),
+                scale = (w + 2.0 * border.x) / (MAC_WIDTH + MAC_BORDER * 2.0),
+                pivot = .{ x = MAC_WIDTH * 0.5 },
+                offset = foot.scale(1.0 - c.deck).add(hinge.scale(c.deck)),
+            };
+        }
+        dir := device.cover_direction();
+        first_has_cover := dir.x < 0.0 or dir.y < 0.0;
+        for i in 0..count {
+            carries_cover := count == 2 and (i == 0) == first_has_cover;
+            panel := device.panel_rotation(carries_cover);
+            b := if count == 1 then body else if vertical then Frame.make(w * 0.5 * i as f32, 0.0, w * 0.5, h)
+                else Frame.make(0.0, h * 0.5 * i as f32, w, h * 0.5);
+            pl := PhonePlane{ across = panel.rotate(.{ x = 1.0 }), down = panel.rotate(.{ y = -1.0 }),
+                normal = panel.rotate(.{ z = 1.0 }), bounds = b, pivot = .{ x = body.midX(), y = body.midY() },
+                has_cover = carries_cover };
+            if deck := self.keyboard {
+                pl.pivot.y = h + self.chin;
+                pl.offset = deck.offset;
+            }
+            self.planes[i] = pl;
+            if d.fold.is_cover and pl.has_cover {
+                center := Point{ x = b.midX(), y = b.midY() };
+                scale := math.min((b.size.width - 6.0) / d.width, (b.size.height - 6.0) / d.height);
+                if device.model == .duo {
+                    offset := (DUO_HALF_WIDTH_MM - DUO_COVER_BORDER_MM - DUO_COVER_WIDTH_MM * 0.5) * DUO_MM;
+                    center = pl.pivot.add(dir.scale(offset));
+                    scale = DUO_MM * DUO_COVER_WIDTH_MM / math.min(d.width, d.height);
+                }
+                // Invert the axis across the spine so the reverse face reads left to right.
+                self.cover = PhonePlane{
+                    across = if vertical then pl.across.scale(-1.0) else pl.across,
+                    down = if vertical then pl.down else pl.down.scale(-1.0),
+                    normal = pl.normal.scale(-1.0), bounds = screen, pivot = .{ x = screen.midX(), y = screen.midY() },
+                    offset = pl.world(center, -self.thickness), scale = scale,
+                };
+            }
+        }
+        self.fit(stage, c.tracking);
+        if count == 2 and self.planes[0].center_depth(self.thickness) > self.planes[1].center_depth(self.thickness) {
+            tmp := self.planes[0];
+            self.planes[0] = self.planes[1];
+            self.planes[1] = tmp;
+        }
+        self
+    }
+
+    fit :: (self: *PhoneProjection, stage: Frame, tracking: f32) {
+        self.center = .{};
+        self.scale = 1.0;
+        lo := Point{};
+        hi := Point{};
+        border := self.border;
+        for i in 0..self.count {
+            pl := self.planes[i];
+            b := pl.bounds;
+            bounds := Frame.make(b.origin.x - border.x, b.origin.y - border.y,
+                b.size.width + 2.0 * border.x, b.size.height + border.y + self.chin);
+            self.include_plane(pl, bounds, self.thickness, *lo, *hi);
+        }
+        if deck := self.keyboard { self.include_plane(deck, deck.bounds, MAC_BASE, *lo, *hi); }
+        w := self.body.size.width;
+        h := self.body.size.height;
+        size := hi.sub(lo);
+        center := Point{ x = stage.midX(), y = stage.midY() - stage.size.height * 0.025 };
+        fit := math.min(stage.size.width * math.lerp(0.88 as f32, 0.96, self.inset) / math.max(size.x, 0.40 * w),
+            stage.size.height * math.lerp(0.81 as f32, 0.88, self.inset) / math.max(size.y, 0.40 * h));
+        fixed := 0.40 * math.min(stage.size.width, stage.size.height) / self.height_above_floor;
+        self.scale = math.lerp(fixed, fit, tracking);
+        self.center = center.sub(hi.add(lo).scale(0.5 * self.scale * tracking));
+    }
+
+    include_plane :: (self: *PhoneProjection, pl: PhonePlane, b: Frame, thickness: f32, lo: *Point, hi: *Point) {
+        for k in 0..8 {
+            p := Point{ x = if k % 2 == 0 then b.origin.x else b.maxX(),
+                y = if k % 4 < 2 then b.origin.y else b.maxY() };
+            pt := self.project(pl, p, if k < 4 then 0.0 else -thickness);
+            lo.x = math.min(lo.x, pt.x);
+            lo.y = math.min(lo.y, pt.y);
+            hi.x = math.max(hi.x, pt.x);
+            hi.y = math.max(hi.y, pt.y);
+        }
+    }
+
+    other_display :: (self: *PhoneProjection, device: *Device) -> ?DisplayOverride {
+        if self.count != 2 or device.angle == 0.0 return null;
+        for pl in self.planes {
+            if self.cover != null {
+                if pl.normal.z > 0.0 return device.inner_display();
+            } else if pl.has_cover and pl.normal.z < 0.0 {
+                return device.outer_display();
+            }
+        }
+        null
+    }
+
+    project :: (self: *PhoneProjection, pl: PhonePlane, p: Point, depth: f32 = 0.0) -> Point {
+        self.project_view(pl.world(p, depth))
+    }
+
+    project_view :: (self: *PhoneProjection, v: math.Vec3) -> Point =>
+        self.center.add(Point{ x = v.x, y = -v.y }.scale(self.scale * self.focal / (self.focal - v.z)));
+
+    pick :: (self: *PhoneProjection, pos: Point) -> ?Point {
+        ray := pos.sub(self.center).scale(1.0 / (self.scale * self.focal));
+        for i in 0..self.count {
+            pl := self.planes[self.count - i - 1];
+            dir := math.Vec3{ x = ray.x, y = -ray.y, z = -1.0 };
+            if cover := self.cover {
+                if pl.has_cover { pl = cover; }
+                else if pl.intersection(dir, .{ z = self.focal }) != null { return null; }
+                else { continue; }
+            }
+            p := pl.intersection(dir, .{ z = self.focal }) ?? continue;
+            if !pl.faces_viewer(self.focal) return null;
+            if cutout := self.notch {
+                if cutout.contains(p) return null;
+            }
+            dx := math.max(0.0 as f32, self.radius - math.min(p.x, self.screen.maxX() - p.x));
+            dy := math.max(0.0 as f32, self.radius - math.min(p.y, self.screen.maxY() - p.y));
+            if dx * dx + dy * dy > self.radius * self.radius return null;
+            return self.to_scene.apply(p);
+        }
+        null
+    }
+}
+
+DevicePanel :: struct {
+    box: Frame;
+    foldable: bool;
+
+    slot :: (self: DevicePanel, i: f32) -> Frame {
+        h := self.box.size.height / 21.4;
+        if i < 3.0 { return Frame.make(self.box.origin.x, self.box.origin.y + i * h, self.box.size.width, h); }
+        top := self.box.origin.y + h * 3.0;
+        h = (self.box.maxY() - top) / (if self.foldable then 18.4 as f32 else 14.8 as f32);
+        Frame.make(self.box.origin.x, top + (i - 3.0) * h, self.box.size.width, h)
+    }
+
+    model_button :: (self: DevicePanel, i: i64) -> Frame {
+        row := self.slot(0.0);
+        width := row.size.width / PHONE_NAMES.len as f32;
+        Frame.make(row.origin.x + width * i as f32, row.origin.y, width, row.size.height * 2.0)
+    }
+
+    model_at :: (self: DevicePanel, p: Point) -> ?PhoneModel {
+        for i in 0..PHONE_NAMES.len {
+            if self.model_button(i).contains(p) return i as PhoneModel;
+        }
+        null
+    }
+
+    orientation_row :: (self: DevicePanel) -> Frame => self.slot(3.6);
+    reset_row :: (self: DevicePanel) -> Frame => self.slot(4.6);
+    sweep_row :: (self: DevicePanel) -> Frame => self.slot(6.2);
+    hinge_row :: (self: DevicePanel) -> Frame => self.slot(7.2);
+    face_row :: (self: DevicePanel) -> Frame => self.slot(8.2);
+    camera_row :: (self: DevicePanel) -> Frame => self.slot(if self.foldable then 9.8 else 6.2);
+    below_camera :: (self: DevicePanel, offset: f32) -> Frame {
+        b := self.camera_row();
+        b.origin.y += b.size.height * (if offset >= 4.0 then offset + 0.6 else offset);
+        b
+    }
+
+    motion_tabs :: (self: DevicePanel) -> Frame => self.below_camera(4.0);
+
+    orb :: (self: DevicePanel) -> AxisOrb {
+        start := self.below_camera(5.0).origin.y;
+        height := self.below_camera(10.0).origin.y - start;
+        r := math.min(55.0 as f32, math.min(self.box.size.width * 0.17, height * 0.43));
+        AxisOrb{ center = .{ x = self.box.origin.x + r + 8.0, y = start + height * 0.5 }, radius = r }
+    }
+
+    axis_row :: (self: DevicePanel, i: i64) -> Frame {
+        b := self.below_camera(5.0 + i as f32);
+        x := self.orb().center.x + self.orb().radius + 16.0;
+        Frame.make(x, b.origin.y, b.maxX() - x, b.size.height)
+    }
+
+    axis_track :: (self: DevicePanel, i: i64) -> Frame {
+        b := self.axis_row(i + 1);
+        Frame.make(b.origin.x + 22.0, b.origin.y, b.size.width - 74.0, b.size.height)
+    }
+
+    angle_slider :: (self: DevicePanel, kind: AngleKind) -> AngleSlider =>
+        AngleSlider{ kind = kind, track = self.track() };
+
+    step_angle :: (self: DevicePanel, d: *Device, amount: f32, reveal_sky: bool = false) {
+        kind := preview_angle(d) ?? return;
+        slider := self.angle_slider(kind);
+        slider.reveal_sky = reveal_sky;
+        slider.set(d, slider.value(d) + amount);
+    }
+
+    nudge :: (self: DevicePanel, d: *Device, p: Point, amount: f32, board: bool) {
+        if d.pointer != null return;
+        pull := if d.model == .macbook then self.mac_row(10) else self.below_camera(3.0);
+        if !board and pull.contains(p) {
+            if !d.night { d.night_sky(true); }
+            d.pull = math.clamp(d.pull + amount, 0.0, 320.0);
+            return;
+        }
+        if d.model == .macbook {
+            if d.mac.display_only return;
+            if self.mac_row(1).contains(p) { self.angle_slider(.lid).set(d, d.mac.lid + amount); }
+            if self.mac_camera_row(4).contains(p) { d.mac.orbit(.{ x = amount }); }
+            if self.mac_camera_row(5).contains(p) { d.mac.orbit(.{ y = amount }); }
+            return;
+        }
+        if self.foldable and self.hinge_row().contains(p) {
+            self.angle_slider(.hinge).set(d, d.angle + amount);
+            return;
+        }
+        if self.below_camera(2.0).contains(p) {
+            self.angle_slider(.elevation).set(d, d.elevation + amount);
+            return;
+        }
+        for i in 0..3 {
+            if self.axis_row(i + 1).contains(p) {
+                d.set_axis(i, d.axes()[i] + amount * 0.01);
+                return;
+            }
+        }
+    }
+
+    mac_row :: (self: DevicePanel, i: i64) -> Frame {
+        start := self.slot(3.0).origin.y;
+        height := (self.box.maxY() - start) / 12.0;
+        Frame.make(self.box.origin.x, start + height * i as f32, self.box.size.width, height)
+    }
+
+    camera_orb :: (self: DevicePanel) -> AxisOrb {
+        middle := self.mac_row(5);
+        radius := math.min(54.0 as f32, math.min(middle.size.height * 1.31, middle.size.width * 0.16));
+        AxisOrb{ center = .{ x = middle.origin.x + radius + 8.0, y = middle.midY() }, radius = radius }
+    }
+
+    mac_camera_row :: (self: DevicePanel, i: i64) -> Frame {
+        b := self.mac_row(i);
+        x := self.camera_orb().center.x + self.camera_orb().radius + 12.0;
+        Frame.make(x, b.origin.y, b.maxX() - x, b.size.height)
+    }
+
+    mac_camera_track :: (self: DevicePanel, i: i64) -> Frame {
+        b := self.mac_camera_row(i);
+        Frame.make(b.origin.x + 5.0, b.midY(), b.size.width - 10.0, b.size.height * 0.5)
+    }
+
+    track :: (self: DevicePanel) -> Frame {
+        r := self.box;
+        Frame.make(r.origin.x + r.size.width * 0.235, r.origin.y, r.size.width * 0.56, r.size.height)
+    }
+
+    move :: (self: DevicePanel, d: *Device, p: Point, id: u64) {
+        ptr := d.pointer ?? return;
+        if ptr.id != id return;
+        b := self.track();
+        t := math.clamp((p.x - b.origin.x) / b.size.width, 0.0, 1.0);
+        match ptr.drag {
+            case .orb: |drag| {
+                drag.move(d, p);
+                d.pointer = DevicePointer{ id = id, drag = .orb(.{ ..drag, last = p }) };
+            }
+            case .sensor: |i| {
+                bar := self.axis_track(i);
+                v := (p.x - bar.midX()) * 2.0 / bar.size.width;
+                d.set_axis(i, if math.abs(v) < 0.03 then 0.0 else v * d.axis_limit());
+            }
+            case .angle: |slider| slider.move(d, p);
+            case .readout: |drag| {
+                next := drag.move(d, p);
+                d.pointer = DevicePointer{ id = id, drag = .readout(next) };
+            }
+            case .azimuth: {
+                bar := self.mac_camera_track(4);
+                d.mac.yaw = math.clamp(math.round((p.x - bar.midX()) * 360.0 / bar.size.width), -180.0, 180.0);
+            }
+            case .viewpoint: {
+                bar := self.mac_camera_track(5);
+                d.mac.pitch = math.clamp(math.round((p.x - bar.origin.x) * 80.0 / bar.size.width), 0.0, 80.0);
+            }
+            case .overscroll: d.pull = math.round(t * 320.0);
+            case .rotate: |last| {
+                delta := p.sub(last);
+                if d.model == .macbook {
+                    if d.mac.display_only return;
+                    d.mac.orbit(delta.scale(0.45));
+                } else {
+                    q := math.Quat.fromAxisAngle(.{ x = delta.y, y = delta.x }, delta.distance(.{}) * 0.008);
+                    d.attitude = q.mul(d.attitude).normalize();
+                }
+                d.pointer = DevicePointer{ id = id, drag = .rotate(p) };
+            }
+        }
+    }
+
+    press :: (self: DevicePanel, d: *Device, p: Point, id: u64, board: bool) {
+        if !self.box.contains(p) return;
+        x := math.clamp((p.x - self.box.origin.x) / self.box.size.width, 0.0, 0.999);
+        if model := self.model_at(p) {
+            if model != d.model { d.select_model(model); }
+            return;
+        }
+        if d.model == .macbook {
+            if self.mac_row(0).contains(p) { d.mac.display_only = x >= 0.5; return; }
+            if self.mac_row(9).contains(p) and !board { d.night_sky(!d.night); return; }
+            if self.mac_row(10).contains(p) and !board {
+                if !d.night { d.night_sky(true); }
+                d.pointer = DevicePointer{ id = id, drag = .overscroll };
+            } else if !d.mac.display_only {
+                if self.mac_row(1).contains(p) { self.angle_slider(.lid).press(d, p, id); return; }
+                if self.mac_row(2).contains(p) { d.mac.lid = MAC_LID_STOPS[(x * MAC_LID_STOPS.len as f32) as i64]; }
+                if self.camera_orb().press(d, p, id, .rotation) return;
+                if self.mac_camera_row(4).contains(p) { d.pointer = DevicePointer{ id = id, drag = .azimuth }; }
+                if self.mac_camera_row(5).contains(p) { d.pointer = DevicePointer{ id = id, drag = .viewpoint }; }
+                if self.mac_camera_row(6).contains(p) {
+                    defaults := MacBookView{};
+                    d.mac.yaw = defaults.yaw;
+                    d.mac.pitch = defaults.pitch;
+                }
+                if self.mac_row(7).contains(p) { d.mac.look(MAC_CAMERAS[(x * MAC_CAMERAS.len as f32) as i64]); }
+            }
+            self.move(d, p, id);
+            return;
+        }
+        if self.foldable and self.face_row().contains(p) {
+            d.face = (x * 3.0) as i64 as DisplayFace;
+            if d.face == .inner and d.hinge().status == .closed { d.set_sweep(180.0); }
+            return;
+        }
+        if self.camera_row().contains(p) { d.follow = x < 0.5; return; }
+        if self.below_camera(1.0).contains(p) and !board { d.night_sky(!d.night); return; }
+        if self.orientation_row().contains(p) {
+            d.orient(PHONE_ORIENTS[(x * 4.0) as i64]);
+            return;
+        }
+        if self.reset_row().contains(p) {
+            if x < 0.5 { d.automatic = !d.automatic; }
+            else {
+                d.zero(.rotation);
+                d.zero(.acceleration);
+                d.night = false;
+                d.set_sweep(null);
+            }
+            return;
+        }
+        if self.foldable and self.sweep_row().contains(p) {
+            match (x * 4.0) as i64 {
+                case 0: { d.angle = 0.0; d.set_sweep(null); }
+                case 1: if d.sweep == 0.0 { d.toggle_sweep(); } else { d.set_sweep(0.0); }
+                case 2: if d.sweep == 180.0 { d.toggle_sweep(); } else { d.set_sweep(180.0); }
+                else: { d.angle = 180.0; d.set_sweep(null); }
+            }
+            return;
+        }
+        if self.motion_tabs().contains(p) {
+            d.control = (x * 3.0) as i64 as MotionControl;
+            return;
+        }
+        if self.orb().press(d, p, id, d.control) return;
+        if self.axis_row(4).contains(p) {
+            d.zero(d.control);
+            return;
+        }
+        if self.foldable and self.hinge_row().contains(p) {
+            self.angle_slider(.hinge).press(d, p, id); return;
+        } else if self.below_camera(2.0).contains(p) {
+            self.angle_slider(.elevation).press(d, p, id); return;
+        } else if self.below_camera(3.0).contains(p) and !board {
+            if !d.night { d.night_sky(true); }
+            d.pointer = DevicePointer{ id = id, drag = .overscroll };
+        } else {
+            for i in 0..3 {
+                if !self.axis_row(i + 1).contains(p) continue;
+                if self.axis_track(i).contains(p) {
+                    d.pointer = DevicePointer{ id = id, drag = .sensor(i) };
+                } else { d.set_axis(i, 0.0); }
+            }
+        }
+        self.move(d, p, id);
+    }
+}

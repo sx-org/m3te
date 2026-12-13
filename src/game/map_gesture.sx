@@ -1,33 +1,23 @@
-// One arbiter for every pointer on the Map. Each pointer starts on what it touches (a river
-// stone, a staff wire, or the empty map) and the arbiter decides, from the travel and the time
-// since touch-down, whether it taps, pulls, pans, sounds a wire, chokes it, or strums.
-
 @import "modules/std.sx";
 @import "modules/std/math.sx";
 @import "modules/ui/types.sx";
+@import "sanctuary.sx";
 
 MAP_GESTURE_MAX_POINTERS :: 6;
 MAP_GESTURE_SLOP         :f32: 10.0;
-// A wire note that a drag along the wire takes into a pan inside this window is choked.
-MAP_GESTURE_CHOKE_NS     :i64: 60_000_000;
-// A choked wire note is silent this long after the choke.
-MAP_GESTURE_CHOKE_MS     :f64: 15.0;
-// A drag within this angle of the local wire tangent runs along the wire. A wider drag crosses wires.
-MAP_GESTURE_WIRE_CONE_DEG :f32: 35.0;
 MAP_GESTURE_WHEEL_STEP   :f32: 40.0;
 MAP_PINCH_SLOP           :f32: 8.0;
 
-MapWireNote :: struct {
+RiverGrab :: struct {
+    span_lv: i64;
     wire: i64;
-    note: i64;
+    u: f32;
+    vibrating: bool = false;
 }
 
-MapWireHit :: struct {
-    note: MapWireNote;
-    // The unit tangent of the wire at the touch.
-    tangent: Point;
-    // Staff span level (1..LEVEL_COUNT) containing the touched wire.
-    span_lv: i64 = 0;
+MapWireHit :: enum {
+    river: RiverGrab;
+    home: SanctuaryHit;
 }
 
 MapPinchDelta :: struct {
@@ -45,24 +35,28 @@ MapHit :: enum {
     wire: MapWireHit;
 }
 
+map_hit_river :: (hit: MapHit) -> ?RiverGrab {
+    match hit {
+        case .wire: |w| match w {
+            case .river: |grab| return grab;
+            case .home: {}
+        }
+        else: {}
+    }
+    null
+}
+
 MapGestureKind :: enum {
     stone_press: i64;
     stone_pull: i64;
-    wire_note: MapWireHit;
+    wire_press: MapWireHit;
     wire_pull: MapWireHit;
-    strum;
     pan;
-}
-
-MapSegment :: struct {
-    a: Point;
-    b: Point;
 }
 
 MapSecondFinger :: struct {
     other: u64;
     cancel_stone: ?i64 = null;
-    choke: ?MapWireNote = null;
     cancel_wire: bool = false;
 }
 
@@ -74,26 +68,17 @@ MapGestureAction :: enum {
     pinch: MapPinchDelta;
     pinch_end;
     empty_tap: Point;
-    // A second finger: both fingers pan or pinch from now on.
+    // Two fingers on river strings can hold different sections. Other pairs pan or pinch.
     second_finger: MapSecondFinger;
     // A tap on a stone.
     launch: i64;
     pull_start: i64;
     pull_move: i64;
-    // Play the section notes that the player discovered, in rhythm.
     pull_release: i64;
-    wire_note: MapWireNote;
-    wire_release: MapWireNote;
+    damp_section: i64;
     wire_pull_start: MapWireHit;
     wire_pull_move: MapWireHit;
     wire_pull_release: MapWireHit;
-    // Choke the wire note in MAP_GESTURE_CHOKE_MS and pan.
-    choke_to_pan: MapWireNote;
-    // The note rings on and the pointer pans.
-    wire_to_pan: MapWireNote;
-    strum_start: MapWireNote;
-    // Strum each wire that the segment crosses.
-    strum: MapSegment;
     cancelled;
 }
 
@@ -102,10 +87,9 @@ MapGesturePointer :: struct {
     kind: MapGestureKind;
     // The pointer touched down on the empty map.
     on_empty: bool;
+    river_lv: ?i64 = null;
     down_pos: Point;
     last_pos: Point;
-    // Event times in nanoseconds.
-    down_ns: i64;
     last_ns: i64;
     travel: f32 = 0.0;
     vel: Point = .{};
@@ -117,12 +101,46 @@ MapGestureSlot :: struct {
     p: MapGesturePointer;
 }
 
+StonePress :: struct {
+    lv: i64;
+    phase: enum { held; tapped; release; } = .held;
+    t: f32 = 0.0;
+}
+
 MapGestureArbiter :: struct {
+    press: ?StonePress = null;
     pointers: [MAP_GESTURE_MAX_POINTERS]?MapGesturePointer;
     pinch_active: bool = false;
     pinch_anchor_dist: f32 = 0.0;
     pinch_prev_dist: f32 = 0.0;
     pinch_prev_mid: Point = .{};
+
+    press_depth :: (self: *MapGestureArbiter, lv: i64) -> f32 {
+        p := self.press ?? return 0.0;
+        if p.lv != lv return 0.0;
+        p.t * p.t * (3.0 - 2.0 * p.t)
+    }
+
+    tick_press :: (self: *MapGestureArbiter, dt: f32) {
+        p := self.press ?? return;
+        if p.phase == .release {
+            p.t -= dt / 0.32;
+            if p.t <= 0.0 { self.press = null; return; }
+        } else {
+            p.t = math.min(1.0, p.t + dt / 0.095);
+            if p.phase == .tapped and p.t == 1.0 { p.phase = .release; }
+        }
+        self.press = p;
+    }
+
+    release_press :: (self: *MapGestureArbiter) {
+        p := self.press ?? return;
+        // A launch clears the pointers before a short tap can reach full depth.
+        if p.phase == .held {
+            p.phase = .release;
+            self.press = p;
+        }
+    }
 
     first_two_positions :: (self: *MapGestureArbiter, out_a: *Point, out_b: *Point) -> bool {
         found : i64 = 0;
@@ -157,6 +175,19 @@ MapGestureArbiter :: struct {
         n
     }
 
+    holds_wire :: (self: *MapGestureArbiter, id: u64) -> bool {
+        kind := self.kind_of(id) ?? return false;
+        kind == .wire_press or kind == .wire_pull
+    }
+
+    holds_section :: (self: *MapGestureArbiter, lv: i64) -> bool {
+        for slot in self.pointers {
+            p := slot ?? continue;
+            if p.river_lv == lv return true;
+        }
+        false
+    }
+
     kind_of :: (self: *MapGestureArbiter, id: u64) -> ?MapGestureKind {
         s := self.find(id) ?? return null;
         s.p.kind
@@ -182,11 +213,13 @@ MapGestureArbiter :: struct {
         }
         si := slot ?? return .none;
 
+        grab := map_hit_river(hit);
+        lv : ?i64 = if g := grab { g.span_lv } else { null };
         other : ?MapGestureSlot = null;
         for i in 0..MAP_GESTURE_MAX_POINTERS {
             if p := self.pointers[i] {
-                other = MapGestureSlot{ i = i, p = p };
-                break;
+                if lv != null and p.river_lv != null and p.kind != .pan continue;
+                if other == null or p.kind == .wire_pull { other = MapGestureSlot{ i = i, p = p }; }
             }
         }
         if os := other {
@@ -195,17 +228,20 @@ MapGestureArbiter :: struct {
             match o.kind {
                 case .stone_press: |lv| { second.cancel_stone = lv; }
                 case .stone_pull: |lv| { second.cancel_stone = lv; }
-                case .wire_note: |w| { second.choke = w.note; second.cancel_wire = true; }
-                case .wire_pull: |w| { second.choke = w.note; second.cancel_wire = true; }
+                case .wire_press: second.cancel_wire = true;
+                case .wire_pull: second.cancel_wire = true;
                 else: {}
             }
-            if o.kind != .strum {
-                o.kind = .pan;
-                self.pointers[os.i] = o;
+            self.release_press();
+            for i in 0..MAP_GESTURE_MAX_POINTERS {
+                if pt := self.pointers[i] {
+                    pt.kind = .pan;
+                    self.pointers[i] = pt;
+                }
             }
             self.pointers[si] = MapGesturePointer{
-                id = id, kind = .pan, on_empty = hit == .empty,
-                down_pos = pos, last_pos = pos, down_ns = ns, last_ns = ns,
+                id = id, kind = .pan, on_empty = hit == .empty, river_lv = lv,
+                down_pos = pos, last_pos = pos, last_ns = ns,
             };
             pa := Point.zero();
             pb := Point.zero();
@@ -219,20 +255,32 @@ MapGestureArbiter :: struct {
             return .second_finger(second);
         }
 
+        action : MapGestureAction = .none;
         kind : MapGestureKind = match hit {
-            case .empty: .pan;
-            case .stone: |lv| .stone_press(lv);
-            case .wire: |w| .wire_note(w);
+            case .empty: {
+                action = .pan_start;
+                .pan
+            }
+            case .stone: |lv| {
+                depth : f32 = 0.0;
+                if p := self.press {
+                    if p.lv == lv { depth = p.t; }
+                }
+                self.press = StonePress{ lv = lv, t = depth };
+                .stone_press(lv)
+            }
+            case .wire: |w| {
+                if g := grab {
+                    if g.vibrating { action = .damp_section(g.span_lv); }
+                }
+                .wire_press(w)
+            }
         };
         self.pointers[si] = MapGesturePointer{
-            id = id, kind = kind, on_empty = hit == .empty,
-            down_pos = pos, last_pos = pos, down_ns = ns, last_ns = ns,
+            id = id, kind = kind, on_empty = hit == .empty, river_lv = lv,
+            down_pos = pos, last_pos = pos, last_ns = ns,
         };
-        match hit {
-            case .empty: return .pan_start;
-            case .stone: return .none;
-            case .wire: |w| return .wire_note(w.note);
-        }
+        action
     }
 
     on_move :: (self: *MapGestureArbiter, id: u64, pos: Point, ns: i64) -> MapGestureAction {
@@ -242,7 +290,6 @@ MapGestureArbiter :: struct {
         dt := math.max(((ns - p.last_ns) as f64 / 1_000_000_000.0) as f32, 0.001 as f32);
         p.travel += math.hypot(step.x, step.y);
         p.vel = step.scale(1.0 / dt);
-        prev := p.last_pos;
         p.last_pos = pos;
         p.last_ns = ns;
         d := pos.sub(p.down_pos);
@@ -251,6 +298,7 @@ MapGestureArbiter :: struct {
         out : MapGestureAction = .none;
         match p.kind {
             case .pan: {
+                if moved { p.river_lv = null; }
                 self.pointers[s.i] = p;
                 pa := Point.zero();
                 pb := Point.zero();
@@ -265,6 +313,12 @@ MapGestureArbiter :: struct {
                         and math.abs(cur_dist - self.pinch_anchor_dist) >= MAP_PINCH_SLOP
                     {
                         self.pinch_active = true;
+                        for i in 0..MAP_GESTURE_MAX_POINTERS {
+                            if pt := self.pointers[i] {
+                                pt.river_lv = null;
+                                self.pointers[i] = pt;
+                            }
+                        }
                     }
                     self.pinch_prev_dist = cur_dist;
                     self.pinch_prev_mid = cur_mid;
@@ -280,6 +334,7 @@ MapGestureArbiter :: struct {
             }
             case .stone_press: |lv| {
                 if moved {
+                    self.release_press();
                     p.kind = .stone_pull(lv);
                     out = .pull_start(lv);
                 }
@@ -287,17 +342,22 @@ MapGestureArbiter :: struct {
             case .stone_pull: |lv| {
                 out = .pull_move(lv);
             }
-            case .wire_note: |w| {
+            case .wire_press: |w| {
                 if moved {
-                    p.kind = .wire_pull(w);
-                    out = .wire_pull_start(w);
+                    // Only one finger pulls at a time. Other fingers still damp their sections.
+                    pulling := false;
+                    for slot in self.pointers {
+                        other := slot ?? continue;
+                        if other.kind == .wire_pull { pulling = true; break; }
+                    }
+                    if !pulling {
+                        p.kind = .wire_pull(w);
+                        out = .wire_pull_start(w);
+                    }
                 }
             }
             case .wire_pull: |w| {
                 out = .wire_pull_move(w);
-            }
-            case .strum: {
-                out = .strum(MapSegment{ a = prev, b = pos });
             }
         }
         self.pointers[s.i] = p;
@@ -323,16 +383,22 @@ MapGestureArbiter :: struct {
                 }
                 return .pan_release(p.vel);
             }
-            case .stone_press: |lv| return .launch(lv);
+            case .stone_press: |lv| {
+                if p := self.press {
+                    p.phase = .tapped;
+                    self.press = p;
+                }
+                return .launch(lv);
+            }
             case .stone_pull: |lv| return .pull_release(lv);
-            case .wire_note: |w| return .wire_release(w.note);
+            case .wire_press: return .none;
             case .wire_pull: |w| return .wire_pull_release(w);
-            case .strum: return .none;
         }
     }
 
     on_cancel :: (self: *MapGestureArbiter, id: u64) -> MapGestureAction {
         s := self.find(id) ?? return .none;
+        self.release_press();
         self.pointers[s.i] = null;
         if self.active_count() < 2 {
             self.pinch_active = false;
@@ -343,6 +409,7 @@ MapGestureArbiter :: struct {
     }
 
     cancel_all :: (self: *MapGestureArbiter) {
+        self.release_press();
         for i in 0..MAP_GESTURE_MAX_POINTERS { self.pointers[i] = null; }
         self.pinch_active = false;
         self.pinch_anchor_dist = 0.0;
@@ -363,7 +430,3 @@ map_hit_stone :: (hit: MapHit) -> ?i64 {
         else: return null;
     }
 }
-
-// Whether drag `d` runs within MAP_GESTURE_WIRE_CONE_DEG of the unit wire `tangent`, in either direction.
-map_drag_along_wire :: (d: Point, tangent: Point) -> bool =>
-    math.abs(d.x * tangent.x + d.y * tangent.y) >= math.hypot(d.x, d.y) * math.cos(MAP_GESTURE_WIRE_CONE_DEG * math.DEG2RAD);

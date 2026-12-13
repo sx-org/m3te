@@ -1,0 +1,213 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/ui/types.sx";
+@import "layout_tier.sx";
+@import "levels.sx";
+@import "session.sx";
+@import "src/save/save.sx";
+
+ProgressStop :: enum {
+    level: i64;
+    shrine;
+    home;
+}
+
+progress_current :: (session: *Session) -> ProgressStop {
+    if session.shrine_mate_unlocked() return .home;
+    if session.all_cleared() return .shrine;
+    .level(session.frontier())
+}
+
+progress_level :: (lv: i64) -> ProgressStop => .level(lv);
+
+progress_next :: (self: ProgressStop) -> ?ProgressStop => match self {
+    case .level: |lv| if lv < LEVEL_COUNT then progress_level(lv + 1) else ProgressStop.shrine;
+    case .shrine: ProgressStop.home;
+    case .home: null;
+};
+
+progress_previous :: (self: ProgressStop) -> ?ProgressStop => match self {
+    case .level: |lv| if lv > 1 then progress_level(lv - 1) else null;
+    case .shrine: progress_level(LEVEL_COUNT);
+    case .home: ProgressStop.shrine;
+};
+
+progress_select :: (self: ProgressStop, session: *Session) {
+    session.level = match self {
+        case .level: |lv| lv;
+        else: LEVEL_COUNT;
+    };
+    cleared := if self == .level then session.level - 1 else LEVEL_COUNT;
+    for *stars, i in session.save.stars, 0.. {
+        if i >= cleared { stars.* = 0; }
+        else if stars.* == 0 { stars.* = 3; }
+    }
+    session.save.shrine_mate_unlocked = self == .home;
+}
+
+progress_badge :: (center: Point, scale: f32, locked: bool) -> Point =>
+    Point{ x = center.x, y = center.y + (if locked then 34.0 as f32 else 57.0 as f32) * scale * 0.96 };
+
+RailButton :: enum { next; replay; previous; art; close; }
+
+ProgressRail :: struct {
+    top: Point;
+    pitch: f32;
+
+    make :: (frame: Frame, safe: EdgeInsets, fold: FoldInfo) -> ProgressRail {
+        w := frame.size.width;
+        h := frame.size.height;
+        upper := frame.origin.y + safe.top + 10.0;
+        lower := frame.maxY() - safe.bottom - 10.0;
+        right := frame.maxX() - safe.right;
+        if cluster := cover_has_top_cluster(fold, w, h) {
+            upper = math.max(upper, cluster.maxY() + 12.0);
+            right = frame.maxX();
+        }
+        if fold.orientation == .horizontal {
+            seam := frame.origin.y + fold.pos;
+            if lower - seam >= 240.0 { upper = math.max(upper, seam + fold.band_half + 10.0); }
+            else { lower = math.min(lower, seam - fold.band_half - 10.0); }
+        }
+        pitch := math.min(math.clamp(math.min(w, h) * 0.12, 52.0 as f32, 60.0 as f32), (lower - upper) / 5.0);
+        x := right - pitch * 0.57 - 7.0;
+        if fold.orientation == .vertical {
+            seam := frame.origin.x + fold.pos;
+            if math.abs(x - seam) < fold.band_half + pitch * 0.55 {
+                x = seam - fold.band_half - pitch * 0.57;
+            }
+        }
+        y := upper + (lower - upper - 5.0 * pitch) * 0.97 + 0.5 * pitch;
+        ProgressRail{ top = Point{ x = x, y = y }, pitch = pitch }
+    }
+
+    center :: (self: ProgressRail, button: RailButton) -> Point =>
+        Point{ x = self.top.x, y = self.top.y + (button as i64) as f32 * self.pitch };
+
+    hit :: (self: ProgressRail, pos: Point) -> ?RailButton {
+        if math.abs(self.top.x - pos.x) > self.pitch * 0.52 return null;
+        row := (pos.y - self.top.y) / self.pitch + 0.5;
+        if row < 0.0 or row >= 5.0 return null;
+        row as i64 as RailButton
+    }
+}
+
+RailPress :: struct {
+    pointer: u64;
+    button: RailButton;
+}
+
+GlassSection :: struct {
+    shift: f32;
+    rise: f32;
+    normal: math.Vec3;
+}
+
+BentGlass :: struct {
+    corner: GlassCorner = .{};
+    size: Size;
+    from_left: bool;
+    reach: f32 = 0.0;
+    radius: f32;
+    axis: Point;
+    scale: f32;
+    held: bool = true;
+    clear: bool = false;
+
+    sign :: (self: BentGlass) -> f32 => if self.from_left then 1.0 else -1.0;
+    inward :: (self: BentGlass, x: f32) -> f32 => if self.from_left then x else self.size.width - x;
+
+    height :: (self: BentGlass, x: f32) -> f32 =>
+        math.max(0.0 as f32, (self.reach - self.axis.x * self.inward(x)) / math.max(self.axis.y, 0.00001 as f32));
+
+    depth :: (self: BentGlass, p: Point) -> f32 =>
+        self.reach - self.axis.x * self.inward(p.x) - self.axis.y * p.y;
+
+    // The elastica is parameterized by arc length. Its tangent turns only one way.
+    section :: (self: BentGlass, d: f32) -> GlassSection {
+        e := math.exp(-d / self.radius);
+        th := (1.0 - e * e) / (1.0 + e * e);
+        sech := 2.0 * e / (1.0 + e * e);
+        sine := 2.0 * th * sech;
+        GlassSection{
+            shift = 2.0 * (d - self.radius * th),
+            rise = 2.0 * self.radius * (1.0 - sech),
+            normal = .{ x = self.sign() * self.axis.x * sine, y = self.axis.y * sine, z = 2.0 * sech * sech - 1.0 },
+        }
+    }
+
+    position :: (self: BentGlass, u: f32, v: f32, s: GlassSection) -> math.Vec3 =>
+        .{ x = self.inward(u + self.axis.x * s.shift), y = v + self.axis.y * s.shift, z = s.rise };
+
+    point :: (self: BentGlass, u: f32, v: f32) -> math.Vec3 {
+        d := math.max(0.0 as f32, self.reach - self.axis.x * u - self.axis.y * v);
+        self.position(u, v, self.section(d))
+    }
+
+    project :: (self: BentGlass, u: f32, v: f32) -> Point {
+        p := self.point(u, v);
+        .{ x = p.x, y = p.y }
+    }
+
+    lettering :: (self: BentGlass) -> Point {
+        if self.size.width > self.size.height * 1.18 return .{ x = 0.96, y = 0.28 };
+        .{ x = 0.0, y = 1.0 }
+    }
+
+    inscription_center :: (self: BentGlass) -> Point =>
+        if self.lettering().x > 0.0 then .{ x = 130.0, y = 40.0 } else .{ x = 48.0, y = 96.0 };
+
+    mark :: (self: BentGlass, x: f32) -> Point {
+        p := self.inscription_center().sub(self.lettering().scale(self.sign() * x)).scale(self.scale);
+        self.project(p.x, p.y)
+    }
+
+    link :: (self: BentGlass) -> Frame {
+        left := self.mark(-69.0);
+        right := self.mark(69.0);
+        Frame.make(math.min(left.x, right.x), self.mark(0.0).y - 24.0, math.abs(right.x - left.x), 48.0)
+    }
+
+    link_hit :: (self: BentGlass, pos: Point) -> bool {
+        prev := self.mark(-69.0);
+        for i in 1..7 {
+            next := self.mark(-69.0 + 23.0 * i as f32);
+            a := next.sub(prev);
+            b := pos.sub(prev);
+            t := math.clamp((a.x * b.x + a.y * b.y) / math.max(0.001 as f32, a.x * a.x + a.y * a.y), 0.0, 1.0);
+            if pos.distance(prev.add(a.scale(t))) <= 24.0 return true;
+            prev = next;
+        }
+        false
+    }
+
+    inscription :: (self: BentGlass) -> f32 {
+        if !self.held return 0.0;
+        end := self.inscription_center().add(self.lettering().scale(62.0));
+        room := self.reach - self.radius * 0.90 - self.scale * (end.x * self.axis.x + end.y * self.axis.y);
+        math.clamp(room / (self.radius * 0.56), 0.0, 1.0)
+    }
+
+    readable :: (self: BentGlass) -> bool => self.inscription() > 0.0;
+
+    roll_off :: (self: BentGlass, frame: Frame, t: f32) -> BentGlass {
+        f := self;
+        f.held = false;
+        f.clear = t == 1.0;
+        f.size = frame.size;
+        // Continue along the pull until the opposite corner clears the display.
+        end := f.size.width * f.axis.x + f.size.height * f.axis.y + 2.4 * f.radius;
+        f.reach = math.lerp(self.reach, end, t);
+        f
+    }
+}
+
+ProgressEditor :: struct {
+    press: ?RailPress = null;
+    art: bool = false;
+    multi_touch: bool = false;
+    frame_initial: bool = true;
+    turn: f32 = 0.0;
+    sheet: ?BentGlass = null;
+    peel_time: f32 = 0.0;
+}

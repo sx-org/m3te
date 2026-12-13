@@ -1,7 +1,12 @@
+@import "src/game/design.sx";
+@import "src/game/progress.sx";
+@import "editor_view.sx";
+@import "homecoming_view.sx";
 @import "modules/std.sx";
 @import "modules/std/math.sx";
 @import "modules/std/map.sx";
 @import "modules/gpu/types.sx";
+@import "modules/gpu/api.sx";
 @import "modules/ui/types.sx";
 @import "modules/ui/glyph_cache.sx";
 @import "modules/ui/font.sx";
@@ -20,6 +25,8 @@
 @import "src/game/medallions.sx";
 @import "src/game/swift3d.sx";
 @import "src/game/sparrow_sim.sx";
+@import "src/game/flight_spline.sx";
+@import "src/game/hero_rig.sx";
 @import "src/game/map_swift.sx";
 @import "src/game/map_perspective.sx";
 @import "src/game/map_cutouts.sx";
@@ -40,18 +47,21 @@
 @import "src/game/river_staff.sx";
 @import "src/game/river_sections.sx";
 @import "src/game/river_rocks_data.sx";
+@import "src/game/river_banks.sx";
 @import "src/game/river_anchors_data.sx";
 @import "src/game/river_path_data.sx";
 @import "src/game/sanctuary.sx";
-@import "src/audio/strings.sx";
+@import "src/game/homecoming.sx";
 @import "src/platform/hinge.sx";
 @import "src/save/save.sx";
 @import "src/audio/audio.sx";
+@import "src/audio/strings.sx";
 @import "src/audio/audio_mixer.sx";
 @import "src/audio/synth.sx";
 @import "src/audio/haptics.sx";
 @import "candy.sx";
 @import "board_view.sx";
+@import "staff_notes.sx";
 @import "sprite_cells.sx";
 
 MAP_PANO_MULT     :f32: MAP_PANO_MULT_ZOOM;
@@ -65,12 +75,7 @@ NODE_LOCKED_DIM    :f32: 62.0;
 DRAG_TAP_SLOP            :f32: 10.0;
 UNLOCK_ANIM_DUR          :f32: 3.85;
 UNLOCK_SONG_START_S      :f32: 3.15;
-MAP_PLAYBACK_STEP16_S    :f32: 0.180;
 UNLOCK_PATH_DUR          :f32: 0.85;
-STRING_PULL_K            :f32: 460.0;
-STRING_PULL_C            :f32: 11.5;
-STRING_PULL_MAX_PX       :f32: 52.0;
-SUPPORT_REVEAL_STRIPS    :: 12;
 MAP_ANCHOR_YAW_STRIPS    :: 4;
 MAP_ANCHOR_ROLL_YAW_RAD  :f32: 22.0 * math.DEG2RAD;
 MAP_USER_ZOOM_MIN        :f32: 0.62;
@@ -119,12 +124,6 @@ MapUnlockAudioStage :: enum {
     connected;
 }
 
-MapSingleNoteFlash :: struct {
-    lv: i64;
-    note_idx: i64;
-    clock: f32;
-}
-
 MAP_PLAYBACK_MAX_STEPS :: 260;
 
 MapPlaybackStep :: struct {
@@ -134,6 +133,30 @@ MapPlaybackStep :: struct {
     stars: u8 = 0;
     t_on: f32 = 0.0;
     dur: f32 = 0.195;
+
+    glide_time :: (self: *MapPlaybackStep) -> f32 => math.max(0.24 as f32, self.dur);
+}
+
+DuelArrival :: struct {
+    start: ?Point = null;
+    zoom: f32 = 1.0;
+    wide: f32 = 0.0;
+    cue: bool = true;
+}
+
+RiverDamper :: struct {
+    lv: i64;
+    note_idx: i64;
+    since: f32;
+    tau: f32;
+    glow: f32;
+    amplitude: f32;
+    offset: Point;
+
+    remaining :: (self: *RiverDamper, clock: f32) -> f32 {
+        t := (clock - self.since) / self.tau;
+        math.exp(-t) * math.max(0.0 as f32, 1.0 - t / STRING_PEDAL_DECAY_TIMES)
+    }
 }
 
 MapPlaybackGlow :: struct {
@@ -149,25 +172,44 @@ MapPlaybackGlow :: struct {
     count: i64 = 0;
     next_audio_idx: i64 = 0;
     audio_origin_frame: ?f64 = null;
-    last_wave_lv: ?i64 = null;
+    held_onset: ?f32 = null;
     camera_assist: bool = false;
     unlock_wire_synced: bool = false;
     cam_vx: f32 = 0.0;
     cam_vy: f32 = 0.0;
-    single_flash: ?MapSingleNoteFlash = null;
+    duel: ?DuelArrival = null;
+    damper: ?RiverDamper = null;
 
-    is_live :: (self: *MapPlaybackGlow, clock: f32) -> bool {
-        if self.active and clock <= self.end_clock + 1.85 return true;
-        if sf := self.single_flash {
-            if clock - sf.clock < 0.60 return true;
-        }
-        false
+    amplitude :: (self: *MapPlaybackGlow, note: MapPlaybackStep, clock: f32) -> f32 {
+        elapsed := clock - self.start_clock;
+        age := math.max(0.0 as f32, elapsed - note.t_on);
+        strength := math.lerp(0.22 as f32, 1.0 as f32, self.intensity);
+        pulse := (1.0 - math.exp(-age * 65.0)) * math.exp(-age * 7.0);
+        strength * (1.6 + 3.6 * math.exp(-elapsed * 3.4) + 1.8 * pulse)
     }
+
+    // The audio queue can already contain notes from the next section.
+    ringing :: (self: *MapPlaybackGlow, clock: f32) -> ?MapPlaybackStep {
+        if !self.active or self.unlock_wire_synced or clock >= self.end_clock return null;
+        i := self.count;
+        while i > 0 {
+            i -= 1;
+            if self.start_clock + self.steps[i].t_on <= clock return self.steps[i];
+        }
+        null
+    }
+
+    is_live :: (self: *MapPlaybackGlow, clock: f32) -> bool =>
+        self.active and clock <= self.end_clock + 1.85;
 }
 
 // Glow intensity in [0, 1.25] for note `note_idx` on span `lv` at `clock`.
 map_playback_note_glow :: (pb_opt: ?*MapPlaybackGlow, lv: i64, note_idx: i64, clock: f32) -> f32 {
     pb := pb_opt ?? return 0.0;
+    if d := pb.damper {
+        if lv != d.lv or note_idx != d.note_idx return 0.0;
+        return d.glow * d.remaining(clock);
+    }
     best : f32 = 0.0;
     if pb.active and pb.count > 0 {
         if slv := pb.span_lv {
@@ -177,6 +219,7 @@ map_playback_note_glow :: (pb_opt: ?*MapPlaybackGlow, lv: i64, note_idx: i64, cl
                     for si in 0..pb.count {
                         st := pb.steps[si];
                         if st.lv != lv or st.note_idx != note_idx continue;
+                        if pb.held_onset == st.t_on return 0.0;
                         dt := elapsed - st.t_on;
                         if dt >= -0.015 and dt <= st.dur + 0.34 {
                             g : f32 = if dt < 0.028
@@ -190,16 +233,6 @@ map_playback_note_glow :: (pb_opt: ?*MapPlaybackGlow, lv: i64, note_idx: i64, cl
                         }
                     }
                 }
-            }
-        }
-    }
-    if sf := pb.single_flash {
-        if sf.lv == lv and sf.note_idx == note_idx {
-            dt := clock - sf.clock;
-            if dt >= 0.0 and dt <= 0.55 {
-                g := if dt < 0.025 then dt / 0.025 else 1.0 - (dt - 0.025) / 0.525;
-                g = math.clamp(g, 0.0, 1.0);
-                if g > best { best = g; }
             }
         }
     }
@@ -285,7 +318,7 @@ playback_flow_norm :: (pb: *MapPlaybackGlow, t_s: f32) -> Point {
     last := pb.steps[pb.count - 1];
     if pb.count == 1 or t_s >= last.t_on {
         u_last := river_note_u(last.lv, last.note_idx);
-        tail_dur := math.max(0.24 as f32, last.dur);
+        tail_dur := last.glide_time();
         frac := math.clamp((t_s - last.t_on) / tail_dur, 0.0, 1.0);
         return river_span_u_norm(last.lv, math.lerp(u_last, 1.0 as f32, ease_out_cubic(frac)));
     }
@@ -650,19 +683,6 @@ map_bounce_step :: (e: *f32, vel: *f32, dt: f32, reduce_motion: bool) {
     vel.* = vv;
 }
 
-// Hyperbolic rubber-band mapping: slope c0 at the edge, smoothly saturating at max_over.
-private rubber_over_from_raw :: (raw: f32, max_over: f32, c0: f32) -> f32 {
-    if raw <= 0.0 return 0.0;
-    num := max_over * c0 * raw;
-    num / (max_over + c0 * raw)
-}
-
-private rubber_raw_from_over :: (over: f32, max_over: f32, c0: f32) -> f32 {
-    if over <= 0.0 return 0.0;
-    clamped := math.min(over, max_over - 0.5);
-    (max_over * clamped) / (c0 * math.max(0.5, max_over - clamped))
-}
-
 MAP_EDGE_PAN_ZONE_Y_FRAC :f32: 0.125;
 MAP_EDGE_PAN_ZONE_Y_MIN  :f32: 58.0;
 MAP_EDGE_PAN_ZONE_Y_MAX  :f32: 124.0;
@@ -733,37 +753,6 @@ map_unlocked_min_scroll :: (m: MapMetrics, frame: Frame, session: *Session) -> f
     gate_min := gate_y - frame.size.height * 0.24;
     rock_min := rock_y - frame.size.height * 0.44;
     math.clamp(math.min(gate_min, rock_min), 0.0, m.max_scroll)
-}
-
-private apply_elastic_scroll_delta :: (
-    cur_y: f32, delta_scroll: f32, min_scroll: f32, max_scroll: ?f32, max_over: f32, c0: f32,
-) -> f32 {
-    if delta_scroll == 0.0 return cur_y;
-    y := cur_y;
-    rem := delta_scroll;
-
-    if y < min_scroll {
-        raw_top := rubber_raw_from_over(min_scroll - y, max_over, c0);
-        next_raw := raw_top - rem;
-        if next_raw > 0.0 return min_scroll - rubber_over_from_raw(next_raw, max_over, c0);
-        y = min_scroll;
-        rem = -next_raw;
-    } else if ms := max_scroll {
-        if y > ms {
-            raw_bot := rubber_raw_from_over(y - ms, max_over, c0);
-            next_raw := raw_bot + rem;
-            if next_raw > 0.0 return ms + rubber_over_from_raw(next_raw, max_over, c0);
-            y = ms;
-            rem = next_raw;
-        }
-    }
-
-    next_y := y + rem;
-    if next_y < min_scroll return min_scroll - rubber_over_from_raw(min_scroll - next_y, max_over, c0);
-    if ms := max_scroll {
-        if next_y > ms return ms + rubber_over_from_raw(next_y - ms, max_over, c0);
-    }
-    next_y
 }
 
 private insets_equal :: (a: EdgeInsets, b: EdgeInsets) -> bool =>
@@ -1033,11 +1022,14 @@ MapTransitionState :: struct {
 }
 
 MapState :: struct {
+    progress: ?*ProgressEditor = null;
+    show_mounts: bool = false;
+    editor_sheet: ?BentGlass = null;
     scroll_y: f32 = 0.0;
     scroll_vel: f32 = 0.0;
     sanctuary: SanctuaryState = .{};
-    // The pointer that scrubs a constellation wire of the sanctuary.
-    sanctuary_pointer: ?u64 = null;
+    homecoming: ?Homecoming = null;
+    pan_tail: f32 = 0.0;
     // The horizontal axis of the 2D pan: `pan.x` is the scroll_x of the map.
     pan: MapPanRail = .{};
     follow: MapNoteFollow = .{};
@@ -1048,6 +1040,7 @@ MapState :: struct {
     plucks_active: bool = false;
     stage_grounds: StageTiles = .{};
     stage_cutout_alpha: [STAGE_COUNT]f32 = .[ 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 ];
+    placed_perches: List(?MapLandmarkPerch) = .{};
     depth: MapDepthQueue = .{};
     birds: MapSwiftBirds = .{};
     bounce_edge: ?BounceEdge = null;
@@ -1124,6 +1117,7 @@ MapState :: struct {
     wire_wind_seeded: bool = false;
     // User overview pinch zoom (1.0 default; < 1.0 zooms out for scenic overview, > 1.0 zooms in).
     user_zoom: f32 = 1.0;
+    duel_wide: f32 = 0.0;
     pinch_active: bool = false;
     pinch_start_zoom: f32 = 1.0;
     // Hysteretic viewport-section music tracker for smooth crossfading while scrolling.
@@ -1141,11 +1135,12 @@ MapState :: struct {
     string_grab_notch: ?MapStringNotch = null;
     playback: MapPlaybackGlow = .{};
     playback_active: bool = false;
-    pending_silence_strings: bool = false;
     unlock_audio_stage: MapUnlockAudioStage = .idle;
 
-    metrics_for :: (self: *MapState, spec: MapLayoutSpec, frame: Frame) -> MapMetrics =>
-        map_metrics_for_spec(spec, frame, self.pan.x, self.user_zoom);
+    metrics_for :: (self: *MapState, spec: MapLayoutSpec, frame: Frame) -> MapMetrics {
+        cam := self.persp.camera(frame.origin.x, spec.plate_rect.size.width, frame.size.height, frame.origin.y);
+        map_metrics_for_spec(spec, frame, self.pan.x, self.user_zoom, cam.ground_width, self.duel_wide)
+    }
 
     // Applies an incremental pinch scale and two-finger midpoint pan, anchoring the map point under `midpoint`.
     apply_pinch_zoom :: (
@@ -1174,6 +1169,7 @@ MapState :: struct {
             math.min(MAP_USER_ZOOM_OVER_MAX, MAP_USER_ZOOM_MAX + (raw_z - MAP_USER_ZOOM_MAX) * 0.45)
         else raw_z;
 
+        self.homecoming = null;
         self.pinch_active = true;
         self.user_zoom = eff_z;
         self.auto_scroll_target = null;
@@ -1181,7 +1177,6 @@ MapState :: struct {
         self.follow.target = null;
         self.scroll_vel = 0.0;
         self.pan.vel = 0.0;
-        _ = self.stop_pull_playback();
         self.yield_playback_camera();
 
         m_new := self.metrics_for(spec, frame);
@@ -1191,10 +1186,7 @@ MapState :: struct {
         new_scroll := frame.origin.y + m_new.top_pad + norm_y * m_new.art_h - flat_cur.y;
         self.scroll_y = math.clamp(new_scroll, min_s, m_new.max_scroll);
 
-        top_w := if cam_new.active
-            then m_new.plate_w / math.max(0.55 as f32, cam_new.scale_at_screen_y(frame.origin.y))
-            else m_new.plate_w;
-        self.pan.room = math.max(0.0 as f32, map_pan_room(top_w, m_new.pano_w) - 16.0 * m_new.scale_s);
+        self.pan.fit(m_new.pan_extent, m_new.scale_s);
         new_pan_x := (frame.origin.x + spec.plate_safe_cx) - (flat_cur.x - (norm_x - 0.5) * m_new.col_w);
         self.pan.x = math.clamp(new_pan_x, -self.pan.room, self.pan.room);
 
@@ -1231,10 +1223,70 @@ MapState :: struct {
         false
     }
 
+    pull_wire :: (self: *MapState, wire: MapWireHit, ptr: u64, pos: Point, start: bool, frame: Frame, haptics: bool) -> ?SanctuaryNotes {
+        m := self.metrics_for(self.cached_layout, frame);
+        match wire {
+            case .river: |grab| {
+                if start {
+                    slot := self.gesture.find(ptr) ?? return null;
+                    self.begin_string_grab(grab.span_lv, ptr, slot.p.down_pos, grab.u, grab.wire);
+                }
+                if notch := self.move_string_grab(grab.span_lv, pos, m.scale_s) {
+                    if !haptics return null;
+                    match notch {
+                        case .strong: haptic_medium_at(0.68);
+                        case .medium: haptic_soft(0.42);
+                        case .light:  haptic_soft(0.20);
+                    }
+                }
+            }
+            case .home: |h| {
+                if self.sanctuary.held == null {
+                    slot := self.gesture.find(ptr) ?? return null;
+                    if string_tension(pos.distance(slot.p.down_pos), m.scale_s) < STRING_LIGHT_TENSION return null;
+                    self.homecoming = null;
+                    self.pan_tail = 0.0;
+                    self.return_to_wire(frame, m);
+                    self.sanctuary.begin_pull(h, self.view_norm(frame, m));
+                }
+                cam := self.camera_for(frame, *m);
+                return self.sanctuary.drag(map_flat_norm(cam.unproject(pos), m, frame, self.scroll_y));
+            }
+        }
+        null
+    }
+
+    release_wire :: (self: *MapState, wire: MapWireHit, ptr: u64, pos: Point, frame: Frame, session: *Session, clock: f32) -> ?f32 {
+        match wire {
+            case .home: self.sanctuary.end_drag();
+            case .river: |grab| {
+                if !self.is_string_grab_ptr(ptr) return null;
+                m := self.metrics_for(self.cached_layout, frame);
+                _ = self.move_string_grab(grab.span_lv, pos, m.scale_s);
+                if self.string_grab_notch == null or self.gesture.holds_section(grab.span_lv) {
+                    self.cancel_string_grab(ptr);
+                    return null;
+                }
+                cam := self.camera_for(frame, *m);
+                self.spawn_pluck(cam.unproject(self.string_grab_down), clock);
+                tau := self.release_string_grab(grab.span_lv);
+                _ = self.start_unlocked_playback(grab.span_lv, session, MAP_PLAYBACK_STEP16_S, tau, clock);
+                return tau;
+            }
+        }
+        null
+    }
+
+    cancel_wire :: (self: *MapState, ptr: u64) {
+        self.cancel_string_grab(ptr);
+        self.sanctuary.end_drag();
+    }
+
     begin_string_grab :: (self: *MapState, lv: i64, ptr: u64, screen_pos: Point, u_raw: f32 = 0.5, wire: i64 = 2) {
         if lv < 1 or lv > LEVEL_COUNT return;
-        _ = self.stop_pull_playback();
-        self.yield_playback_camera();
+        if d := self.playback.damper {
+            if lv == d.lv { self.playback.damper = null; }
+        }
         u_cl := math.clamp(u_raw, 0.12, 0.88);
         w_cl := math.clamp(wire, 0 as i64, STAFF_WIRES - 1);
         self.string_grab_span = lv;
@@ -1281,9 +1333,9 @@ MapState :: struct {
         sp.dy = by;
         sp.vx = 0.0;
         sp.vy = 0.0;
-        tau := math.clamp(raw_dist / math.max(1.0, max_r * 1.70), 0.0, 1.0);
+        tau := string_tension(raw_dist, sc);
         sp.last_tau = tau;
-        notch : ?MapStringNotch = if tau >= 0.85 then .strong else if tau >= 0.55 then .medium else if tau >= 0.25 then .light else null;
+        notch : ?MapStringNotch = if tau >= 0.85 then .strong else if tau >= 0.55 then .medium else if tau >= STRING_LIGHT_TENSION then .light else null;
         crossed : ?MapStringNotch = null;
         if string_notch_rank(notch) > string_notch_rank(self.string_grab_notch) {
             crossed = notch;
@@ -1294,14 +1346,13 @@ MapState :: struct {
         crossed
     }
 
-    release_string_grab :: (self: *MapState, lv: i64, clock: f32) -> f32 {
+    release_string_grab :: (self: *MapState, lv: i64) -> f32 {
         tau : f32 = 0.0;
         if lv >= 1 and lv <= LEVEL_COUNT {
             sp := (*self.string_pulls[lv - 1]) as *MapStringPull;
             sp.dragging = false;
             tau = sp.last_tau;
-            sp.wave_since = clock;
-            sp.wave_amp = math.lerp(0.22 as f32, 1.00 as f32, math.clamp(tau, 0.0, 1.0));
+            sp.wave_since = null;
         }
         self.string_grab_span = null;
         self.string_grab_ptr = null;
@@ -1329,7 +1380,7 @@ MapState :: struct {
     }
 
     strings_animating :: (self: *MapState) -> bool {
-        if self.string_grab_span != null return true;
+        if self.string_grab_span != null or self.playback.damper != null return true;
         for i in 0..LEVEL_COUNT {
             sp := self.string_pulls[i];
             if sp.dragging or math.abs(sp.dx) > 0.10 or math.abs(sp.dy) > 0.10
@@ -1391,6 +1442,7 @@ MapState :: struct {
         if start_lv < 1 or start_lv > LEVEL_COUNT return 0;
         inten := math.clamp(pull_intensity, 0.0, 1.0);
         dyn_vel := math.lerp(0.22 as f32, 1.00 as f32, inten * 0.85 + 0.15 * inten * inten);
+        self.playback.damper = null;
         self.playback.count = 0;
         self.playback.active = false;
         self.playback.span_lv = start_lv;
@@ -1401,7 +1453,8 @@ MapState :: struct {
         self.playback.base_vel = dyn_vel;
         self.playback.next_audio_idx = 0;
         self.playback.audio_origin_frame = null;
-        self.playback.last_wave_lv = start_lv;
+        self.playback.held_onset = null;
+        self.playback.duel = null;
         self.playback.camera_assist = true;
         self.playback.unlock_wire_synced = false;
         self.playback.cam_vx = self.pan.vel;
@@ -1462,6 +1515,15 @@ MapState :: struct {
         if self.playback.count > 0 {
             self.playback.active = true;
             self.playback.end_clock = clock + cursor_s;
+            if s := session {
+                if self.playback.end_lv == LEVEL_COUNT and s.all_cleared() and !s.shrine_mate_unlocked() {
+                    last := self.playback.steps[self.playback.count - 1];
+                    self.playback.end_clock = clock + last.t_on + last.glide_time();
+                    self.playback.duel = .{};
+                }
+            }
+            self.fold_clear_target = null;
+            self.fold_clear_vel = 0.0;
             self.playback_active = true;
             self.follow.target = null;
             self.auto_scroll_target = null;
@@ -1471,6 +1533,7 @@ MapState :: struct {
     }
 
     yield_playback_camera :: (self: *MapState) {
+        self.playback.duel = null;
         self.playback.camera_assist = false;
         self.playback.cam_vx = 0.0;
         self.playback.cam_vy = 0.0;
@@ -1491,6 +1554,7 @@ MapState :: struct {
         first_on := FUR_ELISE_SCORE[sec.start].onset16;
         // Brief lead-in matching the string's steady glide from the anchor crown to Note 0.
         lead_s := step16_s * 1.15;
+        self.playback.damper = null;
         self.playback.count = 0;
         cursor_s := lead_s;
         for i in 0..mel_n {
@@ -1520,11 +1584,9 @@ MapState :: struct {
         self.playback.base_vel = 0.78;
         self.playback.next_audio_idx = 0;
         self.playback.audio_origin_frame = null;
-        self.playback.last_wave_lv = span_lv;
-        self.playback.camera_assist = false;
+        self.playback.held_onset = null;
+        self.yield_playback_camera();
         self.playback.unlock_wire_synced = true;
-        self.playback.cam_vx = 0.0;
-        self.playback.cam_vy = 0.0;
         self.playback_active = self.playback.active;
         cursor_s
     }
@@ -1533,32 +1595,116 @@ MapState :: struct {
         self.playback.active = false;
         self.playback.span_lv = null;
         self.playback.end_lv = null;
-        self.playback.last_wave_lv = null;
-        self.playback.camera_assist = false;
+        self.yield_playback_camera();
         self.playback.unlock_wire_synced = false;
-        self.playback.cam_vx = 0.0;
-        self.playback.cam_vy = 0.0;
+        self.playback.damper = null;
         self.playback.count = 0;
         self.playback.next_audio_idx = 0;
         self.playback.audio_origin_frame = null;
+        self.playback.held_onset = null;
         self.playback_active = false;
     }
 
-    // Stops support-pull playback (not an active unlock ceremony) and requests string silence.
     stop_pull_playback :: (self: *MapState) -> bool {
         if !self.playback.active or self.playback.unlock_wire_synced return false;
         self.stop_playback();
-        self.pending_silence_strings = true;
         true
     }
 
-    consume_silence_strings :: (self: *MapState) -> bool {
-        if !self.pending_silence_strings return false;
-        self.pending_silence_strings = false;
+    damp_section :: (self: *MapState, lv: i64, clock: f32) -> bool {
+        note := self.playback.ringing(clock) ?? return false;
+        if note.lv != lv return false;
+        pl := self.string_pulls[lv - 1];
+        damper := RiverDamper{
+            lv = lv, note_idx = note.note_idx, since = clock,
+            tau = string_pedal_tau(river_note_hz(FUR_ELISE_SCORE[note.score_idx].midi)) as f32,
+            glow = map_playback_note_glow(*self.playback, lv, note.note_idx, clock),
+            amplitude = self.playback.amplitude(note, clock),
+            offset = .{ x = pl.dx, y = pl.dy },
+        };
+        self.string_pulls[lv - 1] = .{ u = pl.u, wire = pl.wire };
+        self.stop_playback();
+        self.playback.damper = damper;
         true
     }
 
-    // Glides the camera along the playback river curve and finishes centered on the final support.
+    check_held_strings :: (self: *MapState, clock: f32) {
+        pb := *self.playback;
+        if !pb.active or pb.unlock_wire_synced return;
+        onset : ?f32 = null;
+        if self.gesture.active_count() > 0 {
+            for i in 0..pb.count {
+                st := pb.steps[i];
+                if st.note_idx != 0 or !self.gesture.holds_section(st.lv) continue;
+                if pb.start_clock + st.t_on <= clock {
+                    // A hold set in advance takes effect on the mixer's clock.
+                    if pb.held_onset != st.t_on {
+                        sounding := pb.ringing(clock) ?? break;
+                        if sounding.lv != st.lv continue;
+                        if pb.audio_origin_frame != null { audio_silence_river_strings(.pedal); }
+                    }
+                    self.stop_playback();
+                    return;
+                }
+                onset = st.t_on;
+                break;
+            }
+        }
+        if pb.held_onset == onset return;
+        pb.held_onset = onset;
+        if origin := pb.audio_origin_frame { audio_hold_river_at(origin, onset); }
+    }
+
+    scroll_music :: (self: *MapState, position: f32) -> MusicEntry {
+        stage := self.music_stage.update(position);
+        duel := self.playback.duel ?? return .scroll;
+        if duel.start == null {
+            return if stage == .stage5 then .river else .scroll;
+        }
+        self.music_stage.stage = .stage5;
+        if !duel.cue return .scroll;
+        duel.cue = false;
+        self.playback.duel = duel;
+        .duel
+    }
+
+    frame_duel :: (self: *MapState, frame: Frame, m: MapMetrics, elapsed: f32, reduce: bool) {
+        duel := self.playback.duel ?? return;
+        shrine := map_span_end_norm(LEVEL_COUNT);
+        w := frame.size.width;
+        h := frame.size.height;
+        if duel.start == null {
+            base := map_norm_screen_pos(shrine, m, frame, self.scroll_y).sub(frame.origin);
+            duel.start = .{ x = base.x / w, y = base.y / h };
+            duel.zoom = self.user_zoom;
+            duel.wide = self.duel_wide;
+            self.playback.duel = duel;
+        }
+        start := duel.start ?? return;
+        bar := 2.0 / guardian_duel_half_bars_in(1.0);
+        u := if reduce then 1.0 as f32 else math.clamp(elapsed / bar, 0.0, 1.0);
+        ease := u * u * (3.0 - 2.0 * u);
+        carry := bar * u * (1.0 - u) * (1.0 - u);
+        spec := self.cached_layout;
+        cam := self.camera_for(frame, *m);
+        self.user_zoom = math.lerp(duel.zoom, MAP_USER_ZOOM_MIN, ease);
+        self.duel_wide = math.lerp(duel.wide, 1.0 as f32, ease);
+        view := map_metrics_for_spec(spec, frame, 0.0, self.user_zoom, cam.ground_width, self.duel_wide);
+        // The river ends at the foot of the Shrine. Leave room for the spires above its heart.
+        unit := SHRINE_UNIT_PX * view.scale_s * game_design.factor(.shrine_size) * (1.0 + 0.08 * self.persp.landscape_sp.val);
+        x := frame.origin.x + duel_shrine_x(spec);
+        y := frame.origin.y + duel_shrine_y(spec) + 1.225 * unit;
+        goal := cam.unproject(.{ x = x, y = y });
+        at_x := math.lerp(frame.origin.x + start.x * w, goal.x, ease) - self.playback.cam_vx * carry;
+        at_y := math.lerp(frame.origin.y + start.y * h, goal.y, ease) - self.playback.cam_vy * carry;
+        base := map_norm_screen_pos(shrine, view, frame, 0.0);
+        self.pan.fit(view.pan_extent, view.scale_s);
+        self.pan.x = math.clamp(base.x - at_x, -self.pan.room, self.pan.room);
+        self.scroll_y = math.clamp(base.y - at_y, 0.0, view.max_scroll);
+        self.scroll_metrics_valid = false;
+        self.bounce_edge = null;
+    }
+
     tick_playback_camera_assist :: (
         self: *MapState,
         step: f32,
@@ -1576,6 +1722,10 @@ MapState :: struct {
         if elapsed < 0.0 or clock > self.playback.end_clock + 1.85 return;
 
         rem := self.playback.end_clock - clock;
+        if self.playback.duel != null and rem <= 0.0 {
+            self.frame_duel(frame, m, -rem, reduce_motion);
+            return;
+        }
         fin := math.clamp(1.0 - rem / 1.40, 0.0 as f32, 1.0 as f32);
         fin_e := fin * fin * (3.0 - 2.0 * fin);
 
@@ -1633,11 +1783,6 @@ MapState :: struct {
         self.pan.vel = 0.0;
     }
 
-    flash_single_note :: (self: *MapState, lv: i64, note_idx: i64, clock: f32) {
-        self.playback.single_flash = MapSingleNoteFlash{ lv = lv, note_idx = note_idx, clock = clock };
-        self.playback_active = true;
-    }
-
     scroll :: (self: *MapState) -> Point => Point{ x = self.pan.x, y = self.scroll_y };
 
     // A pluck ring that spreads on the water under the flat screen point `flat`.
@@ -1673,10 +1818,14 @@ MapState :: struct {
         self.follow.on_note(Point{ x = (n.x - 0.5) * m.col_w, y = focus_scroll_for_metrics(lv, m, frame) });
     }
 
-    camera_for :: (self: *MapState, frame: Frame, m: *MapMetrics) -> MapCamera =>
-        self.persp.camera(
+    camera_for :: (self: *MapState, frame: Frame, m: *MapMetrics, pitch_scale: f32 = 1.0) -> MapCamera {
+        cam := self.persp.camera(
             m.plate_x, m.plate_w, frame.size.height, frame.origin.y,
-            m.pano_x, m.pano_w, 1.0, m.plate_x + m.plate_w * 0.5);
+            m.pano_x, m.pano_w, pitch_scale, m.plate_x + m.plate_w * 0.5);
+        cam.duel_wide = self.duel_wide;
+        if cam.duel_wide > 0.0 { cam.overscan = 1.0; }
+        cam
+    }
 
     sync_layout_cache :: (self: *MapState) {
         self.layout_solve_count = self.trans.solve_count;
@@ -1758,10 +1907,148 @@ MapState :: struct {
         }
     }
 
-    // The canon of the sanctuary sounds as it falls due, and the map trails the finger that scrubs a wire.
+    pair_at_home :: (self: *MapState) -> bool {
+        self.sanctuary.pioneer.perch != null
+    }
+
+    player_panning :: (self: *MapState) -> bool =>
+        self.sanctuary.held == null and (self.pan_tail > 0.0 or (self.dragging and self.drag_moved > DRAG_TAP_SLOP)
+            or math.abs(self.pan.vel) > 24.0 or math.abs(self.scroll_vel) > 24.0);
+
+    // The Home wire uses corridor pixels. The flock uses map points before the camera projection.
+    launch_from_home :: (self: *MapState, frame: Frame, m: MapMetrics) {
+        for bird, i in .[ *self.sanctuary.pioneer, *self.sanctuary.mate ], 0.. {
+            body := bird.body;
+            bird.perch = null;
+            body.pos = map_norm_flat(Point{ x = body.pos.x / MAP_CORRIDOR_W, y = body.pos.y / MAP_CORRIDOR_H },
+                m, frame.origin.y + m.top_pad);
+            body.z *= 61.0 / MAP_SWIFT_CELL_S;
+            if body.land_phase == .perched or body.land_phase == .sleeping or body.land_phase == .touchdown {
+                side : f32 = if i == 0 then -0.2 else 0.2;
+                body.heading = sparrow_heading_yaw(side, if self.swift.last_d_scroll > 0.0 then 1.0 else -1.0);
+                body.speed = SWALLOW_V_MIN * m.scale_s;
+                body.vel = sparrow_fwd_dir(body.heading).scale(body.speed);
+                body.vz = 1.1;
+            } else {
+                body.speed *= m.col_w / MAP_CORRIDOR_W;
+                body.vel = body.vel.scale(m.col_w / MAP_CORRIDOR_W);
+                body.vz *= 61.0 / MAP_SWIFT_CELL_S;
+            }
+            body.land_phase = .none;
+            if i == 0 {
+                self.swift.accept_pioneer_handoff(body.pos, body.z, body.heading, body.speed, body.wing_phase, false, *body);
+                self.swift.pioneer.body = body;
+                self.swift.pioneer.state = .follow_viewport;
+            } else {
+                self.swift.mate = body;
+            }
+        }
+    }
+
+    return_to_wire :: (self: *MapState, frame: Frame, m: MapMetrics) {
+        mate := self.swift.mate ?? return;
+        if !self.pair_at_home() { self.sanctuary.perch_pair(HOME_PERCH); }
+        for bird, i in .[ *self.sanctuary.pioneer, *self.sanctuary.mate ], 0.. {
+            body := if i == 0 then self.swift.pioneer.body else mate;
+            body.pos = map_corridor_px(map_flat_norm(body.pos, m, frame, 0.0));
+            body.z *= MAP_SWIFT_CELL_S / 61.0;
+            body.vz *= MAP_SWIFT_CELL_S / 61.0;
+            body.speed *= MAP_CORRIDOR_W / m.col_w;
+            body.vel = body.vel.scale(MAP_CORRIDOR_W / m.col_w);
+            body.land_phase = .none;
+            bird.body = body;
+        }
+        self.swift.mark_member_shrine_hosted(0);
+    }
+
+    begin_homecoming :: (self: *MapState, frame: Frame) {
+        m := self.metrics_for(self.cached_layout, frame);
+        self.homecoming = Homecoming{
+            start = Point{ x = self.pan.x / m.col_w, y = self.view_norm(frame, m).y },
+            zoom = self.user_zoom,
+            duel_wide = self.duel_wide,
+        };
+        self.follow.target = null;
+        self.auto_scroll_target = null;
+        self.auto_scroll_level = null;
+        self.fold_clear_target = null;
+        self.scroll_vel = 0.0;
+        self.pan.vel = 0.0;
+    }
+
+    // Hand the birds to the wire simulation at the positions of their last 3D poses.
+    leave_shrine :: (self: *MapState, frame: Frame, m: MapMetrics, home: *Homecoming, elapsed: f32, reduce: bool) {
+        self.sanctuary.perch_pair(HOME_PERCH);
+        cam := self.camera_for(frame, *m);
+        cfg := ShrineDrawConfig{
+            col_x = m.col_x, col_w = m.col_w, art_y = frame.origin.y + m.top_pad - self.scroll_y,
+            art_h = m.art_h, scale_s = m.scale_s, view_w = frame.size.width, view_h = frame.size.height,
+            landscape_t = self.persp.landscape_sp.val, sensor_pitch = self.persp.sensor_pitch, sensor_roll = self.persp.sensor_roll,
+        };
+        rig := self.shrine_rigs.get(*cfg, *cam);
+        flights : [2]SplineFlight = ---;
+        for bird, i in .[ *self.sanctuary.pioneer, *self.sanctuary.mate ], 0.. {
+            perch := bird.perch ?? return;
+            side : f32 = if i == 0 then -1.0 else 1.0;
+            if reduce {
+                bird.body.pos = map_corridor_px(perch);
+                bird.body.land_phase = .perched;
+                bird.body.heading = side * SANCTUARY_LOOK;
+                bird.body.z = 0.0;
+            } else {
+                idx := if i == 0 then SHRINE_IDX_PIONEER else SHRINE_IDX_MATE;
+                screen := shrine_project_3d(*rig, self.shrine_choir.birds[idx].pos);
+                flat := cam.unproject(screen);
+                bird.body.pos = map_corridor_px(map_flat_norm(flat, m, frame, self.scroll_y));
+                flights[i] = home_flight(bird.body.pos, map_corridor_px(perch), side);
+            }
+        }
+        if !reduce {
+            home.flights = flights;
+            home.fly_pair(*self.sanctuary, elapsed);
+        }
+    }
+
+    tick_homecoming :: (self: *MapState, dt: f32, frame: Frame, reduce: bool) {
+        h := self.homecoming ?? return;
+        if self.dragging or self.pinch_active or self.sanctuary.held != null {
+            self.homecoming = null;
+            return;
+        }
+        co := *self.shrine_choir;
+        last := h.ascent ?? 0.0;
+        live := h.advance(co, *self.sanctuary, dt, reduce);
+        if reduce and live return;
+        ascent := h.ascent ?? 0.0;
+        open := if reduce or h.ascent != null then 1.0 as f32 else home_ease(0.0, 2.8, co.victory_t);
+        rise := home_ease(HOME_TAKEOFF, HOME_ARRIVAL, ascent);
+        shrine_size := game_design.factor(.shrine_size);
+        fit := math.min(frame.size.width / 620.0, frame.size.height / 684.0) / (self.cached_layout.scale_s * shrine_size);
+        wide := math.min(h.zoom, math.max(fit, MAP_USER_ZOOM_MIN));
+        pool_fit := math.min(frame.size.width / 494.0, frame.size.height / 462.0) / self.cached_layout.scale_s;
+        pool_zoom := math.clamp(pool_fit, MAP_USER_ZOOM_MIN, MAP_USER_ZOOM_MAX);
+        self.duel_wide = h.duel_wide * (1.0 - rise);
+        self.user_zoom = math.lerp(math.lerp(h.zoom, wide, open), pool_zoom, rise);
+        m := self.metrics_for(self.cached_layout, frame);
+        lift := home_ease(0.65, 2.65, co.mate_ceremony_t) * (1.0 - home_ease(3.55, 5.45, co.mate_ceremony_t));
+        focus := 1.48 + 0.72 * lift;
+        shrine_v := SHRINE_MAP_V - focus * shrine_size * SHRINE_UNIT_PX * m.scale_s / m.art_h;
+        center := math.lerp(math.lerp(h.start.y, shrine_v, open), SANCTUARY_POOL_C.y, rise);
+        pan := math.lerp(h.start.x, SHRINE_TRAIL_X - 0.5, open) * (1.0 - rise);
+        self.pan.x = math.clamp(pan * m.col_w, -self.pan.room, self.pan.room);
+        self.scroll_y = math.clamp(m.top_pad + center * m.art_h - frame.size.height * 0.5, 0.0, m.max_scroll);
+        if last < HOME_TAKEOFF and ascent >= HOME_TAKEOFF {
+            self.leave_shrine(frame, m, *h, ascent - HOME_TAKEOFF, reduce);
+        }
+        self.scroll_metrics_valid = false;
+        self.homecoming = if live then h else null;
+    }
+
+    // The camera follows the finger that plays the wire.
     tick_sanctuary :: (self: *MapState, dt: f32, frame: Frame, m: MapMetrics, sfx_on: bool) {
         due : [SANCTUARY_CANON_MAX]SanctuaryCanonNote = ---;
-        n := self.sanctuary.tick(dt, due[..]);
+        flying := if h := self.homecoming { h.flights != null } else { false };
+        n := self.sanctuary.tick(dt, due[..], flying);
         if sfx_on {
             for i in 0..n {
                 c := due[i];
@@ -1771,7 +2058,7 @@ MapState :: struct {
                 }
             }
         }
-        if self.sanctuary_pointer != null {
+        if self.sanctuary.held != null {
             self.scroll_y = math.clamp(m.top_pad + self.sanctuary.camera.y * m.art_h - frame.size.height * 0.5, 0.0, m.max_scroll);
             self.scroll_vel = 0.0;
         }
@@ -1798,6 +2085,10 @@ MapState :: struct {
     // re-emerging smoothly so the globes dangle inside the starry darkness on overscroll.
     hud_alpha :: (self: *MapState, frame: Frame, m: MapMetrics, session: *Session) -> f32 {
         if !session.shrine_mate_unlocked() return 1.0;
+        if h := self.homecoming {
+            if h.ascent != null return 0.0;
+            return 1.0 - home_ease(0.0, 0.85, self.shrine_choir.victory_t);
+        }
         sanc_a := sanctuary_hud_alpha(self.view_norm(frame, m).y);
         dark_a := self.dark_space_reveal(frame, m, session);
         if dark_a > 0.004 {
@@ -1843,13 +2134,8 @@ MapState :: struct {
 
         mid_n := river_span_u_norm(lv_cl, 0.50);
         tgt_y := math.clamp(m.top_pad + mid_n.y * m.art_h - frame.size.height * 0.50, min_s, m.max_scroll);
-        cam_p := self.camera_for(frame, *m);
-        top_w := if cam_p.active
-            then m.plate_w / math.max(0.55 as f32, cam_p.scale_at_screen_y(frame.origin.y))
-            else m.plate_w;
-        pan_room := math.max(0.0 as f32, map_pan_room(top_w, m.pano_w) - 16.0 * m.scale_s);
-        self.pan.room = pan_room;
-        tgt_x := math.clamp((mid_n.x - 0.5) * m.col_w, -pan_room, pan_room);
+        self.pan.fit(m.pan_extent, m.scale_s);
+        tgt_x := math.clamp((mid_n.x - 0.5) * m.col_w, -self.pan.room, self.pan.room);
 
         self.initialized = true;
         self.bounce_edge = null;
@@ -1979,11 +2265,7 @@ MapState :: struct {
         self.edge_bounced_y = null;
         self.edge_pan_live = false;
 
-        cam_pan := self.camera_for(frame, *m);
-        top_w := if cam_pan.active
-            then m.plate_w / math.max(0.55 as f32, cam_pan.scale_at_screen_y(frame.origin.y))
-            else m.plate_w;
-        self.pan.room = math.max(0.0 as f32, map_pan_room(top_w, m.pano_w) - 16.0 * m.scale_s);
+        self.pan.fit(m.pan_extent, m.scale_s);
         band := self.pan_corridor_band(frame, m);
         lo := math.clamp(band.x, -self.pan.room, self.pan.room);
         hi := math.clamp(band.y, -self.pan.room, self.pan.room);
@@ -1997,6 +2279,8 @@ MapState :: struct {
         self.pan.dragging = false;
 
         self.medallions.reset();
+        self.gesture.cancel_all();
+        self.sanctuary.end_drag();
         self.pinch_active = false;
         self.user_zoom = math.clamp(self.user_zoom, MAP_USER_ZOOM_MIN, MAP_USER_ZOOM_MAX);
         self.cancel_string_grab(null);
@@ -2057,6 +2341,8 @@ MapState :: struct {
         session: *Session = null,
     ) {
         step := if math.isFinite(dt) then math.clamp(dt, 0.0, 0.1) else 0.0;
+        self.gesture.tick_press(step);
+        self.check_held_strings(clock);
         self.last_frame = frame;
         self.trans.update(frame, safe, fold, step, reduce_motion);
         self.sync_layout_cache();
@@ -2072,11 +2358,12 @@ MapState :: struct {
                 }
             }
         }
+        if self.duel_wide > 0.0 and self.playback.duel == null and self.scroll_metrics_valid {
+            v := (self.scroll_y + 0.5 * self.last_scroll_frame_h - self.last_scroll_top_pad) / self.last_scroll_art_h;
+            self.duel_wide = math.min(self.duel_wide, math.clamp((stage_v_span(SKY_STAGE)[1] - v) / 0.06, 0.0, 1.0));
+        }
         m := self.metrics_for(spec, frame);
         min_s : f32 = if self.clamp_to_unlocked_stages then map_unlocked_min_scroll(m, frame, session) else 0.0;
-        if session != null and session.shrine_mate_unlocked() {
-            self.tick_sanctuary(step, frame, m, session.save.sfx_on);
-        }
         if self.scroll_metrics_valid {
             metrics_changed := math.abs(m.art_h - self.last_scroll_art_h) > 0.01
                 or math.abs(m.top_pad - self.last_scroll_top_pad) > 0.01
@@ -2155,9 +2442,9 @@ MapState :: struct {
 
         edge_drive := Point.zero();
         playback_gliding := self.playback.active and self.playback.camera_assist;
-        if !self.dragging and !playback_gliding and !self.globes.has_active_pointer()
+        if self.homecoming == null and !self.dragging and !playback_gliding and !self.globes.has_active_pointer()
             and self.gesture.active_count() == 0
-            and self.auto_scroll_target == null and self.fold_clear_target == null and self.sanctuary_pointer == null {
+            and self.auto_scroll_target == null and self.fold_clear_target == null and self.sanctuary.held == null {
             if hp := self.hover_pos {
                 if !self.hover_over_hud(hp) {
                     edge_drive = map_edge_pan_drive(hp, frame);
@@ -2315,7 +2602,7 @@ MapState :: struct {
                 }
             }
 
-            if fold.orientation == .horizontal
+            if fold.orientation == .horizontal and !playback_gliding
                 and self.bounce_edge == null
                 and math.abs(self.scroll_vel) < 1.0
                 and self.scroll_y >= min_s - 0.01
@@ -2402,6 +2689,9 @@ MapState :: struct {
             self.unlock_audio_stage = .idle;
             self.playback.unlock_wire_synced = false;
         }
+        if d := self.playback.damper {
+            if clock >= d.since + STRING_PEDAL_DECAY_TIMES * d.tau { self.playback.damper = null; }
+        }
         self.tick_string_pulls(step, reduce_motion);
         for st in 0..STAGE_COUNT {
             if self.stage_cutout_alpha[st] < 1.0 {
@@ -2417,12 +2707,17 @@ MapState :: struct {
         self.playback_active = self.playback.is_live(clock);
         edge_accel_x := self.tick_pan(step, frame, m, edge_drive.x);
         if edge_accel_y or edge_accel_x {
-            _ = self.stop_pull_playback();
+            self.yield_playback_camera();
         } else {
             self.tick_playback_camera_assist(step, frame, m, min_s, clock, reduce_motion);
         }
         self.edge_pan_live = edge_accel_y or edge_accel_x;
         self.plucks_active = self.plucks_live(clock);
+
+        self.tick_homecoming(step, frame, reduce_motion);
+        if session != null and session.shrine_mate_unlocked() {
+            self.tick_sanctuary(step, frame, m, session.save.sfx_on);
+        }
 
         // Hanging-string inertia oscillator driven by pan, scroll, and device roll.
         if reduce_motion {
@@ -2488,14 +2783,9 @@ MapState :: struct {
     }
 
     tick_pan :: (self: *MapState, step: f32, frame: Frame, m: MapMetrics, edge_x: f32 = 0.0) -> bool {
-        // Use the tilted top-of-screen width so horizontal pan stays inside the panoramic art.
-        cam_pan := self.camera_for(frame, *m);
-        top_w := if cam_pan.active
-            then m.plate_w / math.max(0.55 as f32, cam_pan.scale_at_screen_y(frame.origin.y))
-            else m.plate_w;
-        self.pan.room = math.max(0.0 as f32, map_pan_room(top_w, m.pano_w) - 16.0 * m.scale_s);
+        self.pan.fit(m.pan_extent, m.scale_s);
         if self.follow.target != null and !self.dragging {
-            next := self.follow.step(self.scroll(), step);
+            next := self.follow.step(self.scroll(), if self.progress != null then step * 5.0 else step);
             self.pan.x = math.clamp(next.x, -self.pan.room, self.pan.room);
             self.pan.vel = 0.0;
             if self.auto_scroll_target == null {
@@ -2528,7 +2818,7 @@ MapState :: struct {
             if bx := self.edge_bounced_x {
                 bound_x : f32 = if bx == .neg then -self.pan.room else self.pan.room;
                 over_x := self.pan.x - bound_x;
-                max_over_x := math.min(96.0, self.pan.room * 0.45);
+                max_over_x := math.min(self.pan.reserve, self.pan.room * 0.45);
                 rem := step;
                 while rem > 1e-6 {
                     h := math.min(rem, MAP_BOUNCE_SUB_DT);
@@ -2571,8 +2861,6 @@ MapState :: struct {
         self.pan.dragging = true;
         self.pan.vel = 0.0;
         self.follow.target = null;
-        _ = self.stop_pull_playback();
-        self.yield_playback_camera();
         self.drag_last_x = x;
         self.drag_last_y = y;
         self.drag_start_x = x;
@@ -2594,9 +2882,11 @@ MapState :: struct {
         dy := y - self.drag_last_y;
         self.drag_last_x = x;
         self.drag_last_y = y;
+        self.homecoming = null;
         self.drag_moved += math.hypot(dx, dy);
         if self.drag_moved > DRAG_TAP_SLOP {
-            _ = self.stop_pull_playback();
+            self.pan_tail = 0.45;
+            self.yield_playback_camera();
         }
         self.pan.apply(-dx);
         inst_vx := math.clamp(-dx / math.max(dt, 0.004), -MAP_BOUNCE_VEL_CLAMP, MAP_BOUNCE_VEL_CLAMP);
@@ -2653,8 +2943,6 @@ MapState :: struct {
         self.scroll_vel = 0.0;
         self.pan.vel = 0.0;
         self.follow.target = null;
-        _ = self.stop_pull_playback();
-        self.yield_playback_camera();
         self.drag_vel_seeded = false;
         self.bounce_edge = null;
         self.auto_scroll_target = null;
@@ -2688,11 +2976,18 @@ MapState :: struct {
         }
         self.medallions.cancel_all(scale);
         self.cancel_string_grab(null);
+        self.sanctuary.end_drag();
         self.pinch_active = false;
     }
 
-    deinit :: (self: *MapState) {
+    deinit :: (self: *MapState, gpu: ?GPU = null) {
+        for st in 0..STAGE_COUNT {
+            ground := self.stage_grounds.ground[st] ?? continue;
+            release_stage_ground(ground, gpu);
+            self.stage_grounds.evicted(st);
+        }
         self.draw_path.deinit();
+        self.placed_perches.deinit();
         self.depth.deinit();
         self.globes.deinit();
     }
@@ -2720,6 +3015,7 @@ MapState :: struct {
             or self.last_frame.size.height <= 0.0
             or self.persp.settled(self.last_frame.size.width, self.last_frame.size.height);
         !self.dragging
+            and self.gesture.press == null
             and !self.edge_pan_live
             and self.auto_scroll_target == null
             and self.fold_clear_target == null
@@ -2727,6 +3023,7 @@ MapState :: struct {
             and math.abs(self.scroll_vel) < 1.0
             and self.pan.settled()
             and self.follow.target == null
+            and self.homecoming == null
             and !self.plucks_active
             and self.unlock_anim_level == null
             and self.star_improve == null
@@ -2751,21 +3048,22 @@ MapState :: struct {
     // battle. The swifts' idle flight, the sun, the device tilt and a globe
     // that settles slowly are calm.
     moves_fast :: (self: *MapState) -> bool {
-        if self.dragging or self.edge_pan_live or self.globes.moves_fast() or self.medallions.is_animating() return true;
+        if self.gesture.press != null or self.dragging or self.edge_pan_live or self.globes.moves_fast() or self.medallions.is_animating() return true;
         if self.strings_animating() or self.playback_active or self.pinch_active return true;
         if self.user_zoom < MAP_USER_ZOOM_MIN - 0.002 or self.user_zoom > MAP_USER_ZOOM_MAX + 0.002 return true;
         if math.abs(self.scroll_vel) > MAP_FAST_SCROLL_VEL or math.abs(self.pan.vel) > MAP_FAST_SCROLL_VEL or self.is_overscrolled() return true;
         if self.auto_scroll_target != null or self.fold_clear_target != null return true;
         if self.unlock_anim_level != null or self.star_improve != null or self.arrival_active or self.trans.transitioning return true;
-        if self.shrine_awaken.active return true;
+        if self.homecoming != null or self.shrine_awaken.active return true;
         self.shrine_on_screen and self.shrine_choir.in_battle_or_ceremony()
     }
 
     // A wheel or trackpad pan of `pan` points, signed as a finger drag, pans the map in both axes.
     on_wheel :: (self: *MapState, pan: Point, frame: Frame, safe: EdgeInsets = .{}, fold: FoldInfo = .{}, session: *Session = null) {
         if self.dragging or (pan.x == 0.0 and pan.y == 0.0) return;
+        self.pan_tail = 0.45;
+        self.homecoming = null;
         self.follow.target = null;
-        _ = self.stop_pull_playback();
         self.yield_playback_camera();
         self.pan.apply(-pan.x);
         if pan.y == 0.0 return;
@@ -2948,6 +3246,16 @@ MapState :: struct {
         fill_map_swift_view_bounds(*sin, frame, safe, spec, *m, *cam);
         fill_map_wire_perches(*sin, m, frame, self.scroll_y, *cam, self);
         ev := self.swift.tick(*sin, self.scroll_y, dt);
+        if !reduce_motion and sin.panning and self.pair_at_home() {
+            self.launch_from_home(frame, m);
+        } else if sin.paired and !sin.pioneer_skip and self.swift.mate != null and !reduce_motion
+            and self.swift.scroll_active_t <= 0.01 and sanctuary_holds_v(self.view_norm(frame, m).y)
+        {
+            wire := map_norm_screen_pos(sanctuary_wire_point(HOME_PERCH.wire, HOME_PERCH.u), m, frame, self.scroll_y);
+            if wire.x > frame.origin.x and wire.x < frame.maxX() and wire.y > frame.origin.y and wire.y < frame.maxY() {
+                self.return_to_wire(frame, m);
+            }
+        }
 
         if self.swift.sim_initialized {
             p_b := self.swift.pioneer.body;
@@ -3043,18 +3351,23 @@ MapState :: struct {
         s_eff := math.max(0.1, m.scale_s);
         cs_map_ho := MAP_SWIFT_CELL_S * s_eff;
         self.shrine_on_screen = shrine_rig_is_on_screen(*rig, *shrine_cfg);
-        mask_box := map_mask_bounds(frame, safe);
-        shrine_base_map := Point{
-            x = m.col_x + SHRINE_TRAIL_X * m.col_w,
-            y = frame.origin.y + m.top_pad + SHRINE_MAP_V * m.art_h,
-        };
+        // A Shrine behind the horizon has no screen projection. Keep those flights in flat map space.
+        handoff_rig := if rig.visible then rig else shrine_compute_camera(*shrine_cfg, null);
+        handoff_cam := if rig.visible then cam_ptr else null;
 
+        panning := !reduce_motion and self.player_panning() and self.homecoming == null;
+        self.pan_tail = math.max(0.0 as f32, self.pan_tail - dt);
+        co := *self.shrine_choir;
+        phase := co.mate_ceremony_phase();
+        if panning and (phase == .meeting or phase == .duet or phase == .settling) {
+            co.finish_reunion();
+        }
         was_hosting_pioneer := self.shrine_choir.hosts_pioneer();
         can_host_shrine := (shrine_lit and shrine_ready) or mate_unl;
         ceremony_active := self.shrine_awaken.active or self.shrine_choir.mate_ceremony_active or self.shrine_choir.victory_phase != .none;
-        want_pioneer_at_shrine := !self.pioneer_owned_by_hud
-            and can_host_shrine
-            and (self.shrine_on_screen or ceremony_active);
+        pair_on_map := mate_unl and (panning or self.pair_at_home() or sanctuary_holds_v(self.view_norm(frame, m).y));
+        want_pioneer_at_shrine := !self.pioneer_owned_by_hud and can_host_shrine
+            and (ceremony_active or (self.shrine_on_screen and !pair_on_map));
 
         // Smoothly fly Pioneer from the World Map into the Shrine before handing off to 3D choreography.
         pioneer_allowed := want_pioneer_at_shrine;
@@ -3062,53 +3375,20 @@ MapState :: struct {
             and self.swift.sim_initialized and self.swift.pioneer.state != .shrine_hosted
         {
             entry_3d := if mate_unl then PIONEER_LINTEL_POS else math.Vec3{ x = -1.42, y = 1.25, z = 1.10 };
-            entry_scr := if rig.visible
-                then shrine_project_3d(*rig, entry_3d)
-                else Point{ x = m.path_cx, y = mask_box.origin.y + 40.0 * s_eff };
+            entry_scr := shrine_project_3d(*handoff_rig, entry_3d);
             z_p : f32 = 1.12;
-            entry_map := map_swift_unproject_bird(entry_scr, z_p, cs_map_ho, self.scroll_y, cam_ptr);
-            pb_m := self.swift.pioneer.body;
-            p_flat := Point{ x = pb_m.pos.x, y = pb_m.pos.y - self.scroll_y };
-            p_vis := true;
-            p_scr := if cam.active {
-                pr := cam.project(p_flat);
-                p_vis = pr.visible;
-                if pr.visible
-                    then Point{ x = pr.pos.x, y = pr.pos.y - 0.42 * cs_map_ho * pr.k * pb_m.z }
-                    else Point{ x = m.path_cx, y = mask_box.maxY() + 140.0 * s_eff }
-            } else {
-                Point{ x = p_flat.x, y = p_flat.y - 0.42 * cs_map_ho * pb_m.z }
-            };
-            p_below := !p_vis or p_scr.y > mask_box.maxY() + 100.0 * s_eff;
-            p_above := p_vis and p_scr.y < mask_box.origin.y - 100.0 * s_eff;
-            arrived_p := self.swift.summon_member_to_shrine(0, entry_map, s_eff);
-            if arrived_p and self.swift.pioneer.state == .shrine_summon {
-                fwd_p := Point{ x = -math.sin(pb_m.heading), y = -math.cos(pb_m.heading) };
-                self.shrine_choir.accept_pioneer_handoff(*rig, p_scr, fwd_p, pb_m.wing_phase, clock, reduce_motion);
+            entry_map := map_swift_unproject_bird(entry_scr, z_p, cs_map_ho, self.scroll_y, handoff_cam);
+            arrived := self.swift.summon_member_to_shrine(0, entry_map, s_eff);
+            pioneer_allowed = arrived and self.swift.pioneer.state == .shrine_summon;
+            if pioneer_allowed {
+                for i in 0..2 {
+                    body := if i == 0 then self.swift.pioneer.body else (self.swift.mate ?? continue);
+                    flat := Point{ x = body.pos.x, y = body.pos.y - self.scroll_y };
+                    at := map_swift_project_bird(flat, body.z, cs_map_ho, handoff_cam);
+                    co.accept_pioneer_handoff(*handoff_rig, at.pos, sparrow_fwd_dir(body.heading), body.wing_phase, clock, false, i == 1);
+                }
                 self.swift.mark_member_shrine_hosted(0);
                 was_hosting_pioneer = true;
-            } else {
-                if self.swift.pioneer.state == .shrine_summon and (p_below or p_above) {
-                    edge_scr := Point{
-                        x = math.clamp(p_scr.x, mask_box.origin.x + 28.0 * s_eff, mask_box.maxX() - 28.0 * s_eff),
-                        y = if p_below then mask_box.maxY() + 92.0 * s_eff else mask_box.origin.y - 92.0 * s_eff,
-                    };
-                    edge_map := map_swift_unproject_bird(edge_scr, z_p, cs_map_ho, self.scroll_y, cam_ptr);
-                    self.swift.pioneer.body.pos = edge_map;
-                    self.swift.pioneer.body.z = z_p;
-                    dx_e := entry_map.x - edge_map.x;
-                    dy_e := entry_map.y - edge_map.y;
-                    if math.hypot(dx_e, dy_e) > 1e-3 {
-                        hdg := math.atan2(-dx_e, -dy_e);
-                        self.swift.pioneer.body.heading = hdg;
-                        spd := math.clamp(math.hypot(self.swift.pioneer.body.vel.x, self.swift.pioneer.body.vel.y), SWALLOW_V_CRUISE * s_eff, SWALLOW_V_MAX * s_eff);
-                        self.swift.pioneer.body.vel = Point{ x = -math.sin(hdg) * spd, y = -math.cos(hdg) * spd };
-                        self.swift.pioneer.body.speed = spd;
-                    }
-                    self.swift.pioneer.trail_count = 0;
-                    self.swift.pioneer.trail_head = 0;
-                }
-                pioneer_allowed = false;
             }
         } else if !want_pioneer_at_shrine and self.swift.sim_initialized and self.swift.pioneer.state == .shrine_summon {
             self.swift.cancel_shrine_summon(0);
@@ -3124,26 +3404,26 @@ MapState :: struct {
         }
 
         if !self.pioneer_owned_by_hud {
-            need_release := self.swift.sim_initialized and !self.shrine_choir.hosts_pioneer()
-                and (was_hosting_pioneer or self.swift.pioneer.state == .shrine_hosted);
-            if need_release {
-                // Release Pioneer seamlessly from its live Shrine 3D pose or viewport top edge.
-                pb := self.shrine_choir.birds[SHRINE_IDX_PIONEER];
-                mask_top := mask_box.origin.y;
-                raw_scr0 := if rig.visible then shrine_project_3d(*rig, pb.pos) else Point{ x = m.path_cx, y = mask_top - 24.0 * s_eff };
-                raw_scr1 := if rig.visible then shrine_project_3d(*rig, pb.pos.add(pb.vel.scale(0.10))) else Point{ x = raw_scr0.x, y = raw_scr0.y + 12.0 * s_eff };
-                rf0 := if cam.active then cam.unproject(raw_scr0) else raw_scr0;
-                rf1 := if cam.active then cam.unproject(raw_scr1) else raw_scr1;
-                dx := rf1.x - rf0.x;
-                dy := rf1.y - rf0.y;
-                rel_yaw : f32 = if math.hypot(dx, dy) > 1e-2 then math.atan2(-dx, -dy) else math.PI;
-                scr0 := Point{ x = raw_scr0.x, y = math.max(raw_scr0.y, mask_top - 24.0 * s_eff) };
-                z_rel : f32 = 1.12;
-                rel_map := map_swift_unproject_bird(scr0, z_rel, cs_map_ho, self.scroll_y, cam_ptr);
-                rel_spd := math.clamp(math.hypot(dx, dy) * 10.0, SWALLOW_V_MIN * s_eff, SWALLOW_V_MAX * s_eff);
-                self.swift.accept_pioneer_handoff(rel_map, z_rel, rel_yaw, rel_spd, pb.wing_phase, false);
-                self.swift.pioneer.body.roll = math.clamp(pb.bank, -46.0 * math.DEG2RAD, 46.0 * math.DEG2RAD);
-                self.swift.pioneer.state = .follow_viewport;
+            if self.swift.sim_initialized and was_hosting_pioneer and !co.hosts_pioneer() and !self.pair_at_home() {
+                z : f32 = 1.12;
+                for idx in .[ SHRINE_IDX_PIONEER, SHRINE_IDX_MATE ] {
+                    if idx == SHRINE_IDX_MATE and !mate_unl continue;
+                    bird := co.birds[idx];
+                    at := shrine_project_3d(*handoff_rig, bird.pos);
+                    ahead := shrine_project_3d(*handoff_rig, bird.pos.add(bird.vel.scale(0.10)));
+                    pos := map_swift_unproject_bird(at, z, cs_map_ho, self.scroll_y, handoff_cam);
+                    delta := map_swift_unproject_bird(ahead, z, cs_map_ho, self.scroll_y, handoff_cam).sub(pos);
+                    heading := sparrow_heading_yaw(delta.x, delta.y, math.PI);
+                    speed := math.clamp(math.hypot(delta.x, delta.y) * 10.0, SWALLOW_V_MIN * s_eff, SWALLOW_V_MAX * s_eff);
+                    if idx == SHRINE_IDX_PIONEER {
+                        self.swift.accept_pioneer_handoff(pos, z, heading, speed, bird.wing_phase, false);
+                        self.swift.pioneer.body.roll = bird.bank;
+                        self.swift.pioneer.state = .follow_viewport;
+                    } else {
+                        self.swift.mate = SparrowBody{ pos = pos, z = z, heading = heading, speed = speed,
+                            vel = sparrow_fwd_dir(heading).scale(speed), roll = bird.bank, wing_phase = bird.wing_phase };
+                    }
+                }
             } else if self.shrine_choir.hosts_pioneer() {
                 self.swift.mark_member_shrine_hosted(0);
             }
@@ -3161,12 +3441,8 @@ MapState :: struct {
                     if !can_recruit continue;
                     anc_3d := self.shrine_choir.entry_anchor_3d(ci);
                     z_ho : f32 = 1.25;
-                    anc_scr := if rig.visible
-                        then shrine_project_3d(*rig, anc_3d)
-                        else Point{ x = m.path_cx, y = mask_box.origin.y + 40.0 * s_eff };
-                    target_map := if rig.visible
-                        then map_swift_unproject_bird(anc_scr, z_ho, cs_map_ho, self.scroll_y, cam_ptr)
-                        else shrine_base_map;
+                    anc_scr := shrine_project_3d(*handoff_rig, anc_3d);
+                    target_map := map_swift_unproject_bird(anc_scr, z_ho, cs_map_ho, self.scroll_y, handoff_cam);
                     arrived := self.swift.summon_member_to_shrine(mm, target_map, s_eff);
                     rec := if mm >= 1 and mm <= MAP_SHRINE_RECRUIT_MAX then self.swift.shrine_recruits[mm - 1] else null;
                     if rec == null {
@@ -3175,54 +3451,10 @@ MapState :: struct {
                         continue;
                     }
                     rec_v := rec ?? continue;
-                    live_scr : ?Point = null;
-                    if self.swift.sim_initialized and rec_v.level_idx >= 0 and rec_v.level_idx < LEVEL_COUNT
-                        and rec_v.slot_idx >= 0 and rec_v.slot_idx < MAP_LEVEL_FLOCK_SLOTS
-                    {
-                        ls : *LevelSparrow = *self.swift.level_flocks[rec_v.level_idx][rec_v.slot_idx];
-                        rb := ls.body;
-                        r_flat := Point{ x = rb.pos.x, y = rb.pos.y - self.scroll_y };
-                        r_vis := true;
-                        r_scr := if cam.active {
-                            rp := cam.project(r_flat);
-                            r_vis = rp.visible;
-                            if rp.visible
-                                then Point{ x = rp.pos.x, y = rp.pos.y - 0.42 * cs_map_ho * rp.k * rb.z }
-                                else Point{ x = m.path_cx, y = mask_box.maxY() + 140.0 * s_eff }
-                        } else {
-                            Point{ x = r_flat.x, y = r_flat.y - 0.42 * cs_map_ho * rb.z }
-                        };
-                        live_scr = r_scr;
-                        r_below := !r_vis or r_scr.y > mask_box.maxY() + 135.0 * s_eff;
-                        r_above := r_vis and r_scr.y < mask_box.origin.y - 135.0 * s_eff;
-                        fi := ci - SHRINE_IDX_FRIEND_0;
-                        sub := fi % 3;
-                        wave := fi / 3;
-                        stagger : f32 = (sub as f32) * 0.16;
-                        // Stage far-offscreen map recruits right below the bottom map border so they visibly swoop up across the terrain.
-                        if !arrived and ls.state == .shrine_summon and (r_below or r_above) and b.summon_age >= stagger {
-                            flank_off : f32 = if wave == 1 then -36.0 * s_eff else if wave == 3 then 36.0 * s_eff else 0.0 as f32;
-                            sub_off : f32 = if sub == 0 then 0.0 as f32 else if sub == 1 then -60.0 * s_eff else 60.0 * s_eff;
-                            edge_x := math.clamp(anc_scr.x * 0.45 + m.path_cx * 0.55 + flank_off + sub_off, mask_box.origin.x + 28.0 * s_eff, mask_box.maxX() - 28.0 * s_eff);
-                            edge_y := if r_below
-                                then mask_box.maxY() + (52.0 + (sub as f32) * 24.0) * s_eff
-                                else mask_box.origin.y - 84.0 * s_eff;
-                            edge_map := map_swift_unproject_bird(Point{ x = edge_x, y = edge_y }, z_ho, cs_map_ho, self.scroll_y, cam_ptr);
-                            ls.body.pos = edge_map;
-                            ls.body.z = z_ho;
-                            dx_e := target_map.x - edge_map.x;
-                            dy_e := target_map.y - edge_map.y;
-                            if math.hypot(dx_e, dy_e) > 1e-3 {
-                                hdg := math.atan2(-dx_e, -dy_e);
-                                ls.body.heading = hdg;
-                                spd := SWALLOW_V_MAX * s_eff;
-                                ls.body.vel = Point{ x = -math.sin(hdg) * spd, y = -math.cos(hdg) * spd };
-                                ls.body.speed = spd;
-                            }
-                            live_scr = Point{ x = edge_x, y = edge_y };
-                        }
-                    }
                     if arrived {
+                        rb := self.swift.level_flocks[rec_v.level_idx][rec_v.slot_idx].body;
+                        flat := Point{ x = rb.pos.x, y = rb.pos.y - self.scroll_y };
+                        live_scr := map_swift_project_bird(flat, rb.z, cs_map_ho, handoff_cam).pos;
                         fwd2 := Point{ x = 0.0, y = -1.0 };
                         wph : f32 = 0.0;
                         if self.swift.sim_initialized {
@@ -3231,33 +3463,20 @@ MapState :: struct {
                         if (ci - SHRINE_IDX_FRIEND_0) >= 3 * STONE_STAGE_COUNT {
                             b.zone = zone_of_stage(stage_of_stone(rec_v.level_idx + 1));
                         }
-                        rig_opt : ?*ShrineCameraRig = if rig.visible then *rig else null;
-                        self.shrine_choir.complete_map_handoff_in(ci, fwd2, wph, false, true, rig_opt, live_scr);
+                        self.shrine_choir.complete_map_handoff_in(ci, fwd2, wph, false, true, *handoff_rig, live_scr);
                         self.swift.mark_member_shrine_hosted(mm);
-                    } else if b.summon_age >= 9.5 {
-                        self.swift.cancel_shrine_summon(mm);
-                        b.join_state = .inactive;
-                        b.summon_age = 0.0;
+
                     }
                 } else if b.handed_back {
                     b.handed_back = false;
                     z_out : f32 = 1.20;
-                    depart_yaw : f32 = math.PI;
-                    map_pos := shrine_base_map;
-                    shrine_map := shrine_base_map;
-                    if rig.visible {
-                        scr0 := shrine_project_3d(*rig, b.pos);
-                        scr1 := shrine_project_3d(*rig, b.pos.add(b.vel.scale(0.10)));
-                        f0 := if cam.active then cam.unproject(scr0) else scr0;
-                        f1 := if cam.active then cam.unproject(scr1) else scr1;
-                        dx := f1.x - f0.x;
-                        dy := f1.y - f0.y;
-                        depart_yaw = if math.hypot(dx, dy) > 1e-3 then math.atan2(-dx, -dy) else 0.0;
-                        map_pos = map_swift_unproject_bird(scr0, z_out, cs_map_ho, self.scroll_y, cam_ptr);
-                        heart_scr := shrine_project_3d(*rig, math.Vec3{ x = 0.0, y = SHRINE_HEART_Y, z = 0.0 });
-                        heart_flat := if cam.active then cam.unproject(heart_scr) else heart_scr;
-                        shrine_map = Point{ x = heart_flat.x, y = heart_flat.y + self.scroll_y };
-                    }
+                    scr0 := shrine_project_3d(*handoff_rig, b.pos);
+                    scr1 := shrine_project_3d(*handoff_rig, b.pos.add(b.vel.scale(0.10)));
+                    map_pos := map_swift_unproject_bird(scr0, z_out, cs_map_ho, self.scroll_y, handoff_cam);
+                    delta := map_swift_unproject_bird(scr1, z_out, cs_map_ho, self.scroll_y, handoff_cam).sub(map_pos);
+                    depart_yaw := sparrow_heading_yaw(delta.x, delta.y);
+                    heart_scr := shrine_project_3d(*handoff_rig, math.Vec3{ x = 0.0, y = SHRINE_HEART_Y, z = 0.0 });
+                    shrine_map := map_swift_unproject_bird(heart_scr, 0.0, cs_map_ho, self.scroll_y, handoff_cam);
                     self.swift.release_member_from_shrine(mm, map_pos, depart_yaw, z_out, b.handed_startled, s_eff, shrine_map);
                 } else if b.join_state == .inactive {
                     self.swift.cancel_shrine_summon(mm);
@@ -3348,6 +3567,7 @@ private build_map_swift_input :: (
     shrine_ceremony := map_state != null and (map_state.shrine_choir.mate_ceremony_active or map_state.shrine_choir.victory_phase != .none);
     mate_unl := session != null and session.shrine_mate_unlocked();
     pioneer_at_shrine := (all_cleared or mate_unl) and (shrine_ceremony or (shrine_vis and (map_state == null or map_state.shrine_choir.hosts_pioneer())));
+    in_pool := map_state != null and map_state.pair_at_home();
     pioneer_hud := map_state != null and map_state.pioneer_owned_by_hud;
     unlocked : ?i64 = if session != null then session.unlocked() else null;
     MapSwiftInput{
@@ -3375,7 +3595,9 @@ private build_map_swift_input :: (
         star_improve_pending = si_pend,
         flutter_age = fl_age,
         unlocked = unlocked,
-        pioneer_skip = pioneer_at_shrine or pioneer_hud,
+        pioneer_skip = pioneer_at_shrine or pioneer_hud or in_pool,
+        paired = mate_unl and !shrine_ceremony,
+        panning = map_state != null and map_state.player_panning() and map_state.homecoming == null,
         level_handoff_mask = handoff_mask,
     }
 }
@@ -3620,23 +3842,56 @@ MapMetrics :: struct {
     top_pad: f32;
     scale_s: f32;
     max_scroll: f32;
+    pan_extent: f32;
+}
+
+private duel_shrine_x :: (spec: MapLayoutSpec) -> f32 =>
+    spec.safe_rect.origin.x + spec.safe_rect.size.width * 0.68;
+
+private duel_shrine_y :: (spec: MapLayoutSpec) -> f32 {
+    safe := spec.safe_rect;
+    safe.origin.y + (if spec.fold.is_cover then safe.size.height / 3.0 else safe.size.height * 0.30)
+}
+
+private duel_fit :: (spec: MapLayoutSpec, h: f32) -> f32 {
+    safe := spec.safe_rect;
+    unit := SHRINE_UNIT_PX * game_design.factor(.shrine_size) * (1.0 + 0.08 * map_landscape_factor(spec.plate_rect.size.width, h));
+    // Keep the entire crown clear of the sound globe, including on the Duo cover.
+    room := 0.116 * safe.size.height;
+    if !spec.globe_on_left {
+        mount := globe_mount_x(GLOBE_SFX, false, spec.globe_right_x, spec.globe_diam, spec.globe_k);
+        if mount - duel_shrine_x(spec) < room + spec.globe_diam {
+            below := GLOBE_HUD_LEN[GLOBE_SFX] * spec.globe_k + spec.globe_diam;
+            clear := duel_shrine_y(spec) - below;
+            room = math.clamp(clear / 1.8, 0.075 * safe.size.height, room);
+        }
+    }
+    math.min(spec.scale_s, room / (unit * MAP_USER_ZOOM_MIN))
 }
 
 // `scroll_x` pans the map art and its nodes left by that many points; `user_zoom` scales the overview camera.
-map_metrics_for_spec :: (spec: MapLayoutSpec, frame: Frame, scroll_x: f32, user_zoom: f32 = 1.0) -> MapMetrics {
+map_metrics_for_spec :: (spec: MapLayoutSpec, frame: Frame, scroll_x: f32, user_zoom: f32 = 1.0, ground_width: ?f32 = null, duel_wide: f32 = 0.0) -> MapMetrics {
     plate_x := frame.origin.x + spec.plate_rect.origin.x;
     plate_w := spec.plate_rect.size.width;
     z := math.clamp(user_zoom, MAP_USER_ZOOM_OVER_MIN, MAP_USER_ZOOM_OVER_MAX);
-    s := spec.scale_s * z;
-    path_cx := frame.origin.x + spec.plate_safe_cx - scroll_x;
-    // Center 768px portrait trail corridor keeps exact 1:1 proportions across portrait, fold, and landscape;
-    // the 2688px panorama (3.5x trail width) expands organically into wide viewports with zero horizontal stretch.
+    w := ground_width ?? plate_w;
+    s := math.max(spec.scale_s * z, w / (402.0 * MAP_PORTRAIT_ZOOM * MAP_PANO_MULT));
+    if duel_wide > 0.0 {
+        s = math.lerp(s, duel_fit(spec, frame.size.height) * z, duel_wide);
+    }
     trail_w := 402.0 * s * MAP_PORTRAIT_ZOOM;
-    trail_x := path_cx - trail_w * 0.5;
     pano_w := trail_w * MAP_PANO_MULT;
-    pano_x := path_cx - pano_w * 0.5;
+    center := plate_x + 0.5 * plate_w;
+    room := map_pan_room(w, pano_w);
+    offset := math.clamp(frame.origin.x + spec.plate_safe_cx - center, -room, room);
+    extent := room - math.abs(offset);
     art_h := trail_w * MAP_ASPECT;
     top_pad := MAP_TOP_PAD * s;
+    extent = math.max(extent, duel_wide * (map_pan_slack(plate_w) + MAP_PAN_RESERVE * s));
+    pan := if ground_width != null then math.clamp(scroll_x, -extent, extent) else scroll_x;
+    path_cx := center + offset - pan;
+    trail_x := path_cx - trail_w * 0.5;
+    pano_x := path_cx - pano_w * 0.5;
     canvas_h := top_pad + art_h;
     max_scroll := math.max(0.0, canvas_h - frame.size.height);
     MapMetrics{
@@ -3651,6 +3906,7 @@ map_metrics_for_spec :: (spec: MapLayoutSpec, frame: Frame, scroll_x: f32, user_
         top_pad = top_pad,
         scale_s = s,
         max_scroll = max_scroll,
+        pan_extent = extent,
     }
 }
 
@@ -3903,11 +4159,8 @@ map_compute_family_targets :: (
     spec := if map_state != null
         then map_state.resolve_layout(frame, safe, fold, reduce_motion)
         else solve_map_layout(frame.size.width, frame.size.height, safe, fold);
-    m := map_metrics_for_spec(
-        spec, frame,
-        (if map_state != null then map_state.pan.x else 0.0),
-        (if map_state != null then map_state.user_zoom else 1.0),
-    );
+    m := if map_state != null then map_state.metrics_for(spec, frame)
+        else map_metrics_for_spec(spec, frame, 0.0);
     s := m.scale_s;
     scroll_y := if map_state != null then map_state.scroll_y else 0.0;
     cam := if map_state != null then map_state.camera_for(frame, *m) else MapCamera{};
@@ -3941,7 +4194,6 @@ MAP_WIRE_HIT_R        :f32: 22.0;
 MAP_PLUCK_RINGS       :: 6;
 MAP_PLUCK_RING_S      :f32: 0.9;
 MAP_NOTE_FOLLOW_SHARE :f32: 0.35;
-MAP_STRUM_SPACING_MS  :f64: 14.0;
 
 // A pluck ring on the water, at `at` in map space: x + scroll_x, y + scroll_y.
 MapPluckRing :: struct {
@@ -3952,6 +4204,8 @@ MapPluckRing :: struct {
 // Rigid rock and anchor frame for stone `lv` (1..LEVEL_COUNT), shared by rock, AO, anchor,
 // staff tie points, and swallow crown perches.
 MapRockAnchorRig :: struct {
+    press: f32 = 0.0;
+    dip: f32 = 0.0;
     lv: i64 = 1;
     rk: RiverRockSprite = .{};
     sp: RiverAnchorSprite = .{};
@@ -3970,7 +4224,7 @@ MapRockAnchorRig :: struct {
     dh_scr: f32 = 64.0;
     seat_scr: Point = .{};
     disp_scr: Point = .{};
-    // Plateau foreshortening ratio `(pry * dh_scr) / (prx * dw_scr)` for contact AO and skirt.
+    // Projected plateau aspect ratio for contact shadows.
     rho_p: f32 = 0.55;
     b_scr: f32 = 18.0;
     stand: MapStand = .{};
@@ -4041,29 +4295,32 @@ MapRockAnchorRig :: struct {
         cx := self.rock_c_scr.x;
         cy := self.rock_c_scr.y + (if locked then 3.0 * k_s else 0.0 as f32);
         rx := if locked
-            then math.max(20.0 * k_s, NODE_LOCKED_DIM * 0.47 * self.rk.aspect * k_s)
+            then math.max(20.0 * k_s, NODE_LOCKED_DIM * game_design.factor(.stone_size, self.lv - 1) * 0.47 * self.rk.aspect * k_s)
             else math.max(22.0 * k_s, self.dw_scr * 0.52);
         ry := if locked
-            then math.max(16.0 * k_s, NODE_LOCKED_DIM * 0.36 * k_s)
+            then math.max(16.0 * k_s, NODE_LOCKED_DIM * game_design.factor(.stone_size, self.lv - 1) * 0.36 * k_s)
             else math.max(18.0 * k_s, self.dh_scr * 0.52);
         dx := (screen_pt.x - cx) / math.max(1.0 as f32, rx);
         dy := (screen_pt.y - cy) / math.max(1.0 as f32, ry);
         dx * dx + dy * dy <= 1.0
     }
 
-    quad :: (self: *MapRockAnchorRig) -> TexturedQuad {
+    quad :: (
+        self: *MapRockAnchorRig,
+        u0: f32 = 0.0, u1: f32 = 1.0, top: f32 = 0.0,
+        left: f32 = 1.0, right: f32 = 1.0,
+    ) -> TexturedQuad {
+        a := math.lerp(self.sp.u0, self.sp.u1, u0);
+        b := math.lerp(self.sp.u0, self.sp.u1, u1);
         TexturedQuad{
             corners = .[
-                self.point_at_uv(0.0, 0.0),
-                self.point_at_uv(1.0, 0.0),
-                self.point_at_uv(1.0, 1.0),
-                self.point_at_uv(0.0, 1.0),
+                self.point_at_uv(u0, top), self.point_at_uv(u1, top),
+                self.point_at_uv(u1, right), self.point_at_uv(u0, left),
             ],
             uvs = .[
-                .{ x = self.sp.u0, y = self.sp.v0 },
-                .{ x = self.sp.u1, y = self.sp.v0 },
-                .{ x = self.sp.u1, y = self.sp.v1 },
-                .{ x = self.sp.u0, y = self.sp.v1 },
+                .{ x = a, y = self.sp.v0 }, .{ x = b, y = self.sp.v0 },
+                .{ x = b, y = math.lerp(self.sp.v0, self.sp.v1, right - top) },
+                .{ x = a, y = math.lerp(self.sp.v0, self.sp.v1, left - top) },
             ],
         }
     }
@@ -4086,18 +4343,21 @@ map_rock_anchor_rig :: (
     shake_dx: f32 = 0.0,
     reveal_t: f32 = 1.0,
     reveal_glow: f32 = 0.0,
+    press: f32 = 0.0,
 ) -> MapRockAnchorRig {
     idx := math.clamp(lv, 1, LEVEL_COUNT) - 1;
     rk := RIVER_ROCKS[idx];
     sp := river_anchor_for_level(lv);
-    margin := MAP_ROCK_MARGIN * s;
+    stone_scale := game_design.factor(.stone_size, idx);
+    margin := MAP_ROCK_MARGIN * s * stone_scale;
     h_flat := math.min(
         MAP_ANCHOR_H_NOM * s,
-        (MAP_ANCHOR_MAX_SEAT * s - 2.0 * margin) / math.max(1e-4, sp.base_w_frac * sp.aspect),
+        (MAP_ANCHOR_MAX_SEAT * s - 2.0 * MAP_ROCK_MARGIN * s) / math.max(1e-4, sp.base_w_frac * sp.aspect),
     );
+    h_flat *= game_design.factor(.support, idx);
     w_flat := h_flat * sp.aspect;
     b_flat := 0.5 * sp.base_w_frac * w_flat;
-    s_min : f32 = (if is_current then 84.0 as f32 else 76.0 as f32) * s;
+    s_min : f32 = (if is_current then 84.0 as f32 else 76.0 as f32) * s * stone_scale;
     seat_w := math.max(s_min, 2.0 * b_flat + 2.0 * margin);
     dw_base := seat_w / math.max(0.20, 2.0 * rk.prx);
     dh_base := dw_base / math.max(0.50, rk.aspect);
@@ -4122,7 +4382,8 @@ map_rock_anchor_rig :: (
 
     nk := node_k_opt ?? live_proj.k;
     rc_base := pose_center_scr ?? live_proj.pos;
-    rock_c_scr := Point{ x = rc_base.x + shake_dx, y = rc_base.y + bob_y };
+    dip : f32 = if reduce_motion then 0.0 else 3.6 * nk * s * press;
+    rock_c_scr := Point{ x = rc_base.x + shake_dx, y = rc_base.y + bob_y + dip };
     dw_scr := dw_base * nk * pose_scale_x;
     dh_scr := dh_base * nk * pose_scale_y;
     seat_scr := Point{
@@ -4146,6 +4407,7 @@ map_rock_anchor_rig :: (
     cam_sin_p : f32 = if cam.active then cam.sin_p else 0.0;
 
     MapRockAnchorRig{
+        press = press, dip = dip,
         lv = lv,
         rk = rk,
         sp = sp,
@@ -4200,7 +4462,7 @@ private map_front_to_back_order :: (count: i64, out: *[LEVEL_COUNT]i64) {
     }
 }
 
-private map_rig_for_hit :: (
+map_rig_for_hit :: (
     i: i64,
     m: MapMetrics,
     frame: Frame,
@@ -4222,6 +4484,7 @@ private map_rig_for_hit :: (
     map_rock_anchor_rig(
         lv, flat, cam, m.scale_s, lv == frontier_lv, clock, reduce_motion,
         .{}, null, null, 1.0, 1.0, 0.0, 0.0, rev_t, 0.0,
+        if ms := map_state { ms.gesture.press_depth(lv) } else { 0.0 },
     )
 }
 
@@ -4277,6 +4540,10 @@ map_hit_stone_or_support :: (
             return MapStoneOrSupportHit{ lv = lv, support = MapSupportHit{ lv = lv } };
         }
         if rig.rock_hit(screen_pt, locked) {
+            rock := river_rock_screen_rect(*rig, MedRenderPose{}, locked, 1.0, m.scale_s * rig.stand.k, 1.0, 1.0);
+            if edge := rock_bank(map_state ?? null, cam, m, frame.origin.y + m.top_pad - scroll_y, 0.0, lv, rock.frame) {
+                if screen_pt.y >= edge.height(screen_pt.x) continue;
+            }
             return MapStoneOrSupportHit{ lv = lv, support = null };
         }
     }
@@ -4334,7 +4601,7 @@ map_staff_span_for_rigs :: (
         a = seat_a,
         b = seat_b,
         gap = gap,
-        sag_frac = STAFF_RIVER_SAG,
+        sag_frac = STAFF_RIVER_SAG * game_design.factor(.sag, idx),
         sway = sway,
         wind = span_wind,
         path_idx = idx,
@@ -4472,13 +4739,20 @@ fill_map_wire_perches :: (
     v_min_open : f32 = if sin.all_cleared then 0.0 else math.max(0.0 as f32, MAP_NODE_NORMS[lim_lv - 1].y - 0.14);
     flat_lo := frame.origin.y - 420.0 * s;
     flat_hi := frame.maxY() + 420.0 * s;
-    for ci in 0..MAP_CUTOUT_COUNT {
-        sin.landmark_perches[ci] = null;
-        prop := MAP_CUTOUTS[ci];
+    if map_state != null {
+        map_state.placed_perches.clear();
+        for _ in 0..game_design.copies.len { map_state.placed_perches.append(null); }
+        sin.placed_perches = map_state.placed_perches.items;
+    }
+    for ci in 0..(MAP_CUTOUT_COUNT + sin.placed_perches.len) {
+        slot : *?MapLandmarkPerch = if ci < MAP_CUTOUT_COUNT then *sin.landmark_perches[ci] else *sin.placed_perches[ci - MAP_CUTOUT_COUNT];
+        slot.* = null;
+        prop := world_prop(ci);
         if prop.perch_uv == null continue;
         if prop.v_base < v_min_open continue;
         est_y := art_y + prop.v_base * m.art_h;
         if est_y < flat_lo or est_y > flat_hi continue;
+        if map_cutout_atlas(map_state, 0, ci) == null continue;
         pose := map_cutout_pose(
             prop, cam, m.plate_x, m.plate_w, art_y, m.art_h, sin.clock, sin.reduce_motion,
             0.0, 0.0, 0.0, m.pano_x, m.pano_w, null, s,
@@ -4487,7 +4761,7 @@ fill_map_wire_perches :: (
             if scr.x >= frame.origin.x + 14.0 * s and scr.x <= frame.maxX() - 14.0 * s
                 and scr.y >= frame.origin.y - 160.0 * s and scr.y <= frame.maxY() + 160.0 * s
             {
-                sin.landmark_perches[ci] = MapLandmarkPerch{
+                slot.* = MapLandmarkPerch{
                     pos = cam.unproject(scr),
                     v_base = prop.v_base,
                     peak_h = prop.occlude_z + (prop.v_base - prop.v0) * 18.0,
@@ -4497,54 +4771,43 @@ fill_map_wire_perches :: (
     }
 }
 
-MapStaffHit :: struct {
-    lv: i64;
-    hit: StaffWireHit;
-}
+// Keep the spans from the displayed frame so hit testing includes sway, dips and partial unlocks.
+MapStrings :: struct {
+    spans: [LEVEL_COUNT]?StaffSpan = @default;
+    vibrating: ?i64 = null;
+    cam: MapCamera = .{};
+    scroll: Point = .{};
 
-// The nearest discovered staff wire under the screen point `screen` (strictly between unlocked rocks).
-map_staff_hit :: (screen: Point, m: MapMetrics, frame: Frame, scroll_y: f32, cam: *MapCamera, unlocked: i64, all_cleared: bool = false) -> ?MapStaffHit {
-    open_n := map_staff_span_count(unlocked, all_cleared);
-    best : ?MapStaffHit = null;
-    best_d : f32 = MAP_WIRE_HIT_R * m.scale_s + 1.0;
-    for lv in 1..(open_n + 1) {
-        span := map_staff_span(lv, m, frame, scroll_y, 0.0, false, cam);
-        if h := staff_wire_hit(*span, cam, screen, MAP_WIRE_HIT_R * m.scale_s, 0.10) {
-            if h.dist < best_d {
-                best_d = h.dist;
-                best = MapStaffHit{ lv = lv, hit = h };
+    // Several trackpad events can move the map between draws.
+    at :: (self: *MapStrings, p: Point, scroll: Point) -> Point =>
+        self.cam.project(self.cam.unproject(p).add(scroll.sub(self.scroll))).pos;
+
+    pick :: (self: *MapStrings, map: *MapState, session: *Session, screen: Point, frame: Frame, m: MapMetrics, cam: *MapCamera) -> ?MapWireHit {
+        if session.shrine_mate_unlocked() {
+            visible := if h := map.homecoming { home_wires_visible(h.ascent ?? 0.0) > 0.0 } else { true };
+            if visible {
+                at := map_flat_norm(cam.unproject(screen), m, frame, map.scroll_y);
+                if h := sanctuary_wire_hit(at) { return .home(h); }
             }
         }
+        river := self.hit(screen, map.scroll(), m.scale_s) ?? return null;
+        if river.span_lv > map_staff_span_count(session.unlocked(), session.all_cleared()) return null;
+        .river(river)
     }
-    best
-}
 
-// The wire hit of `sh` as the gesture arbiter takes it: the wire sounds the nearest section note of its span.
-map_wire_hit_for :: (sh: MapStaffHit) -> MapWireHit =>
-    MapWireHit{
-        note = MapWireNote{ wire = sh.hit.wire, note = river_wire_note(sh.lv, sh.hit.wire) },
-        tangent = sh.hit.tangent,
-        span_lv = sh.lv,
-    };
-
-// The river keys that the screen segment `a..b` strums: each crossed wire with its nearest section note.
-map_strum_keys :: (
-    a: Point, b: Point, m: MapMetrics, frame: Frame, scroll_y: f32, cam: *MapCamera, unlocked: i64,
-    out: *[STRING_VOICES]StringKey,
-    all_cleared: bool = false,
-) -> i64 {
-    n : i64 = 0;
-    open_n := map_staff_span_count(unlocked, all_cleared);
-    for lv in 1..(open_n + 1) {
-        span := map_staff_span(lv, m, frame, scroll_y, 0.0, false, cam);
-        bits := staff_crossed_wires(*span, cam, a, b);
-        for k in 0..STAFF_WIRES {
-            if (bits & ((1 as u8) << (k as u8))) == 0 or n >= STRING_VOICES continue;
-            out.*[n] = StringKey{ wire = k, note = river_wire_note(lv, k) };
-            n += 1;
+    hit :: (self: *MapStrings, screen: Point, scroll: Point, scale: f32) -> ?RiverGrab {
+        p := self.at(screen, scroll);
+        best : ?RiverGrab = null;
+        radius := MAP_WIRE_HIT_R * scale;
+        for i in 0..LEVEL_COUNT {
+            span := self.spans[i] ?? continue;
+            if h := staff_wire_hit(*span, *self.cam, p, radius, 0.10) {
+                best = RiverGrab{ span_lv = i + 1, wire = h.wire, u = h.u, vibrating = self.vibrating == i + 1 };
+                radius = h.dist;
+            }
         }
+        best
     }
-    n
 }
 
 // The wire ids of the strings of the harmony and the swallow choir of a stone's span, of the
@@ -4915,6 +5178,65 @@ MapSun2D :: struct {
     elev_tan: f32;
 }
 
+// A rectangular row slips sideways at the edges of a wide view. Project both ends of each seam.
+private project_ground :: (rc: *RenderContext, cam: *MapCamera, strips: []MapPerspStrip, tex: u32,
+    start: f32, u0: f32, u1: f32) {
+    x0 := start - cam.vp_x;
+    x1 := x0 + (u1 - u0) * cam.tex_w * 0.5;
+    k0 := cam.scale_at_screen_y(strips[0].y0);
+    for st in strips {
+        k1 := cam.scale_at_screen_y(st.y1);
+        rc.addQuadUv(.[
+            .{ x = cam.vp_x + x0 * k0, y = st.y0 }, .{ x = cam.vp_x + x1 * k0, y = st.y0 },
+            .{ x = cam.vp_x + x1 * k1, y = st.y1 }, .{ x = cam.vp_x + x0 * k1, y = st.y1 },
+        ], tex, .[
+            .{ x = u0, y = st.v0 }, .{ x = u1, y = st.v0 },
+            .{ x = u1, y = st.v1 }, .{ x = u0, y = st.v1 },
+        ]);
+        k0 = k1;
+    }
+}
+
+private draw_wide_ground :: (rc: *RenderContext, cam: *MapCamera, tiles: [STAGE_TILES_PER_STAGE]u32, strips: []MapPerspStrip) {
+    tile_w := cam.tex_w * 0.5;
+    mid := cam.tex_x + tile_w;
+    y0 := strips[0].y0;
+    y1 := strips[strips.len - 1].y1;
+    lo := cam.unproject(.{ x = cam.col_x, y = y0 }).x;
+    hi := cam.unproject(.{ x = cam.col_x + cam.col_w, y = y0 }).x;
+    for side in 0..2 {
+        dir : f32 = if side == 0 then -1.0 else 1.0;
+        limit := if side == 0 then mid - lo else hi - mid;
+        edge : f32 = if side == 0 then 0.0 else 1.0;
+        project_ground(rc, cam, strips, tiles[side], mid, 1.0 - edge, edge);
+        overlap : f32 = 0.17;
+        span : f32 = 0.61;
+        at := tile_w * (1.0 - overlap);
+        other := true;
+        while at < limit {
+            // Overlap the two cloud banks in map space, outside the river channel.
+            inner := mid + dir * at - cam.vp_x;
+            k0 := cam.scale_at_screen_y(y0);
+            k1 := cam.scale_at_screen_y(y1);
+            x := cam.vp_x + inner * k0;
+            slope := (k1 - k0) * inner / (y1 - y0);
+            fade := (overlap - 0.01) * tile_w * k0 * dir / (1.0 + slope * slope);
+            box := Frame.make(cam.col_x, y0, cam.col_w, y1 - y0);
+            rc.pushMask(box, LinearGradient{
+                from = .{ x = (x - box.origin.x) / box.size.width, y = 0.0 },
+                to = .{ x = (x + fade - box.origin.x) / box.size.width, y = -slope * fade / box.size.height },
+                stops = .[ GradientStop{ at = 0.0, color = COLOR_TRANSPARENT }, GradientStop{ at = 1.0, color = COLOR_WHITE } ],
+            });
+            u := if other then 1.0 - edge else edge - dir * span;
+            tex := if other then tiles[1 - side] else tiles[side];
+            project_ground(rc, cam, strips, tex, cam.vp_x + inner, u, u + dir * span);
+            rc.popMask();
+            at += (span - overlap) * tile_w;
+            other = !other;
+        }
+    }
+}
+
 // The 2 ground tiles of a stage between the flat heights `img_y0..img_y1`, each over its half of the panorama.
 private draw_stage_ground_tiles :: (
     rc: *RenderContext,
@@ -4927,6 +5249,10 @@ private draw_stage_ground_tiles :: (
 ) {
     strips : [MAP_PERSP_STRIPS]MapPerspStrip;
     n := cam.slice_image_band(img_y0, img_y1, 0.0, 1.0, view_y0, view_y1, *strips);
+    if cam.duel_wide > 0.0 and n > 0 {
+        draw_wide_ground(rc, cam, tiles, strips[0..n]);
+        return;
+    }
     half := 1.0 / (STAGE_TILES_PER_STAGE as f32);
     for i in 0..n {
         st := strips[i];
@@ -5386,12 +5712,17 @@ private MAP_STAFF_SHADOW_U0 :f32: 0.10;
 private map_staff_reflect_pt :: (
     span: *StaffSpan, cam: *MapCamera, pos: f32, u: f32, s: f32, clock: f32, lv: i64, reduce_motion: bool,
 ) -> ?Point {
-    rp := span.reflect_screen(cam, pos, u, 12.0 * s) ?? return null;
-    st := cam.stand(span.point(pos, u).ground);
     rip_x : f32 = if reduce_motion
         then 0.0
-        else math.sin(u * 18.0 - clock * 3.1 + pos * 0.8 + (lv as f32) * 1.1) * 1.65 * s * st.k;
-    Point{ x = rp.x + rip_x, y = rp.y }
+        else math.sin(u * 18.0 - clock * 3.1 + pos * 0.8 + (lv as f32) * 1.1) * 1.65 * s;
+    span.reflect_screen(cam, pos, u, 12.0 * s, rip_x)
+}
+
+// A segment can cross the screen with both ends outside. Keep its full stroke and antialias fringe.
+private map_staff_path_visible :: (path: *Path, cam: *MapCamera, radius: f32) -> bool {
+    box := path.bounds() ?? return false;
+    view := Frame.make(cam.col_x, cam.view_y, cam.col_w, cam.view_h);
+    box.expand(radius + 2.0).intersection(view).size.width > 0.0
 }
 
 private map_staff_reflection :: (
@@ -5411,7 +5742,7 @@ private map_staff_reflection :: (
 
 // Polyline along wire `pos` over `STAFF_KNOT_U[k0..=k1]`, inserting an exact vertex at `pull.u` when active.
 private map_staff_polyline_knots :: (
-    path: *Path, span: *StaffSpan, cam: *MapCamera, pos: f32, k0: i64, k1: i64, u_lim: f32,
+    path: *Path, span: *StaffSpan, cam: *MapCamera, pos: f32, k0: i64, k1: i64, u_lim: f32, radius: f32,
 ) -> bool {
     if k1 <= k0 or u_lim <= STAFF_KNOT_U[k0] + 1e-4 return false;
     path.reset();
@@ -5436,7 +5767,7 @@ private map_staff_polyline_knots :: (
         prev_u = u;
         if ku >= u_lim break;
     }
-    count >= 2
+    count >= 2 and map_staff_path_visible(path, cam, radius)
 }
 
 private map_staff_polyline_steps :: (path: *Path, span: *StaffSpan, cam: *MapCamera, pos: f32, u0: f32, u1: f32, steps: i64) -> bool {
@@ -5448,304 +5779,6 @@ private map_staff_polyline_steps :: (path: *Path, span: *StaffSpan, cam: *MapCam
         if i == 0 { path.moveTo(pr.pos.x, pr.pos.y); } else { path.lineTo(pr.pos.x, pr.pos.y); }
     }
     true
-}
-
-private staff_rot_pt :: (origin: Point, lx: f32, ly: f32, ca: f32, sa: f32) -> Point =>
-    Point{ x = origin.x + lx * ca - ly * sa, y = origin.y + lx * sa + ly * ca };
-
-private midi_is_sharp :: (midi: i64) -> bool {
-    pc := ((midi % 12) + 12) % 12;
-    pc == 1 or pc == 3 or pc == 6 or pc == 8 or pc == 10
-}
-
-private draw_staff_sharp :: (
-    rc: *RenderContext,
-    at: Point,
-    k_s: f32,
-    halo_col: Color,
-    ink_col: Color,
-    path: *Path,
-) {
-    cx := at.x - 6.0 * k_s;
-    cy := at.y;
-    dx := 1.15 * k_s;
-    vh := 3.6 * k_s;
-    hw := 2.4 * k_s;
-    hy := 1.25 * k_s;
-    slant := 0.45 * k_s;
-    path.reset();
-    path.moveTo(cx - dx, cy - vh);
-    path.lineTo(cx - dx, cy + vh);
-    path.moveTo(cx + dx, cy - vh);
-    path.lineTo(cx + dx, cy + vh);
-    path.moveTo(cx - hw, cy - hy + slant);
-    path.lineTo(cx + hw, cy - hy - slant);
-    path.moveTo(cx - hw, cy + hy + slant);
-    path.lineTo(cx + hw, cy + hy - slant);
-    rc.addStroke(path, halo_col, StrokeStyle{ width = 1.8 * k_s, cap = .round });
-    rc.addStroke(path, ink_col, StrokeStyle{ width = 0.85 * k_s, cap = .round });
-}
-
-// Draws a quarter (`is_quarter = true`) or eighth rest on the staff center line (B4).
-private draw_staff_rest :: (
-    rc: *RenderContext,
-    pin: MapProjPt,
-    refl: ?Point,
-    is_quarter: bool,
-    tier: RiverTier,
-    s: f32,
-    flutter: f32,
-    path: *Path,
-) {
-    k_s := s * pin.k;
-    if k_s < 0.25 return;
-    sway_a := flutter * 0.10;
-    ca := math.cos(sway_a);
-    sa := math.sin(sway_a);
-
-    if rp := refl {
-        rw := 6.8 * k_s;
-        rh := 4.8 * k_s;
-        r_col := Color{ r = 216, g = 238, b = 255, a = 24 };
-        r_grad := RadialGradient{
-            center = Point{ x = 0.5, y = 0.5 },
-            radius = Size{ width = 0.5, height = 0.5 },
-            stops = .[
-                GradientStop{ at = 0.00, color = r_col },
-                GradientStop{ at = 0.30, color = r_col.withAlpha(12) },
-                GradientStop{ at = 0.65, color = r_col.withAlpha(3) },
-                GradientStop{ at = 1.00, color = r_col.withAlpha(0) },
-            ],
-        };
-        rc.addRoundedRect(Frame.make(rp.x - rw, rp.y - rh, 2.0 * rw, 2.0 * rh), r_grad, rh);
-    }
-
-    glow_r := (if tier == .choir then 16.5 as f32 else 13.5 as f32) * k_s;
-    aura := RadialGradient{
-        center = Point{ x = 0.5, y = 0.5 },
-        radius = Size{ width = 0.5, height = 0.5 },
-        stops = .[
-            GradientStop{ at = 0.00, color = Color{ r = 236, g = 244, b = 255, a = 34 } },
-            GradientStop{ at = 0.30, color = Color{ r = 208, g = 230, b = 255, a = 17 } },
-            GradientStop{ at = 0.64, color = Color{ r = 196, g = 222, b = 255, a = 5 } },
-            GradientStop{ at = 1.00, color = Color{ r = 196, g = 222, b = 255, a = 0 } },
-        ],
-    };
-    rc.addRoundedRect(Frame.make(pin.pos.x - glow_r, pin.pos.y - glow_r, glow_r * 2.0, glow_r * 2.0), aura, glow_r);
-
-    halo := Color{ r = 192, g = 220, b = 255, a = 78 };
-    ink := Color{ r = 244, g = 248, b = 255, a = 224 };
-
-    if is_quarter {
-        p0 := staff_rot_pt(pin.pos, -1.2 * k_s, -6.2 * k_s, ca, sa);
-        p1 := staff_rot_pt(pin.pos,  2.0 * k_s, -2.8 * k_s, ca, sa);
-        p2 := staff_rot_pt(pin.pos, -1.8 * k_s,  0.4 * k_s, ca, sa);
-        p3 := staff_rot_pt(pin.pos,  1.8 * k_s,  3.2 * k_s, ca, sa);
-        p4 := staff_rot_pt(pin.pos, -1.4 * k_s,  5.6 * k_s, ca, sa);
-        p5 := staff_rot_pt(pin.pos,  0.4 * k_s,  7.0 * k_s, ca, sa);
-        path.reset();
-        path.moveTo(p0.x, p0.y);
-        path.lineTo(p1.x, p1.y);
-        path.lineTo(p2.x, p2.y);
-        path.lineTo(p3.x, p3.y);
-        path.quadTo(p4.x, p4.y, p5.x, p5.y);
-        rc.addStroke(path, halo, StrokeStyle{ width = 2.6 * k_s, cap = .round, join = .round });
-        rc.addStroke(path, ink, StrokeStyle{ width = 1.25 * k_s, cap = .round, join = .round });
-    } else {
-        dot := staff_rot_pt(pin.pos, -1.6 * k_s, -2.8 * k_s, ca, sa);
-        dr := 1.45 * k_s;
-        rc.addRoundedRect(Frame.make(dot.x - dr, dot.y - dr, dr * 2.0, dr * 2.0), ink, dr);
-        c0 := staff_rot_pt(pin.pos, -1.2 * k_s, -2.5 * k_s, ca, sa);
-        ctrl := staff_rot_pt(pin.pos, 0.8 * k_s, -1.2 * k_s, ca, sa);
-        top := staff_rot_pt(pin.pos, 2.2 * k_s, -3.4 * k_s, ca, sa);
-        bot := staff_rot_pt(pin.pos, -0.8 * k_s, 5.4 * k_s, ca, sa);
-        path.reset();
-        path.moveTo(c0.x, c0.y);
-        path.quadTo(ctrl.x, ctrl.y, top.x, top.y);
-        path.lineTo(bot.x, bot.y);
-        rc.addStroke(path, halo, StrokeStyle{ width = 2.4 * k_s, cap = .round, join = .round });
-        rc.addStroke(path, ink, StrokeStyle{ width = 1.15 * k_s, cap = .round, join = .round });
-    }
-}
-
-private draw_hanging_note :: (
-    rc: *RenderContext,
-    pin: MapProjPt,
-    refl: ?Point,
-    pos: i64,
-    midi: i64,
-    dur16: i64,
-    beamed: bool,
-    stem_tip_opt: ?Point,
-    stem_dir_in: f32,
-    form: StaffNoteForm,
-    tier: RiverTier,
-    s: f32,
-    flutter: f32,
-    play_glow: f32,
-    path: *Path,
-) {
-    k_s := s * pin.k;
-    if k_s < 0.25 return;
-    pg := math.clamp(play_glow, 0.0, 1.0);
-    sway_a := flutter * 0.12;
-    ca := math.cos(sway_a);
-    sa := math.sin(sway_a);
-
-    if rp := refl {
-        rw := (8.5 + 7.5 * pg) * k_s;
-        rh := (6.0 + 5.2 * pg) * k_s;
-        ref_peak := 26.0 + 62.0 * pg;
-        ref_base := match form {
-            case .bead:        Color{ r = 255, g = 240, b = 186, a = 255 };
-            case .drop:        Color{ r = 212, g = 244, b = 255, a = 255 };
-            case .ledger_stub: Color{ r = 255, g = 244, b = 208, a = 255 };
-        };
-        ref_grad := RadialGradient{
-            center = Point{ x = 0.5, y = 0.5 },
-            radius = Size{ width = 0.5, height = 0.5 },
-            stops = .[
-                GradientStop{ at = 0.00, color = ref_base.withAlpha(menu_clamp_u8(ref_peak)) },
-                GradientStop{ at = 0.30, color = ref_base.withAlpha(menu_clamp_u8(ref_peak * 0.48)) },
-                GradientStop{ at = 0.64, color = ref_base.withAlpha(menu_clamp_u8(ref_peak * 0.14)) },
-                GradientStop{ at = 1.00, color = ref_base.withAlpha(0) },
-            ],
-        };
-        rc.addRoundedRect(Frame.make(rp.x - rw, rp.y - rh, 2.0 * rw, 2.0 * rh), ref_grad, rh);
-    }
-
-    base_glow_r := (if tier == .choir then 19.5 as f32 else if tier == .harmony then 17.0 as f32 else 15.0 as f32) * k_s;
-    glow_r := base_glow_r * (1.0 + 1.45 * pg);
-    base_core_a : f32 = if tier == .choir then 46.0 else 34.0;
-    peak_a := base_core_a + (136.0 - base_core_a) * pg;
-    glow_core := match form {
-        case .bead:        Color{ r = 255, g = 252, b = 224, a = menu_clamp_u8(peak_a) };
-        case .drop:        Color{ r = 232, g = 248, b = 255, a = menu_clamp_u8(peak_a) };
-        case .ledger_stub: Color{ r = 255, g = 246, b = 206, a = menu_clamp_u8(peak_a) };
-    };
-    glow_mid := match form {
-        case .bead:        Color{ r = 255, g = 226, b = 142, a = menu_clamp_u8(peak_a * 0.50) };
-        case .drop:        Color{ r = 172, g = 230, b = 255, a = menu_clamp_u8(peak_a * 0.50) };
-        case .ledger_stub: Color{ r = 255, g = 218, b = 124, a = menu_clamp_u8(peak_a * 0.50) };
-    };
-    glow_far := glow_mid.withAlpha(menu_clamp_u8(peak_a * 0.15));
-    aura := RadialGradient{
-        center = Point{ x = 0.5, y = 0.5 },
-        radius = Size{ width = 0.5, height = 0.5 },
-        stops = .[
-            GradientStop{ at = 0.00, color = glow_core },
-            GradientStop{ at = 0.28, color = glow_mid },
-            GradientStop{ at = 0.62, color = glow_far },
-            GradientStop{ at = 1.00, color = glow_mid.withAlpha(0) },
-        ],
-    };
-    rc.addRoundedRect(Frame.make(pin.pos.x - glow_r, pin.pos.y - glow_r, glow_r * 2.0, glow_r * 2.0), aura, glow_r);
-
-    if pg > 0.04 {
-        wash_r := (20.0 + 18.0 * pg) * k_s;
-        wash_peak := 54.0 * pg;
-        wash_grad := RadialGradient{
-            center = Point{ x = 0.5, y = 0.5 },
-            radius = Size{ width = 0.5, height = 0.5 },
-            stops = .[
-                GradientStop{ at = 0.00, color = Color{ r = 255, g = 248, b = 214, a = menu_clamp_u8(wash_peak) } },
-                GradientStop{ at = 0.34, color = Color{ r = 255, g = 234, b = 166, a = menu_clamp_u8(wash_peak * 0.45) } },
-                GradientStop{ at = 0.68, color = Color{ r = 255, g = 222, b = 132, a = menu_clamp_u8(wash_peak * 0.13) } },
-                GradientStop{ at = 1.00, color = Color{ r = 255, g = 222, b = 132, a = 0 } },
-            ],
-        };
-        rc.addRoundedRect(Frame.make(pin.pos.x - wash_r, pin.pos.y - wash_r, wash_r * 2.0, wash_r * 2.0), wash_grad, wash_r);
-    }
-
-    ink_a := math.clamp(math.round(176.0 + 79.0 * pg) as i64, 0, 255) as u8;
-    halo_a := math.clamp(math.round(52.0 + 132.0 * pg) as i64, 0, 255) as u8;
-    note_col := if pg > 0.25
-        then Color{ r = 255, g = 254, b = 242, a = ink_a }
-        else match form {
-            case .bead:        Color{ r = 255, g = 250, b = 224, a = ink_a };
-            case .drop:        Color{ r = 238, g = 250, b = 255, a = ink_a };
-            case .ledger_stub: Color{ r = 255, g = 244, b = 204, a = ink_a };
-        };
-    halo_stroke := match form {
-        case .bead:        Color{ r = 255, g = 228, b = 140, a = halo_a };
-        case .drop:        Color{ r = 178, g = 230, b = 255, a = halo_a };
-        case .ledger_stub: Color{ r = 255, g = 216, b = 122, a = halo_a };
-    };
-
-    if midi_is_sharp(midi) {
-        draw_staff_sharp(rc, pin.pos, k_s, halo_stroke, note_col, path);
-    }
-
-    pop := 1.0 + 0.26 * pg;
-    rx := 3.45 * k_s * pop;
-    ry := 2.30 * k_s * pop;
-    tilt : f32 = -0.40 + sway_a;
-    ct := math.cos(tilt);
-    st := math.sin(tilt);
-    path.reset();
-    head_steps :: 12;
-    for hi in 0..head_steps {
-        ang := math.TAU * (hi as f32) / (head_steps as f32);
-        lx := math.cos(ang) * rx;
-        ly := math.sin(ang) * ry;
-        px := pin.pos.x + lx * ct - ly * st;
-        py := pin.pos.y + lx * st + ly * ct;
-        if hi == 0 { path.moveTo(px, py); } else { path.lineTo(px, py); }
-    }
-    path.close();
-    rc.addStroke(path, halo_stroke, StrokeStyle{ width = 1.9 * k_s, cap = .round, join = .round });
-    rc.addFill(path, note_col);
-
-    if dur16 >= 3 {
-        dot_r := 1.15 * k_s;
-        dot_p := staff_rot_pt(pin.pos, rx + 2.4 * k_s, -0.4 * k_s, ca, sa);
-        rc.addRoundedRect(Frame.make(dot_p.x - dot_r, dot_p.y - dot_r, dot_r * 2.0, dot_r * 2.0), note_col, dot_r);
-    }
-
-    stem_dir : f32 = if beamed then stem_dir_in else (if pos >= 5 then 1.0 as f32 else -1.0 as f32);
-    stem_x_off := -stem_dir * rx * 0.84;
-    stem_h := 13.8 * k_s;
-    st_base := staff_rot_pt(pin.pos, stem_x_off, stem_dir * 0.5 * k_s, ca, sa);
-    st_tip := stem_tip_opt ?? staff_rot_pt(pin.pos, stem_x_off, stem_dir * stem_h, ca, sa);
-
-    path.reset();
-    path.moveTo(st_base.x, st_base.y);
-    path.lineTo(st_tip.x, st_tip.y);
-    rc.addStroke(path, halo_stroke, StrokeStyle{ width = 2.4 * k_s, cap = .round });
-    rc.addStroke(path, note_col, StrokeStyle{ width = 1.15 * k_s, cap = .round });
-
-    if !beamed and (dur16 == 1 or dur16 == 2 or dur16 == 3) {
-        flag_count : i64 = if dur16 == 1 then 2 else 1;
-        for fi in 0..flag_count {
-            f_off := (fi as f32) * 3.0 * k_s * (-stem_dir);
-            f0 := staff_rot_pt(pin.pos, stem_x_off, stem_dir * stem_h + f_off, ca, sa);
-            f_ctrl := staff_rot_pt(pin.pos, stem_x_off + 5.2 * k_s, stem_dir * (stem_h - 2.5 * k_s) + f_off, ca, sa);
-            f1 := staff_rot_pt(pin.pos, stem_x_off + 4.1 * k_s, stem_dir * (stem_h - 5.9 * k_s) + f_off, ca, sa);
-            path.reset();
-            path.moveTo(f0.x, f0.y);
-            path.quadTo(f_ctrl.x, f_ctrl.y, f1.x, f1.y);
-            rc.addStroke(path, halo_stroke, StrokeStyle{ width = 2.2 * k_s, cap = .round });
-            rc.addStroke(path, note_col, StrokeStyle{ width = 1.05 * k_s, cap = .round });
-        }
-    }
-}
-
-// Pure musical beam-group length starting at `start_idx` inside `sec`, strictly invariant to camera pan and zoom.
-staff_beam_group_len :: (sec: RiverSection, start_idx: i64, cnt: i64) -> i64 {
-    if start_idx < 0 or start_idx >= cnt return 0;
-    fn0 := FUR_ELISE_SCORE[sec.start + start_idx];
-    d0 := fur_elise_dur16(fn0);
-    if (d0 != 1 and d0 != 2) or fn0.expect_hold return 1;
-    max_grp : i64 = if d0 == 1 then 3 else 2;
-    grp_end := start_idx + 1;
-    while grp_end < cnt and (grp_end - start_idx) < max_grp {
-        fn_prev := FUR_ELISE_SCORE[sec.start + grp_end - 1];
-        fn_cur := FUR_ELISE_SCORE[sec.start + grp_end];
-        if fur_elise_dur16(fn_cur) != d0 or fn_cur.expect_hold break;
-        if fn_cur.onset16 - fn_prev.onset16 > d0 break;
-        grp_end += 1;
-    }
-    grp_end - start_idx
 }
 
 // Symmetric decaying charge envelope radiating from pulled point `pull_u` along `u in [0, 1]`;
@@ -6084,35 +6117,38 @@ private draw_staff_span_ground :: (
     k_avg := k_sum / math.max(1.0, k_cnt as f32);
     pulse := if reduce_motion then 1.0 else (0.92 + 0.08 * math.sin(clock * 2.1 + (lv as f32) * 0.9));
 
-    rc.addStroke(
-        path,
-        Color{ r = 255, g = 228, b = 158, a = map_alpha_u8(12, pulse) },
-        StrokeStyle{ width = 20.0 * s * k_avg, cap = .round, join = .round },
-    );
-    rc.addStroke(
-        path,
-        Color{ r = 255, g = 246, b = 212, a = map_alpha_u8(16, pulse) },
-        StrokeStyle{ width = 8.0 * s * k_avg, cap = .round, join = .round },
-    );
-    if !reduce_motion {
-        dash_arr : [2]f32 = .[ 9.0 * s * k_avg, 18.0 * s * k_avg ];
+    if map_staff_path_visible(path, cam, 10.0 * s * k_avg) {
         rc.addStroke(
             path,
-            Color{ r = 255, g = 252, b = 236, a = 24 },
-            StrokeStyle{
-                width = 1.4 * s * k_avg,
-                cap = .round,
-                join = .round,
-                dash = dash_arr[..],
-                dashPhase = -clock * 22.0 * s * k_avg,
-            },
+            Color{ r = 255, g = 228, b = 158, a = map_alpha_u8(12, pulse) },
+            StrokeStyle{ width = 20.0 * s * k_avg, cap = .round, join = .round },
         );
+        rc.addStroke(
+            path,
+            Color{ r = 255, g = 246, b = 212, a = map_alpha_u8(16, pulse) },
+            StrokeStyle{ width = 8.0 * s * k_avg, cap = .round, join = .round },
+        );
+        if !reduce_motion {
+            dash_arr : [2]f32 = .[ 9.0 * s * k_avg, 18.0 * s * k_avg ];
+            rc.addStroke(
+                path,
+                Color{ r = 255, g = 252, b = 236, a = 24 },
+                StrokeStyle{
+                    width = 1.4 * s * k_avg,
+                    cap = .round,
+                    join = .round,
+                    dash = dash_arr[..],
+                    dashPhase = -clock * 22.0 * s * k_avg,
+                },
+            );
+        }
     }
 
     // Strings illuminate and reflect on water without casting dark shadows.
     _ = sun;
     for k in 0..STAFF_WIRES {
         if !map_staff_reflection(path, span, cam, (k * 2) as f32, s, clock, lv, reduce_motion) continue;
+        if !map_staff_path_visible(path, cam, 1.1 * s * k_avg) continue;
         rc.addStroke(path, Color{ r = 216, g = 244, b = 255, a = 14 }, StrokeStyle{ width = 2.2 * s * k_avg, cap = .round, join = .round });
         rc.addStroke(path, Color{ r = 255, g = 244, b = 208, a = 26 }, StrokeStyle{ width = 0.75 * s * k_avg, cap = .round, join = .round });
     }
@@ -6154,29 +6190,30 @@ private draw_staff_span_chunk :: (
         pos := (k * 2) as f32;
         // Taper outer halos back before the tie knots so bloom does not bleed past thin trunks.
         if chunk_idx == 0 {
-            if map_staff_polyline_knots(path, span, cam, pos, k0 + 2, k1, u_lim) {
+            if map_staff_polyline_knots(path, span, cam, pos, k0 + 2, k1, u_lim, halo_w * 0.5) {
                 rc.addStroke(path, halo_col, StrokeStyle{ width = halo_w, cap = cap, join = .round });
             }
-            if map_staff_polyline_knots(path, span, cam, pos, k0 + 1, k1, u_lim) {
+            if map_staff_polyline_knots(path, span, cam, pos, k0 + 1, k1, u_lim, halo_w * 0.5) {
                 rc.addStroke(path, mid_col, StrokeStyle{ width = mid_halo_w, cap = cap, join = .round });
             }
-            if map_staff_polyline_knots(path, span, cam, pos, k0, k1, u_lim) {
+            if map_staff_polyline_knots(path, span, cam, pos, k0, k1, u_lim, halo_w * 0.5) {
                 rc.addStroke(path, core_col, StrokeStyle{ width = core_w, cap = cap, join = .round });
             }
         } else if chunk_idx == STAFF_DEPTH_CHUNKS - 1 {
-            if map_staff_polyline_knots(path, span, cam, pos, k0, k1 - 2, u_lim) {
+            if map_staff_polyline_knots(path, span, cam, pos, k0, k1 - 2, u_lim, halo_w * 0.5) {
                 rc.addStroke(path, halo_col, StrokeStyle{ width = halo_w, cap = cap, join = .round });
             }
-            if map_staff_polyline_knots(path, span, cam, pos, k0, k1 - 1, u_lim) {
+            if map_staff_polyline_knots(path, span, cam, pos, k0, k1 - 1, u_lim, halo_w * 0.5) {
                 rc.addStroke(path, mid_col, StrokeStyle{ width = mid_halo_w, cap = cap, join = .round });
             }
-            if map_staff_polyline_knots(path, span, cam, pos, k0, k1, u_lim) {
+            if map_staff_polyline_knots(path, span, cam, pos, k0, k1, u_lim, halo_w * 0.5) {
                 rc.addStroke(path, core_col, StrokeStyle{ width = core_w, cap = cap, join = .round });
             }
         } else {
-            if !map_staff_polyline_knots(path, span, cam, pos, k0, k1, u_lim) continue;
-            rc.addStroke(path, halo_col, StrokeStyle{ width = halo_w, cap = cap, join = .round });
-            rc.addStroke(path, core_col, StrokeStyle{ width = core_w, cap = cap, join = .round });
+            if map_staff_polyline_knots(path, span, cam, pos, k0, k1, u_lim, halo_w * 0.5) {
+                rc.addStroke(path, halo_col, StrokeStyle{ width = halo_w, cap = cap, join = .round });
+                rc.addStroke(path, core_col, StrokeStyle{ width = core_w, cap = cap, join = .round });
+            }
         }
 
         if charge > 0.02 {
@@ -6302,68 +6339,94 @@ private draw_river_anchor_contact_ao :: (rc: *RenderContext, rig: *MapRockAnchor
     if rev_op < 0.995 { rc.popOpacity(prev_op); }
 }
 
-private draw_river_anchor_skirt :: (rc: *RenderContext, rig: *MapRockAnchorRig) {
-    if !rig.visible or rig.b_scr <= 2.0 or rig.reveal_t <= 0.05 return;
-    rev_op := math.clamp((rig.reveal_t - 0.05) / 0.55, 0.0, 1.0);
-    prev_op := rc.opacity;
-    if rev_op < 0.995 { rc.pushOpacity(rev_op); }
-    st := stage_of_stone(rig.lv);
-    cx := rig.seat_scr.x;
-    cy := rig.seat_scr.y + 0.5 * rig.s * rig.stand.k;
-    b := rig.b_scr;
-    k_s := rig.s * rig.stand.k;
-    arc_y := b * rig.rho_p * 0.34;
+private RiverFooting :: struct {
+    contact_v: f32;
+    half_u: f32;
+    carved: bool;
 
-    col_back := if st == 0 then Color{ r = 196, g = 218, b = 234, a = 152 }
-        else if st == 1 then Color{ r = 92,  g = 138, b = 88,  a = 158 }
-        else if st == 2 then Color{ r = 82,  g = 134, b = 76,  a = 162 }
-        else if st == 3 then Color{ r = 176, g = 92,  b = 46,  a = 164 }
-        else Color{ r = 224, g = 220, b = 236, a = 142 };
-    col_front := if st == 0 then Color{ r = 244, g = 250, b = 255, a = 198 }
-        else if st == 1 then Color{ r = 128, g = 172, b = 112, a = 178 }
-        else if st == 2 then Color{ r = 138, g = 186, b = 102, a = 186 }
-        else if st == 3 then Color{ r = 232, g = 158, b = 68,  a = 192 }
-        else Color{ r = 255, g = 246, b = 216, a = 178 };
-
-    tufts :: 5;
-    for ti in 0..tufts {
-        f := ((ti as f32) / ((tufts - 1) as f32)) * 2.0 - 1.0;
-        h_n := rock_splash_hash(rig.lv, ti, 19);
-        px := cx + f * b * 0.80;
-        py := cy + (1.0 - f * f) * arc_y + (h_n - 0.5) * 1.4 * k_s;
-        rx := (4.0 + 2.0 * (1.0 - math.abs(f)) + 1.1 * h_n) * k_s;
-        ry := rx * math.clamp(rig.rho_p * 0.72, 0.38 as f32, 0.65 as f32);
-        rc.addRoundedRect(Frame.make(px - rx * 1.12, py - ry * 0.85 + 0.8 * k_s, rx * 2.24, ry * 1.9), col_back, ry);
-        rc.addRoundedRect(Frame.make(px - rx * 0.88, py - ry * 0.95, rx * 1.76, ry * 1.6), col_front, ry * 0.8);
+    // The outer strips cut away the square plinth. Roots and cairns keep their full silhouette.
+    edge :: (self: RiverFooting, i: i64, strips: i64, cx: f32, rise: f32) -> Point {
+        u := (i as f32) / (strips as f32);
+        if !self.carved return .{ x = u, y = 1.0 };
+        shoulder := math.lerp(self.contact_v, 0.82, rise);
+        if i == 0 or i == strips return .{ x = u, y = shoulder };
+        if i == 1 return .{ x = cx - self.half_u - 0.008, y = shoulder };
+        if i == strips - 1 return .{ x = cx + self.half_u + 0.008, y = shoulder };
+        r := (2.0 * (i as f32) - (strips as f32)) / ((strips - 4) as f32);
+        Point{ x = cx + self.half_u * r, y = self.contact_v - 0.014 * r * r * rise }
     }
-
-    if st == 1 {
-        for pi in 0..3 {
-            pf := ((pi as f32) - 1.0) * 0.62;
-            px := cx + pf * b;
-            py := cy + (1.0 - pf * pf) * arc_y + 0.8 * k_s;
-            pr := 2.2 * k_s;
-            rc.addRoundedRect(Frame.make(px - pr * 1.3, py - pr * 0.8, pr * 2.6, pr * 1.6), Color{ r = 252, g = 196, b = 214, a = 218 }, pr * 0.8);
-        }
-    } else if st == 4 {
-        for pi in 0..3 {
-            pf := ((pi as f32) - 1.0) * 0.58;
-            px := cx + pf * b;
-            py := cy + (1.0 - pf * pf) * arc_y + 0.5 * k_s;
-            pr := 1.9 * k_s;
-            rc.addRoundedRect(Frame.make(px - pr, py - pr, pr * 2.0, pr * 2.0), Color{ r = 255, g = 236, b = 156, a = 205 }, pr);
-        }
-    }
-    if rev_op < 0.995 { rc.popOpacity(prev_op); }
 }
 
-// Draws the rigid anchor sprite with smooth 3D roll yaw (4 horizontal UV strips when yawed) and crown aura.
+// Measurements in anchor UVs, in the same variant and stage order as river_footings.png.
+private RIVER_FEET : [2][STONE_STAGE_COUNT]RiverFooting : .[
+    .[
+        .{ contact_v = 0.930, half_u = 0.370, carved = true },
+        .{ contact_v = 0.973, half_u = 0.256, carved = false },
+        .{ contact_v = 0.934, half_u = 0.272, carved = true },
+        .{ contact_v = 0.924, half_u = 0.309, carved = true },
+    ],
+    .[
+        .{ contact_v = 0.967, half_u = 0.424, carved = false },
+        .{ contact_v = 0.980, half_u = 0.357, carved = false },
+        .{ contact_v = 0.929, half_u = 0.337, carved = true },
+        .{ contact_v = 0.972, half_u = 0.265, carved = false },
+    ],
+];
+
+private draw_river_support :: (rc: *RenderContext, rig: *MapRockAnchorRig, anchors: u32, footings: u32, rise: f32) {
+    st := stage_of_stone(rig.lv);
+    variant := (rig.lv - stage_first_stone(st)) % 2;
+    foot := RIVER_FEET[variant][st];
+    sp := rig.sp;
+    // The contact radius is 26 in each 144 × 64 cell. Paired rows straddle the foot in painter order.
+    center := rig.point_at_uv(sp.base_cx, foot.contact_v);
+    left := rig.point_at_uv(sp.base_cx - foot.half_u, foot.contact_v);
+    right := rig.point_at_uv(sp.base_cx + foot.half_u, foot.contact_v);
+    dx := right.sub(left).scale(0.5 * 72.0 / 26.0);
+    dy := rig.point_at_uv(sp.base_cx, foot.contact_v + foot.half_u * sp.aspect * (32.0 / 26.0)).sub(center);
+    corners : [4]Point = .[
+        center.sub(dx).sub(dy), center.add(dx).sub(dy),
+        center.add(dx).add(dy), center.sub(dx).add(dy),
+    ];
+    u0 := (st as f32) / (STONE_STAGE_COUNT as f32);
+    u1 := ((st + 1) as f32) / (STONE_STAGE_COUNT as f32);
+    v0 := (variant as f32) * 0.5;
+    if RIVER_ANCHOR_SIDES[rig.lv - 1] < 0.0 {
+        tmp := u0;
+        u0 = u1;
+        u1 = tmp;
+    }
+    if footings != 0 {
+        rc.addQuadUv(corners, footings, .[
+            .{ x = u0, y = v0 }, .{ x = u1, y = v0 },
+            .{ x = u1, y = v0 + 0.25 }, .{ x = u0, y = v0 + 0.25 },
+        ]);
+    }
+
+    top := (1.0 - rise) * foot.contact_v;
+    strips := if foot.carved then 10 else if math.abs(rig.yaw_rad) > 0.008 then MAP_ANCHOR_YAW_STRIPS else 1;
+    a := foot.edge(0, strips, sp.base_cx, rise);
+    for i in 1..=strips {
+        b := foot.edge(i, strips, sp.base_cx, rise);
+        q := rig.quad(a.x, b.x, top, a.y, b.y);
+        rc.addQuadUv(q.corners, anchors, q.uvs);
+        a = b;
+    }
+    if footings != 0 {
+        rc.addQuadUv(corners, footings, .[
+            .{ x = u0, y = v0 + 0.25 }, .{ x = u1, y = v0 + 0.25 },
+            .{ x = u1, y = v0 + 0.50 }, .{ x = u0, y = v0 + 0.50 },
+        ]);
+    }
+}
+
 private draw_river_anchor_column :: (
     rc: *RenderContext,
     rig: *MapRockAnchorRig,
     tau: f32,
     is_current: bool,
     anchors_tex: u32,
+    footings_tex: u32,
     vis_box: Frame,
     clock: f32,
     reduce_motion: bool,
@@ -6398,60 +6461,7 @@ private draw_river_anchor_column :: (
     prev_op := rc.opacity;
     if rev_op < 0.995 { rc.pushOpacity(rev_op); }
     if anchors_tex != 0 {
-        v_top_vis := if rig.reveal_t >= 0.999 then 0.0 as f32 else math.lerp(rig.base_v_eff, 0.0 as f32, rev_t);
-        if rig.reveal_t >= 0.999 {
-            if math.abs(rig.yaw_rad) <= 0.008 {
-                q := rig.quad();
-                rc.addQuadUv(q.corners, anchors_tex, q.uvs);
-            } else {
-                // Subdivide horizontally across `u` so trapezoidal 3D yaw perspective interpolates without diagonal warp.
-                for xi in 0..MAP_ANCHOR_YAW_STRIPS {
-                    ua := (xi as f32) / (MAP_ANCHOR_YAW_STRIPS as f32);
-                    ub := ((xi + 1) as f32) / (MAP_ANCHOR_YAW_STRIPS as f32);
-                    uva_x := math.lerp(rig.sp.u0, rig.sp.u1, ua);
-                    uvb_x := math.lerp(rig.sp.u0, rig.sp.u1, ub);
-                    corners : [4]Point = .[
-                        rig.point_at_uv(ua, 0.0),
-                        rig.point_at_uv(ub, 0.0),
-                        rig.point_at_uv(ub, 1.0),
-                        rig.point_at_uv(ua, 1.0),
-                    ];
-                    uvs : [4]Point = .[
-                        .{ x = uva_x, y = rig.sp.v0 },
-                        .{ x = uvb_x, y = rig.sp.v0 },
-                        .{ x = uvb_x, y = rig.sp.v1 },
-                        .{ x = uva_x, y = rig.sp.v1 },
-                    ];
-                    rc.addQuadUv(corners, anchors_tex, uvs);
-                }
-            }
-        } else {
-            span_v := math.max(0.01, 1.0 - v_top_vis);
-            for si in 0..SUPPORT_REVEAL_STRIPS {
-                fa := (si as f32) / (SUPPORT_REVEAL_STRIPS as f32);
-                fb := ((si + 1) as f32) / (SUPPORT_REVEAL_STRIPS as f32);
-                va := v_top_vis + span_v * fa;
-                vb := v_top_vis + span_v * fb;
-                sample_shift := v_top_vis;
-                sva := math.clamp(va - sample_shift, 0.0, 1.0);
-                svb := math.clamp(vb - sample_shift, 0.0, 1.0);
-                uva_y := math.lerp(rig.sp.v0, rig.sp.v1, sva);
-                uvb_y := math.lerp(rig.sp.v0, rig.sp.v1, svb);
-                corners : [4]Point = .[
-                    rig.point_at_uv(0.0, va),
-                    rig.point_at_uv(1.0, va),
-                    rig.point_at_uv(1.0, vb),
-                    rig.point_at_uv(0.0, vb),
-                ];
-                uvs : [4]Point = .[
-                    .{ x = rig.sp.u0, y = uva_y },
-                    .{ x = rig.sp.u1, y = uva_y },
-                    .{ x = rig.sp.u1, y = uvb_y },
-                    .{ x = rig.sp.u0, y = uvb_y },
-                ];
-                rc.addQuadUv(corners, anchors_tex, uvs);
-            }
-        }
+        draw_river_support(rc, rig, anchors_tex, footings_tex, rev_t);
     } else {
         pw := 5.2 * k_s;
         top_pt := rig.point_at_uv(rig.sp.base_cx, 0.0);
@@ -6497,8 +6507,6 @@ private draw_river_anchor_column :: (
             }
         }
     }
-
-    draw_river_anchor_skirt(rc, rig);
 }
 
 private rock_splash_hash :: (lv: i64, j: i64, salt: i64) -> f32 {
@@ -6506,7 +6514,19 @@ private rock_splash_hash :: (lv: i64, j: i64, salt: i64) -> f32 {
     (n as f32) / 32768.0
 }
 
+private rock_bank :: (state: *MapState, cam: *MapCamera, m: MapMetrics, art_y: f32, bottom_over: f32,
+    lv: i64, rock: Frame) -> ?RiverBank {
+    v := MAP_NODE_NORMS[lv - 1].y;
+    st := stage_of_v(v);
+    if st >= STONE_STAGE_COUNT or map_v_is_procedural(state, v) return null;
+    span := stage_v_span(st);
+    ground := Frame.make(m.pano_x, art_y + span[0] * m.art_h, m.pano_w,
+        (span[1] - span[0]) * m.art_h + (if st == 0 then bottom_over else 0.0 as f32));
+    river_bank(cam, st, v, ground, rock)
+}
+
 RiverRockRect :: struct {
+    bank: ?RiverBank = null;
     frame: Frame = .zero();
     sub_frac: f32 = 1.0;
     opacity: f32 = 1.0;
@@ -6523,15 +6543,15 @@ private river_rock_screen_rect :: (
 ) -> RiverRockRect {
     rk := rig.rk;
     c := rig.rock_c_scr;
-    sub_dim := NODE_LOCKED_DIM * scale * 0.94 * pose.uniform_scale;
+    sub_dim := NODE_LOCKED_DIM * game_design.factor(.stone_size, rig.lv - 1) * scale * 0.94 * pose.uniform_scale;
     sub_dw := sub_dim * rk.aspect * pose.tilt_x * squash_sx;
     sub_dh := sub_dim * pose.tilt_y * squash_sy * 0.72;
     sub_y_off := 3.0 * scale;
 
     if locked {
         return RiverRockRect{
-            frame = Frame.make(c.x - sub_dw * 0.5, c.y - sub_dh * 0.5 + sub_y_off, sub_dw, sub_dh),
-            sub_frac = 0.72,
+            frame = Frame.make(c.x - sub_dw * 0.5, c.y - sub_dh * 0.5 + sub_y_off, sub_dw, sub_dh - rig.dip),
+            sub_frac = 0.72 * (1.0 - rig.dip / sub_dh),
             opacity = 0.76,
         };
     }
@@ -6551,9 +6571,11 @@ private river_rock_screen_rect :: (
         };
     }
 
+    // Keep the waterline fixed while the rock and its support sink.
+    h := rig.dh_scr - rig.dip;
     RiverRockRect{
-        frame = Frame.make(c.x - rig.dw_scr * 0.5, c.y - rig.dh_scr * 0.5, rig.dw_scr, rig.dh_scr),
-        sub_frac = 1.0,
+        frame = Frame.make(c.x - rig.dw_scr * 0.5, c.y - rig.dh_scr * 0.5, rig.dw_scr, h),
+        sub_frac = if rig.dip > 0.0 then h / rig.dh_scr else 1.0,
         opacity = 1.0,
     }
 }
@@ -6580,6 +6602,27 @@ private rock_contour_screen :: (
             y = rock_f.origin.y + v * rock_f.size.height,
         };
     }
+}
+
+private rock_rim :: (path: *Path, points: *[RIVER_ROCK_CONTOUR_N]Point, bank: ?RiverBank, inset: f32) {
+    path.reset();
+    last := points.*[RIVER_ROCK_CONTOUR_N - 1].add(points.*[0]).scale(0.5);
+    path.moveTo(last.x, last.y);
+    for k in 0..RIVER_ROCK_CONTOUR_N {
+        p := points.*[k];
+        mid := p.add(points.*[(k + 1) % RIVER_ROCK_CONTOUR_N]).scale(0.5);
+        if edge := bank {
+            if p.y + inset >= edge.height(p.x) or mid.y + inset >= edge.height(mid.x)
+                or last.y + inset >= edge.height(last.x) {
+                path.moveTo(mid.x, mid.y);
+                last = mid;
+                continue;
+            }
+            last = mid;
+        }
+        path.quadTo(p.x, p.y, mid.x, mid.y);
+    }
+    if bank == null { path.close(); }
 }
 
 // Under-rock contact shadow, flank Kelvin V-wake, unlock stir rings, and frontier caustic.
@@ -6659,6 +6702,9 @@ draw_river_rock_under :: (
         for si in 0..2 {
             side := sides[si];
             fp := flank_pts[si];
+            if edge := rock_rect.bank {
+                if fp.y >= edge.height(fp.x) continue;
+            }
             wx := fx * cos_w - side * fy * sin_w;
             wy := fy * cos_w + side * fx * sin_w;
             start_x := fp.x + fx * 2.0 * k_s;
@@ -6724,21 +6770,7 @@ draw_river_rock_under :: (
                 y = cpts[k].y + (dy / dl) * 1.8 * k_s,
             };
         }
-        path.reset();
-        m_last := Point{
-            x = 0.5 * (gpts[RIVER_ROCK_CONTOUR_N - 1].x + gpts[0].x),
-            y = 0.5 * (gpts[RIVER_ROCK_CONTOUR_N - 1].y + gpts[0].y),
-        };
-        path.moveTo(m_last.x, m_last.y);
-        for k in 0..RIVER_ROCK_CONTOUR_N {
-            kn := (k + 1) % RIVER_ROCK_CONTOUR_N;
-            mk := Point{
-                x = 0.5 * (gpts[k].x + gpts[kn].x),
-                y = 0.5 * (gpts[k].y + gpts[kn].y),
-            };
-            path.quadTo(gpts[k].x, gpts[k].y, mk.x, mk.y);
-        }
-        path.close();
+        rock_rim(path, *gpts, rock_rect.bank, 4.0 * k_s);
 
         outer_col := if is_current
             then Color{ r = 255, g = 228, b = 132, a = map_alpha_u8(66, gp) }
@@ -6794,7 +6826,31 @@ private draw_river_rock_body :: (
     v1_eff := math.lerp(rk.v0, rk.v1, rock_rect.sub_frac);
     prev_op := rc.opacity;
     if rock_rect.opacity < 0.995 { rc.pushOpacity(rock_rect.opacity); }
-    rc.addImageUv(rf, rocks_tex, Point{ x = rk.u0, y = rk.v0 }, Point{ x = rk.u1, y = v1_eff });
+    if bank := rock_rect.bank {
+        x := rf.origin.x;
+        u := rk.u0;
+        y := math.clamp(bank.edge[0], rf.origin.y, rf.maxY());
+        v := math.lerp(rk.v0, v1_eff, (y - rf.origin.y) / rf.size.height);
+        for i in 1..bank.edge.len {
+            x1 := bank.x + (i as f32) * bank.step;
+            u1 := math.lerp(rk.u0, rk.u1, (i as f32) / (RIVER_BANK_STEPS as f32));
+            y1 := math.clamp(bank.edge[i], rf.origin.y, rf.maxY());
+            v1 := math.lerp(rk.v0, v1_eff, (y1 - rf.origin.y) / rf.size.height);
+            rc.addQuadUv(.[
+                .{ x = x, y = rf.origin.y }, .{ x = x1, y = rf.origin.y },
+                .{ x = x1, y = y1 }, .{ x = x, y = y },
+            ], rocks_tex, .[
+                .{ x = u, y = rk.v0 }, .{ x = u1, y = rk.v0 },
+                .{ x = u1, y = v1 }, .{ x = u, y = v },
+            ]);
+            x = x1;
+            y = y1;
+            u = u1;
+            v = v1;
+        }
+    } else {
+        rc.addImageUv(rf, rocks_tex, Point{ x = rk.u0, y = rk.v0 }, Point{ x = rk.u1, y = v1_eff });
+    }
     if rock_rect.opacity < 0.995 { rc.popOpacity(prev_op); }
     if locked return;
 
@@ -6819,6 +6875,43 @@ private draw_river_rock_body :: (
     }
 }
 
+private draw_stone_light :: (rc: *RenderContext, path: *Path, at: Point, side: f32, scale: f32, press: f32) {
+    pearl := Color{ r = 255, g = 253, b = 226, a = 255 };
+    honey := Color{ r = 255, g = 227, b = 164, a = 255 };
+    ray := LinearGradient{
+        from = Point{ x = 0.5, y = 1.0 },
+        to = Point{ x = 0.5, y = 0.0 },
+        stops = .[
+            GradientStop{ at = 0.0, color = pearl.withAlpha(map_alpha_u8(182, press)) },
+            GradientStop{ at = 0.36, color = pearl.withAlpha(map_alpha_u8(78, press)) },
+            GradientStop{ at = 1.0, color = honey.withAlpha(0) },
+        ],
+    };
+    for reach, i in .[ 28.0 as f32, 46.0, 32.0 ], 0.. {
+        dx := side * (0.32 * (i as f32) - 0.12);
+        tip := at.add(Point{ x = dx, y = -1.0 }.scale(reach * scale));
+        w := (if i == 1 then 4.2 as f32 else 2.4) * scale;
+        path.reset();
+        path.moveTo(at.x - scale, at.y);
+        path.lineTo(tip.x - w, tip.y);
+        path.lineTo(tip.x + w, tip.y);
+        path.lineTo(at.x + scale, at.y);
+        path.close();
+        rc.addFill(path, ray);
+    }
+    glow := RadialGradient{
+        center = Point{ x = 0.5, y = 0.5 },
+        radius = Size{ width = 0.5, height = 0.5 },
+        stops = .[
+            GradientStop{ at = 0.0, color = pearl.withAlpha(map_alpha_u8(250, press)) },
+            GradientStop{ at = 0.24, color = pearl.withAlpha(map_alpha_u8(146, press)) },
+            GradientStop{ at = 1.0, color = honey.withAlpha(0) },
+        ],
+    };
+    r := 19.0 * scale;
+    rc.addRoundedRect(Frame.make(at.x - r, at.y - r * 0.78, r * 2.0, r), glow, r * 0.5);
+}
+
 // Contour-aligned whitewater foam, waterline lapping, and spray droplets around rock `lv`.
 draw_river_rock_splashes :: (
     rc: *RenderContext,
@@ -6834,6 +6927,7 @@ draw_river_rock_splashes :: (
     clock: f32,
     reduce_motion: bool,
     path: *Path,
+    press: f32 = 0.0,
 ) {
     rf := rock_rect.frame;
     rcx := rf.midX();
@@ -6851,6 +6945,7 @@ draw_river_rock_splashes :: (
     nrm_x : [RIVER_ROCK_CONTOUR_N]f32;
     nrm_y : [RIVER_ROCK_CONTOUR_N]f32;
     face  : [RIVER_ROCK_CONTOUR_N]f32;
+    exposed : [RIVER_ROCK_CONTOUR_N]bool;
     for k in 0..RIVER_ROCK_CONTOUR_N {
         prev := cpts[(k + RIVER_ROCK_CONTOUR_N - 1) % RIVER_ROCK_CONTOUR_N];
         next := cpts[(k + 1) % RIVER_ROCK_CONTOUR_N];
@@ -6867,26 +6962,13 @@ draw_river_rock_splashes :: (
         nrm_x[k] = nx;
         nrm_y[k] = ny;
         face[k] = -(nx * flow.x + ny * flow.y);
+        exposed[k] = if edge := rock_rect.bank { cpts[k].y + 3.0 * k_s < edge.height(cpts[k].x) } else { true };
     }
 
     if !locked {
         // Luminous waterline meniscus tracing the wet rim of every unlocked tappable stone.
         gp := if reduce_motion then 1.0 as f32 else (0.86 + 0.14 * math.sin(clock * 2.2 + (lv as f32) * 0.85));
-        path.reset();
-        m_last := Point{
-            x = 0.5 * (cpts[RIVER_ROCK_CONTOUR_N - 1].x + cpts[0].x),
-            y = 0.5 * (cpts[RIVER_ROCK_CONTOUR_N - 1].y + cpts[0].y),
-        };
-        path.moveTo(m_last.x, m_last.y);
-        for k in 0..RIVER_ROCK_CONTOUR_N {
-            kn := (k + 1) % RIVER_ROCK_CONTOUR_N;
-            mk := Point{
-                x = 0.5 * (cpts[k].x + cpts[kn].x),
-                y = 0.5 * (cpts[k].y + cpts[kn].y),
-            };
-            path.quadTo(cpts[k].x, cpts[k].y, mk.x, mk.y);
-        }
-        path.close();
+        rock_rim(path, *cpts, rock_rect.bank, 1.2 * k_s);
         halo_c := if is_current
             then Color{ r = 255, g = 236, b = 156, a = map_alpha_u8(94, gp) }
             else Color{ r = 198, g = 244, b = 230, a = map_alpha_u8(74, gp) };
@@ -6897,11 +6979,31 @@ draw_river_rock_splashes :: (
         rc.addStroke(path, rim_c, StrokeStyle{ width = (if is_current then 1.25 as f32 else 1.05 as f32) * k_s, cap = .round, join = .round });
     }
 
+    if press > 0.0 {
+        rock_rim(path, *cpts, rock_rect.bank, 2.0 * k_s);
+        rc.addStroke(path, Color{ r = 255, g = 249, b = 204, a = map_alpha_u8(110, press) },
+            StrokeStyle{ width = 3.8 * k_s, cap = .round, join = .round });
+        // Prefer an upstream shoulder clear of the support and the near bank.
+        source : ?Point = null;
+        best : f32 = 0.0;
+        for k in 0..RIVER_ROCK_CONTOUR_N {
+            if !exposed[k] or face[k] <= 0.0 continue;
+            score := face[k] + 1.5 * math.abs(cpts[k].x - rcx) / rf.size.width;
+            if score > best {
+                best = score;
+                source = cpts[k];
+            }
+        }
+        if pt := source {
+            draw_stone_light(rc, path, pt, if pt.x < rcx then -1.0 else 1.0, k_s, press);
+        }
+    }
+
     foam_mul : f32 = if locked then 0.48 else math.min(1.35, 0.76 + 0.34 * splash_e);
     for k in 0..RIVER_ROCK_CONTOUR_N {
         kn := (k + 1) % RIVER_ROCK_CONTOUR_N;
         f_mid := 0.5 * (face[k] + face[kn]);
-        if f_mid <= -0.08 continue;
+        if !exposed[k] or !exposed[kn] or f_mid <= -0.08 continue;
         w_f := math.clamp((f_mid + 0.08) / 0.95, 0.0, 1.0);
         pa := cpts[k];
         pb := cpts[kn];
@@ -6944,7 +7046,7 @@ draw_river_rock_splashes :: (
         }
     }
 
-    if rock_rect.sub_frac < 0.995 {
+    if rock_rect.sub_frac < 0.995 and (locked or press == 0.0) {
         wx0 := rf.origin.x + rk.sub_u0 * rf.size.width;
         wx1 := rf.origin.x + rk.sub_u1 * rf.size.width;
         wy := rf.maxY() - 0.6 * k_s;
@@ -6965,7 +7067,7 @@ draw_river_rock_splashes :: (
     up_idxs : [RIVER_ROCK_CONTOUR_N]i64;
     up_cnt : i64 = 0;
     for k in 0..RIVER_ROCK_CONTOUR_N {
-        if face[k] > 0.12 {
+        if exposed[k] and face[k] > 0.12 {
             up_idxs[up_cnt] = k;
             up_cnt += 1;
         }
@@ -7010,6 +7112,9 @@ draw_river_rock_splashes :: (
             ru := (p - 0.72) / 0.28;
             lx := lp.x + vx;
             ly := lp.y + vy;
+            if edge := rock_rect.bank {
+                if ly >= edge.height(lx) continue;
+            }
             lrx := (2.0 + 4.8 * ru) * k_s;
             lry := lrx * 0.64 * flat_y;
             rc.addStrokedRect(
@@ -7086,7 +7191,8 @@ private SANCTUARY_GLINTS :: 36;
 
 // The still star-pool of the Stars stage: the pool, its constellation, the beads of the 250 notes, and
 // Pioneer and Mate on the wire where the player last played.
-private draw_map_sanctuary :: (rc: *RenderContext, cam: *MapCamera, sanc: *SanctuaryState, m: MapMetrics, art_y: f32, clock: f32, draw_pool_fill: bool, path: *Path) {
+private draw_map_sanctuary :: (rc: *RenderContext, cam: *MapCamera, sanc: *SanctuaryState, m: MapMetrics, art_y: f32, clock: f32,
+    draw_pool_fill: bool, path: *Path, rise: f32, reduce: bool) {
     s := m.scale_s;
     if draw_pool_fill {
         path.reset();
@@ -7118,14 +7224,17 @@ private draw_map_sanctuary :: (rc: *RenderContext, cam: *MapCamera, sanc: *Sanct
         rc.addRoundedRect(Frame.make(g.pos.x - r, g.pos.y - r, 2.0 * r, 2.0 * r), Color{ r = 220, g = 230, b = 255, a = map_alpha_u8(255, twinkle) }, r);
     }
 
+    reveal := home_wires_visible(rise);
+    if reveal == 0.0 return;
     for w in 0..SANCTUARY_WIRES {
-        a := cam.project(map_norm_flat(SANCTUARY_STARS[w], m, art_y)).pos;
-        b := cam.project(map_norm_flat(SANCTUARY_STARS[w + 1], m, art_y)).pos;
         path.reset();
-        path.moveTo(a.x, a.y);
-        path.lineTo(b.x, b.y);
-        rc.addStroke(path, Color{ r = 168, g = 196, b = 255, a = 60 }, StrokeStyle{ width = 3.6 * s, cap = .round });
-        rc.addStroke(path, Color{ r = 236, g = 242, b = 255, a = 210 }, StrokeStyle{ width = 0.9 * s, cap = .round });
+        for i in 0..(SANCTUARY_SEGMENTS + 1) {
+            n := sanctuary_wire_point(w, i as f32 / SANCTUARY_SEGMENTS as f32);
+            p := cam.project(map_norm_flat(n, m, art_y)).pos;
+            if i == 0 { path.moveTo(p.x, p.y); } else { path.lineTo(p.x, p.y); }
+        }
+        rc.addStroke(path, Color.rgba(159, 192, 255, map_alpha_u8(55, reveal)), StrokeStyle{ width = 3.6 * s, cap = .round });
+        rc.addStroke(path, Color.rgba(236, 242, 255, map_alpha_u8(178, reveal)), StrokeStyle{ width = 0.85 * s, cap = .round });
         start := sanctuary_wire_section(w).start;
         for i in 0..SANCTUARY_WIRE_NOTES {
             note := start + i;
@@ -7135,29 +7244,64 @@ private draw_map_sanctuary :: (rc: *RenderContext, cam: *MapCamera, sanc: *Sanct
             col := if last then Color{ r = 255, g = 255, b = 255, a = 255 }
                 else if note >= STARS_SECTION.start then Color{ r = 255, g = 224, b = 138, a = 235 }
                 else Color{ r = 207, g = 224, b = 255, a = 215 };
-            rc.addRoundedRect(Frame.make(c.pos.x - r, c.pos.y - r, 2.0 * r, 2.0 * r), col, r);
+            rc.addRoundedRect(Frame.make(c.pos.x - r, c.pos.y - r, 2.0 * r, 2.0 * r), col.withAlpha(map_alpha_u8(col.a, reveal)), r);
         }
     }
 
-    for star in SANCTUARY_STARS {
+    for star, i in SANCTUARY_STARS, 0.. {
         c := cam.project(map_norm_flat(star, m, art_y));
-        gr := 6.0 * s * c.k;
-        cr := 2.4 * s * c.k;
-        rc.addRoundedRect(Frame.make(c.pos.x - gr, c.pos.y - gr, 2.0 * gr, 2.0 * gr), Color{ r = 196, g = 214, b = 255, a = 70 }, gr);
-        rc.addRoundedRect(Frame.make(c.pos.x - cr, c.pos.y - cr, 2.0 * cr, 2.0 * cr), Color{ r = 255, g = 252, b = 240, a = 255 }, cr);
+        home_anchor(rc, c.pos, s * c.k, i == 0 or i == SANCTUARY_WIRES, reveal, path);
     }
-
-    draw_sanctuary_bird(rc, cam, *sanc.pioneer, m, art_y, Color{ r = 26, g = 26, b = 46, a = 255 }, path);
-    draw_sanctuary_bird(rc, cam, *sanc.mate, m, art_y, Color{ r = 246, g = 235, b = 208, a = 255 }, path);
+    origin := Point{ x = m.col_x, y = art_y };
+    size := Size{ width = m.col_w, height = m.art_h };
+    home_stars(rc, cam, origin, size, s, sanc, home_ease(HOME_ARRIVAL, HOME_FINISH, rise), reduce, path);
+    if !reduce and sanc.last_note == null {
+        home_echo(rc, cam, origin, size, s, *sanc.pioneer, false, sanc.clock, path);
+        home_echo(rc, cam, origin, size, s, *sanc.mate, true, sanc.clock, path);
+    }
 }
 
 // A bird of the sanctuary: a body with its wings beating in flight, folded on the perch, and tucked
 // round when it roosts.
-private draw_sanctuary_bird :: (rc: *RenderContext, cam: *MapCamera, bird: *SanctuaryBird, m: MapMetrics, art_y: f32, col: Color, path: *Path) {
+private draw_sanctuary_bird :: (rc: *RenderContext, cam: *MapCamera, bird: *SanctuaryBird, m: MapMetrics, art_y: f32,
+    mate: bool, view: Size, gpu: bool, path: *Path, clock: f32, reduce: bool) {
     if bird.perch == null return;
     n := Point{ x = bird.body.pos.x / MAP_CORRIDOR_W, y = bird.body.pos.y / MAP_CORRIDOR_H };
     c := cam.project(map_norm_flat(n, m, art_y));
     k := m.scale_s * c.k;
+    if !c.visible return;
+    reply := if reduce then 0.0 as f32 else home_reply(rc, bird, mate, c.pos, k, clock, path);
+    if gpu {
+        pose := sparrow_body_to_pose(*bird.body, Point.zero(), 1.0);
+        pose.gx = 0.0;
+        pose.gy = 0.0;
+        landed := bird.body.land_phase == .touchdown or bird.body.land_phase == .perched or bird.body.land_phase == .sleeping;
+        settle := if bird.body.land_phase == .touchdown then home_ease(0.0, 0.4, bird.body.land_age)
+            else if landed then 1.0 as f32 else 0.0 as f32;
+        if landed {
+            pose.head_pitch += 0.25 * reply;
+            pose.body_scale_y += 0.07 * reply;
+            pose.wing_in_sweep += 0.44 * settle;
+            pose.wing_out_sweep += 0.36 * settle;
+            pose.wing_out_flap *= 1.0 - 0.58 * settle;
+            pose.pitch += 0.16 * settle;
+        }
+        dyn := bird.plumage;
+        dyn.legs_down = if landed then 1.0 else 0.0;
+        hp := hero_pose_from_swift(*pose, *dyn, true);
+        proj := swift_proj_params(c.pos, 61.0 * k, view.width, view.height, *pose, 1.0, if mate then 7 else 6);
+        if landed {
+            tilt := math.Quat.fromAxisAngle(.{ x = 1.0 }, -0.75 * settle);
+            hp.root = hero_bone_mul(hero_bone_from(tilt, math.Vec3.zero()), hp.root);
+            proj.ay -= (0.12 + 0.06 * settle) * proj.sc;
+            hero_grip_perch(*hp, proj, c.pos, 0.0, 0.0);
+        }
+        palette := hero_palette(*hp);
+        tints := if mate then swift_tints_heavenly_mate(bird.body.wing_phase) else swift_tints_black_pioneer(bird.body.wing_phase);
+        hero_draw(rc, *palette, proj, tints);
+        return;
+    }
+    col := if mate then COLOR_WHITE else Color.rgb(26, 26, 46);
     if bird.body.land_phase == .sleeping {
         rc.addRoundedRect(Frame.make(c.pos.x - 4.2 * k, c.pos.y - 3.4 * k, 8.4 * k, 6.8 * k), col, 3.4 * k);
         return;
@@ -7786,7 +7930,7 @@ private MapBirdRun :: struct {
 // else the map's fallback cutout atlas `map_tex` (for stateless unit tests).
 private map_cutout_atlas :: (map_state: *MapState, map_tex: u32, ci: i64) -> ?u32 {
     if map_state == null return map_tex;
-    st := stage_of_v(MAP_CUTOUTS[ci].v_base);
+    st := stage_of_v(MAP_CUTOUTS[game_design.prop_source(ci)].v_base);
     if ground := map_state.stage_grounds.ground[st] {
         match ground {
             case .tiles: |t| return t.cutouts;
@@ -8296,6 +8440,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
     zoom_level: i64 = 1;
     viewport: ?Frame = null;
     cells: ?*SpriteCells = null;
+    strings: ?*MapStrings = null;
 
     fit :: (self: *WorldMapCanvas, proposal: ProposedSize) -> Size =>
         .{ width = self.bounds.size.width, height = self.bounds.size.height };
@@ -8303,15 +8448,13 @@ private WorldMapCanvas :: @OpenVariant(View) {
     layout :: (self: *WorldMapCanvas, bounds: Frame) {}
 
     render :: (self: *WorldMapCanvas, rc: *RenderContext, frame: Frame) {
+        if strings := self.strings { strings.spans = @default; }
         b := self.bounds;
         if b.size.width <= 0.0 or b.size.height <= 0.0 return;
 
         spec := self.spec;
-        m_base := map_metrics_for_spec(
-            spec, b,
-            (if self.map_state != null then self.map_state.pan.x else 0.0),
-            (if self.map_state != null then self.map_state.user_zoom else 1.0),
-        );
+        m_base := if self.map_state != null then self.map_state.metrics_for(spec, b)
+            else map_metrics_for_spec(spec, b, 0.0);
         plate_f := Frame.make(b.origin.x + spec.plate_rect.origin.x, b.origin.y, spec.plate_rect.size.width, b.size.height);
 
         zoom_active := false;
@@ -8374,12 +8517,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
         }
 
         // Anchor the vanishing point to viewport plate center across both settled and zoom frames.
-        vp_cx := m.plate_x + m.plate_w * 0.5;
-        cam := if self.map_state != null
-            then self.map_state.persp.camera(
-                m.plate_x, m.plate_w, b.size.height, b.origin.y,
-                m.pano_x, m.pano_w, pitch_scale, vp_cx)
-            else MapCamera{};
+        cam := if self.map_state != null then self.map_state.camera_for(b, *m, pitch_scale) else MapCamera{};
         cam_ptr : ?*MapCamera = if cam.active then *cam else null;
         chrome_tex : u32 = if self.assets != null then self.assets.chrome_tex else 0;
         ext_h := math.max(MAP_OVERSCROLL_MAX, MAP_BOUNCE_D_FRAC * math.max(1.0, spec.safe_rect.size.height));
@@ -8804,7 +8942,9 @@ private WorldMapCanvas :: @OpenVariant(View) {
 
             if self.map_state != null and self.session != null and self.session.shrine_mate_unlocked() {
                 draw_pool_fill := map_v_is_procedural(self.map_state, SANCTUARY_POOL_C.y);
-                draw_map_sanctuary(rc, *cam, *self.map_state.sanctuary, m, art_y, self.clock, draw_pool_fill, scratch_path);
+                rise := if h := self.map_state.homecoming { h.ascent ?? 0.0 } else { HOME_FINISH };
+                draw_map_sanctuary(rc, *cam, *self.map_state.sanctuary, m, art_y, self.clock,
+                    draw_pool_fill, scratch_path, rise, self.reduce_motion);
             }
 
             draw_map_sun_sky(rc, plate_f, *light, mask_top, s);
@@ -8908,6 +9048,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
             all_cleared := if self.session != null then self.session.all_cleared() else false;
             rocks_tex : u32 = if self.assets != null then self.assets.rocks_tex else 0;
             anchors_tex : u32 = if self.assets != null then self.assets.anchors_tex else 0;
+            footings_tex : u32 = if self.assets != null then self.assets.footings_tex else 0;
             use_river_rocks := rocks_tex != 0;
             cull_pad := 115.0 * s;
 
@@ -9073,6 +9214,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
                     flat_pull_offs[i], poses[i].center, node_ks[i],
                     rock_sc * poses[i].tilt_x * sx, rock_sc * poses[i].tilt_y * sy,
                     bob_y, shake_dx, rev_t, rev_glow,
+                    if self.map_state != null then self.map_state.gesture.press_depth(lv) else 0.0,
                 );
             }
 
@@ -9121,6 +9263,12 @@ private WorldMapCanvas :: @OpenVariant(View) {
                 then Point{ x = self.map_state.wire_wind_x * z_scale, y = self.map_state.wire_wind_y * z_scale }
                 else Point.zero();
             if river_live {
+                ringing := self.map_state.playback.ringing(self.clock);
+                if strings := self.strings {
+                    strings.vibrating = if note := ringing { note.lv } else { null };
+                    strings.cam = cam;
+                    strings.scroll = self.map_state.scroll();
+                }
                 for lv in 1..(open_spans + 1) {
                     v_a := MAP_NODE_NORMS[lv - 1].y;
                     v_b := if lv < LEVEL_COUNT then MAP_NODE_NORMS[lv].y else SHRINE_MAP_V;
@@ -9149,7 +9297,21 @@ private WorldMapCanvas :: @OpenVariant(View) {
                         vib_amp : f32 = 0.0;
                         vib_phase : f32 = 0.0;
                         if !self.reduce_motion {
-                            if ws := pl.wave_since {
+                            pb := *self.map_state.playback;
+                            if note := ringing {
+                                if note.lv == lv {
+                                    vib_amp = pb.amplitude(note, self.clock) * s * z_scale;
+                                    vib_phase = (self.clock - pb.start_clock) * 46.0;
+                                }
+                            } else if d := pb.damper {
+                                if d.lv == lv {
+                                    decay := d.remaining(self.clock);
+                                    pl.dx = d.offset.x * decay;
+                                    pl.dy = d.offset.y * decay;
+                                    vib_amp = d.amplitude * decay * s * z_scale;
+                                    vib_phase = (self.clock - pb.start_clock) * 46.0;
+                                }
+                            } else if ws := pl.wave_since {
                                 wt := self.clock - ws;
                                 if wt >= 0.0 and wt < 1.35 and pl.wave_amp > 0.01 {
                                     env := math.exp(-wt * 2.8) * pl.wave_amp * 8.5 * s;
@@ -9179,6 +9341,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
                         sp.dip = map_staff_dip(*self.map_state.swift, lv, *cam, s, mid_g);
                     }
                     live_spans[lv - 1] = sp;
+                    if strings := self.strings { strings.spans[lv - 1] = sp; }
                     draw_staff_span_ground(rc, *cam, *live_spans[lv - 1], lv, m, sun, self.clock, self.reduce_motion, scratch_path);
                 }
             }
@@ -9188,6 +9351,11 @@ private WorldMapCanvas :: @OpenVariant(View) {
             q : *MapDepthQueue = if self.map_state != null then *self.map_state.depth else *local_q;
             q.clear();
             if cutouts_tex != 0 { map_depth_push_cutouts(q, *cutout_view); }
+            scenery_count : i64 = 0;
+            if self.map_state != null and self.map_state.progress != null {
+                q.sort();
+                scenery_count = q.items.len;
+            }
             q.push(SHRINE_MAP_V, .shrine);
             for i in 0..LEVEL_COUNT {
                 lv := i + 1;
@@ -9234,7 +9402,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
                 bird_v := map_depth_bird_v(bird_u, raw_v, birds.altitude_z(k), perch_v_opt, unlocked, *cutout_view);
                 q.push(bird_v, .swallow(k));
             }
-            q.sort();
+            q.sort(scenery_count);
             focus_v := (eff_scroll_y + b.size.height * 0.5 - m.top_pad) / math.max(1.0, m.art_h);
             prev_scaling_text := rc.scalingText;
             // A run of swallows that follow each other in the queue and in bird order draws in one batch.
@@ -9259,7 +9427,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
                     case .cutout: |ci| {
                         if atlas := map_cutout_atlas(self.map_state, cutouts_tex, ci) {
                             fade_a : f32 = if self.map_state != null
-                                then self.map_state.stage_cutout_alpha[stage_of_v(MAP_CUTOUTS[ci].v_base)]
+                                then self.map_state.stage_cutout_alpha[stage_of_v(MAP_CUTOUTS[game_design.prop_source(ci)].v_base)]
                                 else 1.0;
                             cutout_view.draw(rc, atlas, ci, fade_a);
                         }
@@ -9299,9 +9467,17 @@ private WorldMapCanvas :: @OpenVariant(View) {
                             lit = shrine_lit,
                             mate_unlocked = shrine_mate,
                             hide_pioneer = self.map_state != null and self.map_state.pioneer_owned_by_hud,
+                            hide_pair = self.map_state != null and self.map_state.pair_at_home(),
                             awaken_origin_screen = m15_origin,
                         };
                         shrine_rigs_ptr : ?*ShrineRigCache = if self.map_state != null then *self.map_state.shrine_rigs else null;
+                        if self.map_state != null and !self.reduce_motion {
+                            if h := self.map_state.homecoming {
+                                rig := self.map_state.shrine_rigs.get(*shrine_cfg, cam_ptr);
+                                draw_homecoming(rc, *h, *self.map_state.shrine_choir, *rig, *cam, plate_f,
+                                    Point{ x = m.col_x, y = art_y }, Size{ width = m.col_w, height = m.art_h }, scratch_path);
+                            }
+                        }
                         shrine_guardian_draw(
                             rc, *shrine_cfg, cam_ptr, shrine_anim_ptr,
                             sw_bank, self.shrine_mesh, sw_pal, sw_gpu, sw_live, shrine_awaken_ptr, shrine_choir_ptr,
@@ -9314,6 +9490,10 @@ private WorldMapCanvas :: @OpenVariant(View) {
                         stars : i64 = if self.session != null then save_level_stars(self.session.save, lv) as i64 else 0;
                         locked := lv > unlocked;
                         is_curr := map_node_is_current(self.session, lv);
+                        if shown and self.map_state != null and self.map_state.show_mounts {
+                            draw_editor_mount(rc, proj_pts[i], s * node_ks[i], lv, locked, is_curr,
+                                chrome_tex, self.map_state.editor_sheet, b);
+                        }
                         if use_river_rocks {
                             sx := if i == 0 then bot_squash_sx else if i == LEVEL_COUNT - 1 then top_squash_sx else 1.0;
                             sy := if i == 0 then bot_squash_sy else if i == LEVEL_COUNT - 1 then top_squash_sy else 1.0;
@@ -9330,6 +9510,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
                             rock_rect := river_rock_screen_rect(*rock_rigs[i], poses[i], locked, emerge_t, k_s, sx, sy);
                             sup_tau : f32 = poses[i].tau;
                             if shown {
+                                rock_rect.bank = rock_bank(self.map_state, *cam, m, art_y, art_bot_over, lv, rock_rect.frame);
                                 draw_river_rock_under(
                                     rc, *cam, lv, rock_rigs[i].rk, rock_rect, k_s,
                                     sup_tau, unlock_stir, is_curr, locked, self.clock, self.reduce_motion, scratch_path,
@@ -9341,7 +9522,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
                             if shown {
                                 draw_river_rock_splashes(
                                     rc, *cam, lv, rock_rigs[i].rk, rock_rect, k_s,
-                                    sup_tau, unlock_splash, is_curr, locked, self.clock, self.reduce_motion, scratch_path,
+                                    sup_tau, unlock_splash, is_curr, locked, self.clock, self.reduce_motion, scratch_path, rock_rigs[i].press,
                                 );
                             }
                             if river_live and !locked {
@@ -9372,7 +9553,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
                             draw_river_anchor_column(
                                 rc, *rock_rigs[i], poses[i].tau,
                                 map_node_is_current(self.session, lv),
-                                anchors_tex, vis_box, self.clock, self.reduce_motion,
+                                anchors_tex, footings_tex, vis_box, self.clock, self.reduce_motion,
                             );
                         }
                     }
@@ -9425,7 +9606,18 @@ private WorldMapCanvas :: @OpenVariant(View) {
             }
             rc.scalingText = prev_scaling_text;
 
+            if self.map_state != null and self.map_state.pair_at_home() {
+                sanc := *self.map_state.sanctuary;
+                draw_sanctuary_bird(rc, *cam, *sanc.pioneer, m, art_y, false, b.size, sw_gpu, scratch_path, sanc.clock, self.reduce_motion);
+                draw_sanctuary_bird(rc, *cam, *sanc.mate, m, art_y, true, b.size, sw_gpu, scratch_path, sanc.clock, self.reduce_motion);
+            }
             draw_map_scene_grade(rc, plate_f, b, *cam, *light, star_open);
+            stage := stage_of_v((b.midY() - art_y) / m.art_h);
+            tint := game_design.get(.tint, stage);
+            if tint != 0 {
+                wash := if tint < 0 then Color{ r = 9, g = 12, b = 34, a = 255 } else Color{ r = 255, g = 248, b = 221, a = 255 };
+                rc.addRect(plate_f, wash.withAlpha(map_alpha_u8(255, math.abs(tint) as f32 * 0.01)));
+            }
             locked_fog : ?[2]f32 = null;
             if has_locked_veil {
                 locked_fog = draw_locked_stage_veil(rc, *cam, map_max_unlocked_stage(self.session), m, art_y, plate_f);
@@ -9607,6 +9799,7 @@ build_menu :: (
     zoom: ?ZoomFrame = null,
     zoom_level: i64 = 1,
     cells: ?*SpriteCells = null,
+    strings: ?*MapStrings = null,
 ) -> View {
     if map_state != null and !map_state.initialized and frame.size.width > 0.0 and frame.size.height > 0.0 {
         init_lv := if session != null then session.frontier() else 1;
@@ -9621,11 +9814,8 @@ build_menu :: (
     }
 
     scroll_y := if map_state != null then map_state.scroll_y else 0.0;
-    m := map_metrics_for_spec(
-        layout_spec, frame,
-        (if map_state != null then map_state.pan.x else 0.0),
-        (if map_state != null then map_state.user_zoom else 1.0),
-    );
+    m := if map_state != null then map_state.metrics_for(layout_spec, frame)
+        else map_metrics_for_spec(layout_spec, frame, 0.0);
     globes_ptr : *GlobeSim = null;
     if map_state != null { globes_ptr = *map_state.globes; }
 
@@ -9656,6 +9846,7 @@ build_menu :: (
             guide_alpha = zf.menu_scene_alpha;
         }
     }
+    if map_state != null and map_state.progress != null { chrome_alpha = 0.0; }
     guide_map_active := guide != null
         and (if guide.yielding or guide.closing then guide.yield_kind else guide.active) == .map_start;
     if guide_map_active {
@@ -9737,6 +9928,7 @@ build_menu :: (
             zoom_level = zoom_level,
             viewport = frame,
             cells = cells,
+            strings = strings,
         }, frame);
 
         if guide_map_active {

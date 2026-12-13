@@ -192,6 +192,17 @@ final class SmokeTouchTests: XCTestCase {
         return sum / Double(n)
     }
 
+    // The gems have saturated colours. The snow and river on the first map have similar brightness.
+    private func showsGemGrid(_ rgb: [UInt8]) -> Bool {
+        guard !rgb.isEmpty else { return false }
+        var saturated = 0
+        for i in stride(from: 0, to: rgb.count, by: 3) {
+            let r = rgb[i], g = rgb[i + 1], b = rgb[i + 2]
+            if max(r, g, b) - min(r, g, b) > 90 { saturated += 1 }
+        }
+        return saturated * 10 > rgb.count / 3
+    }
+
     private func meanLuma(_ s: [UInt8]) -> Double {
         let px = s.count / 3
         guard px > 0 else { return 0 }
@@ -248,6 +259,7 @@ final class SmokeTouchTests: XCTestCase {
         // 1. Cold launch settles on World Map without any M3TE_SCENE capture env vars.
         let mapInit = waitSettledScreen()
         XCTAssertFalse(isMostlyWhite(mapInit), "App stayed on white launch screen")
+        XCTAssertFalse(showsGemGrid(mapInit), "Expected the winter map at launch")
         let mapInitLuma = meanLuma(mapInit)
         NSLog("M3TE_SMOKE mapInitLuma=%.2f", mapInitLuma)
 
@@ -259,10 +271,9 @@ final class SmokeTouchTests: XCTestCase {
         Thread.sleep(forTimeInterval: 0.95)
         let boardRef = waitSettledScreen(timeout: 5.0)
         let enterDiff = meanAbsDiff(mapInit, boardRef)
-        let boardLuma = meanLuma(boardRef)
-        NSLog("M3TE_SMOKE enterBoardDiff=%.2f boardLuma=%.2f", enterDiff, boardLuma)
+        NSLog("M3TE_SMOKE enterBoardDiff=%.2f", enterDiff)
         XCTAssertGreaterThan(enterDiff, 20.0, "Cold-launch Level I tap did not enter Board (diff=\(enterDiff))")
-        XCTAssertLessThan(boardLuma, 105.0, "Board screen luma unexpectedly bright (luma=\(boardLuma))")
+        XCTAssertTrue(showsGemGrid(boardRef), "The first level did not show the gem grid")
 
         // 3. Board gem swap responds immediately.
         let gridBefore = captureBoardGrid()
@@ -326,10 +337,9 @@ final class SmokeTouchTests: XCTestCase {
         Thread.sleep(forTimeInterval: 0.95)
         let afterMidToMenuRetap = waitSettledScreen(timeout: 5.0)
         let midToMenuMapDiff = meanAbsDiff(mapRef, afterMidToMenuRetap)
-        let midToMenuGridLuma = meanLuma(captureBoardGrid())
-        NSLog("M3TE_SMOKE midToMenuRetapMapDiff=%.2f midToMenuGridLuma=%.2f", midToMenuMapDiff, midToMenuGridLuma)
+        NSLog("M3TE_SMOKE midToMenuRetapMapDiff=%.2f", midToMenuMapDiff)
         XCTAssertGreaterThan(midToMenuMapDiff, 40.0, "Mid-to_menu Level I tap was swallowed (mapDiff=\(midToMenuMapDiff))")
-        XCTAssertLessThan(midToMenuGridLuma, 105.0, "Mid-to_menu Level I tap stayed on Map (gridLuma=\(midToMenuGridLuma))")
+        XCTAssertTrue(showsGemGrid(afterMidToMenuRetap), "The level tap did not reopen the gem grid")
 
         // 8. Left-edge swipe-back on Board returns to World Map.
         let edgeStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.015, dy: 0.50))

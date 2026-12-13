@@ -9,6 +9,15 @@
 @import "map_zoom.sx";
 @import "river_path_data.sx";
 
+MAP_PLAYBACK_STEP16_S : f32 = 0.180;
+STRING_PULL_K            :f32: 460.0;
+STRING_PULL_C            :f32: 11.5;
+STRING_PULL_MAX_PX       :f32: 52.0;
+STRING_LIGHT_TENSION     :f32: 0.25;
+
+string_tension :: (distance: f32, scale: f32) -> f32 =>
+    math.clamp(distance / (STRING_PULL_MAX_PX * math.max(0.5, scale) * 1.70), 0.0, 1.0);
+
 STAFF_WIRES       :: 5;
 // The staff plane leans this far from upright in standalone chord mode.
 STAFF_LEAN_DEG    :f32: 40.0;
@@ -21,7 +30,7 @@ STAFF_RIVER_SAG   :f32: 0.013;
 STAFF_BASE_GAPS   :f32: 5.4;
 // Hermite smooth-entry transition length at each end of a painted river span.
 STAFF_END_ZONE_U  :f32: 0.24;
-// Shared 24-segment knot table for rendering, wire hit-testing, and strum crossing:
+// Rendering and hit testing share 24 segments.
 // 6 segments in each end zone [0..0.24] and [0.76..1.0], 12 segments in [0.24..0.76].
 STAFF_POLY_SEGS   :: 24;
 STAFF_HIT_SEGMENTS :: STAFF_POLY_SEGS;
@@ -64,6 +73,11 @@ staff_position :: (midi: i64) -> i64 {
     octave := midi / 12 - 1;
     step := STAFF_STEP_OF_PC[midi % 12];
     (octave * 7 + step) - (4 * 7 + 2)
+}
+
+midi_is_sharp :: (midi: i64) -> bool {
+    pc := ((midi % 12) + 12) % 12;
+    pc == 1 or pc == 3 or pc == 6 or pc == 8 or pc == 10
 }
 
 staff_note_form :: (pos: i64) -> StaffNoteForm {
@@ -228,7 +242,7 @@ StaffSpan :: struct {
 
             arc := 4.0 * u * (1.0 - u);
             sag_max := math.min(self.gap * 0.72, h0_mid * 0.34);
-            sag := math.min(STAFF_RIVER_SAG * cp.arc_len, sag_max) * arc;
+            sag := math.min(STAFF_RIVER_SAG * cp.arc_len, sag_max) * (self.sag_frac / STAFF_RIVER_SAG) * arc;
             if dp := self.dip {
                 if pos == (dp.wire * 2) as f32 { sag += dp.depth * math.sin(math.PI * u); }
             }
@@ -263,7 +277,10 @@ StaffSpan :: struct {
     // Base `MapStand`-projected curve `L(pos, u)` before Hermite end lock.
     base_screen :: (self: *StaffSpan, cam: *MapCamera, pos: f32, u: f32) -> MapProjPt {
         sp := self.point(pos, u);
-        st := cam.stand(sp.ground);
+        self.project_base(sp, cam.stand(sp.ground), u)
+    }
+
+    project_base :: (self: *StaffSpan, sp: StaffPoint, st: MapStand, u: f32) -> MapProjPt {
         if !st.visible return MapProjPt{ pos = sp.ground, k = 0.0, visible = false };
         pt := st.at(0.0, sp.h);
         uc := math.clamp(u, 0.0, 1.0);
@@ -302,36 +319,34 @@ StaffSpan :: struct {
 
     // The screen point of staff position `pos` at `u in [0, 1]` along the span.
     screen :: (self: *StaffSpan, cam: *MapCamera, pos: f32, u: f32) -> MapProjPt {
-        res : MapProjPt = ---;
-        uc := math.clamp(u, 0.0, 1.0);
         if self.path_idx != null {
-            base := self.base_screen(cam, pos, u);
-            if !base.visible return base;
-            px := base.pos.x;
-            py := base.pos.y;
-            if self.has_end_lock {
-                uh := STAFF_END_ZONE_U;
-                tp := pos * 0.125;
-                if uc < uh {
-                    w0 := staff_h00(uc / uh);
-                    dx := self.d_ta0.x + (self.d_ta8.x - self.d_ta0.x) * tp;
-                    dy := self.d_ta0.y + (self.d_ta8.y - self.d_ta0.y) * tp;
-                    px += w0 * dx;
-                    py += w0 * dy;
-                }
-                if uc > 1.0 - uh {
-                    w0 := staff_h00((1.0 - uc) / uh);
-                    dx := self.d_tb0.x + (self.d_tb8.x - self.d_tb0.x) * tp;
-                    dy := self.d_tb0.y + (self.d_tb8.y - self.d_tb0.y) * tp;
-                    px += w0 * dx;
-                    py += w0 * dy;
-                }
+            return self.displace(self.base_screen(cam, pos, u), pos, u);
+        }
+        sp := self.point(pos, u);
+        self.displace(cam.project(sp.ground, sp.h), pos, u)
+    }
+
+    displace :: (self: *StaffSpan, base: MapProjPt, pos: f32, u: f32) -> MapProjPt {
+        if !base.visible return base;
+        uc := math.clamp(u, 0.0, 1.0);
+        res := base;
+        if self.has_end_lock {
+            uh := STAFF_END_ZONE_U;
+            tp := pos * 0.125;
+            if uc < uh {
+                w0 := staff_h00(uc / uh);
+                dx := self.d_ta0.x + (self.d_ta8.x - self.d_ta0.x) * tp;
+                dy := self.d_ta0.y + (self.d_ta8.y - self.d_ta0.y) * tp;
+                res.pos.x += w0 * dx;
+                res.pos.y += w0 * dy;
             }
-            res = MapProjPt{ pos = .{ x = px, y = py }, k = base.k, visible = true };
-        } else {
-            sp := self.point(pos, u);
-            res = cam.project(sp.ground, sp.h);
-            if !res.visible return res;
+            if uc > 1.0 - uh {
+                w0 := staff_h00((1.0 - uc) / uh);
+                dx := self.d_tb0.x + (self.d_tb8.x - self.d_tb0.x) * tp;
+                dy := self.d_tb0.y + (self.d_tb8.y - self.d_tb0.y) * tp;
+                res.pos.x += w0 * dx;
+                res.pos.y += w0 * dy;
+            }
         }
         if pl := self.pull {
             if uc > 1e-5 and uc < 1.0 - 1e-5 {
@@ -351,16 +366,17 @@ StaffSpan :: struct {
         res
     }
 
-    // Water-surface reflection point mirrored across the river along `st.eh`.
-    reflect_screen :: (self: *StaffSpan, cam: *MapCamera, pos: f32, u: f32, freeboard: f32 = 10.0) -> ?Point {
-        f := self.screen(cam, pos, u);
-        if !f.visible return null;
+    // The wire, its reflection and the ripple share the same ground projection.
+    reflect_screen :: (self: *StaffSpan, cam: *MapCamera, pos: f32, u: f32, freeboard: f32, ripple: f32) -> ?Point {
         sp := self.point(pos, u);
         st := cam.stand(sp.ground);
         if !st.visible return null;
+        base := if self.path_idx != null then self.project_base(sp, st, u) else cam.project(sp.ground, sp.h);
+        f := self.displace(base, pos, u);
+        if !f.visible return null;
         h_eff := (sp.h + freeboard) * 0.62;
         Point{
-            x = f.pos.x - 2.0 * h_eff * st.eh.x * 0.5,
+            x = f.pos.x - 2.0 * h_eff * st.eh.x * 0.5 + ripple * st.k,
             y = f.pos.y - 2.0 * h_eff * st.eh.y,
         }
     }
@@ -402,37 +418,6 @@ staff_pull_envelope :: (u_raw: f32, u0_raw: f32) -> f32 {
 StaffPoint :: struct {
     ground: Point;
     h: f32;
-}
-
-private staff_segments_cross :: (p0: Point, p1: Point, q0: Point, q1: Point) -> bool {
-    d1 := (q1.x - q0.x) * (p0.y - q0.y) - (q1.y - q0.y) * (p0.x - q0.x);
-    d2 := (q1.x - q0.x) * (p1.y - q0.y) - (q1.y - q0.y) * (p1.x - q0.x);
-    d3 := (p1.x - p0.x) * (q0.y - p0.y) - (p1.y - p0.y) * (q0.x - p0.x);
-    d4 := (p1.x - p0.x) * (q1.y - p0.y) - (p1.y - p0.y) * (q1.x - p0.x);
-    (d1 * d2 < 0.0) and (d3 * d4 < 0.0)
-}
-
-// Bit set of the wires crossed by screen segment `s0..s1`, wire `k` at bit `k`.
-staff_crossed_wires :: (span: *StaffSpan, cam: *MapCamera, s0: Point, s1: Point) -> u8 {
-    out : u8 = 0;
-    u_lim := math.clamp(span.u_end, 0.0, 1.0);
-    if u_lim <= 1e-4 return 0;
-    for k in 0..STAFF_WIRES {
-        pos := (k * 2) as f32;
-        prev := span.screen(cam, pos, 0.0).pos;
-        for i in 1..(STAFF_POLY_SEGS + 1) {
-            u1 := math.min(u_lim, STAFF_KNOT_U[i]);
-            if u1 <= STAFF_KNOT_U[i - 1] + 1e-5 break;
-            cur := span.screen(cam, pos, u1).pos;
-            if staff_segments_cross(s0, s1, prev, cur) {
-                out |= ((1 as u8) << (k as u8));
-                break;
-            }
-            prev = cur;
-            if u1 >= u_lim break;
-        }
-    }
-    out
 }
 
 // Nearest wire to `p` within `radius`; `u_pad` excludes end stubs inside anchors.

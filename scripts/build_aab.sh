@@ -217,32 +217,9 @@ if [ ! -f "$work/apk/lib/arm64-v8a/libm3te.so" ]; then
   exit 1
 fi
 
-copied_mipmaps=0
-for mipdir in "$work/apk"/res/mipmap-*; do
-  if [ -d "$mipdir" ]; then
-    cp -R "$mipdir" "$work/res/"
-    copied_mipmaps=1
-  fi
-done
-if [ "$copied_mipmaps" -eq 0 ]; then
-  icon_src="$root/icons/AppIcon.png"
-  if [ ! -f "$icon_src" ]; then
-    echo "App icon not found: $icon_src" >&2
-    exit 1
-  fi
-  mkdir -p "$work/res/mipmap-xxxhdpi"
-  cp "$icon_src" "$work/res/mipmap-xxxhdpi/ic_launcher.png"
-fi
-
-"$aapt2" compile --dir "$work/res" -o "$work/res.zip"
-"$aapt2" link --proto-format \
-  -I "$android_jar" \
-  --manifest android/AndroidManifest.xml \
-  --replace-version --version-name "$version" --version-code "$build" \
-  -R "$work/res.zip" \
-  -o "$work/base-proto.apk"
-
-unzip -q "$work/base-proto.apk" -d "$work/proto"
+bash scripts/android_resources.sh "$work" "$aapt2" --proto-format -I "$android_jar" \
+  --replace-version --version-name "$version" --version-code "$build"
+unzip -q "$work/resources.apk" -d "$work/proto"
 
 cp "$work/proto/AndroidManifest.xml" "$work/module/manifest/AndroidManifest.xml"
 cp "$work/proto/resources.pb" "$work/module/resources.pb"

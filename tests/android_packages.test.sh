@@ -13,6 +13,9 @@ fi
 
 manifest="$("${tool[@]}" dump manifest --bundle="$aab")"
 badging="$("$aapt2" dump badging "$apk")"
+launcher=res/mipmap-anydpi-v26/ic_launcher.xml
+"$aapt2" dump xmltree "$apk" --file "$launcher" | grep 'E: adaptive-icon'
+unzip -Z1 "$aab" | grep -Fx "base/$launcher"
 python3 - "$badging" "$manifest" <<'PY'
 import re
 import sys

@@ -78,6 +78,7 @@ private StringEvent :: enum {
     pluck: StringPluck;
     rest: StringRest;
     silence: StringDamping;
+    hold: ?f64;
 }
 
 private Pending :: struct {
@@ -152,6 +153,7 @@ StringBank :: struct {
     voices: []StringVoice;
     pending: []Pending;
     pending_count: i64 = 0;
+    hold_frame: ?f64 = null;
     // The noise and then the shape of a pluck.
     excitation: []f64;
     alloc: Allocator;
@@ -191,6 +193,8 @@ StringBank :: struct {
     rest :: (self: *StringBank, key: StringKey, fade_s: f64, time: StringTime = .after{ 0.0 }) -> bool =>
         self.events.push(.rest{ key = key, time = time, fade_s = fade_s });
 
+    hold :: (self: *StringBank, frame: ?f64) -> bool => self.events.push(.hold(frame));
+
     silence :: (self: *StringBank, damping: StringDamping = .normal) -> bool => self.events.push(.silence(damping));
 
     // Plucks `keys[k]` at `hz[k]`, `k * spacing` frames after the first.
@@ -219,7 +223,12 @@ StringBank :: struct {
             t : StringTime = match e {
                 case .pluck: |p| p.time;
                 case .rest: |r| r.time;
+                case .hold: |frame| {
+                    self.hold_frame = frame;
+                    continue;
+                }
                 case .silence: {
+                    self.hold_frame = null;
                     self.pending_count = 0;
                     .after{ 0.0 }
                 }
@@ -237,10 +246,34 @@ StringBank :: struct {
         }
     }
 
+    damp_all :: (self: *StringBank, damping: StringDamping) {
+        for vi in 0..self.voices.len {
+            v := (*self.voices[vi]) as *StringVoice;
+            if !v.active or v.fade != null continue;
+            if damping == .pedal {
+                tau := string_pedal_tau(v.hz);
+                self.damp_voice(v, tau, STRING_PEDAL_DECAY_TIMES * tau);
+            } else {
+                self.damp_voice(v, STRING_DAMP_TAU_S, null);
+            }
+        }
+    }
+
     // Fires each waiting event that starts at or before block frame `i`.
     // Gives the block frame of the next event, or `n`.
     fire :: (self: *StringBank, i: i64, n: i64) -> i64 {
         next := n;
+        // A held section takes priority over a pluck at the same sample.
+        if frame := self.hold_frame {
+            local := math.floor(frame - self.frame as f64) as i64;
+            if local <= i {
+                self.pending_count = 0;
+                self.hold_frame = null;
+                self.damp_all(.pedal);
+                return n;
+            }
+            next = math.min(next, local);
+        }
         k : i64 = 0;
         while k < self.pending_count {
             p := self.pending[k];
@@ -251,18 +284,8 @@ StringBank :: struct {
                 match p.event {
                     case .pluck: |e| self.start(e, frac);
                     case .rest: |e| self.damp(e.key, e.fade_s);
-                    case .silence: |damping| {
-                        for vi in 0..self.voices.len {
-                            v := (*self.voices[vi]) as *StringVoice;
-                            if !v.active or v.fade != null continue;
-                            if damping == .pedal {
-                                tau := string_pedal_tau(v.hz);
-                                self.damp_voice(v, tau, STRING_PEDAL_DECAY_TIMES * tau);
-                            } else {
-                                self.damp_voice(v, STRING_DAMP_TAU_S, null);
-                            }
-                        }
-                    }
+                    case .silence: |damping| self.damp_all(damping);
+                    case .hold: @panic("A hold cannot enter the pluck queue.");
                 }
                 self.pending_count -= 1;
                 self.pending[k] = self.pending[self.pending_count];

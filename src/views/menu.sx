@@ -162,12 +162,22 @@ MapPlaybackGlow :: struct {
     count: i64 = 0;
     next_audio_idx: i64 = 0;
     audio_origin_frame: ?f64 = null;
-    last_wave_lv: ?i64 = null;
     camera_assist: bool = false;
     unlock_wire_synced: bool = false;
     cam_vx: f32 = 0.0;
     cam_vy: f32 = 0.0;
     duel: ?DuelArrival = null;
+
+    // The audio queue can already contain notes from the next section.
+    ringing :: (self: *MapPlaybackGlow, clock: f32) -> ?MapPlaybackStep {
+        if !self.active or self.unlock_wire_synced or clock >= self.end_clock return null;
+        i := self.count;
+        while i > 0 {
+            i -= 1;
+            if self.start_clock + self.steps[i].t_on <= clock return self.steps[i];
+        }
+        null
+    }
 
     is_live :: (self: *MapPlaybackGlow, clock: f32) -> bool =>
         self.active and clock <= self.end_clock + 1.85;
@@ -1100,7 +1110,6 @@ MapState :: struct {
     string_grab_notch: ?MapStringNotch = null;
     playback: MapPlaybackGlow = .{};
     playback_active: bool = false;
-    pending_silence_strings: bool = false;
     unlock_audio_stage: MapUnlockAudioStage = .idle;
 
     metrics_for :: (self: *MapState, spec: MapLayoutSpec, frame: Frame) -> MapMetrics {
@@ -1143,7 +1152,6 @@ MapState :: struct {
         self.follow.target = null;
         self.scroll_vel = 0.0;
         self.pan.vel = 0.0;
-        _ = self.stop_pull_playback();
         self.yield_playback_camera();
 
         m_new := self.metrics_for(spec, frame);
@@ -1236,7 +1244,7 @@ MapState :: struct {
                 }
                 cam := self.camera_for(frame, *m);
                 self.spawn_pluck(cam.unproject(self.string_grab_down), clock);
-                tau := self.release_string_grab(grab.span_lv, clock);
+                tau := self.release_string_grab(grab.span_lv);
                 _ = self.start_unlocked_playback(grab.span_lv, session, MAP_PLAYBACK_STEP16_S, tau, clock);
                 return tau;
             }
@@ -1251,8 +1259,6 @@ MapState :: struct {
 
     begin_string_grab :: (self: *MapState, lv: i64, ptr: u64, screen_pos: Point, u_raw: f32 = 0.5, wire: i64 = 2) {
         if lv < 1 or lv > LEVEL_COUNT return;
-        _ = self.stop_pull_playback();
-        self.yield_playback_camera();
         u_cl := math.clamp(u_raw, 0.12, 0.88);
         w_cl := math.clamp(wire, 0 as i64, STAFF_WIRES - 1);
         self.string_grab_span = lv;
@@ -1312,14 +1318,13 @@ MapState :: struct {
         crossed
     }
 
-    release_string_grab :: (self: *MapState, lv: i64, clock: f32) -> f32 {
+    release_string_grab :: (self: *MapState, lv: i64) -> f32 {
         tau : f32 = 0.0;
         if lv >= 1 and lv <= LEVEL_COUNT {
             sp := (*self.string_pulls[lv - 1]) as *MapStringPull;
             sp.dragging = false;
             tau = sp.last_tau;
-            sp.wave_since = clock;
-            sp.wave_amp = math.lerp(0.22 as f32, 1.00 as f32, math.clamp(tau, 0.0, 1.0));
+            sp.wave_since = null;
         }
         self.string_grab_span = null;
         self.string_grab_ptr = null;
@@ -1419,7 +1424,6 @@ MapState :: struct {
         self.playback.base_vel = dyn_vel;
         self.playback.next_audio_idx = 0;
         self.playback.audio_origin_frame = null;
-        self.playback.last_wave_lv = start_lv;
         self.playback.duel = null;
         self.playback.camera_assist = true;
         self.playback.unlock_wire_synced = false;
@@ -1549,7 +1553,6 @@ MapState :: struct {
         self.playback.base_vel = 0.78;
         self.playback.next_audio_idx = 0;
         self.playback.audio_origin_frame = null;
-        self.playback.last_wave_lv = span_lv;
         self.yield_playback_camera();
         self.playback.unlock_wire_synced = true;
         self.playback_active = self.playback.active;
@@ -1560,7 +1563,6 @@ MapState :: struct {
         self.playback.active = false;
         self.playback.span_lv = null;
         self.playback.end_lv = null;
-        self.playback.last_wave_lv = null;
         self.yield_playback_camera();
         self.playback.unlock_wire_synced = false;
         self.playback.count = 0;
@@ -1569,17 +1571,17 @@ MapState :: struct {
         self.playback_active = false;
     }
 
-    // Stops support-pull playback (not an active unlock ceremony) and requests string silence.
     stop_pull_playback :: (self: *MapState) -> bool {
         if !self.playback.active or self.playback.unlock_wire_synced return false;
         self.stop_playback();
-        self.pending_silence_strings = true;
         true
     }
 
-    consume_silence_strings :: (self: *MapState) -> bool {
-        if !self.pending_silence_strings return false;
-        self.pending_silence_strings = false;
+    damp_section :: (self: *MapState, lv: i64, clock: f32) -> bool {
+        note := self.playback.ringing(clock) ?? return false;
+        if note.lv != lv return false;
+        self.string_pulls[lv - 1] = .{};
+        self.stop_playback();
         true
     }
 
@@ -2631,7 +2633,7 @@ MapState :: struct {
         self.playback_active = self.playback.is_live(clock);
         edge_accel_x := self.tick_pan(step, frame, m, edge_drive.x);
         if edge_accel_y or edge_accel_x {
-            _ = self.stop_pull_playback();
+            self.yield_playback_camera();
         } else {
             self.tick_playback_camera_assist(step, frame, m, min_s, clock, reduce_motion);
         }
@@ -2785,8 +2787,6 @@ MapState :: struct {
         self.pan.dragging = true;
         self.pan.vel = 0.0;
         self.follow.target = null;
-        _ = self.stop_pull_playback();
-        self.yield_playback_camera();
         self.drag_last_x = x;
         self.drag_last_y = y;
         self.drag_start_x = x;
@@ -2812,7 +2812,7 @@ MapState :: struct {
         self.drag_moved += math.hypot(dx, dy);
         if self.drag_moved > DRAG_TAP_SLOP {
             self.pan_tail = 0.45;
-            _ = self.stop_pull_playback();
+            self.yield_playback_camera();
         }
         self.pan.apply(-dx);
         inst_vx := math.clamp(-dx / math.max(dt, 0.004), -MAP_BOUNCE_VEL_CLAMP, MAP_BOUNCE_VEL_CLAMP);
@@ -2869,8 +2869,6 @@ MapState :: struct {
         self.scroll_vel = 0.0;
         self.pan.vel = 0.0;
         self.follow.target = null;
-        _ = self.stop_pull_playback();
-        self.yield_playback_camera();
         self.drag_vel_seeded = false;
         self.bounce_edge = null;
         self.auto_scroll_target = null;
@@ -2992,7 +2990,6 @@ MapState :: struct {
         self.pan_tail = 0.45;
         self.homecoming = null;
         self.follow.target = null;
-        _ = self.stop_pull_playback();
         self.yield_playback_camera();
         self.pan.apply(-pan.x);
         if pan.y == 0.0 return;
@@ -4703,6 +4700,7 @@ fill_map_wire_perches :: (
 // Keep the spans from the displayed frame so hit testing includes sway, dips and partial unlocks.
 MapStrings :: struct {
     spans: [LEVEL_COUNT]?StaffSpan = @default;
+    vibrating: ?i64 = null;
     cam: MapCamera = .{};
     scroll: Point = .{};
 
@@ -4730,7 +4728,7 @@ MapStrings :: struct {
         for i in 0..LEVEL_COUNT {
             span := self.spans[i] ?? continue;
             if h := staff_wire_hit(*span, *self.cam, p, radius, 0.10) {
-                best = RiverGrab{ span_lv = i + 1, wire = h.wire, u = h.u };
+                best = RiverGrab{ span_lv = i + 1, wire = h.wire, u = h.u, vibrating = self.vibrating == i + 1 };
                 radius = h.dist;
             }
         }
@@ -9480,7 +9478,9 @@ private WorldMapCanvas :: @OpenVariant(View) {
                 then Point{ x = self.map_state.wire_wind_x * z_scale, y = self.map_state.wire_wind_y * z_scale }
                 else Point.zero();
             if river_live {
+                ringing := self.map_state.playback.ringing(self.clock);
                 if strings := self.strings {
+                    strings.vibrating = if note := ringing { note.lv } else { null };
                     strings.cam = cam;
                     strings.scroll = self.map_state.scroll();
                 }
@@ -9512,7 +9512,18 @@ private WorldMapCanvas :: @OpenVariant(View) {
                         vib_amp : f32 = 0.0;
                         vib_phase : f32 = 0.0;
                         if !self.reduce_motion {
-                            if ws := pl.wave_since {
+                            if note := ringing {
+                                if note.lv == lv {
+                                    pb := *self.map_state.playback;
+                                    elapsed := self.clock - pb.start_clock;
+                                    age := math.max(0.0 as f32, elapsed - note.t_on);
+                                    strength := math.lerp(0.22 as f32, 1.0 as f32, pb.intensity);
+                                    // Keep the phase continuous as each note excites the same strings.
+                                    pulse := (1.0 - math.exp(-age * 65.0)) * math.exp(-age * 7.0);
+                                    vib_amp = strength * (1.6 + 3.6 * math.exp(-elapsed * 3.4) + 1.8 * pulse) * s * z_scale;
+                                    vib_phase = elapsed * 46.0;
+                                }
+                            } else if ws := pl.wave_since {
                                 wt := self.clock - ws;
                                 if wt >= 0.0 and wt < 1.35 and pl.wave_amp > 0.01 {
                                     env := math.exp(-wt * 2.8) * pl.wave_amp * 8.5 * s;

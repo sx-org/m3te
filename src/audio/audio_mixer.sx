@@ -85,6 +85,8 @@ impl Default for AudioCue {
     default :: (self: *AudioCue) { self.* = .swap; }
 }
 
+MusicEntry :: enum { scroll; river; duel; }
+
 // The music of the 6 map stages.
 MusicTrack :: enum {
     stage1;
@@ -597,6 +599,8 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     private g_music_lead   : ?MusicTrack = null;
     private g_music_want   : atomic.Atomic(i64) = .{ value = 0 };
     private g_music_playlist : bool = false;
+    private g_music_entry : MusicEntry = .scroll;
+    private g_music_take : [MUSIC_TRACK_COUNT]u64;
     private g_music_lead_frames : i64 = 0;
 
     // The frames that the render entry mixed, the frames of its longest
@@ -727,6 +731,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
             for k in 0..CUE_IDS { g_cue_voices[c][k] = null; }
         }
         mem.zero(g_cue_loop[..]);
+        mem.zero(g_music_take[..]);
         for t in 0..MUSIC_TRACK_COUNT {
             g_stage_bytes[t] = null;
             g_stage_tempo[t] = null;
@@ -736,6 +741,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         g_music_lead = null;
         g_music_want.store(0, .relaxed);
         g_music_playlist = false;
+        g_music_entry = .scroll;
         g_music_lead_frames = 0;
         g_worker.store(false, .relaxed);
         g_mixed.store(0, .relaxed);
@@ -843,7 +849,11 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         track
     }
 
-    private track_id :: (track: MusicTrack) -> u64 => (stage_source(track) as u64) + 1;
+    // The mixer clock never runs backwards within one track ID. A new performance starts a new clock.
+    private track_id :: (track: MusicTrack) -> u64 {
+        source := stage_source(track);
+        g_music_take[source] * (MUSIC_TRACK_COUNT as u64) + (source as u64) + 1
+    }
 
     // The stage whose asset mixer track `id` streams.
     private stage_of_id :: (id: u64) -> MusicTrack => (id - 1) as i64 as MusicTrack;
@@ -1246,7 +1256,11 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         g_strings.voices_sounding()
     }
 
-    mixer_set_music_track :: (track: MusicTrack) {
+    mixer_set_music_track :: (track: MusicTrack, entry: MusicEntry = .scroll) {
+        // Keep the cue until a stream slot is free, even if the next map tick requests the same stage.
+        if entry != .scroll or g_music_entry != .duel or track != mixer_music_track() {
+            g_music_entry = entry;
+        }
         g_music_want.store(track as i64, .release);
         music_sync();
     }
@@ -1256,6 +1270,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         if on == g_music_playlist return;
         g_music_playlist = on;
         if on {
+            g_music_entry = .scroll;
             g_music_want.store(MusicTrack.stage6 as i64, .release);
             music_sync();
         }
@@ -1300,7 +1315,17 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     private music_sync :: () {
         m := g_mixer ?? return;
         if !g_music_on return;
-        want := g_music_want.load(.acquire) as MusicTrack;
+        if g_music_entry == .river {
+            if g_music_lead != null {
+                for s in 0..MUSIC_SLOTS { m.stop(s, 650.0) catch {}; }
+                sent();
+                g_music_lead = null;
+                g_music_lead_frames = 0;
+            }
+            return;
+        }
+        want := mixer_music_track();
+        duel := g_music_entry == .duel;
         if g_music_playlist {
             if lead := g_music_lead {
                 if track_id(lead) == track_id(want) and g_music_lead_frames > 0 {
@@ -1320,7 +1345,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
             }
         }
         if lead := g_music_lead {
-            if track_id(lead) == track_id(want) {
+            if !duel and track_id(lead) == track_id(want) {
                 g_music_lead = want;
                 return;
             }
@@ -1333,6 +1358,7 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
             }
         }
         s := slot ?? return;
+        g_music_entry = .scroll;
         k := g_feed_next[s];
         close_feed(s, k);
         f := open_feed(want) ?? {
@@ -1341,7 +1367,8 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
             g_music_lead_frames = 0;
             return;
         };
-        start : mixer.Start = if g_music_playlist then .begin else resume_start(m, want, MUSIC_RATE);
+        start : mixer.Start = if duel or g_music_playlist then .begin else resume_start(m, want, MUSIC_RATE);
+        if duel { g_music_take[stage_source(want)] += 1; }
         track := mixer.Track{ id = track_id(want), bus = mixer.music, tempo = stage_tempo(want) };
         m.load(s, f.*, track, start) catch {
             mx_log("[sx] audio: music stage load failed");
@@ -1356,6 +1383,8 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
         g_feed_next[s] = 1 - k;
         if g_music_lead == null {
             m.play(s, MUSIC_FIRST_FADE_MS) catch {};
+        } else if duel {
+            m.crossfade(s, 850.0, .now, mixer.Sweep{ highFrom = 65.0, lowTo = 160.0 }) catch {};
         } else {
             m.crossfade(s, MUSIC_XFADE_MS, .bar, mixer.Sweep{}) catch {};
         }
@@ -1381,7 +1410,9 @@ inline if @host.os == .ios or @host.os == .android or @host.os == .macos or @hos
     // The song time of the lead track at host time `now_ns`.
     mixer_song_time :: (now_ns: u64) -> ?mixer.SongTime {
         m := g_mixer ?? return null;
-        m.extrapolateSongTime(now_ns)
+        t := m.extrapolateSongTime(now_ns) ?? return null;
+        t.track = (t.track - 1) % (MUSIC_TRACK_COUNT as u64) + 1;
+        t
     }
 
     // The stage of the lead track, and its rhythm at the song time of host

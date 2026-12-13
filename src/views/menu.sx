@@ -138,6 +138,15 @@ MapPlaybackStep :: struct {
     stars: u8 = 0;
     t_on: f32 = 0.0;
     dur: f32 = 0.195;
+
+    glide_time :: (self: *MapPlaybackStep) -> f32 => math.max(0.24 as f32, self.dur);
+}
+
+DuelArrival :: struct {
+    start: ?Point = null;
+    zoom: f32 = 1.0;
+    wide: f32 = 0.0;
+    cue: bool = true;
 }
 
 MapPlaybackGlow :: struct {
@@ -158,6 +167,7 @@ MapPlaybackGlow :: struct {
     unlock_wire_synced: bool = false;
     cam_vx: f32 = 0.0;
     cam_vy: f32 = 0.0;
+    duel: ?DuelArrival = null;
 
     is_live :: (self: *MapPlaybackGlow, clock: f32) -> bool =>
         self.active and clock <= self.end_clock + 1.85;
@@ -273,7 +283,7 @@ playback_flow_norm :: (pb: *MapPlaybackGlow, t_s: f32) -> Point {
     last := pb.steps[pb.count - 1];
     if pb.count == 1 or t_s >= last.t_on {
         u_last := river_note_u(last.lv, last.note_idx);
-        tail_dur := math.max(0.24 as f32, last.dur);
+        tail_dur := last.glide_time();
         frac := math.clamp((t_s - last.t_on) / tail_dur, 0.0, 1.0);
         return river_span_u_norm(last.lv, math.lerp(u_last, 1.0 as f32, ease_out_cubic(frac)));
     }
@@ -1072,6 +1082,7 @@ MapState :: struct {
     wire_wind_seeded: bool = false;
     // User overview pinch zoom (1.0 default; < 1.0 zooms out for scenic overview, > 1.0 zooms in).
     user_zoom: f32 = 1.0;
+    duel_wide: f32 = 0.0;
     pinch_active: bool = false;
     pinch_start_zoom: f32 = 1.0;
     // Hysteretic viewport-section music tracker for smooth crossfading while scrolling.
@@ -1094,7 +1105,7 @@ MapState :: struct {
 
     metrics_for :: (self: *MapState, spec: MapLayoutSpec, frame: Frame) -> MapMetrics {
         cam := self.persp.camera(frame.origin.x, spec.plate_rect.size.width, frame.size.height, frame.origin.y);
-        map_metrics_for_spec(spec, frame, self.pan.x, self.user_zoom, cam.ground_width)
+        map_metrics_for_spec(spec, frame, self.pan.x, self.user_zoom, cam.ground_width, self.duel_wide)
     }
 
     // Applies an incremental pinch scale and two-finger midpoint pan, anchoring the map point under `midpoint`.
@@ -1409,6 +1420,7 @@ MapState :: struct {
         self.playback.next_audio_idx = 0;
         self.playback.audio_origin_frame = null;
         self.playback.last_wave_lv = start_lv;
+        self.playback.duel = null;
         self.playback.camera_assist = true;
         self.playback.unlock_wire_synced = false;
         self.playback.cam_vx = self.pan.vel;
@@ -1469,6 +1481,15 @@ MapState :: struct {
         if self.playback.count > 0 {
             self.playback.active = true;
             self.playback.end_clock = clock + cursor_s;
+            if s := session {
+                if self.playback.end_lv == LEVEL_COUNT and s.all_cleared() and !s.shrine_mate_unlocked() {
+                    last := self.playback.steps[self.playback.count - 1];
+                    self.playback.end_clock = clock + last.t_on + last.glide_time();
+                    self.playback.duel = .{};
+                }
+            }
+            self.fold_clear_target = null;
+            self.fold_clear_vel = 0.0;
             self.playback_active = true;
             self.follow.target = null;
             self.auto_scroll_target = null;
@@ -1478,6 +1499,7 @@ MapState :: struct {
     }
 
     yield_playback_camera :: (self: *MapState) {
+        self.playback.duel = null;
         self.playback.camera_assist = false;
         self.playback.cam_vx = 0.0;
         self.playback.cam_vy = 0.0;
@@ -1528,10 +1550,8 @@ MapState :: struct {
         self.playback.next_audio_idx = 0;
         self.playback.audio_origin_frame = null;
         self.playback.last_wave_lv = span_lv;
-        self.playback.camera_assist = false;
+        self.yield_playback_camera();
         self.playback.unlock_wire_synced = true;
-        self.playback.cam_vx = 0.0;
-        self.playback.cam_vy = 0.0;
         self.playback_active = self.playback.active;
         cursor_s
     }
@@ -1541,10 +1561,8 @@ MapState :: struct {
         self.playback.span_lv = null;
         self.playback.end_lv = null;
         self.playback.last_wave_lv = null;
-        self.playback.camera_assist = false;
+        self.yield_playback_camera();
         self.playback.unlock_wire_synced = false;
-        self.playback.cam_vx = 0.0;
-        self.playback.cam_vy = 0.0;
         self.playback.count = 0;
         self.playback.next_audio_idx = 0;
         self.playback.audio_origin_frame = null;
@@ -1565,7 +1583,56 @@ MapState :: struct {
         true
     }
 
-    // Glides the camera along the playback river curve and finishes centered on the final support.
+    scroll_music :: (self: *MapState, position: f32) -> MusicEntry {
+        stage := self.music_stage.update(position);
+        duel := self.playback.duel ?? return .scroll;
+        if duel.start == null {
+            return if stage == .stage5 then .river else .scroll;
+        }
+        self.music_stage.stage = .stage5;
+        if !duel.cue return .scroll;
+        duel.cue = false;
+        self.playback.duel = duel;
+        .duel
+    }
+
+    frame_duel :: (self: *MapState, frame: Frame, m: MapMetrics, elapsed: f32, reduce: bool) {
+        duel := self.playback.duel ?? return;
+        shrine := map_span_end_norm(LEVEL_COUNT);
+        w := frame.size.width;
+        h := frame.size.height;
+        if duel.start == null {
+            base := map_norm_screen_pos(shrine, m, frame, self.scroll_y).sub(frame.origin);
+            duel.start = .{ x = base.x / w, y = base.y / h };
+            duel.zoom = self.user_zoom;
+            duel.wide = self.duel_wide;
+            self.playback.duel = duel;
+        }
+        start := duel.start ?? return;
+        bar := 2.0 / guardian_duel_half_bars_in(1.0);
+        u := if reduce then 1.0 as f32 else math.clamp(elapsed / bar, 0.0, 1.0);
+        ease := u * u * (3.0 - 2.0 * u);
+        carry := bar * u * (1.0 - u) * (1.0 - u);
+        spec := self.cached_layout;
+        cam := self.camera_for(frame, *m);
+        self.user_zoom = math.lerp(duel.zoom, MAP_USER_ZOOM_MIN, ease);
+        self.duel_wide = math.lerp(duel.wide, 1.0 as f32, ease);
+        view := map_metrics_for_spec(spec, frame, 0.0, self.user_zoom, cam.ground_width, self.duel_wide);
+        // The river ends at the foot of the Shrine. Leave room for the spires above its heart.
+        unit := SHRINE_UNIT_PX * view.scale_s * game_design.factor(.shrine_size) * (1.0 + 0.08 * self.persp.landscape_sp.val);
+        x := frame.origin.x + duel_shrine_x(spec);
+        y := frame.origin.y + duel_shrine_y(spec) + 1.225 * unit;
+        goal := cam.unproject(.{ x = x, y = y });
+        at_x := math.lerp(frame.origin.x + start.x * w, goal.x, ease) - self.playback.cam_vx * carry;
+        at_y := math.lerp(frame.origin.y + start.y * h, goal.y, ease) - self.playback.cam_vy * carry;
+        base := map_norm_screen_pos(shrine, view, frame, 0.0);
+        self.pan.fit(view.pan_extent, view.scale_s);
+        self.pan.x = math.clamp(base.x - at_x, -self.pan.room, self.pan.room);
+        self.scroll_y = math.clamp(base.y - at_y, 0.0, view.max_scroll);
+        self.scroll_metrics_valid = false;
+        self.bounce_edge = null;
+    }
+
     tick_playback_camera_assist :: (
         self: *MapState,
         step: f32,
@@ -1583,6 +1650,10 @@ MapState :: struct {
         if elapsed < 0.0 or clock > self.playback.end_clock + 1.85 return;
 
         rem := self.playback.end_clock - clock;
+        if self.playback.duel != null and rem <= 0.0 {
+            self.frame_duel(frame, m, -rem, reduce_motion);
+            return;
+        }
         fin := math.clamp(1.0 - rem / 1.40, 0.0 as f32, 1.0 as f32);
         fin_e := fin * fin * (3.0 - 2.0 * fin);
 
@@ -1675,10 +1746,13 @@ MapState :: struct {
         self.follow.on_note(Point{ x = (n.x - 0.5) * m.col_w, y = focus_scroll_for_metrics(lv, m, frame) });
     }
 
-    camera_for :: (self: *MapState, frame: Frame, m: *MapMetrics) -> MapCamera =>
-        self.persp.camera(
+    camera_for :: (self: *MapState, frame: Frame, m: *MapMetrics, pitch_scale: f32 = 1.0) -> MapCamera {
+        cam := self.persp.camera(
             m.plate_x, m.plate_w, frame.size.height, frame.origin.y,
-            m.pano_x, m.pano_w, 1.0, m.plate_x + m.plate_w * 0.5);
+            m.pano_x, m.pano_w, pitch_scale, m.plate_x + m.plate_w * 0.5);
+        if self.duel_wide > 0.0 { cam.overscan = 1.0; }
+        cam
+    }
 
     sync_layout_cache :: (self: *MapState) {
         self.layout_solve_count = self.trans.solve_count;
@@ -1819,6 +1893,7 @@ MapState :: struct {
         self.homecoming = Homecoming{
             start = Point{ x = self.pan.x / m.col_w, y = self.view_norm(frame, m).y },
             zoom = self.user_zoom,
+            duel_wide = self.duel_wide,
         };
         self.follow.target = null;
         self.auto_scroll_target = null;
@@ -1879,6 +1954,7 @@ MapState :: struct {
         wide := math.min(h.zoom, math.max(fit, MAP_USER_ZOOM_MIN));
         pool_fit := math.min(frame.size.width / 494.0, frame.size.height / 462.0) / self.cached_layout.scale_s;
         pool_zoom := math.clamp(pool_fit, MAP_USER_ZOOM_MIN, MAP_USER_ZOOM_MAX);
+        self.duel_wide = h.duel_wide * (1.0 - rise);
         self.user_zoom = math.lerp(math.lerp(h.zoom, wide, open), pool_zoom, rise);
         m := self.metrics_for(self.cached_layout, frame);
         lift := home_ease(0.65, 2.65, co.mate_ceremony_t) * (1.0 - home_ease(3.55, 5.45, co.mate_ceremony_t));
@@ -2208,6 +2284,10 @@ MapState :: struct {
                 }
             }
         }
+        if self.duel_wide > 0.0 and self.playback.duel == null and self.scroll_metrics_valid {
+            v := (self.scroll_y + 0.5 * self.last_scroll_frame_h - self.last_scroll_top_pad) / self.last_scroll_art_h;
+            self.duel_wide = math.min(self.duel_wide, math.clamp((stage_v_span(SKY_STAGE)[1] - v) / 0.06, 0.0, 1.0));
+        }
         m := self.metrics_for(spec, frame);
         min_s : f32 = if self.clamp_to_unlocked_stages then map_unlocked_min_scroll(m, frame, session) else 0.0;
         if self.scroll_metrics_valid {
@@ -2448,7 +2528,7 @@ MapState :: struct {
                 }
             }
 
-            if fold.orientation == .horizontal
+            if fold.orientation == .horizontal and !playback_gliding
                 and self.bounce_edge == null
                 and math.abs(self.scroll_vel) < 1.0
                 and self.scroll_y >= min_s - 0.01
@@ -3693,26 +3773,53 @@ MapMetrics :: struct {
     pan_extent: f32;
 }
 
+private duel_shrine_x :: (spec: MapLayoutSpec) -> f32 =>
+    spec.safe_rect.origin.x + spec.safe_rect.size.width * 0.68;
+
+private duel_shrine_y :: (spec: MapLayoutSpec) -> f32 {
+    safe := spec.safe_rect;
+    safe.origin.y + (if spec.fold.is_cover then safe.size.height / 3.0 else safe.size.height * 0.30)
+}
+
+private duel_fit :: (spec: MapLayoutSpec, h: f32) -> f32 {
+    safe := spec.safe_rect;
+    unit := SHRINE_UNIT_PX * game_design.factor(.shrine_size) * (1.0 + 0.08 * map_landscape_factor(spec.plate_rect.size.width, h));
+    // Keep the entire crown clear of the sound globe, including on the Duo cover.
+    room := 0.116 * safe.size.height;
+    if !spec.globe_on_left {
+        mount := globe_mount_x(GLOBE_SFX, false, spec.globe_right_x, spec.globe_diam, spec.globe_k);
+        if mount - duel_shrine_x(spec) < room + spec.globe_diam {
+            below := GLOBE_HUD_LEN[GLOBE_SFX] * spec.globe_k + spec.globe_diam;
+            clear := duel_shrine_y(spec) - below;
+            room = math.clamp(clear / 1.8, 0.075 * safe.size.height, room);
+        }
+    }
+    math.min(spec.scale_s, room / (unit * MAP_USER_ZOOM_MIN))
+}
+
 // `scroll_x` pans the map art and its nodes left by that many points; `user_zoom` scales the overview camera.
-map_metrics_for_spec :: (spec: MapLayoutSpec, frame: Frame, scroll_x: f32, user_zoom: f32 = 1.0, ground_width: ?f32 = null) -> MapMetrics {
+map_metrics_for_spec :: (spec: MapLayoutSpec, frame: Frame, scroll_x: f32, user_zoom: f32 = 1.0, ground_width: ?f32 = null, duel_wide: f32 = 0.0) -> MapMetrics {
     plate_x := frame.origin.x + spec.plate_rect.origin.x;
     plate_w := spec.plate_rect.size.width;
     z := math.clamp(user_zoom, MAP_USER_ZOOM_OVER_MIN, MAP_USER_ZOOM_OVER_MAX);
     w := ground_width ?? plate_w;
-    // At the widest view the full panorama must still cover the far corners.
     s := math.max(spec.scale_s * z, w / (402.0 * MAP_PORTRAIT_ZOOM * MAP_PANO_MULT));
+    if duel_wide > 0.0 {
+        s = math.lerp(s, duel_fit(spec, frame.size.height) * z, duel_wide);
+    }
     trail_w := 402.0 * s * MAP_PORTRAIT_ZOOM;
     pano_w := trail_w * MAP_PANO_MULT;
     center := plate_x + 0.5 * plate_w;
     room := map_pan_room(w, pano_w);
     offset := math.clamp(frame.origin.x + spec.plate_safe_cx - center, -room, room);
     extent := room - math.abs(offset);
+    art_h := trail_w * MAP_ASPECT;
+    top_pad := MAP_TOP_PAD * s;
+    extent = math.max(extent, duel_wide * (map_pan_slack(plate_w) + MAP_PAN_RESERVE * s));
     pan := if ground_width != null then math.clamp(scroll_x, -extent, extent) else scroll_x;
     path_cx := center + offset - pan;
     trail_x := path_cx - trail_w * 0.5;
     pano_x := path_cx - pano_w * 0.5;
-    art_h := trail_w * MAP_ASPECT;
-    top_pad := MAP_TOP_PAD * s;
     canvas_h := top_pad + art_h;
     max_scroll := math.max(0.0, canvas_h - frame.size.height);
     MapMetrics{
@@ -5009,11 +5116,12 @@ private draw_stage_ground_tiles :: (
     view_y1: f32,
 ) {
     strips : [MAP_PERSP_STRIPS]MapPerspStrip;
-    n := cam.slice_image_band(img_y0, img_y1, 0.0, 1.0, view_y0, view_y1, *strips);
+    n := cam.slice_image_band(img_y0, img_y1, 0.0, 1.0, view_y0, view_y1, *strips, true);
     half := 1.0 / (STAGE_TILES_PER_STAGE as f32);
     for i in 0..n {
         st := strips[i];
         if st.y1 <= st.y0 or st.u1 <= st.u0 continue;
+        // Continue the clouds past the painted edge without stretching the river or its banks.
         for j in 0..STAGE_TILES_PER_STAGE {
             ta := (j as f32) * half;
             tb := ta + half;
@@ -5028,6 +5136,14 @@ private draw_stage_ground_tiles :: (
                 Point{ x = (ua - ta) / half, y = st.v0 },
                 Point{ x = (ub - ta) / half, y = st.v1 },
             );
+            if j == 0 and st.u0 < 0.0 {
+                rc.addImageUv(Frame.make(cam.col_x, st.y0, xa - cam.col_x, st.y1 - st.y0), tiles[j],
+                    .{ x = math.min(-st.u0 / half, 0.42), y = st.v0 }, .{ x = 0.0, y = st.v1 });
+            }
+            if j == STAGE_TILES_PER_STAGE - 1 and st.u1 > 1.0 {
+                rc.addImageUv(Frame.make(xb, st.y0, cam.col_x + cam.col_w - xb, st.y1 - st.y0), tiles[j],
+                    .{ x = 1.0, y = st.v0 }, .{ x = 1.0 - math.min((st.u1 - 1.0) / half, 0.42), y = st.v1 });
+            }
         }
     }
 }
@@ -8563,12 +8679,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
         }
 
         // Anchor the vanishing point to viewport plate center across both settled and zoom frames.
-        vp_cx := m.plate_x + m.plate_w * 0.5;
-        cam := if self.map_state != null
-            then self.map_state.persp.camera(
-                m.plate_x, m.plate_w, b.size.height, b.origin.y,
-                m.pano_x, m.pano_w, pitch_scale, vp_cx)
-            else MapCamera{};
+        cam := if self.map_state != null then self.map_state.camera_for(b, *m, pitch_scale) else MapCamera{};
         cam_ptr : ?*MapCamera = if cam.active then *cam else null;
         chrome_tex : u32 = if self.assets != null then self.assets.chrome_tex else 0;
         ext_h := math.max(MAP_OVERSCROLL_MAX, MAP_BOUNCE_D_FRAC * math.max(1.0, spec.safe_rect.size.height));
@@ -9296,6 +9407,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
                 art_top_over, art_bot_over, stretch_band_h,
                 m.pano_x, m.pano_w, *light,
             );
+            cutout_view.wide = self.map_state != null and self.map_state.duel_wide > 0.0;
             cutouts_tex : u32 = if self.assets != null then self.assets.map_cutouts_tex else 0;
 
             river_live := self.map_state != null;

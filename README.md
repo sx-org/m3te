@@ -59,6 +59,8 @@ Press **Space** or click the panel icon beside the screen size to hide or show t
 
 On the map, pinch the trackpad to zoom around the pointer or scroll with two fingers to pan. In **Device**, press a river string, pull it to the first tension notch and release it to play the song from that section. Let the string relax below the notch before release to keep it silent. A stronger pull plays it louder. Hovering, clicking and scrolling across strings are silent. Turn on sound effects to hear the song.
 
+After you clear all 26 stones, pull a river string to play through to the Shrine. When the last note arrives, the view pulls back over the first bar of **Duel**. The Shrine sits in the upper right with space above the Guardian's perch. Pan or pinch to take control of the camera. After you defeat the Guardian, the music at Home stays in place.
+
 - The phone profiles are **iPhone Duo**, **iPhone 17**, **iPhone 8 / SE**, **Galaxy Fold** and **Pixel 8**. The 8 and SE share a 375 × 667 screen.
 - **iPad Air 11″** simulates an 820 × 1180 point screen with tablet insets. Use the same orientation and motion controls as on a phone.
 - **MacBook Pro 16″** simulates a full-screen game at 1728 × 1117 points. Drag **Lid** from 0° to 135° or use the presets. Drag the camera globe to orbit the laptop. Select **Front**, **Left**, **Right** or **Above** for a fixed view. **Reset camera** keeps the lid angle. **Display only** enlarges the screen and shows a close-up of the notch. The gold line marks the 37-point top inset. Select **Laptop** to return to the same lid angle and camera position.

@@ -25,6 +25,7 @@
 @import "src/game/medallions.sx";
 @import "src/game/swift3d.sx";
 @import "src/game/sparrow_sim.sx";
+@import "src/game/flight_spline.sx";
 @import "src/game/hero_rig.sx";
 @import "src/game/map_swift.sx";
 @import "src/game/map_perspective.sx";
@@ -1790,7 +1791,7 @@ MapState :: struct {
     }
 
     // Hand the birds to the wire simulation at the positions of their last 3D poses.
-    leave_shrine :: (self: *MapState, frame: Frame, m: MapMetrics, reduce: bool) {
+    leave_shrine :: (self: *MapState, frame: Frame, m: MapMetrics, home: *Homecoming, elapsed: f32, reduce: bool) {
         self.sanctuary.perch_pair(HOME_PERCH);
         cam := self.camera_for(frame, *m);
         cfg := ShrineDrawConfig{
@@ -1799,19 +1800,26 @@ MapState :: struct {
             landscape_t = self.persp.landscape_sp.val, sensor_pitch = self.persp.sensor_pitch, sensor_roll = self.persp.sensor_roll,
         };
         rig := self.shrine_rigs.get(*cfg, *cam);
+        flights : [2]SplineFlight = ---;
         for bird, i in .[ *self.sanctuary.pioneer, *self.sanctuary.mate ], 0.. {
+            perch := bird.perch ?? return;
+            side : f32 = if i == 0 then -1.0 else 1.0;
             if reduce {
-                if p := bird.perch { bird.body.pos = map_corridor_px(p); }
+                bird.body.pos = map_corridor_px(perch);
                 bird.body.land_phase = .perched;
+                bird.body.heading = side * SANCTUARY_LOOK;
                 bird.body.z = 0.0;
             } else {
                 idx := if i == 0 then SHRINE_IDX_PIONEER else SHRINE_IDX_MATE;
                 screen := shrine_project_3d(*rig, self.shrine_choir.birds[idx].pos);
                 flat := cam.unproject(screen);
                 bird.body.pos = map_corridor_px(map_flat_norm(flat, m, frame, self.scroll_y));
-                bird.body.heading = if i == 0 then 1.25 else -1.25;
-                bird.body.z = 0.0;
+                flights[i] = home_flight(bird.body.pos, map_corridor_px(perch), side);
             }
+        }
+        if !reduce {
+            home.flights = flights;
+            home.fly_pair(*self.sanctuary, elapsed);
         }
     }
 
@@ -1827,20 +1835,24 @@ MapState :: struct {
         if reduce and live return;
         ascent := h.ascent ?? 0.0;
         open := if reduce or h.ascent != null then 1.0 as f32 else home_ease(0.0, 2.8, co.victory_t);
-        rise := home_ease(0.0, HOME_ARRIVAL, ascent);
+        rise := home_ease(HOME_TAKEOFF, HOME_ARRIVAL, ascent);
         shrine_size := game_design.factor(.shrine_size);
-        fit := math.min(frame.size.width / 620.0, frame.size.height / 610.0) / (self.cached_layout.scale_s * shrine_size);
+        fit := math.min(frame.size.width / 620.0, frame.size.height / 684.0) / (self.cached_layout.scale_s * shrine_size);
         wide := math.min(h.zoom, math.max(fit, MAP_USER_ZOOM_MIN));
-        pool_fit := frame.size.height / (690.0 * self.cached_layout.scale_s);
-        pool_zoom := math.min(h.zoom, math.max(pool_fit, MAP_USER_ZOOM_MIN));
+        pool_fit := math.min(frame.size.width / 494.0, frame.size.height / 462.0) / self.cached_layout.scale_s;
+        pool_zoom := math.clamp(pool_fit, MAP_USER_ZOOM_MIN, MAP_USER_ZOOM_MAX);
         self.user_zoom = math.lerp(math.lerp(h.zoom, wide, open), pool_zoom, rise);
         m := self.metrics_for(self.cached_layout, frame);
-        shrine_v := SHRINE_MAP_V - 1.48 * shrine_size * SHRINE_UNIT_PX * m.scale_s / m.art_h;
+        lift := home_ease(0.65, 2.65, co.mate_ceremony_t) * (1.0 - home_ease(3.55, 5.45, co.mate_ceremony_t));
+        focus := 1.48 + 0.72 * lift;
+        shrine_v := SHRINE_MAP_V - focus * shrine_size * SHRINE_UNIT_PX * m.scale_s / m.art_h;
         center := math.lerp(math.lerp(h.start.y, shrine_v, open), SANCTUARY_POOL_C.y, rise);
         pan := math.lerp(h.start.x, SHRINE_TRAIL_X - 0.5, open) * (1.0 - rise);
         self.pan.x = math.clamp(pan * m.col_w, -self.pan.room, self.pan.room);
         self.scroll_y = math.clamp(m.top_pad + center * m.art_h - frame.size.height * 0.5, 0.0, m.max_scroll);
-        if last < HOME_TAKEOFF and ascent >= HOME_TAKEOFF { self.leave_shrine(frame, m, reduce); }
+        if last < HOME_TAKEOFF and ascent >= HOME_TAKEOFF {
+            self.leave_shrine(frame, m, *h, ascent - HOME_TAKEOFF, reduce);
+        }
         self.scroll_metrics_valid = false;
         self.homecoming = if live then h else null;
     }
@@ -1848,7 +1860,8 @@ MapState :: struct {
     // The camera follows the finger that plays the wire.
     tick_sanctuary :: (self: *MapState, dt: f32, frame: Frame, m: MapMetrics, sfx_on: bool) {
         due : [SANCTUARY_CANON_MAX]SanctuaryCanonNote = ---;
-        n := self.sanctuary.tick(dt, due[..]);
+        flying := if h := self.homecoming { h.flights != null } else { false };
+        n := self.sanctuary.tick(dt, due[..], flying);
         if sfx_on {
             for i in 0..n {
                 c := due[i];
@@ -2165,9 +2178,6 @@ MapState :: struct {
         }
         m := self.metrics_for(spec, frame);
         min_s : f32 = if self.clamp_to_unlocked_stages then map_unlocked_min_scroll(m, frame, session) else 0.0;
-        if session != null and session.shrine_mate_unlocked() {
-            self.tick_sanctuary(step, frame, m, session.save.sfx_on);
-        }
         if self.scroll_metrics_valid {
             metrics_changed := math.abs(m.art_h - self.last_scroll_art_h) > 0.01
                 or math.abs(m.top_pad - self.last_scroll_top_pad) > 0.01
@@ -2516,6 +2526,9 @@ MapState :: struct {
         self.plucks_active = self.plucks_live(clock);
 
         self.tick_homecoming(step, frame, reduce_motion);
+        if session != null and session.shrine_mate_unlocked() {
+            self.tick_sanctuary(step, frame, m, session.save.sfx_on);
+        }
 
         // Hanging-string inertia oscillator driven by pan, scroll, and device roll.
         if reduce_motion {
@@ -7216,7 +7229,8 @@ private SANCTUARY_GLINTS :: 36;
 
 // The still star-pool of the Stars stage: the pool, its constellation, the beads of the 250 notes, and
 // Pioneer and Mate on the wire where the player last played.
-private draw_map_sanctuary :: (rc: *RenderContext, cam: *MapCamera, sanc: *SanctuaryState, m: MapMetrics, art_y: f32, clock: f32, draw_pool_fill: bool, path: *Path) {
+private draw_map_sanctuary :: (rc: *RenderContext, cam: *MapCamera, sanc: *SanctuaryState, m: MapMetrics, art_y: f32, clock: f32,
+    draw_pool_fill: bool, path: *Path, rise: f32, reduce: bool) {
     s := m.scale_s;
     if draw_pool_fill {
         path.reset();
@@ -7248,14 +7262,17 @@ private draw_map_sanctuary :: (rc: *RenderContext, cam: *MapCamera, sanc: *Sanct
         rc.addRoundedRect(Frame.make(g.pos.x - r, g.pos.y - r, 2.0 * r, 2.0 * r), Color{ r = 220, g = 230, b = 255, a = map_alpha_u8(255, twinkle) }, r);
     }
 
+    reveal := home_wires_visible(rise);
+    if reveal == 0.0 return;
     for w in 0..SANCTUARY_WIRES {
-        a := cam.project(map_norm_flat(SANCTUARY_STARS[w], m, art_y)).pos;
-        b := cam.project(map_norm_flat(SANCTUARY_STARS[w + 1], m, art_y)).pos;
         path.reset();
-        path.moveTo(a.x, a.y);
-        path.lineTo(b.x, b.y);
-        rc.addStroke(path, Color{ r = 168, g = 196, b = 255, a = 60 }, StrokeStyle{ width = 3.6 * s, cap = .round });
-        rc.addStroke(path, Color{ r = 236, g = 242, b = 255, a = 210 }, StrokeStyle{ width = 0.9 * s, cap = .round });
+        for i in 0..(SANCTUARY_SEGMENTS + 1) {
+            n := sanctuary_wire_point(w, i as f32 / SANCTUARY_SEGMENTS as f32);
+            p := cam.project(map_norm_flat(n, m, art_y)).pos;
+            if i == 0 { path.moveTo(p.x, p.y); } else { path.lineTo(p.x, p.y); }
+        }
+        rc.addStroke(path, Color.rgba(159, 192, 255, map_alpha_u8(55, reveal)), StrokeStyle{ width = 3.6 * s, cap = .round });
+        rc.addStroke(path, Color.rgba(236, 242, 255, map_alpha_u8(178, reveal)), StrokeStyle{ width = 0.85 * s, cap = .round });
         start := sanctuary_wire_section(w).start;
         for i in 0..SANCTUARY_WIRE_NOTES {
             note := start + i;
@@ -7265,39 +7282,55 @@ private draw_map_sanctuary :: (rc: *RenderContext, cam: *MapCamera, sanc: *Sanct
             col := if last then Color{ r = 255, g = 255, b = 255, a = 255 }
                 else if note >= STARS_SECTION.start then Color{ r = 255, g = 224, b = 138, a = 235 }
                 else Color{ r = 207, g = 224, b = 255, a = 215 };
-            rc.addRoundedRect(Frame.make(c.pos.x - r, c.pos.y - r, 2.0 * r, 2.0 * r), col, r);
+            rc.addRoundedRect(Frame.make(c.pos.x - r, c.pos.y - r, 2.0 * r, 2.0 * r), col.withAlpha(map_alpha_u8(col.a, reveal)), r);
         }
     }
 
-    for star in SANCTUARY_STARS {
+    for star, i in SANCTUARY_STARS, 0.. {
         c := cam.project(map_norm_flat(star, m, art_y));
-        gr := 6.0 * s * c.k;
-        cr := 2.4 * s * c.k;
-        rc.addRoundedRect(Frame.make(c.pos.x - gr, c.pos.y - gr, 2.0 * gr, 2.0 * gr), Color{ r = 196, g = 214, b = 255, a = 70 }, gr);
-        rc.addRoundedRect(Frame.make(c.pos.x - cr, c.pos.y - cr, 2.0 * cr, 2.0 * cr), Color{ r = 255, g = 252, b = 240, a = 255 }, cr);
+        home_anchor(rc, c.pos, s * c.k, i == 0 or i == SANCTUARY_WIRES, reveal, path);
+    }
+    origin := Point{ x = m.col_x, y = art_y };
+    size := Size{ width = m.col_w, height = m.art_h };
+    home_stars(rc, cam, origin, size, s, sanc, home_ease(HOME_ARRIVAL, HOME_FINISH, rise), reduce, path);
+    if !reduce and sanc.last_note == null {
+        home_echo(rc, cam, origin, size, s, *sanc.pioneer, false, sanc.clock, path);
+        home_echo(rc, cam, origin, size, s, *sanc.mate, true, sanc.clock, path);
     }
 }
 
 // A bird of the sanctuary: a body with its wings beating in flight, folded on the perch, and tucked
 // round when it roosts.
 private draw_sanctuary_bird :: (rc: *RenderContext, cam: *MapCamera, bird: *SanctuaryBird, m: MapMetrics, art_y: f32,
-    mate: bool, view: Size, gpu: bool, path: *Path) {
+    mate: bool, view: Size, gpu: bool, path: *Path, clock: f32, reduce: bool) {
     if bird.perch == null return;
     n := Point{ x = bird.body.pos.x / MAP_CORRIDOR_W, y = bird.body.pos.y / MAP_CORRIDOR_H };
     c := cam.project(map_norm_flat(n, m, art_y));
     k := m.scale_s * c.k;
     if !c.visible return;
+    reply := if reduce then 0.0 as f32 else home_reply(rc, bird, mate, c.pos, k, clock, path);
     if gpu {
         pose := sparrow_body_to_pose(*bird.body, Point.zero(), 1.0);
         pose.gx = 0.0;
         pose.gy = 0.0;
-        landed := bird.body.land_phase == .perched or bird.body.land_phase == .sleeping;
-        if landed { pose.yaw = if mate then 1.28 else -1.28; }
+        landed := bird.body.land_phase == .touchdown or bird.body.land_phase == .perched or bird.body.land_phase == .sleeping;
+        settle := if bird.body.land_phase == .touchdown then home_ease(0.0, 0.4, bird.body.land_age)
+            else if landed then 1.0 as f32 else 0.0 as f32;
+        if landed {
+            pose.head_pitch += 0.25 * reply;
+            pose.body_scale_y += 0.07 * reply;
+            pose.wing_in_sweep += 0.44 * settle;
+            pose.wing_out_sweep += 0.36 * settle;
+            pose.wing_out_flap *= 1.0 - 0.58 * settle;
+            pose.pitch += 0.16 * settle;
+        }
         dyn := HeroDynamics{ legs_down = if landed then 1.0 else 0.0 };
         hp := hero_pose_from_swift(*pose, *dyn, true);
-        proj := swift_proj_params(c.pos, 33.0 * k, view.width, view.height, *pose, 1.0, if mate then 7 else 6);
+        proj := swift_proj_params(c.pos, 61.0 * k, view.width, view.height, *pose, 1.0, if mate then 7 else 6);
         if landed {
-            proj.ay -= 4.0 * k;
+            tilt := math.Quat.fromAxisAngle(.{ x = 1.0 }, -0.75 * settle);
+            hp.root = hero_bone_mul(hero_bone_from(tilt, math.Vec3.zero()), hp.root);
+            proj.ay -= (0.12 + 0.06 * settle) * proj.sc;
             hero_grip_perch(*hp, proj, c.pos, 0.0, 0.0);
         }
         palette := hero_palette(*hp);
@@ -8955,7 +8988,9 @@ private WorldMapCanvas :: @OpenVariant(View) {
 
             if self.map_state != null and self.session != null and self.session.shrine_mate_unlocked() {
                 draw_pool_fill := map_v_is_procedural(self.map_state, SANCTUARY_POOL_C.y);
-                draw_map_sanctuary(rc, *cam, *self.map_state.sanctuary, m, art_y, self.clock, draw_pool_fill, scratch_path);
+                rise := if h := self.map_state.homecoming { h.ascent ?? 0.0 } else { HOME_FINISH };
+                draw_map_sanctuary(rc, *cam, *self.map_state.sanctuary, m, art_y, self.clock,
+                    draw_pool_fill, scratch_path, rise, self.reduce_motion);
             }
 
             draw_map_sun_sky(rc, plate_f, *light, mask_top, s);
@@ -9602,8 +9637,8 @@ private WorldMapCanvas :: @OpenVariant(View) {
 
             if self.map_state != null and self.map_state.pair_at_home() {
                 sanc := *self.map_state.sanctuary;
-                draw_sanctuary_bird(rc, *cam, *sanc.pioneer, m, art_y, false, b.size, sw_gpu, scratch_path);
-                draw_sanctuary_bird(rc, *cam, *sanc.mate, m, art_y, true, b.size, sw_gpu, scratch_path);
+                draw_sanctuary_bird(rc, *cam, *sanc.pioneer, m, art_y, false, b.size, sw_gpu, scratch_path, sanc.clock, self.reduce_motion);
+                draw_sanctuary_bird(rc, *cam, *sanc.mate, m, art_y, true, b.size, sw_gpu, scratch_path, sanc.clock, self.reduce_motion);
             }
             draw_map_scene_grade(rc, plate_f, b, *cam, *light, star_open);
             stage := stage_of_v((b.midY() - art_y) / m.art_h);

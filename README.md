@@ -86,7 +86,9 @@ Drag on the X and Y pad to move a stone, cutout, sun or shrine. One **Undo** rev
 
 On the map, put one finger on each globe and pull both down. When **Release to edit** appears, lift both fingers to reveal the controls along the right edge. Let go early to cancel. You can still pan and pinch the map.
 
-Tap a numbered stone to set the current level. The upper arrow completes that level and plays the next unlock. For example, at 5 it unlocks 6. Tap the numbered jewel to replay the scene. The lower arrow reverses one step. Continue past 26 to the Shrine and Home. Replay Home to see the Guardian leave and white Mate join Pioneer. The final notes of *Für Elise* light a star for each stone. The stars form wings and rise to the five playable wires. Drag or pinch to take control of the camera. Reduce Motion takes you straight to the perch after the reunion. Tap **×** to close the mechanism and restore your campaign. These changes are temporary.
+Tap a numbered stone to set the current level. The upper arrow completes that level and plays the next unlock. For example, at 5 it unlocks 6. Tap the numbered jewel to replay the scene. The lower arrow reverses one step. Continue past 26 to the Shrine and Home. Tap **×** to close the mechanism and restore your campaign. These changes are temporary.
+
+Replay **Home** to see white Mate join Pioneer above the Shrine. The final notes of *Für Elise* light one star for each stone. The stars form wings and settle on five curved wires. The birds land on the middle wire and sing in turn. Drag along a wire to play its notes and light the stars. Drag elsewhere or pinch to take control of the camera. Reduce Motion takes you straight to the perch after the reunion.
 
 On macOS, run `M3TE_REPLAY_HOME=1 ./sx-out/macos/M3te` to open the progress editor at the Guardian victory with your sound settings. Tap **Home** to replay it.
 

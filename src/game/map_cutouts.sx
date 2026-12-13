@@ -11,6 +11,8 @@
 @import "map_perspective.sx";
 @import "map_cutouts_data.sx";
 @import "map_sun.sx";
+@import "stage_tiles.sx";
+@import "stages.sx";
 
 MAP_CUTOUT_EDGE_PAD_U       :f32: 3.0 / 2688.0;
 MAP_CUTOUT_EDGE_PAD_V       :f32: 3.0 / 9984.0;
@@ -210,7 +212,7 @@ map_cutout_pose :: (
     edge_pad_x := MAP_CUTOUT_EDGE_PAD_U * tex_w * k;
     edge_pad_y := MAP_CUTOUT_EDGE_PAD_V * art_h * k * stand_mult;
 
-    pose := CutoutPose{
+    CutoutPose{
         visible = true,
         base_screen = proj.pos,
         w_scr = w_scr,
@@ -227,15 +229,7 @@ map_cutout_pose :: (
         edge_pad_x = edge_pad_x,
         edge_pad_y = edge_pad_y,
         k = k,
-    };
-    // Keep the cropped side of a cloud bank offscreen, with its perch on the same painted peak.
-    if cam.duel_wide > 0.0 and prop.zone == .sky_rapids and (prop.u0 == 0.0 or prop.u1 == 1.0) {
-        left := prop.u0 == 0.0;
-        extra := bank_clearance(pose, cam.col_x, cam.col_x + cam.col_w, left);
-        shift := math.max(0.0, 0.04 * pose.w_scr - extra);
-        pose.base_screen.x += if left then -shift else shift;
     }
-    pose
 }
 
 private bank_clearance :: (pose: CutoutPose, x0: f32, x1: f32, left: bool) -> f32 {
@@ -332,25 +326,54 @@ private draw_cast_shadow :: (
     rc.popOpacity(prev_op);
 }
 
+private STARDUST_CLOUD :: 12;
 private SKY_RIGHT_SHOULDER :: 21;
 private SKY_RIGHT_TWINS :: 25;
 private SKY_LEDGE :: 28;
 private SKY_WIND_CLOUD :: 31;
 private SKY_LEFT_TWINS :: 35;
 
-// Several clouds end in a vertical stroke. The wind cloud tapers to a wisp on its left.
-private draw_cloud_cap :: (rc: *RenderContext, tex: u32, pose: CutoutPose, right: bool, width: f32, height: f32) {
-    cloud := MAP_CUTOUTS[SKY_WIND_CLOUD];
-    w := width * pose.w_scr;
-    h := height * pose.h_scr;
-    offset := 0.50 * pose.w_scr + 0.17 * w;
-    x := pose.base_screen.x + (if right then offset else -offset);
-    u0 := if right then cloud.au1 else cloud.au0;
-    u1 := if right then cloud.au0 else cloud.au1;
-    if q := map_cutout_lean_quad(x, pose.base_screen.y, pose.bot_y - h, pose.bot_y, w, pose.lean_shear,
-        .{ x = u0, y = cloud.av0 }, .{ x = u1, y = cloud.av1 }) {
-        rc.addQuadUv(q.corners, tex, q.uvs);
+// The cap and the cropped bank share one pose, including wind, depth and scale.
+private CloudCap :: struct {
+    source: i64;
+    right: bool;
+    width: f32;
+    height: f32;
+    offset: f32;
+    drop: f32 = 0.0;
+
+    draw :: (self: CloudCap, rc: *RenderContext, tex: u32, pose: CutoutPose) {
+        cloud := MAP_CUTOUTS[self.source];
+        w := self.width * pose.w_scr;
+        h := self.height * pose.h_scr;
+        offset := 0.50 * pose.w_scr + self.offset * w;
+        x := pose.base_screen.x + (if self.right then offset else -offset);
+        u0 := if self.right then cloud.au1 else cloud.au0;
+        u1 := if self.right then cloud.au0 else cloud.au1;
+        base := pose.bot_y + self.drop * h;
+        if q := map_cutout_lean_quad(x, pose.base_screen.y, base - h, base, w, pose.lean_shear,
+            .{ x = u0, y = cloud.av0 }, .{ x = u1, y = cloud.av1 }) {
+            rc.addQuadUv(q.corners, tex, q.uvs);
+        }
     }
+}
+
+private cloud_cap :: (source: i64) -> ?CloudCap {
+    prop := MAP_CUTOUTS[source];
+    if prop.zone != .sky_rapids return null;
+    if prop.u0 == 0.0 or prop.u1 == 1.0 {
+        if stage_of_v(prop.v_base) == STARS_STAGE {
+            return .{ source = STARDUST_CLOUD, right = prop.u1 == 1.0, width = 0.62, height = 1.13, offset = 0.03, drop = 0.05 };
+        }
+        return .{ source = SKY_WIND_CLOUD, right = prop.u1 == 1.0, width = 0.86, height = 0.83, offset = 0.14, drop = 0.07 };
+    }
+    if source == SKY_LEDGE {
+        return .{ source = SKY_WIND_CLOUD, right = false, width = 0.70, height = 0.87, offset = 0.17 };
+    }
+    if source == SKY_RIGHT_SHOULDER or source == SKY_RIGHT_TWINS or source == SKY_LEFT_TWINS {
+        return .{ source = SKY_WIND_CLOUD, right = source != SKY_LEFT_TWINS, width = 0.68, height = 0.42, offset = 0.17 };
+    }
+    null
 }
 
 // The view that the map cutouts draw into, with the culls of the frame.
@@ -398,14 +421,19 @@ MapCutoutView :: struct {
             self.top_over, self.bot_over, self.band_h, self.pano_x, self.pano_w, self.light, s,
         );
         if !pose.visible return;
-        if pose.bot_y + pose.shadow_h < self.cull_top or pose.top_y > self.cull_bot return;
+        cap := if self.cam.duel_wide > 0.0 then cloud_cap(game_design.prop_source(i)) else null;
+        top := pose.top_y;
+        bot := pose.bot_y + pose.shadow_h;
+        if c := cap {
+            base := pose.bot_y + c.drop * c.height * pose.h_scr;
+            top = math.min(top, base - c.height * pose.h_scr);
+            bot = math.max(bot, base);
+        }
+        if bot < self.cull_top or top > self.cull_bot return;
 
-        source := game_design.prop_source(i);
-        capped := self.cam.duel_wide > 0.0 and (source == SKY_LEDGE or source == SKY_RIGHT_SHOULDER
-            or source == SKY_RIGHT_TWINS or source == SKY_LEFT_TWINS);
         half_span := pose.w_scr * 0.5 + math.abs(pose.lean_shear) * pose.h_scr
             + 0.5 * math.abs(pose.shadow_skew) * pose.shadow_h + 16.0 * s;
-        if capped { half_span += pose.w_scr * 0.50; }
+        if c := cap { half_span += pose.w_scr * c.width * (0.50 + c.offset); }
         if pose.base_screen.x + half_span < self.eff_x0 or pose.base_screen.x - half_span > self.eff_x1 return;
 
         // Smoothly fade cutouts approaching the perspective near plane so tall peaks never hard-pop.
@@ -460,14 +488,10 @@ MapCutoutView :: struct {
             rc.addQuadUv(q.corners, tex, q.uvs);
         }
 
-        if capped {
+        if c := cap {
             prev := rc.opacity;
             rc.pushOpacity(cutout_smoothstep(0.0, 0.28, self.cam.duel_wide));
-            if source == SKY_LEDGE {
-                draw_cloud_cap(rc, tex, pose, false, 0.70, 0.87);
-            } else {
-                draw_cloud_cap(rc, tex, pose, source != SKY_LEFT_TWINS, 0.68, 0.42);
-            }
+            c.draw(rc, tex, pose);
             rc.popOpacity(prev);
         }
         if eff_alpha < 0.999 { rc.popOpacity(outer_op); }

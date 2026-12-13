@@ -645,6 +645,7 @@ inline match @host.os {
 @import "src/game/stages.sx";
 @import "src/game/river_staff.sx";
 @import "src/game/river_sections.sx";
+@import "src/game/puzzle_music.sx";
 @import "src/game/sanctuary.sx";
 @import "src/game/homecoming.sx";
 @import "src/game/swipe_back.sx";
@@ -1157,9 +1158,10 @@ private start_level :: (i: i64) {
     g_board.init_level(lv);
     g_sel.init();
     g_drag.init();
-    g_string_ptr = null;
+    cancel_puzzle_pull();
     g_anim.init();
     g_fx.clear();
+    g_fx.music = .{};
     g_fx.foresight = .{};
     g_fx.arch.reset(0, lv.t2, lv.t3, g_board.twist.total);
     g_fx.arch.on_objective(objective_remaining(*g_board.twist));
@@ -2284,24 +2286,8 @@ private play_reject_bounce :: (sw: Swap, silent_sfx: bool) {
 
 private commit_current_board_result :: () {
     if g_capture or g_session == null or g_session.level_committed return;
-    st := level_status(g_board);
-    if st == .won {
-        g_session.on_win_immediate(g_board.score, g_board.stars_earned());
-        sync_music_track();
-    } else if st == .lost {
-        g_session.on_lose(g_board.score);
-    }
-}
-
-private cancel_endgame_combo_and_commit :: () {
-    if g_board == null or g_session == null return;
-    if g_board.moves_remaining() > 0 or g_session.level_committed return;
-    if g_anim != null and g_anim.active {
-        stopped := anim_move_stopped_state(*g_anim.move, g_anim.elapsed);
-        g_board.score = stopped.score;
-        g_board.twist = stopped.twist;
-    }
-    commit_current_board_result();
+    g_session.record_result(g_board);
+    if g_session.level_committed and g_session.last_earned_stars > 0 { sync_music_track(); }
 }
 
 private commit_tactical_swap_move :: (sw: Swap, allow_tactical: bool, ghost: ?ForesightGhost = null) {
@@ -2523,22 +2509,8 @@ private current_preview_stars :: () -> u8 {
         then g_hud_flock.old_stars
         else if g_session != null then save_level_stars(g_session.save, g_session.level)
         else 0;
-    if g_board == null return old_s;
-    if g_board.moves_remaining() <= 0 and g_anim != null and g_anim.active {
-        stopped := anim_move_stopped_state(*g_anim.move, g_anim.elapsed);
-        earned : u8 = 0;
-        if stopped.twist.kind != null {
-            if objective_remaining(*stopped.twist) <= 0 {
-                earned = if stopped.score >= g_board.target_3 then 3
-                    else if stopped.score >= g_board.target_2 then 2
-                    else 1;
-            }
-        } else {
-            earned = if stopped.score >= g_board.target_3 then 3
-                else if stopped.score >= g_board.target_2 then 2
-                else 0;
-        }
-        if earned > old_s return earned;
+    if g_board != null and level_status(g_board) == .won {
+        return math.max(old_s, g_board.stars_earned());
     }
     old_s
 }
@@ -2652,7 +2624,7 @@ private apply_swipe_back_out :: (out: SwipeBackOut, root_frame: Frame, cancel_ev
         }
         g_drag.clear();
         g_sel.clear();
-        g_string_ptr = null;
+        cancel_puzzle_pull();
         if g_tactical != null { g_tactical.reset(); }
         if g_hud_flock != null {
             g_hud_flock.begin_swipe_back_preview(
@@ -2677,12 +2649,12 @@ private apply_swipe_back_out :: (out: SwipeBackOut, root_frame: Frame, cancel_ev
         }
     }
     if out.committed {
-        g_string_ptr = null;
+        cancel_puzzle_pull();
         g_combo_motif.cancel();
         g_session.to_menu();
     }
     if out.commit_cold {
-        g_string_ptr = null;
+        cancel_puzzle_pull();
         g_combo_motif.cancel();
         if !g_session.in_menu {
             g_session.to_menu();
@@ -2849,7 +2821,7 @@ private handle_menu_transition :: (root_frame: Frame, clock: f32, hinge_ptr: ?*H
     g_map_state.stop_all_pointers(map_med_scale(root_frame, g_safe_insets, g_fold));
     g_drag.clear();
     g_sel.clear();
-    g_string_ptr = null;
+    cancel_puzzle_pull();
     if g_tactical != null { g_tactical.reset(); }
     sfx_stop_tac_tension();
 
@@ -2872,13 +2844,17 @@ private handle_menu_transition :: (root_frame: Frame, clock: f32, hinge_ptr: ?*H
     g_prev_in_menu = g_session.in_menu;
     if g_session.in_menu {
         g_pending_shrine_clear = false;
-        cancel_endgame_combo_and_commit();
+        commit_current_board_result();
         g_pending_board_clear = true;
         if g_conductor != null {
             g_conductor.foresight_expired();
             g_conductor.begin_turn();
         }
         g_combo_motif.cancel();
+        if g_fx.music.ending == null and g_fx.music.phrase != null {
+            g_fx.music.phrase = null;
+            if !g_capture { audio_silence_river_strings(); }
+        }
         g_banner_prev_up = true;
         if u := g_session.just_unlocked_level {
             g_pending_unlock_level = u;
@@ -3426,7 +3402,7 @@ private editor_switch :: (action: EditorAction, surface: Frame) {
     g_anim.init();
     g_drag.clear();
     g_sel.clear();
-    g_string_ptr = null;
+    cancel_puzzle_pull();
     g_tactical.reset();
     g_guide.on_map_entered();
     sync_map_imu();
@@ -4081,13 +4057,79 @@ private build_app :: (root_frame: Frame) -> AppZoom {
     AppZoom{ pages = pages, cover_r_spine = cover_r_spine, cover_r_outer = cover_r_outer }
 }
 
+private cancel_puzzle_pull :: () {
+    g_string_ptr = null;
+    if g_fx != null { g_fx.music.pull = null; }
+}
+
+private release_puzzle_pull :: (pos: Point, clock: f32, frame: Frame) {
+    grab := g_fx.music.pull ?? return;
+    grab.move(pos);
+    cancel_puzzle_pull();
+    g_fx.music.release = PuzzleRelease{ pull = grab, time = clock };
+    if !grab.armed() return;
+    lv := g_session.level;
+    pan := screen_x_pan(grab.down.x, frame, 0.36);
+    if g_fx.music.count > 0 {
+        g_fx.music.replay(clock, grab.tension);
+    } else if !g_capture {
+        audio_pluck_river(grab.wire, river_wire_note(lv, grab.wire), 0.24 + 0.58 * grab.tension, pan, 0.46);
+    }
+    if !g_reduce_motion {
+        arch_pluck_at(*g_fx.arch, 2.8 * grab.tension, grab.u, grab.tension, false);
+    }
+    if g_hud_flock != null {
+        g_hud_flock.on_string_pluck(grab.u, false, false, false, false, grab.tension, pan, g_reduce_motion, false);
+    }
+    if !g_capture { haptic_soft(0.18 + 0.18 * grab.tension); }
+}
+
+private tick_puzzle_music :: (lv: i64, clock: f32) {
+    music := *g_fx.music;
+    phrase := music.phrase ?? return;
+    if clock >= phrase.end(lv) + 0.65 {
+        music.phrase = null;
+        return;
+    }
+    if g_capture or !g_session.save.sfx_on or phrase.next >= phrase.count return;
+    if phrase.origin == null {
+        frame := audio_river_origin_frame() ?? return;
+        phrase.origin = frame;
+    }
+    origin := phrase.origin ?? return;
+    sec := river_section(lv);
+    while phrase.next < phrase.count {
+        i := phrase.next;
+        onset := phrase.onset(lv, i);
+        if phrase.start + onset > clock + 0.38 break;
+        phrase.next += 1;
+        n := FUR_ELISE_SCORE[sec.start + i];
+        t := (onset + phrase.start - phrase.queued) as f64;
+        pan := (river_note_u(lv, i) - 0.5) * 0.52;
+        wire := river_wire_for(n.midi);
+        vel := (0.25 + 0.60 * phrase.intensity) * (if n.expect_hold then 1.0 as f32 else 0.86 as f32);
+        audio_pluck_river_from_origin(wire, n.midi, origin, t, vel, pan, 0.39);
+        if i + 1 < phrase.count {
+            length := (fur_elise_dur16(n) as f64) * (phrase.step as f64);
+            audio_rest_river_from_origin(wire, n.midi, origin, t + length + 0.024, 68.0);
+        }
+        if music.ending != null {
+            for j in 0..n.lh_count {
+                delay := (j as f64) * (if n.lh_arpeggio then phrase.step as f64 else 0.020 as f64);
+                audio_pluck_river_from_origin(MAP_HARMONY_WIRE + j, n.lh_notes[j], origin, t + delay, 0.34 * vel, pan * 0.65, 0.82);
+            }
+        }
+    }
+    music.phrase = phrase;
+}
+
 // Returns true when the event is consumed and must not reach the UI tree.
 private board_gesture :: (ev: *InputEvent, root_frame: Frame, clock: f32) -> bool {
     sync_pioneer_owned_by_hud();
     if g_session.in_menu {
         g_drag.clear();
         g_sel.clear();
-        g_string_ptr = null;
+        cancel_puzzle_pull();
         if g_tactical != null and g_tactical.is_active() {
             g_tactical.reset();
             sfx_stop_tac_tension();
@@ -4096,17 +4138,15 @@ private board_gesture :: (ev: *InputEvent, root_frame: Frame, clock: f32) -> boo
     }
     if level_status(g_board) != .in_progress {
         g_drag.clear();
-        g_string_ptr = null;
+        cancel_puzzle_pull();
         if g_tactical != null and g_tactical.is_active() {
             g_tactical.reset();
             sfx_stop_tac_tension();
         }
-        // Tap anywhere during the brief zero-modal win breath or loss escape skips smoothly back to map!
         if banner_up(g_board, g_anim) and !g_capture {
             match ev {
                 case .pointerDown: {
-                    if g_editor.active { g_editor.rebuild = true; }
-                    else { g_session.to_menu(); }
+                    if g_editor.active and g_fx.music.ready(clock) { g_editor.rebuild = true; }
                     return true;
                 }
                 else: {}
@@ -4116,7 +4156,7 @@ private board_gesture :: (ev: *InputEvent, root_frame: Frame, clock: f32) -> boo
     }
     hinge_ptr : ?*HingeState = if g_hinge.is_active() then *g_hinge else null;
     if board_enforce_input_guard(hinge_ptr, g_board_trans, g_drag, g_sel, g_tactical) {
-        g_string_ptr = null;
+        cancel_puzzle_pull();
         sfx_stop_tac_tension();
         match ev {
             case .pointerCancel: return false;
@@ -4179,35 +4219,16 @@ private board_gesture :: (ev: *InputEvent, root_frame: Frame, clock: f32) -> boo
                     }
                     g_sel.clear();
                     g_string_ptr = d.pointer.value;
-                    tap_pan := screen_x_pan(hit.pos.x, root_frame, 0.36);
-                    tap := g_combo_motif.on_string_tap(hit.section, tap_pan, !g_capture);
-                    if !g_reduce_motion {
-                        if tap.locked {
-                            arch_pluck_muted(*g_fx.arch, hit.s);
-                        } else {
-                            g_fx.arch.on_string_tap_fx(hit.s, hit.section, tap.is_hold);
-                            p_amp : f32 = if tap.section_completed then 5.2
-                                else if tap.is_hold then 4.2
-                                else if tap.on_beat then 3.2
-                                else 2.0;
-                            arch_pluck_at(*g_fx.arch, p_amp, hit.s, tap.energy, false);
-                        }
-                    }
-                    if g_hud_flock != null {
-                        g_hud_flock.on_string_pluck(
-                            hit.s, tap.locked, tap.on_beat, tap.is_hold,
-                            tap.section_completed, tap.energy, tap_pan, g_reduce_motion, tap.lh_active);
-                    }
-                    if !g_capture {
-                        if tap.locked { haptic_soft(0.18); }
-                        else if tap.section_completed { haptic_soft(0.48); }
-                        else if tap.is_hold { haptic_soft(0.40); }
-                        else { haptic_soft(0.28); }
+                    g_fx.music.pull = PuzzlePull{ down = d.position, u = hit.s, wire = hit.wire, scale = hit.scale };
+                    g_fx.music.release = null;
+                    if g_fx.music.phrase != null {
+                        g_fx.music.phrase = null;
+                        if !g_capture { audio_silence_river_strings(); }
                     }
                     return true;
                 }
             }
-            if g_drag.active return false;
+            if g_drag.active or g_string_ptr != null return false;
             g_drag.begin(d.pointer.value, d.position);
             lay := active_lay;
             if lay.point_to_active_cell(g_board, d.position) != null {
@@ -4215,7 +4236,15 @@ private board_gesture :: (ev: *InputEvent, root_frame: Frame, clock: f32) -> boo
             }
         }
         case .pointerMove: |d| {
-            if g_string_ptr == d.pointer.value return true;
+            if g_string_ptr == d.pointer.value {
+                if grab := g_fx.music.pull {
+                    was_armed := grab.armed();
+                    grab.move(d.position);
+                    g_fx.music.pull = grab;
+                    if !was_armed and grab.armed() and !g_capture { haptic_soft(0.20); }
+                }
+                return true;
+            }
             if !g_drag.matches(d.pointer.value) return false;
             g_drag.move(d.position);
             lay := active_lay;
@@ -4282,7 +4311,7 @@ private board_gesture :: (ev: *InputEvent, root_frame: Frame, clock: f32) -> boo
         case .pointerUp: |d| {
             if d.kind == .mouse and d.button != .primary return false;
             if g_string_ptr == d.pointer.value {
-                g_string_ptr = null;
+                release_puzzle_pull(d.position, clock, root_frame);
                 return true;
             }
             if !g_drag.matches(d.pointer.value) {
@@ -4418,7 +4447,7 @@ private board_gesture :: (ev: *InputEvent, root_frame: Frame, clock: f32) -> boo
         }
         case .pointerCancel: |d| {
             if g_string_ptr == d.pointer.value {
-                g_string_ptr = null;
+                cancel_puzzle_pull();
                 return true;
             }
             if g_drag.matches(d.pointer.value) { g_drag.clear(); }
@@ -4429,7 +4458,7 @@ private board_gesture :: (ev: *InputEvent, root_frame: Frame, clock: f32) -> boo
         }
         case .pointerHover: |d| {
             if d.kind == .mouse {
-                if g_string_ptr == d.pointer.value { g_string_ptr = null; }
+                if g_string_ptr == d.pointer.value { cancel_puzzle_pull(); }
                 if g_drag.matches(d.pointer.value) { g_drag.clear(); }
                 if g_tactical != null and g_tactical.active and g_tactical.pointer == d.pointer.value {
                     g_tactical.reset();
@@ -4438,7 +4467,7 @@ private board_gesture :: (ev: *InputEvent, root_frame: Frame, clock: f32) -> boo
             }
         }
         case .pointerLeave: {
-            g_string_ptr = null;
+            cancel_puzzle_pull();
             if g_drag.active { g_drag.clear(); }
             if g_tactical != null and g_tactical.is_active() and g_tactical.phase != .tap_preview {
                 g_tactical.reset();
@@ -4477,7 +4506,7 @@ private platform_pointer_is_live :: (ptr: u64) -> bool {
 private flush_orphaned_board_pointers :: (root_frame: Frame) {
     inline if @host.os == .ios or @host.os == .android {
         if sp := g_string_ptr {
-            if !platform_pointer_is_live(sp) { g_string_ptr = null; }
+            if !platform_pointer_is_live(sp) { cancel_puzzle_pull(); }
         }
         if g_drag.active {
             if dp := g_drag.pointer {
@@ -5012,6 +5041,11 @@ private frame_moves_fast :: () -> bool {
     if g_trans_dir != .idle or g_back.is_active() return true;
     if g_hinge.is_moving() or g_hud_flock.in_flight() return true;
     if g_session.in_menu return g_map_state.moves_fast();
+    if g_fx.music.pull != null or g_fx.music.phrase != null return true;
+    if rel := g_fx.music.release {
+        if !g_reduce_motion and g_motion.clock - rel.time < 1.35 return true;
+    }
+    if g_fx.music.ending != null and !g_fx.music.ready(g_motion.clock) return true;
     if g_board_trans.is_active() return true;
     if g_drag.active or g_tactical.is_active() return true;
     if g_anim.active return true;
@@ -5289,7 +5323,7 @@ private frame :: () {
             g_map_state.stop_all_pointers(map_med_scale(root_frame, g_safe_insets, g_fold));
             g_drag.clear();
             g_sel.clear();
-            g_string_ptr = null;
+            cancel_puzzle_pull();
             if g_tactical != null { g_tactical.reset(); }
             sfx_stop_tac_tension();
             g_combo_motif.cancel();
@@ -5504,7 +5538,7 @@ private frame :: () {
                 _ = g_map_state.stop_pull_playback();
                 g_drag.clear();
                 g_sel.clear();
-                g_string_ptr = null;
+                cancel_puzzle_pull();
                 if g_tactical != null { g_tactical.reset(); }
                 sfx_stop_tac_tension();
                 haptic_reset();
@@ -6046,7 +6080,7 @@ private frame :: () {
 
     if !g_session.in_menu {
         if board_enforce_input_guard(hinge_ptr, g_board_trans, g_drag, g_sel, g_tactical) {
-            g_string_ptr = null;
+            cancel_puzzle_pull();
             sfx_stop_tac_tension();
             if g_back.phase != .idle {
                 apply_swipe_back_out(g_back.abort(), root_frame);
@@ -6229,6 +6263,10 @@ private frame :: () {
                     st_stars := save_level_stars(g_session.save, span_lv);
                     if g_session.save.sfx_on and !g_capture { audio_silence_river_strings(); }
                     song_dur := g_map_state.start_unlock_section_playback(span_lv, st_stars, MAP_PLAYBACK_STEP16_S, clock);
+                    if g_map_state.progress == null and span_lv == g_session.level and g_fx.music.ready(clock) {
+                        g_map_state.playback.next_audio_idx = g_map_state.playback.count;
+                        g_fx.music.ending = null;
+                    }
                     g_map_state.unlock_anim_dur = UNLOCK_SONG_START_S + song_dur + 0.45;
                     g_map_state.string_pulls[span_lv - 1].wave_since = clock;
                     g_map_state.string_pulls[span_lv - 1].wave_amp = 0.48;
@@ -6263,11 +6301,8 @@ private frame :: () {
             }
         }
         done_now := banner_up(g_board, g_anim);
-        disp_score := if g_fx != null then g_fx.arch.display_score else g_board.score;
-        if done_now and level_status(g_board) == .won {
-            disp_score = math.max(disp_score, g_board.score);
-        }
-        obj_rem := if g_fx != null then g_fx.arch.objective_remaining else objective_remaining(*g_board.twist);
+        disp_score := if done_now then g_board.score else g_fx.arch.display_score;
+        obj_rem := if done_now and !g_capture then objective_remaining(*g_board.twist) else g_fx.arch.objective_remaining;
         obj_tot := g_board.twist.total;
         obj_met := obj_tot <= 0 or obj_rem <= 0;
         c_seq : u32 = if g_fx != null then g_fx.arch.combo_seq else 0;
@@ -6310,11 +6345,22 @@ private frame :: () {
             }
         }
 
-        // Zero-modal end-of-level flow: celebratory ruffle on win, camera-dive on loss, then zoom to map.
+        music := *g_fx.music;
+        old_count := music.count;
+        music.discover(g_session.level, obj_tot, obj_rem, disp_score, g_board.target_2, clock);
+        if music.count > old_count and !done_now and !g_capture and music.phrase == null {
+            for i in old_count..music.count {
+                midi := river_section_note(g_session.level, i);
+                audio_pluck_river_at(river_wire_for(midi), midi, 48.0 * ((i - old_count) as f64), 0.28, 0.0, 0.57);
+            }
+        }
         if done_now and !g_banner_prev_up {
-            if level_status(g_board) == .won {
+            cancel_puzzle_pull();
+            if !g_capture { audio_silence_river_strings(); }
+            won := level_status(g_board) == .won;
+            music.finish(g_session.level, won, clock);
+            if won {
                 g_combo_motif.clear_pending();
-                sfx_win();
                 if !g_capture { haptic_success(); }
                 earned_raw := if g_session.last_earned_stars > 0
                     then g_session.last_earned_stars as i64
@@ -6322,13 +6368,13 @@ private frame :: () {
                 g_hud_flock.begin_win_breath(math.clamp(earned_raw, 1, 3), *roost_lay, g_reduce_motion);
             } else {
                 g_combo_motif.cancel();
-                sfx_lose();
                 if !g_capture { haptic_error(); }
                 g_hud_flock.begin_loss_escape(g_reduce_motion);
             }
             if g_banner_since == null { g_banner_since = clock; }
         }
-        if done_now and !g_capture and !g_editor.active {
+        tick_puzzle_music(g_session.level, clock);
+        if done_now and !g_capture and !g_editor.active and music.ready(clock) {
             if g_hud_flock.win_breath_ready(g_reduce_motion) or g_hud_flock.loss_escape_ready(g_reduce_motion) {
                 g_session.to_menu();
                 handle_menu_transition(root_frame, clock, hinge_ptr);
@@ -6749,7 +6795,7 @@ private frame :: () {
                 board = g_board,
                 level = g_session.level,
                 moves_remaining = g_board.moves_remaining(),
-                settled = !cascade_running and g_trans_dir == .idle and !g_drag.active
+                settled = !cascade_running and g_trans_dir == .idle and !g_drag.active and g_string_ptr == null and !g_sel.active
                     and (g_tactical == null or !g_tactical.is_active())
                     and !board_input_guarded(hinge_ptr, g_board_trans),
                 cascade_running = cascade_running,
@@ -7832,6 +7878,7 @@ private apply_verification_scene :: (
             g_board.score = math.max(0, lv.t2 / 3);
             g_board.moves_made = lv.moves;
             g_fx.arch.reset(g_board.score, lv.t2, lv.t3, g_board.twist.total);
+            g_fx.arch.on_objective(g_board.twist.total / 2);
             sess.last_earned_stars = 0;
             sess.last_was_new_best = false;
         } else if scene == "win_1star" {
@@ -7857,7 +7904,12 @@ private apply_verification_scene :: (
             sess.last_earned_stars = g_board.stars_earned();
             sess.last_was_new_best = true;
         }
-        g_banner_since = g_motion.clock - ((t_ms ?? 2200.0) / 1000.0);
+        age := (t_ms ?? 2200.0) / 1000.0;
+        start := g_motion.clock - age;
+        g_banner_since = start;
+        g_fx.music.discover(lvl, g_board.twist.total, g_fx.arch.objective_remaining, g_board.score, lv.t2, start);
+        g_fx.music.finish(lvl, scene != "lose_crest", start);
+        g_banner_prev_up = true;
         return;
     }
 
@@ -8967,7 +9019,7 @@ private shutdown_globals :: () {
     g_map_move_last_ptr = null;
     g_map_move_last_ns = 0;
     g_map_pinch_prev_scale = 1.0;
-    g_string_ptr = null;
+    cancel_puzzle_pull();
     g_anim_prev_active = false;
     reset_move_trackers();
     g_banner_prev_up = false;

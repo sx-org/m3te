@@ -66,9 +66,12 @@ async function run() {
                 }
             };
         });
-        await page.goto('https://localhost/index.html', {waitUntil: 'load'});
-        await page.locator('#overlay.hidden').waitFor({state: 'attached'});
-        await page.addStyleTag({content: 'html, body { background: #192b32 } #overlay.hidden { display: none }'});
+        const openGame = async () => {
+            await page.goto('https://localhost/index.html', {waitUntil: 'load'});
+            await page.locator('#overlay.hidden').waitFor({state: 'attached'});
+            await page.addStyleTag({content: 'html, body { background: #192b32 } #overlay.hidden { display: none }'});
+        };
+        await openGame();
         await page.evaluate(() => window.advance(48));
         const failed = [];
         const check = async f => {
@@ -99,8 +102,23 @@ async function run() {
         await check(() => snapshot(page, 'fullscreen', {x: 0, y: 0, width: 393, height: 740}));
         await page.evaluate(() => document.exitFullscreen());
         await check(verify);
+
+        // Two saved friends change the plumage on the first two perches.
+        await page.setViewportSize({width: 402, height: 646});
+        await page.evaluate(() => {
+            const rest = ' 0'.repeat(25);
+            localStorage.setItem('m3te.v2.save', [
+                'v3', 'flags 1 1 0', 'stars 2' + rest, 'best 9500' + rest, 'vol 1.0000 1.0000', ''
+            ].join('\n'));
+        });
+        await openGame();
+        await page.evaluate(() => window.advance(24));
+        await page.touchscreen.tap(191, 521);
+        await page.evaluate(() => window.advance(195));
+        await check(() => snapshot(page, 'puzzle_birds', {x: 40, y: 80, width: 322, height: 102}));
+
         assert.deepEqual([...failed, ...errors], []);
-        console.log('Bird, fullscreen, browser controls and exit passed');
+        console.log('Map swallow, fullscreen, browser controls and puzzle birds passed');
     } finally { await browser.close(); }
 }
 

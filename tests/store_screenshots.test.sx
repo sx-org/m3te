@@ -1,0 +1,249 @@
+@import "modules/std.sx";
+@import "modules/std/math.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/test.sx";
+@import "modules/gpu/api.sx";
+@import "modules/gpu/types.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/surface.sx";
+@import "modules/ui/types.sx";
+@import "src/game/levels.sx";
+@import "src/game/board.sx";
+@import "src/game/board_anim.sx";
+@import "src/game/board_fx.sx";
+@import "src/game/gem_anim.sx";
+@import "src/game/twist.sx";
+@import "src/game/layout_tier.sx";
+@import "src/game/sparrow_handoff.sx";
+@import "src/game/map_zoom.sx";
+@import "src/game/progress.sx";
+@import "src/game/session.sx";
+@import "src/game/shrine3d.sx";
+@import "src/game/shrine_guardian.sx";
+@import "src/game/stages.sx";
+@import "src/game/stage_tiles.sx";
+@import "src/game/swift3d.sx";
+@import "src/views/board_view.sx";
+@import "src/views/menu.sx";
+inline if @host.os == .macos {
+    @import "modules/gpu/offscreen_metal.sx";
+    @import "modules/ui/font.sx";
+    @import "modules/ui/fluent/identity.sx";
+}
+
+private StoreDisplay :: struct {
+    name: string;
+    w: i32;
+    h: i32;
+    dpi: f32;
+    safe: EdgeInsets = .{};
+}
+
+private StoreScene :: struct {
+    name: string;
+    stop: ProgressStop;
+    zoom: f32;
+    frames: i64;
+    puzzle: bool = false;
+}
+
+private shrine_bounds :: (map: *MapState, frame: Frame) -> ?Frame {
+    m := map.metrics_for(map.cached_layout, frame);
+    cam := map.camera_for(frame, *m);
+    cfg := ShrineDrawConfig{
+        col_x = m.col_x, col_w = m.col_w, art_y = m.top_pad - map.scroll_y,
+        art_h = m.art_h, scale_s = m.scale_s, view_w = frame.size.width, view_h = frame.size.height,
+        landscape_t = map.persp.landscape_sp.val,
+    };
+    shrine_hit_rect(*cfg, *cam)
+}
+
+private frame_shrine :: (map: *MapState, frame: Frame) -> !test.TestError {
+    m := map.metrics_for(map.cached_layout, frame);
+    map.pan.fit(m.pan_extent, m.scale_s);
+    map.pan.x = 0.0;
+    map.scroll_y = m.top_pad + SHRINE_MAP_V * m.art_h - frame.midY();
+    x := frame.size.width * (2.0 / 3.0);
+    y := frame.size.height / 3.0;
+    for _ in 0..10 {
+        bounds := try test.expectNonNull(shrine_bounds(map, frame));
+        map.pan.x = math.clamp(map.pan.x + bounds.midX() - x, -map.pan.room, map.pan.room);
+        map.scroll_y = math.clamp(map.scroll_y + bounds.midY() - y, 0.0, m.max_scroll);
+    }
+}
+
+private puzzle_frame :: (session: *Session, assets: *BoardAssets, swift: *SwiftRenderState, frame: Frame,
+    safe: EdgeInsets, rc: *RenderContext) -> !test.TestError {
+    try test.expect(session.play_level(1));
+    board : Board;
+    board.init_level(level(1));
+    opening := commit_swap(*board, .{ col = 4, row = 3 }, .{ col = 4, row = 4 });
+    try test.expect(opening.legal);
+    for turn in 0..2 {
+        swaps := legal_swaps(*board);
+        defer swaps.deinit();
+        try test.expect(swaps.len > 0);
+        move := swaps.items[(turn + 2) % swaps.len];
+        try test.expect(commit_swap(*board, move.a, move.b).legal);
+    }
+    try test.expectEqual(level_status(*board), .in_progress);
+    anim : BoardAnim;
+    anim.init();
+    defer anim.deinit();
+    fx : BoardFx;
+    defer fx.deinit();
+    fx.arch.reset(board.score, board.target_2, board.target_3, board.twist.total);
+    fx.arch.on_moves(board.moves_remaining());
+    left := objective_remaining(*board.twist);
+    fx.arch.on_objective(left);
+    fx.music.discover(1, board.twist.total, left, board.score, board.target_2, 1.0);
+    try test.expect(fx.music.count > 0);
+    fx.music.replay(1.5, 0.7);
+    sel := BoardSelection{};
+    motion := GemMotion{ clock = 1.72 };
+    orient := OrientAnim{};
+    layout := solve_board_layout(frame.size.width, frame.size.height, safe);
+    metrics := BoardRenderMetrics.from_spec(*layout);
+    roost := board_hud_roost_layout(*layout, *metrics, *fx, frame);
+    birds := BoardHudFlock{};
+    birds.reset_for_level(1, 0, board.twist.total > 0);
+    birds.seed_pioneer_perched_hud(*roost);
+    view := build_board_screen(*board, assets, *sel, *anim, *fx, *motion, *orient, safe, session,
+        false, 60.0, frame, false, null, null, null, null, swift, null, null, null, .{}, null,
+        0.0, 0.0, false, null, null, *birds);
+    view.layout(frame);
+    view.render(rc, frame);
+}
+
+private store_frame :: (dir: string, d: StoreDisplay, shot: StoreScene) -> !test.TestError {
+    inline if @host.os == .macos {
+        arena := mem.Arena.init(32 * 1024 * 1024);
+        defer arena.deinit();
+        ident := Identity.init(arena);
+        push .{ allocator = arena, fluentUi = *ident } {
+            host := context.allocator.make(MetalOffscreen{});
+            try test.expect(host.open(d.w, d.h));
+            surface := host as PixelSurface;
+            defer surface.close();
+            setGlobalFont(*host.font);
+            defer setGlobalFont(null);
+            gpu := host.gpu as GPU;
+            assets := BoardAssets{};
+            assets.load(gpu);
+            defer assets.deinit(gpu);
+            bank := context.allocator.make(SwiftMeshBank{});
+            mesh := context.allocator.make(ShrineMeshData{});
+            palette : [GPU_MAX_BONES]BoneMatrix;
+            try test.expect(shrine_upload_combined_mesh(bank, mesh, *host.renderer));
+            swift := SwiftRenderState{ bank = bank, palette = *palette, gpu_ready = true };
+            defer swift.deinit();
+            w := d.w as f32 / d.dpi;
+            h := d.h as f32 / d.dpi;
+            frame := Frame.make(0.0, 0.0, w, h);
+            tree := RenderTree.init();
+            defer tree.deinit();
+            rc := RenderContext.init(*tree);
+            session := Session{ preview = true };
+            // The renderer reads the stage textures after the view emits its draw commands.
+            map := MapState{ user_zoom = shot.zoom };
+            defer map.deinit(gpu);
+            if shot.puzzle {
+                try puzzle_frame(*session, *assets, *swift, frame, d.safe, *rc);
+            } else {
+                progress_select(shot.stop, *session);
+                stage := if shot.stop == .shrine then SKY_STAGE else stage_of_stone(session.level);
+                for st in math.max(0, stage - 1)..math.min(STAGE_COUNT, stage + 2) {
+                    map.stage_grounds.loaded(st, load_stage_ground(st, gpu));
+                }
+                spec := map.snap_layout(frame, d.safe);
+                map.focus_level(session.level, frame, false, d.safe, .{}, *session);
+                match shot.stop {
+                    case .shrine: {
+                        map.shrine_awaken.sync_progress(true, true);
+                        try frame_shrine(*map, frame);
+                    }
+                    case .level: |lv| {
+                        m := map.metrics_for(spec, frame);
+                        map.pan.fit(m.pan_extent, m.scale_s);
+                        pos := level_map_norm(lv);
+                        map.pan.x = math.clamp((pos.x - 0.5) * m.col_w, -map.pan.room, map.pan.room);
+                        map.scroll_y = math.clamp(m.top_pad + pos.y * m.art_h - h * 0.56, 0.0, m.max_scroll);
+                    }
+                    case .home: { try test.fail("Select a river stone or the Shrine."); }
+                }
+                map.swift.prev_scroll_y = map.scroll_y;
+                map.wire_prev_pan_x = map.pan.x;
+                map.wire_prev_scroll_y = map.scroll_y;
+                dt : f32 = 1.0 / 30.0;
+                for i in 1..=shot.frames {
+                    t := i as f32 * dt;
+                    map.tick(dt, frame, t, d.safe, .{}, false, *session);
+                    _ = map.tick_swift(dt, frame, t, d.safe, .{}, false, *session, null, false);
+                    _ = map.tick_shrine_choir(dt, frame, t, d.safe, .{}, false, *session);
+                }
+                if shot.stop == .shrine {
+                    bounds := try test.expectNonNull(shrine_bounds(*map, frame));
+                    try test.expectApproxEqual(bounds.midX(), w * (2.0 / 3.0), 1.0 as f32);
+                    try test.expectApproxEqual(bounds.midY(), h / 3.0, 1.0 as f32);
+                    try test.expect(bounds.maxX() < w);
+                    try test.expect(bounds.origin.y > 0.0);
+                }
+                view := build_menu(*session, *map, *assets, d.safe, frame, shot.frames as f32 * dt, false,
+                    null, null, .{}, null, 0.0, 0.0, false, *swift, mesh);
+                view.layout(frame);
+                view.render(*rc, frame);
+            }
+            host.renderer.dpiScale = d.dpi;
+            try test.expect(host.gpu.beginFrame(ClearColor.black()));
+            host.renderer.begin(w, h, host.font.textureId());
+            host.renderer.process(*tree);
+            host.font.uploadAtlasToGpu();
+            host.renderer.flush();
+            host.gpu.endFrame(0.0);
+            rgba := context.allocator.alloc(u8, (d.w as i64) * d.h * 4);
+            try test.expect(host.gpu.readOffscreen(rgba.ptr));
+            // The screen presents the colour channels and ignores the Metal blend alpha.
+            for i in 0..(rgba.len / 4) { rgba[4 * i + 3] = 255; }
+            file := format("{}/{}/{}.png", dir, d.name, shot.name);
+            try test.expectGoldenPng(rgba, d.w as i64, d.h as i64, file, 2);
+        }
+    }
+}
+
+private store_set :: (d: StoreDisplay) -> !test.TestError {
+    inline if @host.os != .macos { return test.skip("Store screenshots use Metal on macOS."); }
+    output := process.env("M3TE_STORE_GOLDENS");
+    defer { if path := output { context.allocator.free(path); } }
+    dir := output ?? "../goldens/store";
+    scenes : [8]StoreScene = .[
+        .{ name = "01-first-note", stop = .level(2), zoom = 1.04, frames = 37 },
+        .{ name = "02-puzzle", stop = .level(1), zoom = 1.0, frames = 1, puzzle = true },
+        .{ name = "03-flight", stop = .level(8), zoom = 0.96, frames = 62 },
+        .{ name = "04-magic", stop = .level(16), zoom = 1.12, frames = 44 },
+        .{ name = "05-river", stop = .level(12), zoom = 0.88, frames = 79 },
+        .{ name = "06-seasons", stop = .level(22), zoom = 0.91, frames = 51 },
+        .{ name = "07-song", stop = .level(25), zoom = 1.0, frames = 73 },
+        .{ name = "08-shrine", stop = .shrine, zoom = if d.w < 1500 then 0.64 else 0.85, frames = 36 },
+    ];
+    for shot in scenes { try store_frame(dir, d, shot); }
+}
+
+@test("store screenshots on a phone") {
+    try store_set(.{ name = "phone", w = 1080, h = 1920, dpi = 3.0 });
+}
+
+@test("store screenshots on a tablet") {
+    try store_set(.{ name = "tablet", w = 1620, h = 2880, dpi = 2.0 });
+}
+
+@test("store screenshots on a foldable") {
+    try store_set(.{ name = "foldable", w = 1800, h = 1800, dpi = 2.5 });
+}
+
+@test("store screenshots on a 6.9-inch iPhone") {
+    try store_set(.{ name = "6.9-inch", w = 1320, h = 2868, dpi = 3.0, safe = .{ top = 62.0, bottom = 34.0 } });
+}
+
+@test("store screenshots on a 13-inch iPad") {
+    try store_set(.{ name = "13-inch", w = 2064, h = 2752, dpi = 2.0, safe = .{ top = 24.0, bottom = 20.0 } });
+}

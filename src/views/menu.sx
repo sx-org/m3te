@@ -874,6 +874,7 @@ MapTransitionState :: struct {
 
     plate_cx_sp: LayoutScalarSpring = .{};
     scale_sp: LayoutScalarSpring = .{ val = 1.0, pos_eps = LAYOUT_SPRING_UNIT_POS_EPS, vel_eps = LAYOUT_SPRING_UNIT_VEL_EPS };
+    shrine_scale_sp: LayoutScalarSpring = LayoutScalarSpring.unit();
     star_x_sp: LayoutScalarSpring = .{};
     star_y_sp: LayoutScalarSpring = .{};
     globe_right_x_sp: LayoutScalarSpring = .{};
@@ -884,6 +885,7 @@ MapTransitionState :: struct {
     snap_springs :: (self: *MapTransitionState, spec: *MapLayoutSpec) {
         self.plate_cx_sp.snap(spec.plate_safe_cx);
         self.scale_sp.snap(spec.scale_s);
+        self.shrine_scale_sp.snap(duel_fit(spec.*, spec.window.size.height));
         self.star_x_sp.snap(spec.star_origin.x);
         self.star_y_sp.snap(spec.star_origin.y);
         self.globe_right_x_sp.snap(spec.globe_right_x);
@@ -898,6 +900,7 @@ MapTransitionState :: struct {
         t := *self.target_spec;
         self.plate_cx_sp.settled(t.plate_safe_cx)
             and self.scale_sp.settled(t.scale_s)
+            and self.shrine_scale_sp.settled(duel_fit(t.*, t.window.size.height))
             and self.star_x_sp.settled(t.star_origin.x)
             and self.star_y_sp.settled(t.star_origin.y)
             and self.globe_right_x_sp.settled(t.globe_right_x)
@@ -968,9 +971,11 @@ MapTransitionState :: struct {
             or next.fold.is_cover != self.target_spec.fold.is_cover
             or next.globe_on_left != self.target_spec.globe_on_left;
         aspect_flipped := (w > h) != (self.target_spec.window.size.width > self.target_spec.window.size.height);
+        // Only the safe-area offset moves relative to the centre of the new viewport.
+        self.plate_cx_sp.val += 0.5 * (w - self.target_spec.window.size.width);
         big_jump := math.abs(w - self.target_spec.window.size.width) > 96.0
             or math.abs(h - self.target_spec.window.size.height) > 96.0;
-        if topo_changed {
+        if topo_changed or aspect_flipped {
             self.active_w0 = LAYOUT_SPRING_W0_TOPOLOGY;
         } else if !self.transitioning {
             self.active_w0 = LAYOUT_SPRING_W0_RESIZE;
@@ -1010,13 +1015,14 @@ MapTransitionState :: struct {
         w0 := self.active_w0;
         m1 := self.plate_cx_sp.step(t.plate_safe_cx, dt, w0);
         m2 := self.scale_sp.step(t.scale_s, dt, w0);
+        shrine := self.shrine_scale_sp.step(duel_fit(t.*, t.window.size.height), dt, MAP_PERSP_SPRING_W0);
         m3 := self.star_x_sp.step(t.star_origin.x, dt, w0);
         m4 := self.star_y_sp.step(t.star_origin.y, dt, w0);
         m7 := self.globe_right_x_sp.step(t.globe_right_x, dt, w0);
         m7l := self.globe_left_x_sp.step(t.globe_left_x, dt, w0);
         m8 := self.globe_diam_sp.step(t.globe_diam, dt, w0);
         m9 := self.globe_k_sp.step(t.globe_k, dt, w0);
-        self.transitioning = m1 or m2 or m3 or m4 or m7 or m7l or m8 or m9;
+        self.transitioning = m1 or m2 or shrine or m3 or m4 or m7 or m7l or m8 or m9;
         self.apply_springs_to_disp();
     }
 }
@@ -1139,7 +1145,19 @@ MapState :: struct {
 
     metrics_for :: (self: *MapState, spec: MapLayoutSpec, frame: Frame) -> MapMetrics {
         cam := self.persp.camera(frame.origin.x, spec.plate_rect.size.width, frame.size.height, frame.origin.y);
-        map_metrics_for_spec(spec, frame, self.pan.x, self.user_zoom, cam.ground_width, self.duel_wide)
+        self.map_view(spec, frame, self.pan.x, cam.ground_width)
+    }
+
+    map_view :: (self: *MapState, spec: MapLayoutSpec, frame: Frame, pan: f32, ground_width: f32) -> MapMetrics {
+        fit : ?f32 = if self.trans.transitioning then self.trans.shrine_scale_sp.val else null;
+        map_metrics_for_spec(spec, frame, pan, self.user_zoom, ground_width, self.duel_wide, fit)
+    }
+
+    shrine_width :: (self: *MapState, v: f32, session: *Session) -> f32 {
+        if self.user_zoom >= 1.0 or session == null or !session.all_cleared() return 0.0;
+        span := stage_v_span(SKY_STAGE);
+        region := home_ease(SANCTUARY_POOL_C.y, span[0], v) * (1.0 - home_ease(span[1] - 0.06, span[1], v));
+        region * (1.0 - home_ease(MAP_USER_ZOOM_MIN, 1.0, self.user_zoom))
     }
 
     // Applies an incremental pinch scale and two-finger midpoint pan, anchoring the map point under `midpoint`.
@@ -1179,7 +1197,8 @@ MapState :: struct {
         self.pan.vel = 0.0;
         self.yield_playback_camera();
 
-        m_new := self.metrics_for(spec, frame);
+        self.duel_wide = self.shrine_width(self.view_norm(frame, m_old).y, session);
+        m_new := self.map_view(spec, frame, 0.0, cam_old.ground_width);
         cam_new := self.camera_for(frame, *m_new);
         flat_cur := if cam_new.active then cam_new.unproject(midpoint) else midpoint;
         min_s : f32 = if self.clamp_to_unlocked_stages then map_unlocked_min_scroll(m_new, frame, session) else 0.0;
@@ -1187,7 +1206,7 @@ MapState :: struct {
         self.scroll_y = math.clamp(new_scroll, min_s, m_new.max_scroll);
 
         self.pan.fit(m_new.pan_extent, m_new.scale_s);
-        new_pan_x := (frame.origin.x + spec.plate_safe_cx) - (flat_cur.x - (norm_x - 0.5) * m_new.col_w);
+        new_pan_x := m_new.path_cx + (norm_x - 0.5) * m_new.col_w - flat_cur.x;
         self.pan.x = math.clamp(new_pan_x, -self.pan.room, self.pan.room);
 
         self.last_min_scroll = min_s;
@@ -1668,6 +1687,14 @@ MapState :: struct {
         .duel
     }
 
+    shrine_goal :: (self: *MapState, frame: Frame, view: MapMetrics, cam: *MapCamera) -> Point {
+        // The river ends at the foot of the Shrine. Leave room for the spires above its heart.
+        unit := SHRINE_UNIT_PX * view.scale_s * game_design.factor(.shrine_size) * (1.0 + 0.08 * self.persp.landscape_sp.val);
+        x := frame.origin.x + duel_shrine_x(self.cached_layout);
+        y := frame.origin.y + duel_shrine_y(self.cached_layout) + 1.225 * unit;
+        cam.unproject(.{ x = x, y = y })
+    }
+
     frame_duel :: (self: *MapState, frame: Frame, m: MapMetrics, elapsed: f32, reduce: bool) {
         duel := self.playback.duel ?? return;
         shrine := map_span_end_norm(LEVEL_COUNT);
@@ -1689,12 +1716,8 @@ MapState :: struct {
         cam := self.camera_for(frame, *m);
         self.user_zoom = math.lerp(duel.zoom, MAP_USER_ZOOM_MIN, ease);
         self.duel_wide = math.lerp(duel.wide, 1.0 as f32, ease);
-        view := map_metrics_for_spec(spec, frame, 0.0, self.user_zoom, cam.ground_width, self.duel_wide);
-        // The river ends at the foot of the Shrine. Leave room for the spires above its heart.
-        unit := SHRINE_UNIT_PX * view.scale_s * game_design.factor(.shrine_size) * (1.0 + 0.08 * self.persp.landscape_sp.val);
-        x := frame.origin.x + duel_shrine_x(spec);
-        y := frame.origin.y + duel_shrine_y(spec) + 1.225 * unit;
-        goal := cam.unproject(.{ x = x, y = y });
+        view := self.map_view(spec, frame, 0.0, cam.ground_width);
+        goal := self.shrine_goal(frame, view, *cam);
         at_x := math.lerp(frame.origin.x + start.x * w, goal.x, ease) - self.playback.cam_vx * carry;
         at_y := math.lerp(frame.origin.y + start.y * h, goal.y, ease) - self.playback.cam_vy * carry;
         base := map_norm_screen_pos(shrine, view, frame, 0.0);
@@ -1828,6 +1851,11 @@ MapState :: struct {
     }
 
     sync_layout_cache :: (self: *MapState) {
+        prev_w := self.cached_layout.plate_rect.size.width;
+        next_w := self.trans.disp_spec.plate_rect.size.width;
+        if self.duel_wide > 0.0 and prev_w > 0.0 and next_w != prev_w {
+            self.pan.x *= math.lerp(1.0 as f32, next_w / prev_w, self.duel_wide);
+        }
         self.layout_solve_count = self.trans.solve_count;
         self.cached_layout = self.trans.disp_spec;
     }
@@ -1976,8 +2004,20 @@ MapState :: struct {
         self.pan.vel = 0.0;
     }
 
+    rest_at_home :: (self: *MapState) {
+        self.sanctuary.perch_pair(HOME_PERCH);
+        for bird, i in .[ *self.sanctuary.pioneer, *self.sanctuary.mate ], 0.. {
+            perch := bird.perch ?? return;
+            bird.body.pos = map_corridor_px(perch);
+            bird.body.land_phase = .perched;
+            bird.body.heading = if i == 0 then -SANCTUARY_LOOK else SANCTUARY_LOOK;
+            bird.body.z = 0.0;
+        }
+    }
+
     // Hand the birds to the wire simulation at the positions of their last 3D poses.
     leave_shrine :: (self: *MapState, frame: Frame, m: MapMetrics, home: *Homecoming, elapsed: f32, reduce: bool) {
+        if reduce { self.rest_at_home(); return; }
         self.sanctuary.perch_pair(HOME_PERCH);
         cam := self.camera_for(frame, *m);
         cfg := ShrineDrawConfig{
@@ -1990,23 +2030,19 @@ MapState :: struct {
         for bird, i in .[ *self.sanctuary.pioneer, *self.sanctuary.mate ], 0.. {
             perch := bird.perch ?? return;
             side : f32 = if i == 0 then -1.0 else 1.0;
-            if reduce {
-                bird.body.pos = map_corridor_px(perch);
-                bird.body.land_phase = .perched;
-                bird.body.heading = side * SANCTUARY_LOOK;
-                bird.body.z = 0.0;
-            } else {
-                idx := if i == 0 then SHRINE_IDX_PIONEER else SHRINE_IDX_MATE;
-                screen := shrine_project_3d(*rig, self.shrine_choir.birds[idx].pos);
-                flat := cam.unproject(screen);
-                bird.body.pos = map_corridor_px(map_flat_norm(flat, m, frame, self.scroll_y));
-                flights[i] = home_flight(bird.body.pos, map_corridor_px(perch), side);
-            }
+            idx := if i == 0 then SHRINE_IDX_PIONEER else SHRINE_IDX_MATE;
+            screen := shrine_project_3d(*rig, self.shrine_choir.birds[idx].pos);
+            flat := cam.unproject(screen);
+            bird.body.pos = map_corridor_px(map_flat_norm(flat, m, frame, self.scroll_y));
+            flights[i] = home_flight(bird.body.pos, map_corridor_px(perch), side);
         }
-        if !reduce {
-            home.flights = flights;
-            home.fly_pair(*self.sanctuary, elapsed);
-        }
+        home.flights = flights;
+        home.fly_pair(*self.sanctuary, elapsed);
+    }
+
+    home_zoom :: (self: *MapState, frame: Frame) -> f32 {
+        fit := math.min(frame.size.width / 494.0, frame.size.height / 462.0) / self.cached_layout.scale_s;
+        math.clamp(fit, MAP_USER_ZOOM_MIN, MAP_USER_ZOOM_MAX)
     }
 
     tick_homecoming :: (self: *MapState, dt: f32, frame: Frame, reduce: bool) {
@@ -2025,10 +2061,8 @@ MapState :: struct {
         shrine_size := game_design.factor(.shrine_size);
         fit := math.min(frame.size.width / 620.0, frame.size.height / 684.0) / (self.cached_layout.scale_s * shrine_size);
         wide := math.min(h.zoom, math.max(fit, MAP_USER_ZOOM_MIN));
-        pool_fit := math.min(frame.size.width / 494.0, frame.size.height / 462.0) / self.cached_layout.scale_s;
-        pool_zoom := math.clamp(pool_fit, MAP_USER_ZOOM_MIN, MAP_USER_ZOOM_MAX);
         self.duel_wide = h.duel_wide * (1.0 - rise);
-        self.user_zoom = math.lerp(math.lerp(h.zoom, wide, open), pool_zoom, rise);
+        self.user_zoom = math.lerp(math.lerp(h.zoom, wide, open), self.home_zoom(frame), rise);
         m := self.metrics_for(self.cached_layout, frame);
         lift := home_ease(0.65, 2.65, co.mate_ceremony_t) * (1.0 - home_ease(3.55, 5.45, co.mate_ceremony_t));
         focus := 1.48 + 0.72 * lift;
@@ -2154,6 +2188,40 @@ MapState :: struct {
             self.pan.vel = 0.0;
             self.follow.target = null;
         }
+    }
+
+    resume_checkpoint :: (self: *MapState, frame: Frame, safe: EdgeInsets, fold: FoldInfo, session: *Session) {
+        spec := self.snap_layout(frame, safe, fold);
+        match progress_current(session) {
+            case .level: |lv| {
+                m := self.metrics_for(spec, frame);
+                offset := (level_map_norm(lv).x - 0.5) * m.col_w;
+                if math.abs(offset) > spec.safe_rect.size.width * 0.38 {
+                    self.pan.fit(m.pan_extent, m.scale_s);
+                    self.pan.x = math.clamp(offset, -self.pan.room, self.pan.room);
+                }
+                self.focus_level(lv, frame, false, safe, fold, session);
+                return;
+            }
+            case .shrine: {
+                self.user_zoom = MAP_USER_ZOOM_MIN;
+                self.duel_wide = 1.0;
+                m := self.metrics_for(spec, frame);
+                cam := self.camera_for(frame, *m);
+                goal := self.shrine_goal(frame, m, *cam);
+                base := map_norm_screen_pos(map_span_end_norm(LEVEL_COUNT), m, frame, 0.0);
+                self.pan.x = base.x - goal.x;
+                self.scroll_y = base.y - goal.y;
+            }
+            case .home: {
+                self.user_zoom = self.home_zoom(frame);
+                m := self.metrics_for(spec, frame);
+                self.scroll_y = m.top_pad + SANCTUARY_POOL_C.y * m.art_h - frame.size.height * 0.5;
+                self.rest_at_home();
+            }
+        }
+        self.initialized = true;
+        self.settle_motion_instant(frame, safe, fold, session);
     }
 
     focus_level :: (
@@ -2358,9 +2426,10 @@ MapState :: struct {
                 }
             }
         }
-        if self.duel_wide > 0.0 and self.playback.duel == null and self.scroll_metrics_valid {
+        if (self.duel_wide > 0.0 or self.user_zoom <= MAP_USER_ZOOM_MIN)
+            and self.playback.duel == null and self.homecoming == null and self.scroll_metrics_valid {
             v := (self.scroll_y + 0.5 * self.last_scroll_frame_h - self.last_scroll_top_pad) / self.last_scroll_art_h;
-            self.duel_wide = math.min(self.duel_wide, math.clamp((stage_v_span(SKY_STAGE)[1] - v) / 0.06, 0.0, 1.0));
+            self.duel_wide = self.shrine_width(v, session);
         }
         m := self.metrics_for(spec, frame);
         min_s : f32 = if self.clamp_to_unlocked_stages then map_unlocked_min_scroll(m, frame, session) else 0.0;
@@ -2391,6 +2460,8 @@ MapState :: struct {
                         m.max_scroll,
                     );
                 }
+                self.wire_prev_pan_x = self.pan.x;
+                self.wire_prev_scroll_y = self.scroll_y;
                 self.swift.prev_scroll_y = self.scroll_y;
                 self.swift.has_prev_scroll = true;
                 self.swift.scroll_vel_y = 0.0;
@@ -3870,14 +3941,14 @@ private duel_fit :: (spec: MapLayoutSpec, h: f32) -> f32 {
 }
 
 // `scroll_x` pans the map art and its nodes left by that many points; `user_zoom` scales the overview camera.
-map_metrics_for_spec :: (spec: MapLayoutSpec, frame: Frame, scroll_x: f32, user_zoom: f32 = 1.0, ground_width: ?f32 = null, duel_wide: f32 = 0.0) -> MapMetrics {
+map_metrics_for_spec :: (spec: MapLayoutSpec, frame: Frame, scroll_x: f32, user_zoom: f32 = 1.0, ground_width: ?f32 = null, duel_wide: f32 = 0.0, shrine_scale: ?f32 = null) -> MapMetrics {
     plate_x := frame.origin.x + spec.plate_rect.origin.x;
     plate_w := spec.plate_rect.size.width;
     z := math.clamp(user_zoom, MAP_USER_ZOOM_OVER_MIN, MAP_USER_ZOOM_OVER_MAX);
     w := ground_width ?? plate_w;
     s := math.max(spec.scale_s * z, w / (402.0 * MAP_PORTRAIT_ZOOM * MAP_PANO_MULT));
     if duel_wide > 0.0 {
-        s = math.lerp(s, duel_fit(spec, frame.size.height) * z, duel_wide);
+        s = math.lerp(s, (shrine_scale ?? duel_fit(spec, frame.size.height)) * z, duel_wide);
     }
     trail_w := 402.0 * s * MAP_PORTRAIT_ZOOM;
     pano_w := trail_w * MAP_PANO_MULT;
@@ -4752,7 +4823,7 @@ fill_map_wire_perches :: (
         if prop.v_base < v_min_open continue;
         est_y := art_y + prop.v_base * m.art_h;
         if est_y < flat_lo or est_y > flat_hi continue;
-        if map_cutout_atlas(map_state, 0, ci) == null continue;
+        if map_cutout_atlas(map_state, ci) == null continue;
         pose := map_cutout_pose(
             prop, cam, m.plate_x, m.plate_w, art_y, m.art_h, sin.clock, sin.reduce_motion,
             0.0, 0.0, 0.0, m.pano_x, m.pano_w, null, s,
@@ -7925,20 +7996,14 @@ private MapBirdRun :: struct {
     to: i64;
 }
 
-// The atlas of map cutout `ci`: the cutout atlas of its stage while the stage's tiles are resident, none
-// while the stage draws its procedural plate or while stage streaming is active and this stage is evicted,
-// else the map's fallback cutout atlas `map_tex` (for stateless unit tests).
-private map_cutout_atlas :: (map_state: *MapState, map_tex: u32, ci: i64) -> ?u32 {
-    if map_state == null return map_tex;
+private map_cutout_atlas :: (map_state: *MapState, ci: i64) -> ?u32 {
+    if map_state == null return null;
     st := stage_of_v(MAP_CUTOUTS[game_design.prop_source(ci)].v_base);
-    if ground := map_state.stage_grounds.ground[st] {
-        match ground {
-            case .tiles: |t| return t.cutouts;
-            case .procedural: return null;
-        }
+    ground := map_state.stage_grounds.ground[st] ?? return null;
+    match ground {
+        case .tiles: |t| return t.cutouts;
+        case .procedural: return null;
     }
-    if map_state.stage_grounds.resident_count() > 0 return null;
-    map_tex
 }
 
 // Whether the stage under map height `v` draws its procedural plate.
@@ -9245,7 +9310,6 @@ private WorldMapCanvas :: @OpenVariant(View) {
                 art_top_over, art_bot_over, stretch_band_h,
                 m.pano_x, m.pano_w, *light,
             );
-            cutouts_tex : u32 = if self.assets != null then self.assets.map_cutouts_tex else 0;
 
             river_live := self.map_state != null;
             open_spans := map_staff_span_count(unlocked, all_cleared);
@@ -9350,7 +9414,7 @@ private WorldMapCanvas :: @OpenVariant(View) {
             defer local_q.deinit();
             q : *MapDepthQueue = if self.map_state != null then *self.map_state.depth else *local_q;
             q.clear();
-            if cutouts_tex != 0 { map_depth_push_cutouts(q, *cutout_view); }
+            if stage_grounds_drawn { map_depth_push_cutouts(q, *cutout_view); }
             scenery_count : i64 = 0;
             if self.map_state != null and self.map_state.progress != null {
                 q.sort();
@@ -9425,10 +9489,8 @@ private WorldMapCanvas :: @OpenVariant(View) {
                 }
                 match item.kind {
                     case .cutout: |ci| {
-                        if atlas := map_cutout_atlas(self.map_state, cutouts_tex, ci) {
-                            fade_a : f32 = if self.map_state != null
-                                then self.map_state.stage_cutout_alpha[stage_of_v(MAP_CUTOUTS[game_design.prop_source(ci)].v_base)]
-                                else 1.0;
+                        if atlas := map_cutout_atlas(self.map_state, ci) {
+                            fade_a := self.map_state.stage_cutout_alpha[stage_of_v(MAP_CUTOUTS[game_design.prop_source(ci)].v_base)];
                             cutout_view.draw(rc, atlas, ci, fade_a);
                         }
                     }
@@ -9802,8 +9864,11 @@ build_menu :: (
     strings: ?*MapStrings = null,
 ) -> View {
     if map_state != null and !map_state.initialized and frame.size.width > 0.0 and frame.size.height > 0.0 {
-        init_lv := if session != null then session.frontier() else 1;
-        map_state.focus_level(init_lv, frame, false, safe, fold, session);
+        if session != null {
+            map_state.resume_checkpoint(frame, safe, fold, session);
+        } else {
+            map_state.focus_level(1, frame, false, safe, fold, session);
+        }
     }
 
     layout_spec := if map_state != null

@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SRC_MAP = ROOT / "tools" / "map_cutouts" / "world_map_pano_source.jpg"
 OUT_GROUND = ROOT / "assets" / "map" / "world_map.jpg"
 OUT_BLUR = ROOT / "assets" / "map" / "world_map_blur.jpg"
-OUT_ATLAS = ROOT / "assets" / "map" / "world_map_cutouts.png"
+OUT_ATLAS = SRC_MAP.with_name("world_map_cutouts.png")
 OUT_SX_DATA = ROOT / "src" / "game" / "map_cutouts_data.sx"
 
 WING_W = 960
